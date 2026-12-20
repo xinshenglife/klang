@@ -103,10 +103,12 @@ pub const Parser = struct {
         try self.lexAll();
         var structs: std.ArrayList(ast.StructDecl) = .empty;
         var error_sets: std.ArrayList(ast.ErrorSetDecl) = .empty;
+        var interfaces: std.ArrayList(ast.InterfaceDecl) = .empty;
         var funcs: std.ArrayList(ast.Func) = .empty;
         errdefer {
             structs.deinit(self.allocator);
             error_sets.deinit(self.allocator);
+            interfaces.deinit(self.allocator);
             funcs.deinit(self.allocator);
         }
         while (true) {
@@ -117,6 +119,10 @@ pub const Parser = struct {
             }
             if (tok.kind == .keyword_fn) {
                 try funcs.append(self.allocator, try self.parseFunc());
+                continue;
+            }
+            if (tok.kind == .keyword_interface) {
+                try interfaces.append(self.allocator, try self.parseInterfaceDecl());
                 continue;
             }
             if (tok.kind == .keyword_const) {
@@ -139,7 +145,69 @@ pub const Parser = struct {
         return .{
             .structs = try structs.toOwnedSlice(self.allocator),
             .error_sets = try error_sets.toOwnedSlice(self.allocator),
+            .interfaces = try interfaces.toOwnedSlice(self.allocator),
             .funcs = try funcs.toOwnedSlice(self.allocator),
+        };
+    }
+
+    fn parseInterfaceDecl(self: *Parser) error{ Syntax, OutOfMemory }!ast.InterfaceDecl {
+        const iface_tok = try self.expect(.keyword_interface, "expected 'interface'");
+        const name_tok = try self.expect(.identifier, "expected interface name");
+        _ = try self.expect(.l_brace, "expected '{' after interface name");
+        var methods: std.ArrayList(ast.InterfaceMethod) = .empty;
+        errdefer methods.deinit(self.allocator);
+        while (true) {
+            const tok = self.peek();
+            if (tok.kind == .r_brace) {
+                _ = self.nextToken();
+                break;
+            }
+            if (tok.kind == .eof) {
+                return self.fail(locOf(name_tok), "unterminated interface declaration: expected '}'");
+            }
+            if (tok.kind == .semicolon) {
+                return self.fail(locOf(tok), "semicolons are not allowed in klang");
+            }
+            const fn_tok = try self.expect(.keyword_fn, "expected 'fn' in interface declaration");
+            var params: std.ArrayList(ast.Param) = .empty;
+            errdefer params.deinit(self.allocator);
+            var method_name: lexer.Token = undefined;
+            if (self.peek().kind == .l_paren) {
+                _ = self.nextToken();
+                const recv_name = try self.expect(.identifier, "expected receiver name");
+                _ = try self.expect(.colon, "expected ':' after receiver name");
+                const recv_ty = try self.parseType();
+                _ = try self.expect(.r_paren, "expected ')' after receiver");
+                try params.append(self.allocator, .{
+                    .name = recv_name.lexeme,
+                    .ty = recv_ty,
+                    .loc = locOf(recv_name),
+                });
+                method_name = try self.expect(.identifier, "expected method name");
+                try self.parseParamList(&params);
+            } else {
+                method_name = try self.expect(.identifier, "expected method name");
+                try self.parseParamList(&params);
+            }
+            const ret_ty = try self.parseType();
+            if (self.peek().kind == .l_brace) {
+                return self.fail(locOf(self.peek()), "interface methods cannot have a body");
+            }
+            try methods.append(self.allocator, .{
+                .name = method_name.lexeme,
+                .params = try params.toOwnedSlice(self.allocator),
+                .return_type = ret_ty,
+                .loc = locOf(fn_tok),
+            });
+            if (self.peek().kind == .comma) {
+                _ = self.nextToken();
+                continue;
+            }
+        }
+        return .{
+            .name = name_tok.lexeme,
+            .methods = try methods.toOwnedSlice(self.allocator),
+            .loc = locOf(iface_tok),
         };
     }
 
@@ -235,7 +303,9 @@ pub const Parser = struct {
         errdefer params.deinit(self.allocator);
 
         var name_tok: lexer.Token = undefined;
+        var is_method = false;
         if (self.peek().kind == .l_paren) {
+            is_method = true;
             // Receiver syntax: fn (self: T) name(params) Ret { ... }
             _ = self.nextToken();
             const recv_name = try self.expect(.identifier, "expected receiver name");
@@ -261,6 +331,7 @@ pub const Parser = struct {
             .return_type = ret_ty,
             .body = body,
             .loc = locOf(fn_tok),
+            .is_method = is_method,
         };
     }
 
@@ -980,6 +1051,40 @@ test "parse slice type" {
     const slice_ty = decl.ty.?.slice;
     try std.testing.expect(slice_ty.is_const);
     try std.testing.expectEqualStrings("u8", slice_ty.elem.named.name);
+}
+
+test "parse interface declaration and static method calls" {
+    const allocator = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const src =
+        \\interface Reader {
+        \\    fn read(self: *Self, buf: []u8) Result(usize, ReadError)
+        \\    fn close(self: *Self) void
+        \\}
+        \\fn main() void {
+        \\    const v: i64 = i64.from(1)
+        \\    const r: Reader = Reader.from(File, &f)
+        \\}
+        \\
+    ;
+    var p = Parser.init(a, src);
+    const program = try p.parse();
+    try std.testing.expectEqual(@as(usize, 1), program.interfaces.len);
+    const iface = program.interfaces[0];
+    try std.testing.expectEqualStrings("Reader", iface.name);
+    try std.testing.expectEqual(@as(usize, 2), iface.methods.len);
+    try std.testing.expectEqualStrings("read", iface.methods[0].name);
+    try std.testing.expectEqual(@as(usize, 2), iface.methods[0].params.len);
+    try std.testing.expectEqualStrings("Self", iface.methods[0].params[0].ty.pointer.elem.named.name);
+    try std.testing.expectEqualStrings("close", iface.methods[1].name);
+    try std.testing.expectEqualStrings("void", iface.methods[1].return_type.named.name);
+    const stmt = program.funcs[0].body.stmts[1].kind.var_decl;
+    const mc = stmt.init.kind.method_call;
+    try std.testing.expectEqualStrings("from", mc.name);
+    try std.testing.expectEqualStrings("Reader", mc.receiver.kind.ident);
 }
 
 test "parse struct error set switch for and pointers" {

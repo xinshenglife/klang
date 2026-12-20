@@ -184,7 +184,7 @@ pub fn format(allocator: std.mem.Allocator, source: []const u8) error{OutOfMemor
                 }
                 try buf.appendSlice(allocator, tok.lexeme);
                 const unary = (tok.kind == .minus or tok.kind == .bang or tok.kind == .star or tok.kind == .amp) and (started_line or isUnaryContext(prev));
-                if (tok.kind == .keyword_fn or tok.kind == .keyword_for) fn_header = true;
+                if (tok.kind == .keyword_fn or tok.kind == .keyword_for or tok.kind == .keyword_interface) fn_header = true;
                 prev = tok.kind;
                 prev_unary = unary;
                 prev_line = tok.line;
@@ -299,6 +299,27 @@ test "format is idempotent" {
     const res = try format(a, canonical);
     switch (res) {
         .formatted => |out| try std.testing.expectEqualStrings(canonical, out),
+        .diagnostic => return error.TestUnexpectedResult,
+    }
+}
+
+test "format interface declaration and conversions idempotent" {
+    const allocator = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const source = "interface Reader{fn read(self:*Self,buf:[]u8)Result(usize,ReadError)}";
+    const first = try format(a, source);
+    const text = switch (first) {
+        .formatted => |out| out,
+        .diagnostic => return error.TestUnexpectedResult,
+    };
+    try std.testing.expect(std.mem.indexOf(u8, text, "interface Reader {") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "fn read(self: *Self, buf: []u8) Result(usize, ReadError)") != null);
+    const second = try format(a, text);
+    switch (second) {
+        .formatted => |out| try std.testing.expectEqualStrings(text, out),
         .diagnostic => return error.TestUnexpectedResult,
     }
 }

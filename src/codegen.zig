@@ -110,6 +110,7 @@ const Gen = struct {
             .error_set => "i32",
             .result_t => |r| try std.fmt.allocPrint(self.allocator, "{{ i8, {s}, {s} }}", .{ try self.payloadType(r.ok.*), try self.payloadType(r.err.*) }),
             .optional_t => |o| try std.fmt.allocPrint(self.allocator, "{{ i8, {s} }}", .{try self.payloadType(o.payload.*)}),
+            .interface_t => |i| try std.fmt.allocPrint(self.allocator, "%klang.iface.{s}", .{i.name}),
         };
     }
 
@@ -125,6 +126,60 @@ const Gen = struct {
                 try self.globals.appendSlice(self.allocator, try self.llvmTypeAlloc(f.ty.*));
             }
             try self.globals.appendSlice(self.allocator, " }\n");
+        }
+        for (self.checked.interfaces) |iface| {
+            try self.globals.print(self.allocator, "%klang.iface.{s} = type {{ ptr, ptr }}\n", .{iface.name});
+            try self.globals.print(self.allocator, "%klang.vtable.{s} = type {{", .{iface.name});
+            for (iface.methods, 0..) |_, i| {
+                if (i > 0) try self.globals.appendSlice(self.allocator, ",");
+                try self.globals.appendSlice(self.allocator, " ptr");
+            }
+            try self.globals.appendSlice(self.allocator, " }\n");
+        }
+    }
+
+    fn emitInterfaceSupport(self: *Gen) !void {
+        for (self.checked.iface_vtables, 0..) |vt, vti| {
+            const iface = vt.iface;
+            try self.emitGlobal("@klang_vtable_{s}_{d} = private constant %klang.vtable.{s} ", .{ iface.name, vti, iface.name });
+            if (iface.methods.len == 0) {
+                try self.globals.appendSlice(self.allocator, "zeroinitializer\n");
+            } else {
+                try self.globals.appendSlice(self.allocator, "{ ");
+                for (iface.methods, 0..) |_, mi| {
+                    if (mi > 0) try self.globals.appendSlice(self.allocator, ", ");
+                    try self.globals.print(self.allocator, "ptr @klang_iface_{s}_{d}_{d}", .{ iface.name, vti, mi });
+                }
+                try self.globals.appendSlice(self.allocator, " }\n");
+            }
+            for (iface.methods, 0..) |m, mi| {
+                const f = self.checked.lookupFuncBySymbol(vt.method_symbols[mi]).?;
+                const ret_lt = try self.llvmTypeAlloc(m.ret);
+                try self.funcs.print(self.allocator, "define {s} @klang_iface_{s}_{d}_{d}(ptr %data", .{ ret_lt, iface.name, vti, mi });
+                for (m.params, 0..) |pt, pi| {
+                    const plt = try self.llvmTypeAlloc(pt);
+                    try self.funcs.print(self.allocator, ", {s} %arg.{d}", .{ plt, pi });
+                }
+                try self.funcs.appendSlice(self.allocator, ") {\nentry:\n");
+                var call_args: std.ArrayList(u8) = .empty;
+                switch (m.recv_kind) {
+                    .ptr, .ptr_const => try call_args.appendSlice(self.allocator, "ptr %data"),
+                    .value => {
+                        const clt = try self.llvmTypeAlloc(vt.concrete);
+                        try self.funcs.print(self.allocator, "  %self = load {s}, ptr %data\n", .{clt});
+                        try call_args.print(self.allocator, "{s} %self", .{clt});
+                    },
+                }
+                for (m.params, 0..) |pt, pi| {
+                    const plt = try self.llvmTypeAlloc(pt);
+                    try call_args.print(self.allocator, ", {s} %arg.{d}", .{ plt, pi });
+                }
+                if (m.ret == .void) {
+                    try self.funcs.print(self.allocator, "  call void @{s}({s})\n  ret void\n}}\n\n", .{ f.symbol, call_args.items });
+                } else {
+                    try self.funcs.print(self.allocator, "  %t0 = call {s} @{s}({s})\n  ret {s} %t0\n}}\n\n", .{ ret_lt, f.symbol, call_args.items, ret_lt });
+                }
+            }
         }
     }
 
@@ -1174,19 +1229,19 @@ const Gen = struct {
 
     fn genCall(self: *Gen, expr: *const ast.Expr, callee: []const u8, args: []const *ast.Expr) anyerror!Val {
         _ = expr;
-        const f = self.checked.lookupFunc(callee).?;
+        const f = self.checked.lookupFuncBySymbol(callee).?;
         const arg_str = try self.genArgs(f, args);
         return self.emitUserCall(f, arg_str);
     }
 
     fn emitUserCall(self: *Gen, f: *const sema.FuncInfo, arg_str: []const u8) !Val {
         if (f.ret == .void) {
-            try self.emit("  call void @{s}({s})\n", .{ f.name, arg_str });
+            try self.emit("  call void @{s}({s})\n", .{ f.symbol, arg_str });
             return .{ .repr = "", .ty = .void };
         }
         const rt = try self.llvmTypeAlloc(f.ret);
         const t = try self.newTemp();
-        try self.emit("  {s} = call {s} @{s}({s})\n", .{ t, rt, f.name, arg_str });
+        try self.emit("  {s} = call {s} @{s}({s})\n", .{ t, rt, f.symbol, arg_str });
         return .{ .repr = t, .ty = f.ret };
     }
 
@@ -1200,8 +1255,8 @@ const Gen = struct {
                 try self.emitPrintln(val, self.checked.exprType(arg));
                 return .{ .repr = "", .ty = .void };
             },
-            .user => |fname| {
-                const f = self.checked.lookupFunc(fname).?;
+            .user => |symbol| {
+                const f = self.checked.lookupFuncBySymbol(symbol).?;
                 var buf: std.ArrayList(u8) = .empty;
                 const recv_param = f.params[0];
                 const recv_ty = self.checked.exprType(receiver);
@@ -1227,6 +1282,127 @@ const Gen = struct {
                     try buf.print(self.allocator, ", {s} {s}", .{ lt, val.repr });
                 }
                 return self.emitUserCall(f, try buf.toOwnedSlice(self.allocator));
+            },
+            .interface_from => |vti| {
+                const vt = self.checked.iface_vtables[vti];
+                const data = try self.genExpr(args[1]);
+                const iface_lt = try self.llvmTypeAlloc(.{ .interface_t = vt.iface });
+                const t0 = try self.newTemp();
+                try self.emit("  {s} = insertvalue {s} zeroinitializer, ptr {s}, 0\n", .{ t0, iface_lt, data.repr });
+                const t1 = try self.newTemp();
+                try self.emit("  {s} = insertvalue {s} {s}, ptr @klang_vtable_{s}_{d}, 1\n", .{ t1, iface_lt, t0, vt.iface.name, vti });
+                return .{ .repr = t1, .ty = self.checked.exprType(expr) };
+            },
+            .interface_method => |im| {
+                const recv_val = try self.genExpr(receiver);
+                const iface_lt = try self.llvmTypeAlloc(.{ .interface_t = im.iface });
+                const data = try self.newTemp();
+                const vt = try self.newTemp();
+                try self.emit("  {s} = extractvalue {s} {s}, 0\n", .{ data, iface_lt, recv_val.repr });
+                try self.emit("  {s} = extractvalue {s} {s}, 1\n", .{ vt, iface_lt, recv_val.repr });
+                const slot = try self.newTemp();
+                try self.emit("  {s} = getelementptr %klang.vtable.{s}, ptr {s}, i32 0, i32 {d}\n", .{ slot, im.iface.name, vt, im.method_index });
+                const fnptr = try self.newTemp();
+                try self.emit("  {s} = load ptr, ptr {s}\n", .{ fnptr, slot });
+                const m = im.iface.methods[im.method_index];
+                var buf: std.ArrayList(u8) = .empty;
+                try buf.print(self.allocator, "ptr {s}", .{data});
+                for (args, 0..) |arg, i| {
+                    const val = try self.genExpr(arg);
+                    const lt = try self.llvmTypeAlloc(m.params[i]);
+                    try buf.print(self.allocator, ", {s} {s}", .{ lt, val.repr });
+                }
+                if (m.ret == .void) {
+                    try self.emit("  call void {s}({s})\n", .{ fnptr, buf.items });
+                    return .{ .repr = "", .ty = .void };
+                }
+                const rt = try self.llvmTypeAlloc(m.ret);
+                const res = try self.newTemp();
+                try self.emit("  {s} = call {s} {s}({s})\n", .{ res, rt, fnptr, buf.items });
+                return .{ .repr = res, .ty = m.ret };
+            },
+            .int_conv => |conv| return self.genIntConv(expr, conv, args[0]),
+        }
+    }
+
+    fn genIntConv(self: *Gen, expr: *const ast.Expr, conv: anytype, arg: *const ast.Expr) anyerror!Val {
+        const val = try self.genExpr(arg);
+        const src = conv.source.int;
+        const dst = conv.target.int;
+        const src_lt = try self.llvmTypeAlloc(conv.source);
+        const dst_lt = try self.llvmTypeAlloc(conv.target);
+        switch (conv.op) {
+            .bitcast => return .{ .repr = val.repr, .ty = conv.target },
+            .truncate, .wrap => {
+                if (dst.bits < src.bits) {
+                    const t = try self.newTemp();
+                    try self.emit("  {s} = trunc {s} {s} to {s}\n", .{ t, src_lt, val.repr, dst_lt });
+                    return .{ .repr = t, .ty = conv.target };
+                }
+                return .{ .repr = val.repr, .ty = conv.target };
+            },
+            .from => {
+                var cond: ?[]const u8 = null;
+                if (src.signed) {
+                    const lower_needed = !(dst.signed and dst.bits >= src.bits);
+                    if (lower_needed) {
+                        const lower_val: i128 = if (dst.signed) -(@as(i128, 1) << @intCast(dst.bits - 1)) else 0;
+                        const c = try self.newTemp();
+                        try self.emit("  {s} = icmp sge {s} {s}, {d}\n", .{ c, src_lt, val.repr, lower_val });
+                        cond = c;
+                    }
+                    if (dst.bits < src.bits) {
+                        const upper_val: i128 = if (dst.signed)
+                            (@as(i128, 1) << @intCast(dst.bits - 1)) - 1
+                        else
+                            (@as(i128, 1) << @intCast(dst.bits)) - 1;
+                        const c = try self.newTemp();
+                        try self.emit("  {s} = icmp sle {s} {s}, {d}\n", .{ c, src_lt, val.repr, upper_val });
+                        if (cond) |prev| {
+                            const both = try self.newTemp();
+                            try self.emit("  {s} = and i1 {s}, {s}\n", .{ both, prev, c });
+                            cond = both;
+                        } else cond = c;
+                    }
+                } else {
+                    const upper_needed = dst.bits < src.bits or (dst.signed and dst.bits == src.bits);
+                    if (upper_needed) {
+                        const upper_val: i128 = if (dst.signed)
+                            (@as(i128, 1) << @intCast(dst.bits - 1)) - 1
+                        else
+                            (@as(i128, 1) << @intCast(dst.bits)) - 1;
+                        const c = try self.newTemp();
+                        try self.emit("  {s} = icmp ule {s} {s}, {d}\n", .{ c, src_lt, val.repr, upper_val });
+                        cond = c;
+                    }
+                }
+                var conv_repr: []const u8 = val.repr;
+                if (dst.bits < src.bits) {
+                    const t = try self.newTemp();
+                    try self.emit("  {s} = trunc {s} {s} to {s}\n", .{ t, src_lt, val.repr, dst_lt });
+                    conv_repr = t;
+                } else if (dst.bits > src.bits) {
+                    const t = try self.newTemp();
+                    const op = if (src.signed) "sext" else "zext";
+                    try self.emit("  {s} = {s} {s} {s} to {s}\n", .{ t, op, src_lt, val.repr, dst_lt });
+                    conv_repr = t;
+                }
+                const res_ty = self.checked.exprType(expr);
+                const res_lt = try self.llvmTypeAlloc(res_ty);
+                const tag = try self.newTemp();
+                if (cond) |c| {
+                    try self.emit("  {s} = select i1 {s}, i8 0, i8 1\n", .{ tag, c });
+                } else {
+                    try self.emit("  {s} = add i8 0, 0\n", .{tag});
+                }
+                const overflow_id = self.checked.errorTagId("Overflow") orelse 0;
+                const r0 = try self.newTemp();
+                try self.emit("  {s} = insertvalue {s} zeroinitializer, i8 {s}, 0\n", .{ r0, res_lt, tag });
+                const r1 = try self.newTemp();
+                try self.emit("  {s} = insertvalue {s} {s}, {s} {s}, 1\n", .{ r1, res_lt, r0, dst_lt, conv_repr });
+                const r2 = try self.newTemp();
+                try self.emit("  {s} = insertvalue {s} {s}, i32 {d}, 2\n", .{ r2, res_lt, r1, overflow_id });
+                return .{ .repr = r2, .ty = res_ty };
             },
         }
     }
@@ -1273,13 +1449,14 @@ const Gen = struct {
 
     fn emitPrintln(self: *Gen, val: Val, ty: Type) !void {
         switch (ty) {
-            .str => {
+            .str, .slice => {
+                const lt = if (ty == .str) "%klang.str" else "%klang.slice";
                 const fmt_name = try self.ensurePrintfGlobal(.str);
                 const ptr_t = try self.newTemp();
                 const len_t = try self.newTemp();
                 const len32_t = try self.newTemp();
-                try self.emit("  {s} = extractvalue %klang.str {s}, 0\n", .{ ptr_t, val.repr });
-                try self.emit("  {s} = extractvalue %klang.str {s}, 1\n", .{ len_t, val.repr });
+                try self.emit("  {s} = extractvalue {s} {s}, 0\n", .{ ptr_t, lt, val.repr });
+                try self.emit("  {s} = extractvalue {s} {s}, 1\n", .{ len_t, lt, val.repr });
                 try self.emit("  {s} = trunc i64 {s} to i32\n", .{ len32_t, len_t });
                 try self.emit("  call i32 (ptr, ...) @printf(ptr {s}, i32 {s}, ptr {s})\n", .{ fmt_name, len32_t, ptr_t });
             },
@@ -1327,7 +1504,7 @@ const Gen = struct {
         }
     }
 
-    fn genFunc(self: *Gen, func: *const ast.Func) !void {
+    fn genFunc(self: *Gen, func: *const ast.Func, info: *const sema.FuncInfo) !void {
         self.body = .empty;
         self.allocas = .empty;
         self.scopes = .empty;
@@ -1339,7 +1516,6 @@ const Gen = struct {
         self.last_switch_diverged = false;
 
         try self.pushScope();
-        const info = self.checked.lookupFunc(func.name).?;
 
         var sig: std.ArrayList(u8) = .empty;
         for (func.params, 0..) |_, i| {
@@ -1379,7 +1555,7 @@ const Gen = struct {
             try self.funcs.print(self.allocator, "define i32 @main() {{\nentry:\n", .{});
         } else {
             const rt = try self.llvmTypeAlloc(info.ret);
-            try self.funcs.print(self.allocator, "define {s} @{s}({s}) {{\nentry:\n", .{ rt, func.name, sig.items });
+            try self.funcs.print(self.allocator, "define {s} @{s}({s}) {{\nentry:\n", .{ rt, info.symbol, sig.items });
         }
         try self.funcs.appendSlice(self.allocator, self.allocas.items);
         try self.funcs.appendSlice(self.allocator, self.body.items);
@@ -1390,8 +1566,9 @@ const Gen = struct {
 pub fn emit(allocator: std.mem.Allocator, checked: *const sema.Checked, program: *const ast.Program, source_name: []const u8) ![]u8 {
     var gen = Gen{ .allocator = allocator, .checked = checked };
     try gen.emitStructDefs();
-    for (program.funcs) |*func| {
-        try gen.genFunc(func);
+    try gen.emitInterfaceSupport();
+    for (program.funcs, 0..) |*func, i| {
+        try gen.genFunc(func, &checked.funcs[i]);
     }
 
     var out: std.ArrayList(u8) = .empty;

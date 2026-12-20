@@ -18,6 +18,7 @@ pub const TokenKind = enum {
     keyword_as,
     keyword_break,
     keyword_continue,
+    keyword_interface,
     identifier,
     int_literal,
     string_literal,
@@ -97,6 +98,7 @@ fn keywordKind(lexeme: []const u8) ?TokenKind {
         .{ "as", TokenKind.keyword_as },
         .{ "break", TokenKind.keyword_break },
         .{ "continue", TokenKind.keyword_continue },
+        .{ "interface", TokenKind.keyword_interface },
     };
     inline for (table) |entry| {
         if (std.mem.eql(u8, lexeme, entry[0])) return entry[1];
@@ -605,5 +607,17 @@ test "lex milestone 3 tokens" {
             .token => |tok| try std.testing.expectEqual(kind, tok.kind),
             .diagnostic => return error.TestUnexpectedResult,
         }
+    }
+}
+
+test "lex interface keyword" {
+    var lex = Lexer.init("interface Reader");
+    switch (lex.next()) {
+        .token => |tok| try std.testing.expectEqual(TokenKind.keyword_interface, tok.kind),
+        .diagnostic => return error.TestUnexpectedResult,
+    }
+    switch (lex.next()) {
+        .token => |tok| try std.testing.expectEqual(TokenKind.identifier, tok.kind),
+        .diagnostic => return error.TestUnexpectedResult,
     }
 }

@@ -1507,3 +1507,327 @@ test "e2e: run struct with slice field optional pointer and struct payload" {
         \\
     );
 }
+
+test "e2e: run interfaces vtable and dynamic dispatch" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\interface Reader {
+        \\    fn read(self: *Self, buf: []u8) Result(usize, ReadError)
+        \\    fn close(self: *Self) void
+        \\}
+        \\interface Value {
+        \\    fn get(self: Self) i32
+        \\}
+        \\interface ConstReader {
+        \\    fn peek(self: *const Self) i32
+        \\}
+        \\const ReadError = error{IoFailed}
+        \\const File = struct {
+        \\    fd: i32,
+        \\    closed: bool,
+        \\}
+        \\fn (self: *File) read(buf: []u8) Result(usize, ReadError) {
+        \\    if (self.closed) {
+        \\        return .{ .err = .IoFailed }
+        \\    }
+        \\    buf[0] = 65
+        \\    return .{ .ok = 1 }
+        \\}
+        \\fn (self: *File) close() void {
+        \\    self.closed = true
+        \\}
+        \\const MemoryReader = struct {
+        \\    data: []const u8,
+        \\    pos: usize,
+        \\}
+        \\fn (self: *MemoryReader) read(buf: []u8) Result(usize, ReadError) {
+        \\    if (self.pos >= self.data.len) {
+        \\        return .{ .ok = 0 }
+        \\    }
+        \\    buf[0] = self.data[self.pos]
+        \\    self.pos += 1
+        \\    return .{ .ok = 1 }
+        \\}
+        \\fn (self: *MemoryReader) close() void {
+        \\    self.pos = 0
+        \\}
+        \\const Point = struct {
+        \\    x: i32,
+        \\}
+        \\fn (self: Point) get() i32 {
+        \\    return self.x
+        \\}
+        \\const Box = struct {
+        \\    x: i32,
+        \\}
+        \\fn (self: *const Box) peek() i32 {
+        \\    return self.x
+        \\}
+        \\fn readOne(r: Reader) i32 {
+        \\    var buf: [1]u8 = .{ 0 }
+        \\    const res: Result(usize, ReadError) = r.read(buf[0..])
+        \\    const n: usize = switch (res) {
+        \\        .ok => |v| v,
+        \\        .err => |e| 0,
+        \\    }
+        \\    if (n == 1) {
+        \\        return 1
+        \\    }
+        \\    return 0
+        \\}
+        \\fn main() void {
+        \\    var f: File = .{ .fd = 3, .closed = false }
+        \\    const r1: Reader = Reader.from(File, &f)
+        \\    std.io.println(readOne(r1))
+        \\    r1.close()
+        \\    std.io.println(readOne(r1))
+        \\    var m: MemoryReader = .{ .data = "hi", .pos = 0 }
+        \\    const r2: Reader = Reader.from(MemoryReader, &m)
+        \\    std.io.println(readOne(r2))
+        \\    std.io.println(readOne(r2))
+        \\    std.io.println(readOne(r2))
+        \\    var p: Point = .{ .x = 7 }
+        \\    const v: Value = Value.from(Point, &p)
+        \\    std.io.println(v.get())
+        \\    const b: Box = .{ .x = 9 }
+        \\    const cr: ConstReader = ConstReader.from(Box, &b)
+        \\    std.io.println(cr.peek())
+        \\}
+        \\
+    ;
+    try writeProject(&tmp, src);
+    const res = try runKlang(arena, tmp.dir, &.{"run"});
+    defer gpa.free(res.stdout);
+    defer gpa.free(res.stderr);
+    try expectExit(res, 0);
+    try std.testing.expectEqualStrings("", res.stderr);
+    try std.testing.expectEqualStrings("1\n0\n1\n1\n0\n7\n9\n", try normalizeNewlines(arena, res.stdout));
+
+    const ir = try tmp.dir.readFileAlloc(io, ".klang/out/myapp.ll", arena, .limited(1 << 20));
+    try expectContains(ir, "%klang.iface.Reader = type { ptr, ptr }");
+    try expectContains(ir, "%klang.vtable.Reader = type { ptr, ptr }");
+    try expectContains(ir, "@klang_vtable_Reader_0");
+    try expectContains(ir, "getelementptr %klang.vtable.Reader");
+    try expectContains(ir, "load ptr, ptr");
+}
+
+test "e2e: run integer conversions" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\fn main() void {
+        \\    const a: Result(i64, CastError) = i64.from(42)
+        \\    const av: i64 = switch (a) {
+        \\        .ok => |v| v,
+        \\        .err => |e| -1,
+        \\    }
+        \\    std.io.println(av)
+        \\    const b: Result(u8, CastError) = u8.from(300)
+        \\    const bv: u8 = switch (b) {
+        \\        .ok => |v| v,
+        \\        .err => |e| 99,
+        \\    }
+        \\    std.io.println(bv)
+        \\    const c: Result(u8, CastError) = u8.from(200)
+        \\    const cv: u8 = switch (c) {
+        \\        .ok => |v| v,
+        \\        .err => |e| 99,
+        \\    }
+        \\    std.io.println(cv)
+        \\    const d: Result(i8, CastError) = i8.from(-129)
+        \\    const dv: i8 = switch (d) {
+        \\        .ok => |v| v,
+        \\        .err => |e| -99,
+        \\    }
+        \\    std.io.println(dv)
+        \\    const e: Result(u8, CastError) = u8.from(-1)
+        \\    const ev: u8 = switch (e) {
+        \\        .ok => |v| v,
+        \\        .err => |e2| 77,
+        \\    }
+        \\    std.io.println(ev)
+        \\    const tr: u8 = u8.truncate(300)
+        \\    std.io.println(tr)
+        \\    const w: u8 = u8.wrap(-1)
+        \\    std.io.println(w)
+        \\    const src32: i32 = 7
+        \\    const bc: u32 = u32.bitCast(src32)
+        \\    std.io.println(bc)
+        \\    const neg: i64 = -5
+        \\    const s: Result(u64, CastError) = u64.from(neg)
+        \\    const sv: u64 = switch (s) {
+        \\        .ok => |v| v,
+        \\        .err => |e3| 555,
+        \\    }
+        \\    std.io.println(sv)
+        \\    const small: i8 = -5
+        \\    const wide: Result(i64, CastError) = i64.from(small)
+        \\    const widev: i64 = switch (wide) {
+        \\        .ok => |v| v,
+        \\        .err => |e4| 0,
+        \\    }
+        \\    std.io.println(widev)
+        \\    const u: u8 = 200
+        \\    const s8: Result(i8, CastError) = i8.from(u)
+        \\    const s8v: i8 = switch (s8) {
+        \\        .ok => |v| v,
+        \\        .err => |e5| -7,
+        \\    }
+        \\    std.io.println(s8v)
+        \\}
+        \\
+    ;
+    try expectRunOutput(arena, &tmp, src,
+        \\42
+        \\99
+        \\200
+        \\-99
+        \\77
+        \\44
+        \\255
+        \\7
+        \\555
+        \\-5
+        \\-7
+        \\
+    );
+}
+
+test "e2e: build errors for milestone 4 interfaces and conversions" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try expectBuildError(arena, &tmp,
+        \\interface Reader {
+        \\    fn read(self: *Self) i32
+        \\}
+        \\const NotAReader = struct {
+        \\    x: i32,
+        \\}
+        \\fn main() void {
+        \\    var v: NotAReader = .{ .x = 1 }
+        \\    const r: Reader = Reader.from(NotAReader, &v)
+        \\}
+        \\
+    , "does not satisfy interface 'Reader'");
+
+    try expectBuildError(arena, &tmp,
+        \\interface Bad {
+        \\    fn f(self: *Self, other: Self) i32
+        \\}
+        \\fn main() void {
+        \\}
+        \\
+    , "cannot use 'Self' outside its receiver in milestone 4");
+
+    try expectBuildError(arena, &tmp,
+        \\interface Reader {
+        \\    fn read(self: *Self) i32
+        \\}
+        \\const File = struct {
+        \\    x: i32,
+        \\}
+        \\fn (self: *File) read() i32 {
+        \\    return self.x
+        \\}
+        \\fn main() void {
+        \\    const f: File = .{ .x = 1 }
+        \\    const r: Reader = Reader.from(File, &f)
+        \\}
+        \\
+    , "requires a mutable pointer to 'File'");
+
+    try expectBuildError(arena, &tmp,
+        \\fn main() void {
+        \\    const x: i16 = 1
+        \\    const y: i64 = i64.truncate(x)
+        \\}
+        \\
+    , "'truncate' target type is wider than source type");
+
+    try expectBuildError(arena, &tmp,
+        \\fn main() void {
+        \\    const x: i32 = 1
+        \\    const y: i64 = i64.bitCast(x)
+        \\}
+        \\
+    , "'bitCast' requires source and target to have the same bit width");
+
+    try expectBuildError(arena, &tmp,
+        \\fn main() void {
+        \\    const y: i64 = i64.truncate(true)
+        \\}
+        \\
+    , "type conversion requires an integer argument, found 'bool'");
+
+    try expectBuildError(arena, &tmp,
+        \\const A = struct {
+        \\    x: i32,
+        \\}
+        \\fn (self: *A) f() i32 {
+        \\    return 1
+        \\}
+        \\fn (self: *A) f() i32 {
+        \\    return 2
+        \\}
+        \\fn main() void {
+        \\}
+        \\
+    , "duplicate function 'f' for the same receiver type");
+}
+
+test "e2e: fmt milestone 4 interface and conversions idempotent and runnable" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\interface Getter{fn get(self:Self)i32}
+        \\const Point=struct{x:i32}
+        \\fn(self:Point)get()i32{return self.x}
+        \\fn main()void{
+        \\var p:Point=.{.x=7}
+        \\const g:Getter=Getter.from(Point,&p)
+        \\const r:Result(u8,CastError)=u8.from(300)
+        \\const v:u8=switch(r){.ok=>|x|x,.err=>|e|u8.wrap(9)}
+        \\std.io.println(g.get())
+        \\std.io.println(v)
+        \\}
+        \\
+    ;
+    try writeProject(&tmp, src);
+
+    const w = try runKlang(arena, tmp.dir, &.{ "fmt", "-w", "main.klang" });
+    defer gpa.free(w.stdout);
+    defer gpa.free(w.stderr);
+    try expectExit(w, 0);
+    try std.testing.expectEqualStrings("", w.stderr);
+
+    const d = try runKlang(arena, tmp.dir, &.{ "fmt", "-d", "main.klang" });
+    defer gpa.free(d.stdout);
+    defer gpa.free(d.stderr);
+    try expectExit(d, 0);
+    try std.testing.expectEqualStrings("", d.stdout);
+    try std.testing.expectEqualStrings("", d.stderr);
+
+    const res = try runKlang(arena, tmp.dir, &.{"run"});
+    defer gpa.free(res.stdout);
+    defer gpa.free(res.stderr);
+    try expectExit(res, 0);
+    try std.testing.expectEqualStrings("", res.stderr);
+    try std.testing.expectEqualStrings("7\n9\n", try normalizeNewlines(arena, res.stdout));
+}

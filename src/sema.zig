@@ -47,6 +47,29 @@ pub const PtrType = struct {
     is_const: bool,
 };
 
+pub const InterfaceRecvKind = enum { ptr, ptr_const, value };
+
+pub const InterfaceMethodInfo = struct {
+    name: []const u8,
+    recv_kind: InterfaceRecvKind,
+    params: []const Type,
+    ret: Type,
+};
+
+pub const InterfaceInfo = struct {
+    name: []const u8,
+    methods: []const InterfaceMethodInfo = &.{},
+    loc: ast.Loc = .{ .line = 1, .col = 1 },
+};
+
+pub const IfaceVtable = struct {
+    iface: *const InterfaceInfo,
+    concrete: Type,
+    method_symbols: []const []const u8,
+};
+
+pub const IntConvOp = enum { from, truncate, bitcast, wrap };
+
 pub const Type = union(enum) {
     void,
     bool_t,
@@ -59,6 +82,7 @@ pub const Type = union(enum) {
     error_set: *const ErrorSetInfo,
     result_t: *const ResultInfo,
     optional_t: *const OptionalInfo,
+    interface_t: *const InterfaceInfo,
 
     pub fn eql(a: Type, b: Type) bool {
         return switch (a) {
@@ -95,6 +119,10 @@ pub const Type = union(enum) {
             },
             .optional_t => |ao| switch (b) {
                 .optional_t => |bo| ao.payload.*.eql(bo.payload.*),
+                else => false,
+            },
+            .interface_t => |ai| switch (b) {
+                .interface_t => |bi| ai == bi,
                 else => false,
             },
         };
@@ -147,12 +175,17 @@ fn isU8(t: Type) bool {
 pub const CallTarget = union(enum) {
     user: []const u8,
     builtin_println,
+    interface_from: usize,
+    interface_method: struct { iface: *const InterfaceInfo, method_index: usize },
+    int_conv: struct { op: IntConvOp, target: Type, source: Type },
 };
 
 pub const FuncInfo = struct {
     name: []const u8,
     params: []const Type,
     ret: Type,
+    symbol: []const u8 = "",
+    is_method: bool = false,
 };
 
 pub const Checked = struct {
@@ -165,10 +198,19 @@ pub const Checked = struct {
     error_tag_ids: std.StringHashMapUnmanaged(i32) = .empty,
     funcs: []const FuncInfo = &.{},
     structs: []const *StructInfo = &.{},
+    interfaces: []const *InterfaceInfo = &.{},
+    iface_vtables: []const IfaceVtable = &.{},
 
     pub fn lookupFunc(self: *const Checked, name: []const u8) ?*const FuncInfo {
         for (self.funcs) |*f| {
             if (std.mem.eql(u8, f.name, name)) return f;
+        }
+        return null;
+    }
+
+    pub fn lookupFuncBySymbol(self: *const Checked, symbol: []const u8) ?*const FuncInfo {
+        for (self.funcs) |*f| {
+            if (std.mem.eql(u8, f.symbol, symbol)) return f;
         }
         return null;
     }
@@ -211,6 +253,8 @@ pub const Sema = struct {
     current_ret: Type = .void,
     types: std.StringHashMapUnmanaged(Type) = .empty,
     struct_infos: std.ArrayList(*StructInfo) = .empty,
+    iface_infos: std.ArrayList(*InterfaceInfo) = .empty,
+    iface_vtables: std.ArrayList(IfaceVtable) = .empty,
     resolving_types: std.StringHashMapUnmanaged(void) = .empty,
     loop_depth: usize = 0,
     next_error_tag_id: i32 = 0,
@@ -250,6 +294,7 @@ pub const Sema = struct {
             },
             .result_t => |r| try std.fmt.allocPrint(self.allocator, "Result({s}, {s})", .{ try self.typeDesc(r.ok.*), try self.typeDesc(r.err.*) }),
             .optional_t => |o| try std.fmt.allocPrint(self.allocator, "Optional({s})", .{try self.typeDesc(o.payload.*)}),
+            .interface_t => |i| i.name,
         };
     }
 
@@ -416,6 +461,10 @@ pub const Sema = struct {
     }
 
     pub fn check(self: *Sema, program: *const ast.Program) error{ Semantic, OutOfMemory }!void {
+        // Built-in CastError for integer conversions.
+        const cast_err = try self.makeErrorSet("CastError", &.{"Overflow"}, .{ .line = 1, .col = 1 });
+        try self.types.put(self.allocator, "CastError", cast_err);
+
         // Pass 1: register named error sets.
         for (program.error_sets) |*es| {
             if (self.typeNameTaken(es.name)) {
@@ -456,13 +505,76 @@ pub const Sema = struct {
             try self.visitStructCycle(info, &cycle_state);
         }
 
+        // Pass 2.5: register interfaces and resolve method signatures.
+        for (program.interfaces) |*id| {
+            if (self.typeNameTaken(id.name)) {
+                return self.fail(id.loc, "duplicate type '{s}'", .{id.name});
+            }
+            const info = try self.allocator.create(InterfaceInfo);
+            info.* = .{ .name = id.name, .loc = id.loc };
+            try self.iface_infos.append(self.allocator, info);
+            try self.types.put(self.allocator, id.name, .{ .interface_t = info });
+        }
+        for (program.interfaces, 0..) |*id, i| {
+            const info = self.iface_infos.items[i];
+            var methods: std.ArrayList(InterfaceMethodInfo) = .empty;
+            for (id.methods) |*m| {
+                for (methods.items) |existing| {
+                    if (std.mem.eql(u8, existing.name, m.name)) {
+                        return self.fail(m.loc, "duplicate interface method '{s}' in interface '{s}'", .{ m.name, id.name });
+                    }
+                }
+                if (m.params.len == 0) {
+                    return self.fail(m.loc, "interface method '{s}' requires a receiver parameter", .{m.name});
+                }
+                const recv_kind: InterfaceRecvKind = switch (m.params[0].ty) {
+                    .pointer => |p| blk: {
+                        const is_self = switch (p.elem.*) {
+                            .named => |n| std.mem.eql(u8, n.name, "Self"),
+                            else => false,
+                        };
+                        if (!is_self) {
+                            return self.fail(m.params[0].loc, "interface method '{s}' receiver must be *Self, *const Self, or Self", .{m.name});
+                        }
+                        break :blk if (p.is_const) .ptr_const else .ptr;
+                    },
+                    .named => |n| blk: {
+                        if (!std.mem.eql(u8, n.name, "Self")) {
+                            return self.fail(m.params[0].loc, "interface method '{s}' receiver must be *Self, *const Self, or Self", .{m.name});
+                        }
+                        break :blk .value;
+                    },
+                    else => return self.fail(m.params[0].loc, "interface method '{s}' receiver must be *Self, *const Self, or Self", .{m.name}),
+                };
+                var params = try self.allocator.alloc(Type, m.params.len - 1);
+                for (m.params[1..], 0..) |*param, pi| {
+                    if (typeExprMentionsSelf(param.ty)) {
+                        return self.fail(param.loc, "interface method '{s}' cannot use 'Self' outside its receiver in milestone 4", .{m.name});
+                    }
+                    const pty = try self.resolveType(param.ty);
+                    if (pty == .void) {
+                        return self.fail(param.loc, "parameter '{s}' cannot have type 'void'", .{param.name});
+                    }
+                    params[pi] = pty;
+                    try self.checked.param_types.put(self.allocator, param, pty);
+                }
+                if (typeExprMentionsSelf(m.return_type)) {
+                    return self.fail(m.loc, "interface method '{s}' cannot use 'Self' outside its receiver in milestone 4", .{m.name});
+                }
+                const ret = try self.resolveType(m.return_type);
+                try methods.append(self.allocator, .{
+                    .name = m.name,
+                    .recv_kind = recv_kind,
+                    .params = params,
+                    .ret = ret,
+                });
+            }
+            info.methods = try methods.toOwnedSlice(self.allocator);
+        }
+        self.checked.interfaces = self.iface_infos.items;
+
         // Pass 3: collect function signatures.
         for (program.funcs) |*func| {
-            for (self.funcs.items) |existing| {
-                if (std.mem.eql(u8, existing.name, func.name)) {
-                    return self.fail(func.loc, "duplicate function '{s}'", .{func.name});
-                }
-            }
             const ret = try self.resolveType(func.return_type);
             var param_types = try self.allocator.alloc(Type, func.params.len);
             for (func.params, 0..) |*param, i| {
@@ -473,11 +585,30 @@ pub const Sema = struct {
                 param_types[i] = pty;
                 try self.checked.param_types.put(self.allocator, param, pty);
             }
+            const method_like = func.is_method or (func.params.len > 0 and std.mem.eql(u8, func.params[0].name, "self"));
+            for (self.funcs.items) |existing| {
+                if (std.mem.eql(u8, existing.name, func.name)) {
+                    if (!(existing.is_method and method_like)) {
+                        return self.fail(func.loc, "duplicate function '{s}'", .{func.name});
+                    }
+                    if (param_types.len > 0 and existing.params.len > 0 and param_types[0].eql(existing.params[0])) {
+                        return self.fail(func.loc, "duplicate function '{s}' for the same receiver type", .{func.name});
+                    }
+                }
+            }
             try self.funcs.append(self.allocator, .{
                 .name = func.name,
                 .params = param_types,
                 .ret = ret,
+                .is_method = method_like,
             });
+        }
+        for (self.funcs.items, 0..) |*f, i| {
+            var count: usize = 0;
+            for (self.funcs.items) |g| {
+                if (std.mem.eql(u8, g.name, f.name)) count += 1;
+            }
+            f.symbol = if (count == 1) f.name else try std.fmt.allocPrint(self.allocator, "{s}__{d}", .{ f.name, i });
         }
         self.checked.funcs = self.funcs.items;
 
@@ -498,8 +629,8 @@ pub const Sema = struct {
         }
 
         // Pass 5: check function bodies.
-        for (program.funcs) |*func| {
-            const info = self.lookupFuncInfo(func.name).?;
+        for (program.funcs, 0..) |*func, fi| {
+            const info = &self.funcs.items[fi];
             self.current_ret = info.ret;
             self.loop_depth = 0;
             try self.pushScope();
@@ -513,6 +644,7 @@ pub const Sema = struct {
                 return self.fail(func.loc, "missing return in function '{s}'", .{func.name});
             }
         }
+        self.checked.iface_vtables = try self.iface_vtables.toOwnedSlice(self.allocator);
     }
 
     fn pushScope(self: *Sema) error{OutOfMemory}!void {
@@ -916,11 +1048,24 @@ pub const Sema = struct {
             switch (cur) {
                 .str => return .str,
                 .array => |a| {
-                    if (isU8(a.elem.*)) return .str;
+                    if (isU8(a.elem.*)) {
+                        const mutable = if (bt == .pointer)
+                            !bt.pointer.is_const
+                        else if (isLValueExpr(base))
+                            (try self.lvalueInfo(base)).mutable
+                        else
+                            false;
+                        if (mutable) return .{ .slice = .{ .elem = a.elem, .is_const = false } };
+                        return .str;
+                    }
                     return .{ .slice = .{ .elem = a.elem, .is_const = false } };
                 },
                 .slice => |s| {
-                    if (isU8(s.elem.*)) return .str;
+                    if (isU8(s.elem.*)) {
+                        const mutable = !s.is_const and !(bt == .pointer and bt.pointer.is_const);
+                        if (mutable) return .{ .slice = .{ .elem = s.elem, .is_const = false } };
+                        return .str;
+                    }
                     return .{ .slice = .{ .elem = s.elem, .is_const = s.is_const } };
                 },
                 else => {
@@ -1356,11 +1501,38 @@ pub const Sema = struct {
     }
 
     fn checkCall(self: *Sema, expr: *const ast.Expr, callee: []const u8, args: []const *ast.Expr) error{ Semantic, OutOfMemory }!Type {
-        const f = self.lookupFuncInfo(callee) orelse {
-            return self.fail(expr.loc, "undefined function '{s}'", .{callee});
-        };
+        var count: usize = 0;
+        var first: ?*const FuncInfo = null;
+        for (self.funcs.items) |*f| {
+            if (std.mem.eql(u8, f.name, callee)) {
+                count += 1;
+                if (first == null) first = f;
+            }
+        }
+        if (count == 0) return self.fail(expr.loc, "undefined function '{s}'", .{callee});
+        var chosen: ?*const FuncInfo = null;
+        if (count == 1) {
+            chosen = first;
+        } else {
+            if (args.len > 0) {
+                const arg0_ty = try self.checkExpr(args[0], null);
+                for (self.funcs.items) |*f| {
+                    if (!std.mem.eql(u8, f.name, callee)) continue;
+                    if (f.params.len != args.len or f.params.len == 0) continue;
+                    if (f.params[0].isAssignableFrom(arg0_ty) or
+                        (f.params[0] == .pointer and arg0_ty.eql(f.params[0].pointer.elem.*)) or
+                        (arg0_ty == .pointer and f.params[0].eql(arg0_ty.pointer.elem.*)))
+                    {
+                        chosen = f;
+                        break;
+                    }
+                }
+            }
+            if (chosen == null) return self.fail(expr.loc, "ambiguous call to overloaded function '{s}'", .{callee});
+        }
+        const f = chosen.?;
         try self.checkArgs(expr.loc, f, args);
-        try self.checked.call_targets.put(self.allocator, expr, .{ .user = f.name });
+        try self.checked.call_targets.put(self.allocator, expr, .{ .user = f.symbol });
         return f.ret;
     }
 
@@ -1375,6 +1547,12 @@ pub const Sema = struct {
                     const t = try self.checkExpr(args[0], null);
                     switch (t) {
                         .str, .bool_t => {},
+                        .slice => |sl| {
+                            if (!isU8(sl.elem.*)) {
+                                const d = try self.typeDesc(t);
+                                return self.fail(args[0].loc, "'std.io.println' does not support type '{s}' in milestone 2", .{d});
+                            }
+                        },
                         .int => |it| {
                             if (it.bits > 64) {
                                 const d = try self.typeDesc(t);
@@ -1396,7 +1574,59 @@ pub const Sema = struct {
                 return self.fail(expr.loc, "unsupported call 'std.io.{s}' (milestone 2 supports only std.io.println)", .{name});
             }
         }
-        const f = self.lookupFuncInfo(name) orelse {
+
+        if (receiver.kind == .ident and self.lookupVar(receiver.kind.ident) == null) {
+            const rname = receiver.kind.ident;
+            if (self.types.get(rname)) |rt| {
+                if (rt == .interface_t) {
+                    if (std.mem.eql(u8, name, "from")) return self.checkInterfaceFrom(expr, rt.interface_t, args);
+                    return self.fail(expr.loc, "interface '{s}' has no static method '{s}' (only 'from' is supported)", .{ rname, name });
+                }
+            }
+            if (parseBuiltinIntTypeName(rname)) |it| {
+                if (std.mem.eql(u8, name, "from") or std.mem.eql(u8, name, "truncate") or
+                    std.mem.eql(u8, name, "bitCast") or std.mem.eql(u8, name, "wrap"))
+                {
+                    return self.checkIntConv(expr, .{ .int = it }, name, args);
+                }
+                return self.fail(expr.loc, "type '{s}' has no static method '{s}' in milestone 4", .{ rname, name });
+            }
+        }
+
+        const recv_ty = try self.checkExpr(receiver, null);
+        if (recv_ty == .interface_t) {
+            const iface = recv_ty.interface_t;
+            var found: ?usize = null;
+            for (iface.methods, 0..) |m, mi| {
+                if (std.mem.eql(u8, m.name, name)) {
+                    found = mi;
+                    break;
+                }
+            }
+            const mi = found orelse return self.fail(expr.loc, "interface '{s}' has no method '{s}'", .{ iface.name, name });
+            const m = iface.methods[mi];
+            if (args.len != m.params.len) {
+                return self.fail(expr.loc, "method '{s}' expects {d} argument(s), found {d}", .{ name, m.params.len, args.len });
+            }
+            for (args, m.params) |arg, pty| {
+                _ = try self.checkExprWith(arg, pty);
+            }
+            try self.checked.call_targets.put(self.allocator, expr, .{ .interface_method = .{ .iface = iface, .method_index = mi } });
+            return m.ret;
+        }
+
+        var first: ?*const FuncInfo = null;
+        var chosen: ?*const FuncInfo = null;
+        for (self.funcs.items) |*f| {
+            if (!std.mem.eql(u8, f.name, name)) continue;
+            if (first == null) first = f;
+            if (f.params.len == 0 or args.len + 1 != f.params.len) continue;
+            if (try self.methodReceiverMatches(f.params[0], recv_ty, receiver)) {
+                chosen = f;
+                break;
+            }
+        }
+        const f = chosen orelse first orelse {
             return self.fail(expr.loc, "undefined function '{s}'", .{name});
         };
         if (f.params.len == 0) {
@@ -1406,7 +1636,6 @@ pub const Sema = struct {
             return self.fail(expr.loc, "function '{s}' expects {d} argument(s), found {d}", .{ name, f.params.len, args.len + 1 });
         }
         const recv_param = f.params[0];
-        const recv_ty = try self.checkExpr(receiver, null);
         var matched = recv_param.isAssignableFrom(recv_ty);
         if (!matched) {
             if (recv_param == .pointer and recv_ty.eql(recv_param.pointer.elem.*)) {
@@ -1433,10 +1662,184 @@ pub const Sema = struct {
         for (args, f.params[1..]) |arg, pty| {
             _ = try self.checkExprWith(arg, pty);
         }
-        try self.checked.call_targets.put(self.allocator, expr, .{ .user = f.name });
+        try self.checked.call_targets.put(self.allocator, expr, .{ .user = f.symbol });
         return f.ret;
     }
+
+    fn methodReceiverMatches(self: *Sema, recv_param: Type, recv_ty: Type, receiver: *const ast.Expr) error{ Semantic, OutOfMemory }!bool {
+        if (recv_param.isAssignableFrom(recv_ty)) return true;
+        if (recv_param == .pointer and recv_ty.eql(recv_param.pointer.elem.*)) {
+            if (!isLValueExpr(receiver)) return false;
+            const lv = try self.lvalueInfo(receiver);
+            if (!recv_param.pointer.is_const and !lv.mutable) return false;
+            return true;
+        }
+        if (recv_ty == .pointer and recv_param.eql(recv_ty.pointer.elem.*)) return true;
+        return false;
+    }
+
+    fn lookupTypeByName(self: *Sema, name: []const u8) ?Type {
+        if (self.types.get(name)) |t| return t;
+        if (std.mem.eql(u8, name, "bool")) return .bool_t;
+        if (parseBuiltinIntTypeName(name)) |it| return .{ .int = it };
+        return null;
+    }
+
+    fn checkInterfaceFrom(self: *Sema, expr: *const ast.Expr, iface: *const InterfaceInfo, args: []const *ast.Expr) error{ Semantic, OutOfMemory }!Type {
+        if (args.len != 2) {
+            return self.fail(expr.loc, "'{s}.from' expects 2 arguments, found {d}", .{ iface.name, args.len });
+        }
+        const concrete_name = switch (args[0].kind) {
+            .ident => |n| n,
+            else => return self.fail(args[0].loc, "interface construction requires a type name as first argument", .{}),
+        };
+        const concrete = self.lookupTypeByName(concrete_name) orelse {
+            return self.fail(args[0].loc, "unknown type '{s}'", .{concrete_name});
+        };
+        if (concrete == .interface_t or concrete == .void or concrete == .error_set) {
+            return self.fail(args[0].loc, "type '{s}' cannot be used to construct interface '{s}'", .{ concrete_name, iface.name });
+        }
+        const arg_ty = try self.checkExpr(args[1], null);
+        if (arg_ty != .pointer or !arg_ty.pointer.elem.*.eql(concrete)) {
+            const d1 = try self.typeDesc(concrete);
+            const d2 = try self.typeDesc(arg_ty);
+            return self.fail(args[1].loc, "interface '{s}.from' expects pointer to '{s}', found '{s}'", .{ iface.name, d1, d2 });
+        }
+        var needs_mutable = false;
+        for (iface.methods) |m| {
+            if (m.recv_kind == .ptr) {
+                needs_mutable = true;
+                break;
+            }
+        }
+        if (needs_mutable and arg_ty.pointer.is_const) {
+            return self.fail(args[1].loc, "interface '{s}' requires a mutable pointer to '{s}'", .{ iface.name, concrete_name });
+        }
+        var symbols = try self.allocator.alloc([]const u8, iface.methods.len);
+        for (iface.methods, 0..) |m, mi| {
+            var found: ?*const FuncInfo = null;
+            for (self.funcs.items) |*f| {
+                if (!std.mem.eql(u8, f.name, m.name)) continue;
+                if (f.params.len != m.params.len + 1) continue;
+                if (!concreteReceiverMatches(m.recv_kind, concrete, f.params[0])) continue;
+                var ok = f.ret.eql(m.ret);
+                if (ok) {
+                    for (m.params, 0..) |pt, pi| {
+                        if (!f.params[pi + 1].eql(pt)) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if (ok) {
+                    found = f;
+                    break;
+                }
+            }
+            const f = found orelse {
+                return self.fail(expr.loc, "type '{s}' does not satisfy interface '{s}': missing or mismatched method '{s}'", .{ concrete_name, iface.name, m.name });
+            };
+            symbols[mi] = f.symbol;
+        }
+        var vtable_index: ?usize = null;
+        for (self.iface_vtables.items, 0..) |vt, i| {
+            if (vt.iface == iface and vt.concrete.eql(concrete)) {
+                vtable_index = i;
+                break;
+            }
+        }
+        const vti = vtable_index orelse blk: {
+            const i = self.iface_vtables.items.len;
+            try self.iface_vtables.append(self.allocator, .{
+                .iface = iface,
+                .concrete = concrete,
+                .method_symbols = symbols,
+            });
+            break :blk i;
+        };
+        try self.checked.call_targets.put(self.allocator, expr, .{ .interface_from = vti });
+        return .{ .interface_t = iface };
+    }
+
+    fn checkIntConv(self: *Sema, expr: *const ast.Expr, target: Type, name: []const u8, args: []const *ast.Expr) error{ Semantic, OutOfMemory }!Type {
+        if (args.len != 1) {
+            return self.fail(expr.loc, "type conversion expects 1 argument, found {d}", .{args.len});
+        }
+        const src = try self.checkExpr(args[0], null);
+        if (src != .int) {
+            const d = try self.typeDesc(src);
+            return self.fail(args[0].loc, "type conversion requires an integer argument, found '{s}'", .{d});
+        }
+        const dst = target.int;
+        const si = src.int;
+        var op: IntConvOp = .from;
+        if (std.mem.eql(u8, name, "from")) {
+            op = .from;
+        } else if (std.mem.eql(u8, name, "truncate")) {
+            if (dst.bits > si.bits) {
+                return self.fail(expr.loc, "'truncate' target type is wider than source type", .{});
+            }
+            op = .truncate;
+        } else if (std.mem.eql(u8, name, "bitCast")) {
+            if (dst.bits != si.bits) {
+                return self.fail(expr.loc, "'bitCast' requires source and target to have the same bit width", .{});
+            }
+            op = .bitcast;
+        } else if (std.mem.eql(u8, name, "wrap")) {
+            if (dst.bits > si.bits) {
+                return self.fail(expr.loc, "'wrap' target type is wider than source type", .{});
+            }
+            op = .wrap;
+        } else {
+            return self.fail(expr.loc, "unknown type conversion '{s}'", .{name});
+        }
+        try self.checked.call_targets.put(self.allocator, expr, .{ .int_conv = .{ .op = op, .target = target, .source = src } });
+        if (op == .from) {
+            const cast_err = self.types.get("CastError").?;
+            const ri = try self.allocator.create(ResultInfo);
+            ri.* = .{ .ok = try self.allocType(target), .err = try self.allocType(cast_err) };
+            return .{ .result_t = ri };
+        }
+        return target;
+    }
 };
+
+fn parseBuiltinIntTypeName(name: []const u8) ?IntType {
+    if (std.mem.eql(u8, name, "usize")) return .{ .signed = false, .bits = 64 };
+    if (std.mem.eql(u8, name, "isize")) return .{ .signed = true, .bits = 64 };
+    if (name.len >= 2 and (name[0] == 'i' or name[0] == 'u')) {
+        const bits = std.fmt.parseInt(u16, name[1..], 10) catch return null;
+        if (bits == 8 or bits == 16 or bits == 32 or bits == 64 or bits == 128) {
+            return .{ .signed = name[0] == 'i', .bits = bits };
+        }
+    }
+    return null;
+}
+
+fn typeExprMentionsSelf(te: ast.TypeExpr) bool {
+    return switch (te) {
+        .named => |n| std.mem.eql(u8, n.name, "Self"),
+        .slice => |s| typeExprMentionsSelf(s.elem.*),
+        .array => |a| typeExprMentionsSelf(a.elem.*),
+        .pointer => |p| typeExprMentionsSelf(p.elem.*),
+        .error_set => false,
+        .error_union => |u| typeExprMentionsSelf(u.lhs.*) or typeExprMentionsSelf(u.rhs.*),
+        .generic => |g| blk: {
+            for (g.args) |arg| {
+                if (typeExprMentionsSelf(arg.*)) break :blk true;
+            }
+            break :blk false;
+        },
+    };
+}
+
+fn concreteReceiverMatches(kind: InterfaceRecvKind, concrete: Type, param: Type) bool {
+    return switch (kind) {
+        .ptr => param == .pointer and !param.pointer.is_const and param.pointer.elem.*.eql(concrete),
+        .ptr_const => param == .pointer and param.pointer.elem.*.eql(concrete),
+        .value => param.eql(concrete),
+    };
+}
 
 fn containsString(items: []const []const u8, needle: []const u8) bool {
     for (items) |item| {
@@ -1812,4 +2215,106 @@ test "sema rejects duplicate else in switch" {
         \\}
         \\
     , "duplicate 'else' in switch");
+}
+
+test "sema accepts interfaces and integer conversions" {
+    var ts = try TestSema.run(std.testing.allocator,
+        \\interface Reader {
+        \\    fn read(self: *Self, buf: []u8) Result(usize, ReadError)
+        \\    fn close(self: *Self) void
+        \\}
+        \\const ReadError = error{IoFailed}
+        \\const File = struct {
+        \\    closed: bool,
+        \\}
+        \\fn (self: *File) read(buf: []u8) Result(usize, ReadError) {
+        \\    return .{ .ok = 1 }
+        \\}
+        \\fn (self: *File) close() void {
+        \\    self.closed = true
+        \\}
+        \\fn main() void {
+        \\    var f: File = .{ .closed = false }
+        \\    const r: Reader = Reader.from(File, &f)
+        \\    var buf: [2]u8 = .{ 0, 0 }
+        \\    const res: Result(usize, ReadError) = r.read(buf[0..])
+        \\    r.close()
+        \\    const a: Result(u8, CastError) = u8.from(1)
+        \\    const b: u8 = u8.truncate(300)
+        \\    const src32: i32 = 7
+        \\    const c: u32 = u32.bitCast(src32)
+        \\    const d: u8 = u8.wrap(300)
+        \\}
+        \\
+    );
+    defer ts.deinit();
+    try std.testing.expect(ts.sema.diagnostic == null);
+}
+
+test "sema rejects interface not satisfied" {
+    try expectSemaError(
+        \\interface Reader {
+        \\    fn read(self: *Self) i32
+        \\}
+        \\const NotAReader = struct {
+        \\    x: i32,
+        \\}
+        \\fn main() void {
+        \\    var v: NotAReader = .{ .x = 1 }
+        \\    const r: Reader = Reader.from(NotAReader, &v)
+        \\}
+        \\
+    , "type 'NotAReader' does not satisfy interface 'Reader': missing or mismatched method 'read'");
+}
+
+test "sema rejects Self outside interface receiver" {
+    try expectSemaError(
+        \\interface Bad {
+        \\    fn f(self: *Self, other: Self) i32
+        \\}
+        \\fn main() void {
+        \\}
+        \\
+    , "interface method 'f' cannot use 'Self' outside its receiver in milestone 4");
+}
+
+test "sema rejects unknown interface method" {
+    try expectSemaError(
+        \\interface Reader {
+        \\    fn read(self: *Self) i32
+        \\}
+        \\fn use(r: Reader) void {
+        \\    r.write()
+        \\}
+        \\fn main() void {
+        \\}
+        \\
+    , "interface 'Reader' has no method 'write'");
+}
+
+test "sema rejects truncate to wider type" {
+    try expectSemaError(
+        \\fn main() void {
+        \\    const x: i16 = 1
+        \\    const y: i64 = i64.truncate(x)
+        \\}
+        \\
+    , "'truncate' target type is wider than source type");
+}
+
+test "sema rejects duplicate method for same receiver" {
+    try expectSemaError(
+        \\const A = struct {
+        \\    x: i32,
+        \\}
+        \\fn (self: *A) f() i32 {
+        \\    return 1
+        \\}
+        \\fn (self: *A) f() i32 {
+        \\    return 2
+        \\}
+        \\fn main() void {
+        \\}
+        \\
+    , "duplicate function 'f' for the same receiver type");
 }

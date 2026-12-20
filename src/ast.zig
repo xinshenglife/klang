@@ -129,6 +129,7 @@ pub const Func = struct {
     return_type: TypeExpr,
     body: *Block,
     loc: Loc,
+    is_method: bool = false,
 };
 
 pub const FieldDecl = struct {
@@ -149,8 +150,22 @@ pub const ErrorSetDecl = struct {
     loc: Loc,
 };
 
+pub const InterfaceMethod = struct {
+    name: []const u8,
+    params: []const Param,
+    return_type: TypeExpr,
+    loc: Loc,
+};
+
+pub const InterfaceDecl = struct {
+    name: []const u8,
+    methods: []const InterfaceMethod,
+    loc: Loc,
+};
+
 pub const Program = struct {
     structs: []const StructDecl = &.{},
     error_sets: []const ErrorSetDecl = &.{},
+    interfaces: []const InterfaceDecl = &.{},
     funcs: []const Func = &.{},
 };
