@@ -6,14 +6,36 @@ pub const FormatResult = union(enum) {
     diagnostic: lexer.Diagnostic,
 };
 
-fn needsSpace(prev: ?lexer.TokenKind, cur: lexer.TokenKind) bool {
+fn isUnaryContext(prev: ?lexer.TokenKind) bool {
+    const p = prev orelse return true;
+    return switch (p) {
+        .l_paren, .l_bracket, .comma, .colon, .eq, .plus_eq, .minus_eq, .star_eq, .slash_eq, .percent_eq => true,
+        .plus, .minus, .star, .slash, .percent, .eq_eq, .not_eq, .lt, .le, .gt, .ge, .amp_amp, .pipe_pipe, .bang => true,
+        .keyword_return, .keyword_if, .keyword_while, .keyword_defer, .keyword_const, .keyword_var, .keyword_else => true,
+        else => false,
+    };
+}
+
+fn needsSpace(prev: ?lexer.TokenKind, cur: lexer.TokenKind, prev_unary: bool) bool {
+    if (prev_unary) return false;
     const p = prev orelse return false;
     if (p == .dot or cur == .dot) return false;
-    if (cur == .l_paren or cur == .r_paren) return false;
-    if (p == .l_paren) return false;
-    if (cur == .comma) return false;
-    if (p == .comma) return true;
+    if (cur == .l_paren) {
+        return p == .keyword_if or p == .keyword_while;
+    }
+    if (cur == .r_paren or cur == .r_bracket) return false;
+    if (p == .l_paren or p == .l_bracket) return false;
+    if (cur == .comma or cur == .colon) return false;
+    if (p == .comma or p == .colon) return true;
+    if (p == .r_bracket and cur == .keyword_const) return false;
     return true;
+}
+
+fn appendIndent(allocator: std.mem.Allocator, buf: *std.ArrayList(u8), depth: usize) !void {
+    var i: usize = 0;
+    while (i < depth * 4) : (i += 1) {
+        try buf.append(allocator, ' ');
+    }
 }
 
 pub fn format(allocator: std.mem.Allocator, source: []const u8) error{OutOfMemory}!FormatResult {
@@ -39,9 +61,12 @@ pub fn format(allocator: std.mem.Allocator, source: []const u8) error{OutOfMemor
     var depth: usize = 0;
     var at_line_start = true;
     var prev: ?lexer.TokenKind = null;
+    var prev_unary = false;
     var prev_line: u32 = 0;
 
-    for (tokens.items) |tok| {
+    var i: usize = 0;
+    while (i < tokens.items.len) : (i += 1) {
+        const tok = tokens.items[i];
         switch (tok.kind) {
             .semicolon => continue,
             .line_comment => {
@@ -57,6 +82,7 @@ pub fn format(allocator: std.mem.Allocator, source: []const u8) error{OutOfMemor
                 try buf.append(allocator, '\n');
                 at_line_start = true;
                 prev = null;
+                prev_unary = false;
                 prev_line = tok.line;
             },
             .r_brace => {
@@ -64,32 +90,64 @@ pub fn format(allocator: std.mem.Allocator, source: []const u8) error{OutOfMemor
                 if (depth > 0) depth -= 1;
                 try appendIndent(allocator, &buf, depth);
                 try buf.append(allocator, '}');
+                prev_line = tok.line;
+                if (i + 1 < tokens.items.len and tokens.items[i + 1].kind == .keyword_else) {
+                    i += 1;
+                    try buf.appendSlice(allocator, " else");
+                    prev_line = tokens.items[i].line;
+                    if (i + 1 < tokens.items.len and tokens.items[i + 1].kind == .l_brace) {
+                        i += 1;
+                        try buf.appendSlice(allocator, " {\n");
+                        depth += 1;
+                        at_line_start = true;
+                        prev = null;
+                        prev_unary = false;
+                    } else {
+                        try buf.append(allocator, ' ');
+                        at_line_start = false;
+                        prev = null;
+                        prev_unary = false;
+                    }
+                } else {
+                    try buf.append(allocator, '\n');
+                    at_line_start = true;
+                    prev = .r_brace;
+                    prev_unary = false;
+                }
+            },
+            .l_brace => {
+                if (at_line_start) {
+                    try appendIndent(allocator, &buf, depth);
+                } else if (needsSpace(prev, .l_brace, prev_unary)) {
+                    try buf.append(allocator, ' ');
+                }
+                try buf.append(allocator, '{');
                 try buf.append(allocator, '\n');
+                depth += 1;
                 at_line_start = true;
-                prev = .r_brace;
+                prev = null;
+                prev_unary = false;
                 prev_line = tok.line;
             },
             else => {
-                if (!at_line_start and depth > 0 and prev == .r_paren and tok.kind == .identifier) {
+                if (!at_line_start and tok.line > prev_line) {
                     try buf.append(allocator, '\n');
                     at_line_start = true;
                 }
                 if (at_line_start) {
+                    if (prev_line != 0 and tok.line > prev_line + 1) {
+                        try buf.append(allocator, '\n');
+                    }
                     try appendIndent(allocator, &buf, depth);
                     at_line_start = false;
-                } else if (needsSpace(prev, tok.kind)) {
+                } else if (needsSpace(prev, tok.kind, prev_unary)) {
                     try buf.append(allocator, ' ');
                 }
                 try buf.appendSlice(allocator, tok.lexeme);
+                const unary = (tok.kind == .minus or tok.kind == .bang) and isUnaryContext(prev);
+                prev = tok.kind;
+                prev_unary = unary;
                 prev_line = tok.line;
-                if (tok.kind == .l_brace) {
-                    try buf.append(allocator, '\n');
-                    depth += 1;
-                    at_line_start = true;
-                    prev = null;
-                } else {
-                    prev = tok.kind;
-                }
             },
         }
     }
@@ -103,13 +161,6 @@ pub fn format(allocator: std.mem.Allocator, source: []const u8) error{OutOfMemor
     try buf.append(allocator, '\n');
 
     return .{ .formatted = try buf.toOwnedSlice(allocator) };
-}
-
-fn appendIndent(allocator: std.mem.Allocator, buf: *std.ArrayList(u8), depth: usize) !void {
-    var i: usize = 0;
-    while (i < depth * 4) : (i += 1) {
-        try buf.append(allocator, ' ');
-    }
 }
 
 fn splitLines(allocator: std.mem.Allocator, source: []const u8, out: *std.ArrayList([]const u8)) !void {
@@ -226,6 +277,46 @@ test "format keeps comments and removes semicolons" {
                 "// top\nfn main() void {\n    // trailing\n    std.io.println(\"a\")\n    // inner\n    std.io.println(\"b\")\n}\n",
                 out,
             );
+        },
+        .diagnostic => return error.TestUnexpectedResult,
+    }
+}
+
+test "format expressions control flow and else" {
+    const allocator = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const source =
+        \\fn main() void {
+        \\var x:i32=1+2*3
+        \\if(x>4){
+        \\std.io.println(-x)
+        \\}else if(!false){
+        \\x+=1
+        \\}else{
+        \\std.io.println("no")
+        \\}
+        \\}
+        \\
+    ;
+    const res = try format(a, source);
+    switch (res) {
+        .formatted => |out| {
+            try std.testing.expectEqualStrings(
+                \\fn main() void {
+                \\    var x: i32 = 1 + 2 * 3
+                \\    if (x > 4) {
+                \\        std.io.println(-x)
+                \\    } else if (!false) {
+                \\        x += 1
+                \\    } else {
+                \\        std.io.println("no")
+                \\    }
+                \\}
+                \\
+            , out);
         },
         .diagnostic => return error.TestUnexpectedResult,
     }

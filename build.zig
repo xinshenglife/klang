@@ -4,6 +4,13 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
+    const llvm_lib_dir = b.graph.environ_map.get("LLVM_LIB_DIR") orelse
+        "C:\\Users\\hello\\scoop\\apps\\llvm\\current\\lib";
+    const llvm_root = std.fs.path.dirname(llvm_lib_dir) orelse llvm_lib_dir;
+    const llvm_lib = std.fs.path.join(b.allocator, &.{ llvm_lib_dir, "LLVM-C.lib" }) catch @panic("oom");
+    const llvm_dll = std.fs.path.join(b.allocator, &.{ llvm_root, "bin", "LLVM-C.dll" }) catch @panic("oom");
+    const llvm_bin = std.fs.path.join(b.allocator, &.{ llvm_root, "bin" }) catch @panic("oom");
+
     const exe = b.addExecutable(.{
         .name = "klang",
         .root_module = b.createModule(.{
@@ -12,12 +19,22 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
         }),
     });
+    exe.root_module.addObjectFile(b.graph.cwdRelativePath(llvm_lib));
     b.installArtifact(exe);
+
+    const install_dll = b.addInstallFileWithDir(b.graph.cwdRelativePath(llvm_dll), .bin, "LLVM-C.dll");
+    b.getInstallStep().dependOn(&install_dll.step);
+
+    const test_path = if (b.graph.environ_map.get("PATH")) |p|
+        std.fmt.allocPrint(b.allocator, "{s};{s}", .{ llvm_bin, p }) catch @panic("oom")
+    else
+        llvm_bin;
 
     const unit_tests = b.addTest(.{
         .root_module = exe.root_module,
     });
     const run_unit_tests = b.addRunArtifact(unit_tests);
+    run_unit_tests.setEnvironmentVariable("PATH", test_path);
 
     const e2e_tests = b.addTest(.{
         .root_module = b.createModule(.{
@@ -29,6 +46,7 @@ pub fn build(b: *std.Build) void {
     const run_e2e_tests = b.addRunArtifact(e2e_tests);
     run_e2e_tests.step.dependOn(b.getInstallStep());
     run_e2e_tests.setCwd(b.path("."));
+    run_e2e_tests.setEnvironmentVariable("PATH", test_path);
 
     const test_step = b.step("test", "Run unit and end-to-end tests");
     test_step.dependOn(&run_unit_tests.step);

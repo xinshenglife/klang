@@ -59,6 +59,31 @@ fn exeRel(arena: std.mem.Allocator) ![]const u8 {
     return std.fmt.allocPrint(arena, ".klang/out/myapp{s}", .{suffix});
 }
 
+fn writeProject(tmp: *std.testing.TmpDir, source: []const u8) !void {
+    try tmp.dir.writeFile(io, .{ .sub_path = "klang.mod", .data = hello_mod });
+    try tmp.dir.writeFile(io, .{ .sub_path = "main.klang", .data = source });
+}
+
+fn expectRunOutput(arena: std.mem.Allocator, tmp: *std.testing.TmpDir, source: []const u8, expected_stdout: []const u8) !void {
+    try writeProject(tmp, source);
+    const res = try runKlang(arena, tmp.dir, &.{"run"});
+    defer gpa.free(res.stdout);
+    defer gpa.free(res.stderr);
+    try expectExit(res, 0);
+    try std.testing.expectEqualStrings("", res.stderr);
+    try std.testing.expectEqualStrings(expected_stdout, try normalizeNewlines(arena, res.stdout));
+}
+
+fn expectBuildError(arena: std.mem.Allocator, tmp: *std.testing.TmpDir, source: []const u8, needle: []const u8) !void {
+    try writeProject(tmp, source);
+    const res = try runKlang(arena, tmp.dir, &.{"build"});
+    defer gpa.free(res.stdout);
+    defer gpa.free(res.stderr);
+    try expectExit(res, 1);
+    try std.testing.expectEqualStrings("", res.stdout);
+    try expectContains(res.stderr, needle);
+}
+
 test "e2e: version" {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
@@ -107,8 +132,10 @@ test "e2e: build hello emits ir and artifact" {
 
     const ir = try tmp.dir.readFileAlloc(io, ".klang/out/myapp.ll", arena, .limited(1 << 20));
     try expectContains(ir, "c\"Hello, klang!\\00\"");
-    try expectContains(ir, "call i32 @puts(ptr @.str.0)");
+    try expectContains(ir, "insertvalue %klang.str");
+    try expectContains(ir, "call i32 (ptr, ...) @printf(ptr @.fmt.str");
     try expectContains(ir, "ret i32 0");
+    try tmp.dir.access(io, ".klang/out/myapp.obj", .{});
     try tmp.dir.access(io, try exeRel(arena), .{});
 }
 
@@ -234,7 +261,7 @@ test "e2e: unsupported call rejected" {
     defer gpa.free(res.stdout);
     defer gpa.free(res.stderr);
     try expectExit(res, 1);
-    try expectContains(res.stderr, "main.klang:2:5: error: unsupported call 'std.io.print' (milestone 1 supports only std.io.println)");
+    try expectContains(res.stderr, "main.klang:2:5: error: unsupported call 'std.io.print' (milestone 2 supports only std.io.println)");
 }
 
 test "e2e: missing main rejected" {
@@ -446,4 +473,329 @@ test "e2e: fmt missing path" {
     try expectExit(res, 1);
     try std.testing.expectEqualStrings("", res.stdout);
     try expectContains(res.stderr, "error: cannot read 'missing.klang': file not found");
+}
+
+test "e2e: run arithmetic and println" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try expectRunOutput(arena, &tmp,
+        \\fn main() void {
+        \\    const a: i32 = 6
+        \\    const b: i32 = 7
+        \\    std.io.println(a * b)
+        \\    std.io.println(a + b)
+        \\    std.io.println(b - a)
+        \\    std.io.println(b / a)
+        \\    std.io.println(b % a)
+        \\}
+        \\
+    , "42\n13\n1\n1\n1\n");
+}
+
+test "e2e: run unsigned and small ints" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try expectRunOutput(arena, &tmp,
+        \\fn main() void {
+        \\    const a: u8 = 200
+        \\    const b: i8 = -5
+        \\    const c: u64 = 1234567890123
+        \\    const d: usize = 42
+        \\    const e: u32 = 4000000000
+        \\    std.io.println(a)
+        \\    std.io.println(b)
+        \\    std.io.println(c)
+        \\    std.io.println(d)
+        \\    std.io.println(e)
+        \\}
+        \\
+    , "200\n-5\n1234567890123\n42\n4000000000\n");
+}
+
+test "e2e: run bool and short circuit logic" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try expectRunOutput(arena, &tmp,
+        \\fn boom() bool {
+        \\    std.io.println("boom")
+        \\    return true
+        \\}
+        \\fn main() void {
+        \\    const x: i32 = 5
+        \\    std.io.println(x > 3)
+        \\    std.io.println(x < 3)
+        \\    std.io.println(false && boom())
+        \\    std.io.println(true || boom())
+        \\    std.io.println(!(x == 5))
+        \\}
+        \\
+    , "true\nfalse\nfalse\ntrue\nfalse\n");
+}
+
+test "e2e: run functions recursion" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try expectRunOutput(arena, &tmp,
+        \\fn fact(n: i64) i64 {
+        \\    if (n <= 1) {
+        \\        return 1
+        \\    }
+        \\    return n * fact(n - 1)
+        \\}
+        \\fn main() void {
+        \\    std.io.println(fact(10))
+        \\}
+        \\
+    , "3628800\n");
+}
+
+test "e2e: run while loop sum" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try expectRunOutput(arena, &tmp,
+        \\fn main() void {
+        \\    var i: i32 = 1
+        \\    var sum: i32 = 0
+        \\    while (i <= 100) {
+        \\        sum += i
+        \\        i += 1
+        \\    }
+        \\    std.io.println(sum)
+        \\}
+        \\
+    , "5050\n");
+}
+
+test "e2e: run if else chain" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try expectRunOutput(arena, &tmp,
+        \\fn classify(x: i32) i32 {
+        \\    if (x < 0) {
+        \\        return -1
+        \\    } else if (x == 0) {
+        \\        return 0
+        \\    } else {
+        \\        return 1
+        \\    }
+        \\}
+        \\fn main() void {
+        \\    std.io.println(classify(-5))
+        \\    std.io.println(classify(0))
+        \\    std.io.println(classify(9))
+        \\}
+        \\
+    , "-1\n0\n1\n");
+}
+
+test "e2e: run method sugar" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try expectRunOutput(arena, &tmp,
+        \\fn add(a: i32, b: i32) i32 {
+        \\    return a + b
+        \\}
+        \\fn main() void {
+        \\    const x: i32 = 40
+        \\    std.io.println(x.add(2))
+        \\}
+        \\
+    , "42\n");
+}
+
+test "e2e: run defer order on return" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try expectRunOutput(arena, &tmp,
+        \\fn log(s: []const u8) void {
+        \\    std.io.println(s)
+        \\}
+        \\fn work() i32 {
+        \\    defer log("first")
+        \\    defer log("second")
+        \\    return 7
+        \\}
+        \\fn main() void {
+        \\    const v: i32 = work()
+        \\    std.io.println(v)
+        \\}
+        \\
+    , "second\nfirst\n7\n");
+}
+
+test "e2e: run defer in nested block and while" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try expectRunOutput(arena, &tmp,
+        \\fn tick(s: []const u8) void {
+        \\    std.io.println(s)
+        \\}
+        \\fn main() void {
+        \\    var i: i32 = 0
+        \\    while (i < 2) {
+        \\        defer tick("body")
+        \\        if (i == 0) {
+        \\            defer tick("inner")
+        \\        }
+        \\        i += 1
+        \\    }
+        \\    defer tick("end")
+        \\}
+        \\
+    , "inner\nbody\nbody\nend\n");
+}
+
+test "e2e: type error reports location" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try expectBuildError(arena, &tmp,
+        \\fn main() void {
+        \\    const x: i32 = true
+        \\}
+        \\
+    , "main.klang:2:20: error: expected type 'i32', found 'bool'");
+}
+
+test "e2e: undefined identifier error" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try expectBuildError(arena, &tmp,
+        \\fn main() void {
+        \\    const x = y
+        \\}
+        \\
+    , "main.klang:2:15: error: undefined identifier 'y'");
+}
+
+test "e2e: out of range literal error" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try expectBuildError(arena, &tmp,
+        \\fn main() void {
+        \\    const x: u8 = 300
+        \\}
+        \\
+    , "main.klang:2:19: error: integer literal 300 is out of range for type 'u8'");
+}
+
+test "e2e: missing return error" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try expectBuildError(arena, &tmp,
+        \\fn f() i32 {
+        \\    const x: i32 = 1
+        \\}
+        \\fn main() void {
+        \\}
+        \\
+    , "main.klang:1:1: error: missing return in function 'f'");
+}
+
+test "e2e: assign to const error" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try expectBuildError(arena, &tmp,
+        \\fn main() void {
+        \\    const x: i32 = 1
+        \\    x = 2
+        \\}
+        \\
+    , "main.klang:3:5: error: cannot assign to immutable variable 'x'");
+}
+
+test "e2e: fmt formats expressions and control flow" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const src =
+        \\fn main() void {
+        \\var x:i32=1+2*3
+        \\if(x>4){
+        \\std.io.println(-x)
+        \\}else if(!false){
+        \\x+=1
+        \\}else{
+        \\std.io.println("no")
+        \\}
+        \\}
+        \\
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "fmt.klang", .data = src });
+
+    const res = try runKlang(arena, tmp.dir, &.{ "fmt", "fmt.klang" });
+    defer gpa.free(res.stdout);
+    defer gpa.free(res.stderr);
+    try expectExit(res, 0);
+    const expected =
+        \\fn main() void {
+        \\    var x: i32 = 1 + 2 * 3
+        \\    if (x > 4) {
+        \\        std.io.println(-x)
+        \\    } else if (!false) {
+        \\        x += 1
+        \\    } else {
+        \\        std.io.println("no")
+        \\    }
+        \\}
+        \\
+    ;
+    try std.testing.expectEqualStrings(expected, res.stdout);
 }

@@ -3,6 +3,7 @@ const builtin = @import("builtin");
 const parser = @import("parser.zig");
 const sema = @import("sema.zig");
 const codegen = @import("codegen.zig");
+const llvm_c = @import("llvm_c.zig");
 const fmt_mod = @import("fmt.zig");
 const mod = @import("mod.zig");
 
@@ -35,19 +36,19 @@ fn compileToIr(arena: std.mem.Allocator, stderr: *Io.Writer, source_name: []cons
             return error.Reported;
         },
     };
-    var c = sema.Checker{ .allocator = arena };
-    c.check(&program) catch |err| switch (err) {
+    var s = sema.Sema{ .allocator = arena };
+    s.check(&program) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Semantic => {
-            const d = c.diagnostic.?;
+            const d = s.diagnostic.?;
             try stderr.print("{s}:{d}:{d}: error: {s}\n", .{ source_name, d.line, d.col, d.message });
             return error.Reported;
         },
     };
-    return codegen.emit(arena, &program, source_name) catch |err| switch (err) {
+    return codegen.emit(arena, &s.checked, &program, source_name) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        error.InvalidEscape => {
-            try stderr.print("{s}: error: internal string decode failure\n", .{source_name});
+        else => {
+            try stderr.print("{s}: error: internal codegen failure: {s}\n", .{ source_name, @errorName(err) });
             return error.Reported;
         },
     };
@@ -85,6 +86,7 @@ fn compileAndLink(
     };
 
     const ir_rel = try std.fmt.allocPrint(arena, "{s}/{s}.ll", .{ out_dir, base_name });
+    const obj_rel = try std.fmt.allocPrint(arena, "{s}/{s}.obj", .{ out_dir, base_name });
     const exe_suffix = if (builtin.os.tag == .windows) ".exe" else "";
     const exe_rel = try std.fmt.allocPrint(arena, "{s}/{s}{s}", .{ out_dir, base_name, exe_suffix });
 
@@ -93,8 +95,14 @@ fn compileAndLink(
         return error.Reported;
     };
 
+    var llvm_err: []const u8 = "";
+    if (!llvm_c.emitObject(arena, ir, obj_rel, &llvm_err)) {
+        try stderr.print("error: {s}\n", .{llvm_err});
+        return error.Reported;
+    }
+
     const result = std.process.run(arena, io, .{
-        .argv = &.{ "zig", "cc", ir_rel, "-o", exe_rel },
+        .argv = &.{ "zig", "cc", obj_rel, "-o", exe_rel },
         .cwd = .{ .dir = cwd_dir },
         .stdout_limit = .limited(1 << 20),
         .stderr_limit = .limited(1 << 20),
