@@ -799,3 +799,711 @@ test "e2e: fmt formats expressions and control flow" {
     ;
     try std.testing.expectEqualStrings(expected, res.stdout);
 }
+
+test "e2e: run struct fields methods and value semantics" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\const Point = struct {
+        \\    x: i32,
+        \\    y: i32,
+        \\}
+        \\fn (self: *Point) shift(dx: i32, dy: i32) void {
+        \\    self.x += dx
+        \\    self.y += dy
+        \\}
+        \\fn (self: Point) sum() i32 {
+        \\    return self.x + self.y
+        \\}
+        \\fn bump(v: Point) Point {
+        \\    var w: Point = v
+        \\    w.x += 10
+        \\    return w
+        \\}
+        \\fn main() void {
+        \\    var p: Point = .{ .x = 1, .y = 2 }
+        \\    p.shift(3, 4)
+        \\    const q: Point = bump(p)
+        \\    std.io.println(p.x)
+        \\    std.io.println(p.sum())
+        \\    std.io.println(q.x)
+        \\    std.io.println(q.sum())
+        \\    var ptr: *Point = &p
+        \\    ptr.x = 100
+        \\    std.io.println(p.x)
+        \\    std.io.println(ptr.sum())
+        \\}
+        \\
+    ;
+    try expectRunOutput(arena, &tmp, src,
+        \\4
+        \\10
+        \\14
+        \\20
+        \\100
+        \\106
+        \\
+    );
+}
+
+test "e2e: run arrays slices indexing and slicing" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\fn main() void {
+        \\    const arr: [4]i32 = .{ 1, 2, 3, 4 }
+        \\    var s: []i32 = arr[1..]
+        \\    std.io.println(arr.len)
+        \\    std.io.println(s.len)
+        \\    std.io.println(s[0])
+        \\    s[0] = 20
+        \\    std.io.println(arr[1])
+        \\    const sub: []i32 = s[0..2]
+        \\    std.io.println(sub.len)
+        \\    std.io.println(sub[1])
+        \\    const str: []const u8 = "hello"
+        \\    const part: []const u8 = str[1..4]
+        \\    std.io.println(part)
+        \\    const matrix: [2][2]i32 = .{ .{ 1, 2 }, .{ 3, 4 } }
+        \\    std.io.println(matrix[1][0])
+        \\    const bytes: [3]u8 = .{ 65, 66, 67 }
+        \\    const bstr: []const u8 = bytes[0..]
+        \\    std.io.println(bstr)
+        \\}
+        \\
+    ;
+    try expectRunOutput(arena, &tmp, src,
+        \\4
+        \\3
+        \\2
+        \\20
+        \\2
+        \\3
+        \\ell
+        \\3
+        \\ABC
+        \\
+    );
+}
+
+test "e2e: run pointers and auto deref fields" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\const Box = struct {
+        \\    value: i32,
+        \\}
+        \\fn main() void {
+        \\    var x: i32 = 5
+        \\    var p: *i32 = &x
+        \\    *p = 7
+        \\    std.io.println(x)
+        \\    std.io.println(*p)
+        \\    var arr: [3]i32 = .{ 1, 2, 3 }
+        \\    var ep: *i32 = &arr[1]
+        \\    *ep += 10
+        \\    std.io.println(arr[1])
+        \\    var b: Box = .{ .value = 9 }
+        \\    var bp: *Box = &b
+        \\    bp.value = 11
+        \\    std.io.println(b.value)
+        \\    std.io.println(bp.value)
+        \\    var pa: *[3]i32 = &arr
+        \\    pa[2] = 30
+        \\    std.io.println(arr[2])
+        \\}
+        \\
+    ;
+    try expectRunOutput(arena, &tmp, src,
+        \\7
+        \\7
+        \\12
+        \\11
+        \\11
+        \\30
+        \\
+    );
+}
+
+test "e2e: run switch integers ranges and expression" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\fn classify(v: i32) i32 {
+        \\    return switch (v) {
+        \\        0 => 100,
+        \\        1...3 => 200,
+        \\        else => 300,
+        \\    }
+        \\}
+        \\fn early(v: i32) i32 {
+        \\    switch (v) {
+        \\        0 => return 10,
+        \\        else => return 20,
+        \\    }
+        \\}
+        \\fn main() void {
+        \\    std.io.println(classify(0))
+        \\    std.io.println(classify(2))
+        \\    std.io.println(classify(9))
+        \\    std.io.println(early(0))
+        \\    std.io.println(early(5))
+        \\    const x: i32 = 3
+        \\    switch (x) {
+        \\        1 => std.io.println("one"),
+        \\        2...4 => std.io.println("range"),
+        \\        else => std.io.println("other"),
+        \\    }
+        \\}
+        \\
+    ;
+    try expectRunOutput(arena, &tmp, src,
+        \\100
+        \\200
+        \\300
+        \\10
+        \\20
+        \\range
+        \\
+    );
+}
+
+test "e2e: run error sets result optional propagation" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\const ParseError = error{Empty, InvalidChar}
+        \\const IoError = error{Closed, Timeout}
+        \\fn may_fail(v: i32) Result(i32, ParseError) {
+        \\    if (v == 0) {
+        \\        return .{ .err = .Empty }
+        \\    }
+        \\    if (v < 0) {
+        \\        return .{ .err = .InvalidChar }
+        \\    }
+        \\    return .{ .ok = v }
+        \\}
+        \\fn forward(v: i32) Result(i32, ParseError | IoError) {
+        \\    const r: Result(i32, ParseError) = may_fail(v)
+        \\    const val: i32 = switch (r) {
+        \\        .ok => |okv| okv,
+        \\        .err => |e| return .{ .err = e },
+        \\    }
+        \\    return .{ .ok = val + 1 }
+        \\}
+        \\fn check(v: i32) Result(void, ParseError) {
+        \\    if (v == 0) {
+        \\        return .{ .err = .Empty }
+        \\    }
+        \\    return .{ .ok = void }
+        \\}
+        \\fn find(v: i32) Optional(i32) {
+        \\    if (v == 0) {
+        \\        return .{ .none }
+        \\    }
+        \\    return .{ .some = v + 100 }
+        \\}
+        \\const Info = struct {
+        \\    tag: ParseError,
+        \\    pos: usize,
+        \\}
+        \\fn make_info(v: i32) Info {
+        \\    if (v == 0) {
+        \\        return .{ .tag = .Empty, .pos = 0 }
+        \\    }
+        \\    return .{ .tag = .InvalidChar, .pos = 3 }
+        \\}
+        \\fn main() void {
+        \\    const a: Result(i32, ParseError | IoError) = forward(4)
+        \\    switch (a) {
+        \\        .ok => |v| std.io.println(v),
+        \\        .err => |e| switch (e) {
+        \\            .Empty => std.io.println("empty"),
+        \\            .InvalidChar => std.io.println("invalid"),
+        \\            .Closed => std.io.println("closed"),
+        \\            .Timeout => std.io.println("timeout"),
+        \\        },
+        \\    }
+        \\    const b: Result(i32, ParseError | IoError) = forward(0)
+        \\    switch (b) {
+        \\        .ok => |v| std.io.println(v),
+        \\        .err => |e| switch (e) {
+        \\            .Empty => std.io.println("empty"),
+        \\            .InvalidChar => std.io.println("invalid"),
+        \\            .Closed => std.io.println("closed"),
+        \\            .Timeout => std.io.println("timeout"),
+        \\        },
+        \\    }
+        \\    const c: Result(void, ParseError) = check(1)
+        \\    switch (c) {
+        \\        .ok => std.io.println("ok void"),
+        \\        .err => |e| std.io.println("bad"),
+        \\    }
+        \\    const info: Info = make_info(0)
+        \\    const desc: []const u8 = switch (info.tag) {
+        \\        .Empty => "e",
+        \\        .InvalidChar => "i",
+        \\    }
+        \\    std.io.println(desc)
+        \\    std.io.println(info.pos)
+        \\    const o: Optional(i32) = find(5)
+        \\    std.io.println(switch (o) {
+        \\        .some => |v| v,
+        \\        .none => 0,
+        \\    })
+        \\    const n: Optional(i32) = find(0)
+        \\    switch (n) {
+        \\        .some => |v| std.io.println(v),
+        \\        .none => std.io.println("none"),
+        \\    }
+        \\}
+        \\
+    ;
+    try expectRunOutput(arena, &tmp, src,
+        \\5
+        \\empty
+        \\ok void
+        \\e
+        \\0
+        \\105
+        \\none
+        \\
+    );
+}
+
+test "e2e: run for loops over array slice string range" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\fn main() void {
+        \\    const arr: [4]i32 = .{ 10, 20, 30, 40 }
+        \\    var total: i32 = 0
+        \\    for arr as item: i32, idx: usize {
+        \\        if (idx == 1) {
+        \\            continue
+        \\        }
+        \\        if (idx == 3) {
+        \\            break
+        \\        }
+        \\        total += item
+        \\    }
+        \\    std.io.println(total)
+        \\    var s: []i32 = arr[0..]
+        \\    var sum: i32 = 0
+        \\    for s as v: _ {
+        \\        sum += v
+        \\    }
+        \\    std.io.println(sum)
+        \\    var n: usize = 0
+        \\    for 0..5 as i: usize {
+        \\        if (i == 2) {
+        \\            continue
+        \\        }
+        \\        if (i == 4) {
+        \\            break
+        \\        }
+        \\        n += 1
+        \\    }
+        \\    std.io.println(n)
+        \\    const str: []const u8 = "abc"
+        \\    var cnt: i32 = 0
+        \\    for str as c: u8, idx: usize {
+        \\        if (c == 98) {
+        \\            cnt += 10
+        \\        }
+        \\        cnt += 1
+        \\    }
+        \\    std.io.println(cnt)
+        \\    var grid: i32 = 0
+        \\    for 0..2 as i: usize {
+        \\        for 0..2 as j: usize {
+        \\            grid += 1
+        \\        }
+        \\    }
+        \\    std.io.println(grid)
+        \\}
+        \\
+    ;
+    try expectRunOutput(arena, &tmp, src,
+        \\40
+        \\100
+        \\3
+        \\13
+        \\4
+        \\
+    );
+}
+
+test "e2e: run defer with switch return and loop break" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\const E = error{Fail}
+        \\fn log(x: i32) void {
+        \\    std.io.println(x)
+        \\}
+        \\fn fail(v: i32) Result(i32, E) {
+        \\    if (v == 0) {
+        \\        return .{ .err = .Fail }
+        \\    }
+        \\    return .{ .ok = v }
+        \\}
+        \\fn run(v: i32) i32 {
+        \\    defer log(1)
+        \\    const r: Result(i32, E) = fail(v)
+        \\    const x: i32 = switch (r) {
+        \\        .ok => |okv| okv,
+        \\        .err => |e| return 9,
+        \\    }
+        \\    defer log(2)
+        \\    return x + 1
+        \\}
+        \\fn main() void {
+        \\    std.io.println(run(5))
+        \\    std.io.println(run(0))
+        \\    for 0..3 as i: usize {
+        \\        defer log(10)
+        \\        if (i == 1) {
+        \\            break
+        \\        }
+        \\        std.io.println(i)
+        \\    }
+        \\}
+        \\
+    ;
+    try expectRunOutput(arena, &tmp, src,
+        \\2
+        \\1
+        \\6
+        \\1
+        \\9
+        \\0
+        \\10
+        \\10
+        \\
+    );
+}
+
+test "e2e: build errors for milestone 3 semantics" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try expectBuildError(arena, &tmp,
+        \\const Point = struct {
+        \\    x: i32,
+        \\}
+        \\fn main() void {
+        \\    const p: Point = .{ .x = 1 }
+        \\    const v: i32 = p.y
+        \\}
+        \\
+    , "type 'Point' has no field 'y'");
+
+    try expectBuildError(arena, &tmp,
+        \\const E = error{A, B}
+        \\fn f(e: E) i32 {
+        \\    return switch (e) {
+        \\        .A => 1,
+        \\    }
+        \\}
+        \\fn main() void {
+        \\}
+        \\
+    , "non-exhaustive switch: missing '.B'");
+
+    try expectBuildError(arena, &tmp,
+        \\fn main() void {
+        \\    break
+        \\}
+        \\
+    , "break outside loop");
+
+    try expectBuildError(arena, &tmp,
+        \\const Point = struct {
+        \\    x: i32,
+        \\}
+        \\fn main() void {
+        \\    const p: Point = .{ .x = 1 }
+        \\    p.x = 2
+        \\}
+        \\
+    , "cannot assign to immutable target");
+
+    try expectBuildError(arena, &tmp,
+        \\const Point = struct {
+        \\    x: i32,
+        \\}
+        \\fn (self: *Point) bump() void {
+        \\    self.x += 1
+        \\}
+        \\fn main() void {
+        \\    const p: Point = .{ .x = 1 }
+        \\    p.bump()
+        \\}
+        \\
+    , "cannot take mutable reference to immutable value for receiver of type '*Point'");
+
+    try expectBuildError(arena, &tmp,
+        \\const Point = struct {
+        \\    x: i32,
+        \\}
+        \\fn main() void {
+        \\    const p: Point = .{ .x = 1 }
+        \\    const arr: [2]i32 = .{ 1, 2 }
+        \\    for arr as item: u8 {
+        \\        std.io.println(item)
+        \\    }
+        \\}
+        \\
+    , "for binding type 'u8' does not match element type 'i32'");
+}
+
+test "e2e: build errors for milestone 3 types and switch" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try expectBuildError(arena, &tmp,
+        \\const Node = struct {
+        \\    next: Node,
+        \\}
+        \\fn main() void {
+        \\}
+        \\
+    , "recursive struct 'Node' must contain a pointer");
+
+    try expectBuildError(arena, &tmp,
+        \\fn main() void {
+        \\    const arr: [2]i32 = .{ 1, 2, 3 }
+        \\}
+        \\
+    , "array literal expects 2 element(s), found 3");
+
+    try expectBuildError(arena, &tmp,
+        \\const Point = struct {
+        \\    x: i32,
+        \\    y: i32,
+        \\}
+        \\fn main() void {
+        \\    const p: Point = .{ .x = 1 }
+        \\}
+        \\
+    , "struct 'Point' expects 2 field(s), found 1");
+
+    try expectBuildError(arena, &tmp,
+        \\fn main() void {
+        \\    const b: bool = true
+        \\    switch (b) {
+        \\        else => std.io.println("x"),
+        \\    }
+        \\}
+        \\
+    , "switch is not supported on type 'bool'");
+
+    try expectBuildError(arena, &tmp,
+        \\const E = error{A}
+        \\fn main() void {
+        \\    const e: E = .Nope
+        \\}
+        \\
+    , "error set has no tag 'Nope'");
+
+    try expectBuildError(arena, &tmp,
+        \\fn main() void {
+        \\    const x: i32 = 1
+        \\    const p: *const i32 = &x
+        \\    *p = 2
+        \\}
+        \\
+    , "cannot assign to immutable target");
+}
+
+test "e2e: fmt milestone 3 syntax idempotent and runnable" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\const Point=struct{x:i32,y:i32}
+        \\const E=error{A,B}
+        \\fn(self:*Point)shift(dx:i32)void{self.x+=dx}
+        \\fn main()void{
+        \\var p:Point=.{.x=1,.y=2}
+        \\p.shift(3)
+        \\const arr:[2]i32=.{1,2}
+        \\var s:[]i32=arr[0..]
+        \\const ptr:*i32=&s[0]
+        \\*ptr=5
+        \\const r:Result(i32,E)=.{.ok=1}
+        \\const v:i32=switch(r){.ok=>|x|x,.err=>|e|switch(e){.A=>0,.B=>1}}
+        \\for arr as item:i32,idx:usize{if(item==1){continue}}
+        \\for 0..3 as i:usize{std.io.println(i)}
+        \\}
+        \\
+    ;
+    try writeProject(&tmp, src);
+
+    const w = try runKlang(arena, tmp.dir, &.{ "fmt", "-w", "main.klang" });
+    defer gpa.free(w.stdout);
+    defer gpa.free(w.stderr);
+    try expectExit(w, 0);
+    try std.testing.expectEqualStrings("", w.stderr);
+
+    const d = try runKlang(arena, tmp.dir, &.{ "fmt", "-d", "main.klang" });
+    defer gpa.free(d.stdout);
+    defer gpa.free(d.stderr);
+    try expectExit(d, 0);
+    try std.testing.expectEqualStrings("", d.stdout);
+    try std.testing.expectEqualStrings("", d.stderr);
+
+    const res = try runKlang(arena, tmp.dir, &.{"run"});
+    defer gpa.free(res.stdout);
+    defer gpa.free(res.stderr);
+    try expectExit(res, 0);
+    try std.testing.expectEqualStrings("", res.stderr);
+    try std.testing.expectEqualStrings("0\n1\n2\n", try normalizeNewlines(arena, res.stdout));
+}
+
+test "e2e: build emits struct slice and result IR" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\const Point = struct {
+        \\    x: i32,
+        \\    y: i32,
+        \\}
+        \\const E = error{Bad}
+        \\fn make() Result(Point, E) {
+        \\    return .{ .ok = .{ .x = 1, .y = 2 } }
+        \\}
+        \\fn main() void {
+        \\    const p: Point = .{ .x = 1, .y = 2 }
+        \\    const arr: [2]i32 = .{ p.x, p.y }
+        \\    const s: []i32 = arr[0..]
+        \\    const r: Result(Point, E) = make()
+        \\    std.io.println(s.len)
+        \\    switch (r) {
+        \\        .ok => |pt| std.io.println(pt.x),
+        \\        .err => |e| std.io.println("bad"),
+        \\    }
+        \\}
+        \\
+    ;
+    try writeProject(&tmp, src);
+
+    const res = try runKlang(arena, tmp.dir, &.{"build"});
+    defer gpa.free(res.stdout);
+    defer gpa.free(res.stderr);
+    try expectExit(res, 0);
+    try std.testing.expectEqualStrings("", res.stderr);
+
+    const ir = try tmp.dir.readFileAlloc(io, ".klang/out/myapp.ll", arena, .limited(1 << 20));
+    try expectContains(ir, "%struct.Point = type { i32, i32 }");
+    try expectContains(ir, "%klang.slice = type { ptr, i64 }");
+    try expectContains(ir, "getelementptr %struct.Point");
+    try expectContains(ir, "icmp eq i8");
+}
+
+test "e2e: run struct with slice field optional pointer and struct payload" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\const Point = struct {
+        \\    x: i32,
+        \\    y: i32,
+        \\}
+        \\const Node = struct {
+        \\    value: i32,
+        \\    next: Optional(*Node),
+        \\}
+        \\const Holder = struct {
+        \\    items: []i32,
+        \\    count: usize,
+        \\}
+        \\const E = error{Bad}
+        \\fn make(v: i32) Result(Point, E) {
+        \\    if (v == 0) {
+        \\        return .{ .err = .Bad }
+        \\    }
+        \\    return .{ .ok = .{ .x = v, .y = v + 1 } }
+        \\}
+        \\fn main() void {
+        \\    var tail: Node = .{ .value = 2, .next = .{ .none } }
+        \\    var head: Node = .{ .value = 1, .next = .{ .some = &tail } }
+        \\    const nv: i32 = switch (head.next) {
+        \\        .some => |p| p.value,
+        \\        .none => 0,
+        \\    }
+        \\    std.io.println(nv)
+        \\    var arr: [2]i32 = .{ 7, 8 }
+        \\    const h: Holder = .{ .items = arr[0..], .count = 2 }
+        \\    std.io.println(h.items[0])
+        \\    std.io.println(h.count)
+        \\    const r: Result(Point, E) = make(9)
+        \\    const px: i32 = switch (r) {
+        \\        .ok => |p| p.x,
+        \\        .err => |e| 0,
+        \\    }
+        \\    std.io.println(px)
+        \\    const r2: Result(Point, E) = make(0)
+        \\    switch (r2) {
+        \\        .ok => |p| std.io.println(p.x),
+        \\        .err => |e| switch (e) {
+        \\            .Bad => std.io.println("bad"),
+        \\        },
+        \\    }
+        \\}
+        \\
+    ;
+    try expectRunOutput(arena, &tmp, src,
+        \\2
+        \\7
+        \\2
+        \\9
+        \\bad
+        \\
+    );
+}

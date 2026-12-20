@@ -2,7 +2,7 @@
 
 klang 是一门底层系统语言：显式优先，隐式付费。完整语言规范见 [docs/spec-v1.1.md](docs/spec-v1.1.md)。
 
-当前仓库是 klang 工具链的里程碑 2：用 Zig 0.17.1 实现的 `klang` 命令行工具，进程内调用 LLVM-C API 完成后端优化与目标文件生成。
+当前仓库是 klang 工具链的里程碑 3：用 Zig 0.17.1 实现的 `klang` 命令行工具，进程内调用 LLVM-C API 完成后端优化与目标文件生成；在核心语法之上支持结构体、数组/切片、指针、`switch`、错误集/`Result`/`Optional`、`for` 与结构体方法。
 
 ## 怎么跑
 
@@ -34,39 +34,63 @@ cd examples/hello
 ## 当前语言子集
 
 ```klang
-fn fib(n: i32) i32 {
-    if (n < 2) {
-        return n
+const Point = struct {
+    x: i32,
+    y: i32,
+}
+
+const ParseError = error{Empty, InvalidChar}
+
+fn (self: *Point) shift(dx: i32) void {
+    self.x += dx
+}
+
+fn parse(v: i32) Result(i32, ParseError) {
+    if (v < 0) {
+        return .{ .err = .Empty }
     }
-    return fib(n - 1) + fib(n - 2)
+    return .{ .ok = v }
 }
 
 fn main() void {
-    var i: i32 = 0
-    while (i < 5) {
-        std.io.println(fib(i))
-        i += 1
+    var p: Point = .{ .x = 1, .y = 2 }
+    p.shift(3)
+    const arr: [3]i32 = .{ 1, 2, 3 }
+    var s: []i32 = arr[0..]
+    s[0] = 10
+    for s as item: i32, idx: usize {
+        std.io.println(item)
+    }
+    const r: Result(i32, ParseError) = parse(p.x)
+    switch (r) {
+        .ok => |v| std.io.println(v),
+        .err => |e| switch (e) {
+            .Empty => std.io.println("empty"),
+            .InvalidChar => std.io.println("invalid"),
+        },
     }
 }
 ```
 
-- 类型：`void`、`bool`、`i8..i128`、`u8..u128`、`usize`、`isize`、`[]const u8`。
-- 语句无分号；`//` 行注释；字符串支持 `\n \r \t \\ \" \0`。
-- 支持 `const`/`var`、算术/比较/逻辑（短路）表达式、多函数与递归、`if/else if/else`、`while`、`return`、`defer`（块级逆序执行，覆盖 return）、方法调用糖 `x.f(y)` → `f(x, y)`。
+- 类型：`void`、`bool`、`i8..i128`、`u8..u128`、`usize`、`isize`、`[]const u8`、`[N]T`、`[]T`/`[]const T`、`*T`/`*const T`、命名结构体、错误集 `error{...}` / `A | B`、`Result(T, E)`、`Optional(T)`。
+- 顶层声明：`const Name = struct { ... }`、`const Name = error{...}`、函数与接收者方法 `fn (self: T) name(...) Ret`。
+- 语句无分号；`//` 行注释；字符串支持 `\n \r \t \\ \" \0`；语句按换行分隔。
+- 支持 `const`/`var`、算术/比较/逻辑（短路）表达式、多函数与递归、`if/else if/else`、`while`、`for`（数组/切片/字符串/范围，支持 `break`/`continue`）、`return`、`defer`（块级逆序执行，覆盖 return/break/continue）、方法调用糖 `x.f(y)` → `f(x, y)`（自动取址/解引用接收者）、结构体字段读写、数组/切片索引与切片、`&`/`*` 指针、复合字面量 `.{ ... }` / `Name{ ... }`、`switch`（整数/区间/错误标签/`Result`/`Optional`，穷尽检查与 payload 捕获）。
 - `std.io.println` 支持字符串、布尔与 ≤64 位整数。
 - `klang.mod` 支持 `module <path>` 与 `version <v>`。
 - `klang fmt` 规则：4 空格缩进、`{` 不换行、运算符/逗号/冒号空格规范、去分号、保留源码换行、末尾单换行。
 
 ## 架构
 
-- 前端：`src/lexer.zig` → `src/parser.zig`（AST 见 `src/ast.zig`）→ `src/sema.zig`。
-- 后端：`src/codegen.zig` 生成 LLVM IR 文本；`src/llvm_c.zig` 经 LLVM-C API 解析、验证、运行 `mem2reg,instcombine,simplifycfg` 并输出目标文件；`src/driver.zig` 调用 `zig cc` 链接。
+- 前端：`src/lexer.zig` → `src/parser.zig`（AST 见 `src/ast.zig`）→ `src/sema.zig`（结构体/错误集/`Result`/`Optional` 类型与穷尽性检查）。
+- 后端：`src/codegen.zig` 生成 LLVM IR 文本（结构体命名类型、切片 `{ptr, i64}`、`Result`/`Optional` 标签结构、`switch`/`for` 控制流）；`src/llvm_c.zig` 经 LLVM-C API 解析、验证、运行 `mem2reg,instcombine<no-verify-fixpoint>,simplifycfg` 并输出目标文件；`src/driver.zig` 调用 `zig cc` 链接。
 - 工具链：`src/main.zig`（CLI）、`src/driver.zig`（build/run/test/fmt）、`src/mod.zig`（klang.mod）、`src/fmt.zig`（格式化与 diff）。
 - 测试：各模块内单元测试 + `tests/e2e.zig`（黑盒调用已安装的 `klang` 可执行文件）。
 
 ## 已知限制
 
-- 尚未支持结构体、数组/切片变量与索引、指针、`switch`、错误集/`Result`/`Optional`、`for`/迭代器、接口、`comptime`/泛型、模块/import、`klang.lock`、`klang_path`、`build.klang`、线程/协程、浮点类型。
-- `std.io.println` 不支持 128 位整数。
+- 尚未支持接口/vtable、`comptime`/泛型（仅编译器内建 `Result`/`Optional`）、模块/import、`klang.lock`、`klang_path`、`build.klang`、线程/协程、浮点类型。
+- `for` 仅支持内建数组/切片/字符串/整数范围，不支持用户自定义迭代器协议；标准库容器/allocator 与 `T.from` 等转换函数尚未实现。
+- 无运行时数组越界检查、无隐式数组退化；`std.io.println` 不支持 128 位整数，也不能打印结构体/错误集/`Result`/`Optional`。
 - 链接阶段依赖 `zig cc` 提供的 C 运行时；LLVM 后端目前只覆盖 x86_64。
 - Windows 下编译产物经 C 运行时管道输出时行尾为 CRLF（控制台显示正常）。

@@ -9,6 +9,7 @@ pub const Parser = struct {
     source: []const u8,
     tokens: []const lexer.Token = &.{},
     pos: usize = 0,
+    nesting: usize = 0,
     diagnostic: ?Diagnostic = null,
 
     pub fn init(allocator: std.mem.Allocator, source: []const u8) Parser {
@@ -48,6 +49,12 @@ pub const Parser = struct {
         return self.tokens[idx];
     }
 
+    fn canContinue(self: *Parser) bool {
+        if (self.nesting > 0) return true;
+        if (self.pos == 0) return true;
+        return self.peek().line == self.tokens[self.pos - 1].line;
+    }
+
     fn nextToken(self: *Parser) lexer.Token {
         const tok = self.tokens[self.pos];
         if (tok.kind != .eof) self.pos += 1;
@@ -70,6 +77,10 @@ pub const Parser = struct {
         }
     }
 
+    fn locOf(tok: lexer.Token) ast.Loc {
+        return .{ .line = tok.line, .col = tok.col };
+    }
+
     fn makeExpr(self: *Parser, loc: ast.Loc, kind: ast.Expr.Kind) error{OutOfMemory}!*ast.Expr {
         const e = try self.allocator.create(ast.Expr);
         e.* = .{ .loc = loc, .kind = kind };
@@ -82,77 +93,269 @@ pub const Parser = struct {
         return s;
     }
 
+    fn allocType(self: *Parser, te: ast.TypeExpr) error{OutOfMemory}!*ast.TypeExpr {
+        const p = try self.allocator.create(ast.TypeExpr);
+        p.* = te;
+        return p;
+    }
+
     pub fn parse(self: *Parser) error{ Syntax, OutOfMemory }!ast.Program {
         try self.lexAll();
+        var structs: std.ArrayList(ast.StructDecl) = .empty;
+        var error_sets: std.ArrayList(ast.ErrorSetDecl) = .empty;
         var funcs: std.ArrayList(ast.Func) = .empty;
-        errdefer funcs.deinit(self.allocator);
+        errdefer {
+            structs.deinit(self.allocator);
+            error_sets.deinit(self.allocator);
+            funcs.deinit(self.allocator);
+        }
         while (true) {
             const tok = self.peek();
             if (tok.kind == .eof) break;
             if (tok.kind == .semicolon) {
-                return self.fail(.{ .line = tok.line, .col = tok.col }, "semicolons are not allowed in klang");
+                return self.fail(locOf(tok), "semicolons are not allowed in klang");
             }
-            if (tok.kind != .keyword_fn) {
-                return self.fail(.{ .line = tok.line, .col = tok.col }, "expected 'fn' at top level");
+            if (tok.kind == .keyword_fn) {
+                try funcs.append(self.allocator, try self.parseFunc());
+                continue;
             }
-            try funcs.append(self.allocator, try self.parseFunc());
+            if (tok.kind == .keyword_const) {
+                _ = self.nextToken();
+                const name_tok = try self.expect(.identifier, "expected type name");
+                _ = try self.expect(.eq, "expected '=' in top-level declaration");
+                const kind_tok = self.peek();
+                if (kind_tok.kind == .keyword_struct) {
+                    try structs.append(self.allocator, try self.parseStructDecl(name_tok));
+                } else if (kind_tok.kind == .keyword_error) {
+                    try error_sets.append(self.allocator, try self.parseErrorSetDecl(name_tok));
+                } else {
+                    return self.fail(locOf(kind_tok), "top-level const must declare a struct or error set in milestone 3");
+                }
+                try self.checkNoSemicolon();
+                continue;
+            }
+            return self.fail(locOf(tok), "expected 'fn' or top-level 'const' declaration");
         }
-        return .{ .funcs = try funcs.toOwnedSlice(self.allocator) };
+        return .{
+            .structs = try structs.toOwnedSlice(self.allocator),
+            .error_sets = try error_sets.toOwnedSlice(self.allocator),
+            .funcs = try funcs.toOwnedSlice(self.allocator),
+        };
     }
 
-    fn parseFunc(self: *Parser) error{ Syntax, OutOfMemory }!ast.Func {
-        const fn_tok = try self.expect(.keyword_fn, "expected 'fn'");
-        const name_tok = try self.expect(.identifier, "expected function name");
-        _ = try self.expect(.l_paren, "expected '(' after function name");
-        var params: std.ArrayList(ast.Param) = .empty;
+    fn parseStructDecl(self: *Parser, name_tok: lexer.Token) error{ Syntax, OutOfMemory }!ast.StructDecl {
+        _ = try self.expect(.keyword_struct, "expected 'struct'");
+        _ = try self.expect(.l_brace, "expected '{' after 'struct'");
+        var fields: std.ArrayList(ast.FieldDecl) = .empty;
+        errdefer fields.deinit(self.allocator);
+        while (true) {
+            if (self.peek().kind == .r_brace) {
+                _ = self.nextToken();
+                break;
+            }
+            if (self.peek().kind == .eof) {
+                return self.fail(locOf(name_tok), "unterminated struct declaration: expected '}'");
+            }
+            const field_name = try self.expect(.identifier, "expected field name");
+            _ = try self.expect(.colon, "expected ':' after field name");
+            const field_ty = try self.parseType();
+            try fields.append(self.allocator, .{
+                .name = field_name.lexeme,
+                .ty = field_ty,
+                .loc = locOf(field_name),
+            });
+            if (self.peek().kind == .comma) {
+                _ = self.nextToken();
+                continue;
+            }
+            if (self.peek().kind == .r_brace) {
+                _ = self.nextToken();
+                break;
+            }
+            return self.fail(locOf(self.peek()), "expected ',' or '}' after struct field");
+        }
+        return .{
+            .name = name_tok.lexeme,
+            .fields = try fields.toOwnedSlice(self.allocator),
+            .loc = locOf(name_tok),
+        };
+    }
+
+    fn parseErrorSetDecl(self: *Parser, name_tok: lexer.Token) error{ Syntax, OutOfMemory }!ast.ErrorSetDecl {
+        _ = try self.expect(.keyword_error, "expected 'error'");
+        _ = try self.expect(.l_brace, "expected '{' after 'error'");
+        var tags: std.ArrayList([]const u8) = .empty;
+        errdefer tags.deinit(self.allocator);
+        if (self.peek().kind != .r_brace) {
+            while (true) {
+                const tag = try self.expect(.identifier, "expected error tag name");
+                try tags.append(self.allocator, tag.lexeme);
+                if (self.peek().kind == .comma) {
+                    _ = self.nextToken();
+                    if (self.peek().kind == .r_brace) break;
+                    continue;
+                }
+                break;
+            }
+        }
+        _ = try self.expect(.r_brace, "expected '}' after error tags");
+        return .{
+            .name = name_tok.lexeme,
+            .tags = try tags.toOwnedSlice(self.allocator),
+            .loc = locOf(name_tok),
+        };
+    }
+
+    fn parseParamList(self: *Parser, params: *std.ArrayList(ast.Param)) error{ Syntax, OutOfMemory }!void {
+        _ = try self.expect(.l_paren, "expected '(' before parameters");
         if (self.peek().kind != .r_paren) {
             while (true) {
                 const p_name = try self.expect(.identifier, "expected parameter name");
                 _ = try self.expect(.colon, "expected ':' after parameter name");
-                const p_ty = try self.parseTypeOrSlice();
+                const p_ty = try self.parseType();
                 try params.append(self.allocator, .{
                     .name = p_name.lexeme,
                     .ty = p_ty,
-                    .loc = .{ .line = p_name.line, .col = p_name.col },
+                    .loc = locOf(p_name),
                 });
                 if (self.peek().kind == .comma) {
                     _ = self.nextToken();
+                    if (self.peek().kind == .r_paren) break;
                     continue;
                 }
                 break;
             }
         }
         _ = try self.expect(.r_paren, "expected ')' after parameters");
-        const ret_ty = try self.parseTypeOrSlice();
+    }
+
+    fn parseFunc(self: *Parser) error{ Syntax, OutOfMemory }!ast.Func {
+        const fn_tok = try self.expect(.keyword_fn, "expected 'fn'");
+        var params: std.ArrayList(ast.Param) = .empty;
+        errdefer params.deinit(self.allocator);
+
+        var name_tok: lexer.Token = undefined;
+        if (self.peek().kind == .l_paren) {
+            // Receiver syntax: fn (self: T) name(params) Ret { ... }
+            _ = self.nextToken();
+            const recv_name = try self.expect(.identifier, "expected receiver name");
+            _ = try self.expect(.colon, "expected ':' after receiver name");
+            const recv_ty = try self.parseType();
+            _ = try self.expect(.r_paren, "expected ')' after receiver");
+            try params.append(self.allocator, .{
+                .name = recv_name.lexeme,
+                .ty = recv_ty,
+                .loc = locOf(recv_name),
+            });
+            name_tok = try self.expect(.identifier, "expected method name");
+            try self.parseParamList(&params);
+        } else {
+            name_tok = try self.expect(.identifier, "expected function name");
+            try self.parseParamList(&params);
+        }
+        const ret_ty = try self.parseType();
         const body = try self.parseBlock();
         return .{
             .name = name_tok.lexeme,
             .params = try params.toOwnedSlice(self.allocator),
             .return_type = ret_ty,
             .body = body,
-            .loc = .{ .line = fn_tok.line, .col = fn_tok.col },
+            .loc = locOf(fn_tok),
         };
     }
 
-    fn parseType(self: *Parser) error{ Syntax, OutOfMemory }!ast.TypeExpr {
-        const tok = try self.expect(.identifier, "expected type name");
-        return .{ .named = .{ .name = tok.lexeme, .loc = .{ .line = tok.line, .col = tok.col } } };
+    fn parsePrimaryType(self: *Parser) error{ Syntax, OutOfMemory }!ast.TypeExpr {
+        const tok = self.peek();
+        const loc = locOf(tok);
+        switch (tok.kind) {
+            .star => {
+                _ = self.nextToken();
+                var is_const = false;
+                if (self.peek().kind == .keyword_const) {
+                    _ = self.nextToken();
+                    is_const = true;
+                }
+                const elem = try self.parsePrimaryType();
+                return .{ .pointer = .{ .elem = try self.allocType(elem), .is_const = is_const, .loc = loc } };
+            },
+            .l_bracket => {
+                _ = self.nextToken();
+                if (self.peek().kind == .r_bracket) {
+                    _ = self.nextToken();
+                    var is_const = false;
+                    if (self.peek().kind == .keyword_const) {
+                        _ = self.nextToken();
+                        is_const = true;
+                    }
+                    const elem = try self.parsePrimaryType();
+                    return .{ .slice = .{ .elem = try self.allocType(elem), .is_const = is_const, .loc = loc } };
+                }
+                const len_tok = try self.expect(.int_literal, "expected array length or ']' in type");
+                _ = try self.expect(.r_bracket, "expected ']' in array type");
+                const elem = try self.parsePrimaryType();
+                return .{ .array = .{ .len = len_tok.lexeme, .elem = try self.allocType(elem), .loc = loc } };
+            },
+            .keyword_error => {
+                _ = self.nextToken();
+                _ = try self.expect(.l_brace, "expected '{' after 'error'");
+                var tags: std.ArrayList([]const u8) = .empty;
+                errdefer tags.deinit(self.allocator);
+                if (self.peek().kind != .r_brace) {
+                    while (true) {
+                        const tag = try self.expect(.identifier, "expected error tag name");
+                        try tags.append(self.allocator, tag.lexeme);
+                        if (self.peek().kind == .comma) {
+                            _ = self.nextToken();
+                            if (self.peek().kind == .r_brace) break;
+                            continue;
+                        }
+                        break;
+                    }
+                }
+                _ = try self.expect(.r_brace, "expected '}' after error tags");
+                return .{ .error_set = .{ .tags = try tags.toOwnedSlice(self.allocator), .loc = loc } };
+            },
+            .identifier => {
+                _ = self.nextToken();
+                if (self.peek().kind == .l_paren) {
+                    _ = self.nextToken();
+                    var args: std.ArrayList(*ast.TypeExpr) = .empty;
+                    errdefer args.deinit(self.allocator);
+                    if (self.peek().kind != .r_paren) {
+                        while (true) {
+                            const arg = try self.parseType();
+                            try args.append(self.allocator, try self.allocType(arg));
+                            if (self.peek().kind == .comma) {
+                                _ = self.nextToken();
+                                if (self.peek().kind == .r_paren) break;
+                                continue;
+                            }
+                            break;
+                        }
+                    }
+                    _ = try self.expect(.r_paren, "expected ')' after type arguments");
+                    return .{ .generic = .{ .name = tok.lexeme, .args = try args.toOwnedSlice(self.allocator), .loc = loc } };
+                }
+                return .{ .named = .{ .name = tok.lexeme, .loc = loc } };
+            },
+            else => return self.fail(loc, "expected type"),
+        }
     }
 
-    fn parseTypeOrSlice(self: *Parser) error{ Syntax, OutOfMemory }!ast.TypeExpr {
-        const tok = self.peek();
-        if (tok.kind == .l_bracket) {
-            const loc: ast.Loc = .{ .line = tok.line, .col = tok.col };
-            _ = self.nextToken();
-            _ = try self.expect(.r_bracket, "expected ']' in slice type");
-            _ = try self.expect(.keyword_const, "expected 'const' in slice type");
-            const elem_tok = try self.expect(.identifier, "expected element type in slice type");
-            if (!std.mem.eql(u8, elem_tok.lexeme, "u8")) {
-                return self.fail(loc, "only []const u8 slice type is supported in milestone 2");
-            }
-            return .{ .const_slice = .{ .elem = "u8", .loc = loc } };
+    fn parseType(self: *Parser) error{ Syntax, OutOfMemory }!ast.TypeExpr {
+        var base = try self.parsePrimaryType();
+        while (self.peek().kind == .pipe) {
+            const op = self.nextToken();
+            const rhs = try self.parsePrimaryType();
+            const lhs_ptr = try self.allocType(base);
+            const rhs_ptr = try self.allocType(rhs);
+            base = .{ .error_union = .{
+                .lhs = lhs_ptr,
+                .rhs = rhs_ptr,
+                .loc = locOf(op),
+            } };
         }
-        return self.parseType();
+        return base;
     }
 
     fn parseBlock(self: *Parser) error{ Syntax, OutOfMemory }!*ast.Block {
@@ -166,21 +369,58 @@ pub const Parser = struct {
                 break;
             }
             if (tok.kind == .eof) {
-                return self.fail(.{ .line = open.line, .col = open.col }, "unterminated block: expected '}'");
+                return self.fail(locOf(open), "unterminated block: expected '}'");
             }
             try stmts.append(self.allocator, (try self.parseStmt()).*);
         }
         const block = try self.allocator.create(ast.Block);
         block.* = .{
             .stmts = try stmts.toOwnedSlice(self.allocator),
-            .loc = .{ .line = open.line, .col = open.col },
+            .loc = locOf(open),
         };
         return block;
     }
 
+    fn parseForStmt(self: *Parser) error{ Syntax, OutOfMemory }!*ast.Stmt {
+        const for_tok = try self.expect(.keyword_for, "expected 'for'");
+        const loc = locOf(for_tok);
+        const iterable = try self.parseExpr();
+        _ = try self.expect(.keyword_as, "expected 'as' in for loop");
+        const item_tok = try self.expect(.identifier, "expected loop variable name");
+        _ = try self.expect(.colon, "expected ':' after loop variable name");
+        var item_ty: ?ast.TypeExpr = null;
+        if (!(self.peek().kind == .identifier and std.mem.eql(u8, self.peek().lexeme, "_"))) {
+            item_ty = try self.parseType();
+        } else {
+            _ = self.nextToken();
+        }
+        var index_name: ?[]const u8 = null;
+        var index_ty: ?ast.TypeExpr = null;
+        if (self.peek().kind == .comma) {
+            _ = self.nextToken();
+            const idx_tok = try self.expect(.identifier, "expected index variable name");
+            index_name = idx_tok.lexeme;
+            _ = try self.expect(.colon, "expected ':' after index variable name");
+            if (self.peek().kind == .identifier and std.mem.eql(u8, self.peek().lexeme, "_")) {
+                _ = self.nextToken();
+            } else {
+                index_ty = try self.parseType();
+            }
+        }
+        const body = try self.parseBlock();
+        return self.makeStmt(loc, .{ .for_stmt = .{
+            .iterable = iterable,
+            .item_name = item_tok.lexeme,
+            .item_ty = item_ty,
+            .index_name = index_name,
+            .index_ty = index_ty,
+            .body = body,
+        } });
+    }
+
     fn parseStmt(self: *Parser) error{ Syntax, OutOfMemory }!*ast.Stmt {
         const tok = self.peek();
-        const loc: ast.Loc = .{ .line = tok.line, .col = tok.col };
+        const loc = locOf(tok);
         switch (tok.kind) {
             .semicolon => return self.fail(loc, "semicolons are not allowed in klang"),
             .keyword_var, .keyword_const => {
@@ -190,7 +430,7 @@ pub const Parser = struct {
                 var ty: ?ast.TypeExpr = null;
                 if (self.peek().kind == .colon) {
                     _ = self.nextToken();
-                    ty = try self.parseTypeOrSlice();
+                    ty = try self.parseType();
                 }
                 _ = try self.expect(.eq, "expected '=' in declaration");
                 const init_expr = try self.parseExpr();
@@ -205,7 +445,7 @@ pub const Parser = struct {
             .keyword_return => {
                 _ = self.nextToken();
                 var value: ?*ast.Expr = null;
-                if (self.peek().kind != .r_brace and self.peek().kind != .eof) {
+                if (self.peek().kind != .r_brace and self.peek().kind != .eof and self.peek().kind != .comma) {
                     value = try self.parseExpr();
                 }
                 try self.checkNoSemicolon();
@@ -219,11 +459,28 @@ pub const Parser = struct {
             .keyword_while => {
                 _ = self.nextToken();
                 _ = try self.expect(.l_paren, "expected '(' after 'while'");
+                self.nesting += 1;
                 const cond = try self.parseExpr();
+                self.nesting -= 1;
                 _ = try self.expect(.r_paren, "expected ')' after while condition");
                 const body = try self.parseBlock();
                 try self.checkNoSemicolon();
                 return self.makeStmt(loc, .{ .while_stmt = .{ .cond = cond, .body = body } });
+            },
+            .keyword_for => {
+                const stmt = try self.parseForStmt();
+                try self.checkNoSemicolon();
+                return stmt;
+            },
+            .keyword_break => {
+                _ = self.nextToken();
+                try self.checkNoSemicolon();
+                return self.makeStmt(loc, .break_stmt);
+            },
+            .keyword_continue => {
+                _ = self.nextToken();
+                try self.checkNoSemicolon();
+                return self.makeStmt(loc, .continue_stmt);
             },
             .keyword_defer => {
                 _ = self.nextToken();
@@ -236,31 +493,31 @@ pub const Parser = struct {
                 try self.checkNoSemicolon();
                 return self.makeStmt(loc, .{ .block = block });
             },
-            .identifier => {
-                if (isAssignOp(self.peekAt(1).kind)) {
-                    const target_tok = self.nextToken();
+            else => {
+                const expr = try self.parseExpr();
+                if (isAssignOp(self.peek().kind)) {
                     const op_tok = self.nextToken();
                     const value = try self.parseExpr();
                     try self.checkNoSemicolon();
                     return self.makeStmt(loc, .{ .assign = .{
-                        .target = target_tok.lexeme,
+                        .target = expr,
                         .op = assignOpFromToken(op_tok.kind).?,
                         .value = value,
                     } });
                 }
-                const expr = try self.parseExpr();
                 try self.checkNoSemicolon();
                 return self.makeStmt(loc, .{ .expr_stmt = expr });
             },
-            else => return self.fail(loc, "expected statement"),
         }
     }
 
     fn parseIfStmt(self: *Parser) error{ Syntax, OutOfMemory }!*ast.Stmt {
         const if_tok = try self.expect(.keyword_if, "expected 'if'");
-        const loc: ast.Loc = .{ .line = if_tok.line, .col = if_tok.col };
+        const loc = locOf(if_tok);
         _ = try self.expect(.l_paren, "expected '(' after 'if'");
+        self.nesting += 1;
         const cond = try self.parseExpr();
+        self.nesting -= 1;
         _ = try self.expect(.r_paren, "expected ')' after if condition");
         const then_block = try self.parseBlock();
         var else_branch: ?ast.ElseBranch = null;
@@ -281,32 +538,46 @@ pub const Parser = struct {
     }
 
     fn parseExpr(self: *Parser) error{ Syntax, OutOfMemory }!*ast.Expr {
-        return self.parseOr();
+        return self.parseRange();
+    }
+
+    fn parseRange(self: *Parser) error{ Syntax, OutOfMemory }!*ast.Expr {
+        const lhs = try self.parseOr();
+        if (self.peek().kind == .dot_dot and self.canContinue()) {
+            const tok = self.nextToken();
+            var end: ?*ast.Expr = null;
+            switch (self.peek().kind) {
+                .r_bracket, .keyword_as, .comma, .r_paren, .r_brace, .l_brace, .eof, .semicolon => {},
+                else => end = try self.parseOr(),
+            }
+            return self.makeExpr(locOf(tok), .{ .range = .{ .start = lhs, .end = end } });
+        }
+        return lhs;
     }
 
     fn parseOr(self: *Parser) error{ Syntax, OutOfMemory }!*ast.Expr {
         var lhs = try self.parseAnd();
-        while (self.peek().kind == .pipe_pipe) {
+        while (self.peek().kind == .pipe_pipe and self.canContinue()) {
             const op_tok = self.nextToken();
             const rhs = try self.parseAnd();
-            lhs = try self.makeExpr(.{ .line = op_tok.line, .col = op_tok.col }, .{ .binary = .{ .op = .or_op, .lhs = lhs, .rhs = rhs } });
+            lhs = try self.makeExpr(locOf(op_tok), .{ .binary = .{ .op = .or_op, .lhs = lhs, .rhs = rhs } });
         }
         return lhs;
     }
 
     fn parseAnd(self: *Parser) error{ Syntax, OutOfMemory }!*ast.Expr {
         var lhs = try self.parseCmp();
-        while (self.peek().kind == .amp_amp) {
+        while (self.peek().kind == .amp_amp and self.canContinue()) {
             const op_tok = self.nextToken();
             const rhs = try self.parseCmp();
-            lhs = try self.makeExpr(.{ .line = op_tok.line, .col = op_tok.col }, .{ .binary = .{ .op = .and_op, .lhs = lhs, .rhs = rhs } });
+            lhs = try self.makeExpr(locOf(op_tok), .{ .binary = .{ .op = .and_op, .lhs = lhs, .rhs = rhs } });
         }
         return lhs;
     }
 
     fn parseCmp(self: *Parser) error{ Syntax, OutOfMemory }!*ast.Expr {
         var lhs = try self.parseAdd();
-        while (true) {
+        while (self.canContinue()) {
             const op: ast.BinaryOp = switch (self.peek().kind) {
                 .eq_eq => .eq,
                 .not_eq => .ne,
@@ -318,14 +589,14 @@ pub const Parser = struct {
             };
             const op_tok = self.nextToken();
             const rhs = try self.parseAdd();
-            lhs = try self.makeExpr(.{ .line = op_tok.line, .col = op_tok.col }, .{ .binary = .{ .op = op, .lhs = lhs, .rhs = rhs } });
+            lhs = try self.makeExpr(locOf(op_tok), .{ .binary = .{ .op = op, .lhs = lhs, .rhs = rhs } });
         }
         return lhs;
     }
 
     fn parseAdd(self: *Parser) error{ Syntax, OutOfMemory }!*ast.Expr {
         var lhs = try self.parseMul();
-        while (true) {
+        while (self.canContinue()) {
             const op: ast.BinaryOp = switch (self.peek().kind) {
                 .plus => .add,
                 .minus => .sub,
@@ -333,14 +604,14 @@ pub const Parser = struct {
             };
             const op_tok = self.nextToken();
             const rhs = try self.parseMul();
-            lhs = try self.makeExpr(.{ .line = op_tok.line, .col = op_tok.col }, .{ .binary = .{ .op = op, .lhs = lhs, .rhs = rhs } });
+            lhs = try self.makeExpr(locOf(op_tok), .{ .binary = .{ .op = op, .lhs = lhs, .rhs = rhs } });
         }
         return lhs;
     }
 
     fn parseMul(self: *Parser) error{ Syntax, OutOfMemory }!*ast.Expr {
         var lhs = try self.parseUnary();
-        while (true) {
+        while (self.canContinue()) {
             const op: ast.BinaryOp = switch (self.peek().kind) {
                 .star => .mul,
                 .slash => .div,
@@ -349,30 +620,40 @@ pub const Parser = struct {
             };
             const op_tok = self.nextToken();
             const rhs = try self.parseUnary();
-            lhs = try self.makeExpr(.{ .line = op_tok.line, .col = op_tok.col }, .{ .binary = .{ .op = op, .lhs = lhs, .rhs = rhs } });
+            lhs = try self.makeExpr(locOf(op_tok), .{ .binary = .{ .op = op, .lhs = lhs, .rhs = rhs } });
         }
         return lhs;
     }
 
     fn parseUnary(self: *Parser) error{ Syntax, OutOfMemory }!*ast.Expr {
         const tok = self.peek();
-        if (tok.kind == .minus or tok.kind == .bang) {
+        if (tok.kind == .minus or tok.kind == .bang or tok.kind == .amp or tok.kind == .star) {
             _ = self.nextToken();
             const operand = try self.parseUnary();
-            const op: ast.UnaryOp = if (tok.kind == .minus) .neg else .not;
-            return self.makeExpr(.{ .line = tok.line, .col = tok.col }, .{ .unary = .{ .op = op, .operand = operand } });
+            const op: ast.UnaryOp = switch (tok.kind) {
+                .minus => .neg,
+                .bang => .not,
+                .amp => .addr_of,
+                .star => .deref,
+                else => unreachable,
+            };
+            return self.makeExpr(locOf(tok), .{ .unary = .{ .op = op, .operand = operand } });
         }
         return self.parsePostfix();
     }
 
     fn parseArgs(self: *Parser) error{ Syntax, OutOfMemory }![]const *ast.Expr {
         _ = try self.expect(.l_paren, "expected '('");
+        self.nesting += 1;
+        defer self.nesting -= 1;
         var args: std.ArrayList(*ast.Expr) = .empty;
+        errdefer args.deinit(self.allocator);
         if (self.peek().kind != .r_paren) {
             while (true) {
                 try args.append(self.allocator, try self.parseExpr());
                 if (self.peek().kind == .comma) {
                     _ = self.nextToken();
+                    if (self.peek().kind == .r_paren) break;
                     continue;
                 }
                 break;
@@ -382,24 +663,154 @@ pub const Parser = struct {
         return args.toOwnedSlice(self.allocator);
     }
 
+    fn parseCompositeEntries(self: *Parser) error{ Syntax, OutOfMemory }![]const ast.CompositeEntry {
+        _ = try self.expect(.l_brace, "expected '{'");
+        self.nesting += 1;
+        defer self.nesting -= 1;
+        var entries: std.ArrayList(ast.CompositeEntry) = .empty;
+        errdefer entries.deinit(self.allocator);
+        if (self.peek().kind != .r_brace) {
+            while (true) {
+                const etok = self.peek();
+                if (etok.kind == .dot and self.peekAt(1).kind == .identifier) {
+                    _ = self.nextToken();
+                    const name_tok = try self.expect(.identifier, "expected field name after '.'");
+                    var value: ?*ast.Expr = null;
+                    if (self.peek().kind == .eq) {
+                        _ = self.nextToken();
+                        value = try self.parseExpr();
+                    }
+                    try entries.append(self.allocator, .{
+                        .name = name_tok.lexeme,
+                        .value = value,
+                        .loc = locOf(name_tok),
+                    });
+                } else {
+                    const value = try self.parseExpr();
+                    try entries.append(self.allocator, .{
+                        .name = null,
+                        .value = value,
+                        .loc = value.loc,
+                    });
+                }
+                if (self.peek().kind == .comma) {
+                    _ = self.nextToken();
+                    if (self.peek().kind == .r_brace) break;
+                    continue;
+                }
+                break;
+            }
+        }
+        _ = try self.expect(.r_brace, "expected '}' after composite literal");
+        return entries.toOwnedSlice(self.allocator);
+    }
+
+    fn parseSwitch(self: *Parser) error{ Syntax, OutOfMemory }!*ast.Expr {
+        const switch_tok = try self.expect(.keyword_switch, "expected 'switch'");
+        _ = try self.expect(.l_paren, "expected '(' after 'switch'");
+        self.nesting += 1;
+        const scrutinee = try self.parseExpr();
+        self.nesting -= 1;
+        _ = try self.expect(.r_paren, "expected ')' after switch scrutinee");
+        _ = try self.expect(.l_brace, "expected '{' after switch");
+        var prongs: std.ArrayList(ast.Prong) = .empty;
+        errdefer prongs.deinit(self.allocator);
+        while (true) {
+            if (self.peek().kind == .r_brace) {
+                _ = self.nextToken();
+                break;
+            }
+            if (self.peek().kind == .eof) {
+                return self.fail(locOf(switch_tok), "unterminated switch: expected '}'");
+            }
+            const ptok = self.peek();
+            const ploc = locOf(ptok);
+            var pattern: ast.Pattern = undefined;
+            switch (ptok.kind) {
+                .dot => {
+                    _ = self.nextToken();
+                    const tag_tok = try self.expect(.identifier, "expected tag name after '.' in switch pattern");
+                    pattern = .{ .tag = tag_tok.lexeme };
+                },
+                .int_literal => {
+                    _ = self.nextToken();
+                    if (self.peek().kind == .dot_dot_dot) {
+                        _ = self.nextToken();
+                        const end_tok = try self.expect(.int_literal, "expected integer after '...' in switch range");
+                        pattern = .{ .int_range = .{ .start = ptok.lexeme, .end = end_tok.lexeme } };
+                    } else {
+                        pattern = .{ .int_lit = ptok.lexeme };
+                    }
+                },
+                .keyword_else => {
+                    _ = self.nextToken();
+                    pattern = .else_pattern;
+                },
+                else => return self.fail(ploc, "expected switch pattern"),
+            }
+            _ = try self.expect(.fat_arrow, "expected '=>' in switch case");
+            var capture: ?[]const u8 = null;
+            if (self.peek().kind == .pipe) {
+                _ = self.nextToken();
+                const cap_tok = try self.expect(.identifier, "expected capture name after '|'");
+                capture = cap_tok.lexeme;
+                _ = try self.expect(.pipe, "expected '|' after capture name");
+            }
+            var body: ast.ProngBody = undefined;
+            if (self.peek().kind == .keyword_return) {
+                _ = self.nextToken();
+                var value: ?*ast.Expr = null;
+                if (self.peek().kind != .comma and self.peek().kind != .r_brace and self.peek().kind != .eof) {
+                    value = try self.parseExpr();
+                }
+                body = .{ .return_stmt = value };
+            } else if (self.peek().kind == .l_brace) {
+                body = .{ .block = try self.parseBlock() };
+            } else {
+                body = .{ .expr = try self.parseExpr() };
+            }
+            try prongs.append(self.allocator, .{
+                .pattern = pattern,
+                .capture = capture,
+                .body = body,
+                .loc = ploc,
+            });
+            if (self.peek().kind == .comma) {
+                _ = self.nextToken();
+                continue;
+            }
+            if (self.peek().kind == .r_brace) {
+                _ = self.nextToken();
+                break;
+            }
+            return self.fail(locOf(self.peek()), "expected ',' or '}' after switch case");
+        }
+        return self.makeExpr(locOf(switch_tok), .{ .switch_expr = .{
+            .scrutinee = scrutinee,
+            .prongs = try prongs.toOwnedSlice(self.allocator),
+        } });
+    }
+
     fn parsePostfix(self: *Parser) error{ Syntax, OutOfMemory }!*ast.Expr {
         var expr = try self.parsePrimary();
-        while (true) {
+        while (self.canContinue()) {
             const tok = self.peek();
             if (tok.kind == .l_paren) {
                 const loc = expr.loc;
                 const args = try self.parseArgs();
                 switch (expr.kind) {
                     .ident => |name| {
-                        const segs = try self.allocator.alloc([]const u8, 1);
-                        segs[0] = name;
-                        expr = try self.makeExpr(loc, .{ .call = .{ .callee = segs, .args = args } });
-                    },
-                    .path => |segs| {
-                        expr = try self.makeExpr(loc, .{ .call = .{ .callee = segs, .args = args } });
+                        expr = try self.makeExpr(loc, .{ .call = .{ .callee = name, .args = args } });
                     },
                     else => return self.fail(loc, "only named functions can be called"),
                 }
+            } else if (tok.kind == .l_bracket) {
+                _ = self.nextToken();
+                self.nesting += 1;
+                const index = try self.parseExpr();
+                self.nesting -= 1;
+                _ = try self.expect(.r_bracket, "expected ']' after index");
+                expr = try self.makeExpr(expr.loc, .{ .index = .{ .base = expr, .index = index } });
             } else if (tok.kind == .dot) {
                 _ = self.nextToken();
                 const name_tok = try self.expect(.identifier, "expected identifier after '.'");
@@ -411,22 +822,17 @@ pub const Parser = struct {
                         .args = args,
                     } });
                 } else {
-                    switch (expr.kind) {
-                        .ident => |name| {
-                            var segs: std.ArrayList([]const u8) = .empty;
-                            try segs.append(self.allocator, name);
-                            try segs.append(self.allocator, name_tok.lexeme);
-                            expr = try self.makeExpr(expr.loc, .{ .path = try segs.toOwnedSlice(self.allocator) });
-                        },
-                        .path => |old| {
-                            var segs: std.ArrayList([]const u8) = .empty;
-                            try segs.appendSlice(self.allocator, old);
-                            try segs.append(self.allocator, name_tok.lexeme);
-                            expr = try self.makeExpr(expr.loc, .{ .path = try segs.toOwnedSlice(self.allocator) });
-                        },
-                        else => return self.fail(expr.loc, "field access is not supported in milestone 2"),
-                    }
+                    expr = try self.makeExpr(expr.loc, .{ .field = .{
+                        .base = expr,
+                        .name = name_tok.lexeme,
+                    } });
                 }
+            } else if (tok.kind == .l_brace and expr.kind == .ident) {
+                const entries = try self.parseCompositeEntries();
+                expr = try self.makeExpr(expr.loc, .{ .composite = .{
+                    .type_name = expr.kind.ident,
+                    .entries = entries,
+                } });
             } else break;
         }
         return expr;
@@ -434,15 +840,29 @@ pub const Parser = struct {
 
     fn parsePrimary(self: *Parser) error{ Syntax, OutOfMemory }!*ast.Expr {
         const tok = self.nextToken();
-        const loc: ast.Loc = .{ .line = tok.line, .col = tok.col };
+        const loc = locOf(tok);
         switch (tok.kind) {
             .int_literal => return self.makeExpr(loc, .{ .int_lit = tok.lexeme }),
             .string_literal => return self.makeExpr(loc, .{ .string_lit = tok.lexeme }),
             .keyword_true => return self.makeExpr(loc, .{ .bool_lit = true }),
             .keyword_false => return self.makeExpr(loc, .{ .bool_lit = false }),
             .identifier => return self.makeExpr(loc, .{ .ident = tok.lexeme }),
+            .keyword_switch => {
+                self.pos -= 1;
+                return self.parseSwitch();
+            },
+            .dot => {
+                if (self.peek().kind == .l_brace) {
+                    const entries = try self.parseCompositeEntries();
+                    return self.makeExpr(loc, .{ .composite = .{ .type_name = null, .entries = entries } });
+                }
+                const name_tok = try self.expect(.identifier, "expected tag name or '{' after '.'");
+                return self.makeExpr(loc, .{ .enum_lit = name_tok.lexeme });
+            },
             .l_paren => {
+                self.nesting += 1;
                 const inner = try self.parseExpr();
+                self.nesting -= 1;
                 _ = try self.expect(.r_paren, "expected ')'");
                 return inner;
             },
@@ -485,7 +905,9 @@ test "parse hello world program" {
     const expr_stmt = program.funcs[0].body.stmts[0].kind.expr_stmt;
     const mc = expr_stmt.kind.method_call;
     try std.testing.expectEqualStrings("println", mc.name);
-    try std.testing.expectEqual(@as(usize, 2), mc.receiver.kind.path.len);
+    const recv = mc.receiver.kind.field;
+    try std.testing.expectEqualStrings("io", recv.name);
+    try std.testing.expectEqualStrings("std", recv.base.kind.ident);
     try std.testing.expectEqual(@as(u32, 2), expr_stmt.loc.line);
     try std.testing.expectEqual(@as(u32, 5), expr_stmt.loc.col);
 }
@@ -555,5 +977,60 @@ test "parse slice type" {
     var p = Parser.init(a, "fn main() void {\n    const s: []const u8 = \"hi\"\n}\n");
     const program = try p.parse();
     const decl = program.funcs[0].body.stmts[0].kind.var_decl;
-    try std.testing.expectEqualStrings("u8", decl.ty.?.const_slice.elem);
+    const slice_ty = decl.ty.?.slice;
+    try std.testing.expect(slice_ty.is_const);
+    try std.testing.expectEqualStrings("u8", slice_ty.elem.named.name);
+}
+
+test "parse struct error set switch for and pointers" {
+    const allocator = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const src =
+        \\const Point = struct {
+        \\    x: i32,
+        \\    y: i32,
+        \\}
+        \\const MyError = error{A, B}
+        \\fn (self: *Point) shift(dx: i32) void {
+        \\    self.x += dx
+        \\}
+        \\fn main() void {
+        \\    var p: Point = .{ .x = 1, .y = 2 }
+        \\    p.shift(3)
+        \\    const q: Point = Point{ .x = 4, .y = 5 }
+        \\    const arr: [3]i32 = .{ 1, 2, 3 }
+        \\    var s: []i32 = arr[0..]
+        \\    const v: i32 = s[1]
+        \\    const ptr: *i32 = &v
+        \\    const x: i32 = *ptr
+        \\    for arr as item: i32, idx: usize {
+        \\        if (item == 2) {
+        \\            continue
+        \\        }
+        \\        break
+        \\    }
+        \\    const w = switch (x) {
+        \\        0...3 => 1,
+        \\        else => 2,
+        \\    }
+        \\    const r: Result(i32, MyError) = .{ .ok = w }
+        \\    switch (r) {
+        \\        .ok => |okv| std.io.println(okv),
+        \\        .err => |e| std.io.println("err"),
+        \\    }
+        \\}
+        \\
+    ;
+    var p = Parser.init(a, src);
+    const program = try p.parse();
+    try std.testing.expectEqual(@as(usize, 1), program.structs.len);
+    try std.testing.expectEqual(@as(usize, 2), program.structs[0].fields.len);
+    try std.testing.expectEqual(@as(usize, 1), program.error_sets.len);
+    try std.testing.expectEqual(@as(usize, 2), program.funcs.len);
+    try std.testing.expectEqual(@as(usize, 2), program.funcs[0].params.len);
+    try std.testing.expectEqualStrings("self", program.funcs[0].params[0].name);
+    try std.testing.expectEqualStrings("dx", program.funcs[0].params[1].name);
 }

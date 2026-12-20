@@ -4,25 +4,32 @@
 
 ## 目标
 
-按 `docs/spec-v1.1.md` 实现 klang 语言编译器与工具链。当前处于里程碑 2：Zig 0.17.1 实现，进程内 LLVM-C API 完成 IR 解析/验证/优化/目标文件生成，`zig cc` 负责链接；支持核心语句、表达式、函数、控制流与 `defer`。
+按 `docs/spec-v1.1.md` 实现 klang 语言编译器与工具链。当前处于里程碑 3：Zig 0.17.1 实现，进程内 LLVM-C API 完成 IR 解析/验证/优化/目标文件生成，`zig cc` 负责链接；在里程碑 2 基础上支持结构体、数组/切片、指针、`switch`、错误集/`Result`/`Optional`、`for` 与结构体方法。
 
-## 边界（里程碑 2 已实现）
+## 边界（里程碑 3 已实现）
 
-- 类型：`void`、`bool`、`i8/i16/i32/i64/i128`、`u8/u16/u32/u64/u128`、`usize`(=u64)、`isize`(=i64)、`[]const u8`。
+- 类型：`void`、`bool`、`i8/i16/i32/i64/i128`、`u8/u16/u32/u64/u128`、`usize`(=u64)、`isize`(=i64)、`[]const u8`（字符串/字节切片）、`[N]T`、`[]T`/`[]const T`、`*T`/`*const T`、命名结构体、错误集 `error{...}` 与并集 `A | B`、`Result(T, E)`、`Optional(T)`。
+- 顶层声明：`const Name = struct { field: Type, ... }`、`const Name = error{Tag, ...}`、函数；接收者方法语法 `fn (self: T) name(...) Ret { ... }` 等价于首参 `self: T` 的普通函数。
 - 声明：`var name: Type = expr`、`const name: Type = expr`；省略类型时由初始化表达式推断（整数字面量推断为 `i64`）。
-- 表达式：整数字面量（十进制、`0x`、`0b`、下划线）、布尔、字符串、标识符、一元 `-` `!`、算术 `+ - * / %`、比较 `== != < <= > >=`、逻辑 `&& ||`（短路）、括号、函数调用、方法调用糖 `x.f(...)` → `f(x, ...)`。
-- 语句：声明、赋值与复合赋值 `= += -= *= /= %=`、`if/else if/else`、`while`、`return`、`defer`（块级作用域，逆序执行，覆盖 return 路径）、嵌套块、表达式语句（仅函数调用）。
+- 表达式：整数字面量（十进制、`0x`、`0b`、下划线）、布尔、字符串、标识符、`void`、`.Tag` 错误标签、一元 `-` `!` `&` `*`、算术 `+ - * / %`、比较 `== != < <= > >=`、逻辑 `&& ||`（短路）、括号、函数调用、方法调用糖 `x.f(...)` → `f(x, ...)`（首参为 `*T` 且接收者为可变左值时自动取址，首参为值且接收者为指针时自动解引用）、字段访问 `x.f` 与 `.len`、索引 `a[i]`、切片 `a[start..end]`/`a[start..]`、复合字面量 `.{ ... }` / `Name{ ... }`、`switch` 表达式。
+- 语句：声明、左值赋值与复合赋值 `= += -= *= /= %=`（目标可为标识符、字段、索引、解引用）、`if/else if/else`、`while`、`for`、`break`/`continue`、`return`、`defer`（块级作用域，逆序执行，覆盖 return/break/continue 路径）、嵌套块、表达式语句（函数调用、方法调用、`switch`）。
+- 结构体：值语义传参/返回/赋值；字段读写与嵌套；结构体字面量字段顺序任意但须完整且不重复；递归结构体必须经指针/切片间接。
+- 数组/切片：数组 `[N]T` 编译期长度，`.{...}` 初始化；切片为 `{ptr, i64}` 视图；数组/切片/字符串可索引（数组/可变切片可写）、可切片、可 `.len`、可 `for` 迭代；`[]u8` 可读视图可作字符串。
+- 指针：`&lvalue` 生成 `*T`（不可变左值为 `*const T`），`*p` 解引用读写；指针到结构体字段访问自动解引用；指针到数组/切片/字符串支持索引/切片/`.len`/`for`；`*const` 禁止写。
+- `switch`：整数分支（字面量、`a...b` 闭区间、必须有 `else`）、错误集/`Result`/`Optional` 标签分支（必须穷尽或 `else`）、`=> |name|` 捕获 payload、分支体可为表达式/块/`return`；重复/重叠分支、缺失穷尽分支报错；可作表达式与语句。
+- 错误集/`Result`/`Optional`：错误集声明与 `A | B` 并集（标签全局唯一 id）；`Result(T, E)` 用 `.{ .ok = v }` / `.{ .err = e }`（`T=void` 用 `.{ .ok = void }`）；`Optional(T)` 用 `.{ .some = v }` / `.{ .none }`；`switch` 穷尽解包；窄错误集可赋给宽错误集。
+- `for`：数组、切片、字符串、整数范围 `a..b`；绑定 `for iterable as item: T`，可带 `, idx: usize`；类型可写 `_` 推断；`break`/`continue` 支持嵌套循环与 `defer` 清理。
+- 语句**无分号**（§20 优先，全篇带分号的示例视为待修正）；解析器遇 `;` 报错，`klang fmt` 删除分号；语句按换行分隔，表达式内二元/后缀运算符须与左侧同行（括号/方括号/复合字面量内除外）。
 - 函数：多函数、参数与返回值、递归、前向引用；`main` 必须为 `fn main() void` 且无参数；非 void 函数必须保证有返回路径。
-- 标准库入口：`std.io.println(x)` 支持字符串、布尔、≤64 位整数（字符串经 `printf("%.*s\n")`，布尔经 `puts`，整数经 `printf` 格式化）。
-- 语句**无分号**（§20 优先，全篇带分号的示例视为待修正）；解析器遇 `;` 报错，`klang fmt` 删除分号。
+- 标准库入口：`std.io.println(x)` 支持字符串、布尔、≤64 位整数（字符串经 `printf("%.*s\n")`，布尔经 `puts`，整数经 `printf` 格式化）；不支持打印结构体/错误集/Result/Optional。
 - `klang.mod` 仅支持 `module` 与 `version` 两条指令；其它指令报错。
 - `klang test`：测试文件 = `*_test.klang` 或 `test/` 目录下的 `.klang`，按独立 klang 程序编译运行，退出码 0 即通过。
 - 产物目录 `.klang/out/`：`<name>.ll`、`<name>.obj`、`<name>.exe`（模块路径最后一段为 `<name>`）。
-- 后端：`src/codegen.zig` 生成 LLVM IR 文本，`src/llvm_c.zig` 通过 LLVM-C API 解析、验证、运行 `mem2reg,instcombine,simplifycfg` 并生成目标文件，`src/driver.zig` 调用 `zig cc` 链接。
+- 后端：`src/codegen.zig` 生成 LLVM IR 文本（结构体命名类型、切片 `{ptr,i64}`、`Result`/`Optional` 标签结构、`switch` 分支链、`for` 循环与 defer 清理），`src/llvm_c.zig` 通过 LLVM-C API 解析、验证、运行 `mem2reg,instcombine<no-verify-fixpoint>,simplifycfg` 并生成目标文件，`src/driver.zig` 调用 `zig cc` 链接。
 
 ## 非目标（当前里程碑不做）
 
-结构体、数组/切片变量与索引、指针、`switch`、错误集/`Result`/`Optional`、`for`/迭代器、接口、`comptime`/泛型、模块/import、`klang.lock`/`klang_path`、`build.klang`、线程/协程、浮点类型（解析后报错）、128 位整数的 `std.io.println`。
+接口/vtable、`comptime`/泛型（仅编译器内建 `Result`/`Optional`）、模块/import、`klang.lock`/`klang_path`、`build.klang`、线程/协程、浮点类型（解析后报错）、128 位整数的 `std.io.println`、用户自定义迭代器协议（`for` 仅支持内建数组/切片/字符串/范围）、标准库容器与 allocator、`T.from` 等类型转换函数、运行时数组越界检查、隐式数组退化、错误 payload 打印、跨模块 ABI。
 
 ## 命令
 
@@ -43,13 +50,13 @@
 
 ## 分层
 
-- `src/lexer.zig`：词法，输出 Token（含注释、关键字、运算符、整数/字符串字面量）与诊断。
-- `src/ast.zig`：语法树结构。
-- `src/parser.zig`：语法分析，拒绝分号与不支持结构。
-- `src/sema.zig`：类型检查、作用域、函数签名、返回路径、调用解析（记录到 `Checked`）。
-- `src/codegen.zig`：LLVM IR 文本生成（alloca/SSA、控制流、defer、`printf`/`puts` 降级）。
+- `src/lexer.zig`：词法，输出 Token（含注释、关键字、运算符、整数/字符串字面量、`=>`/`..`/`...`/`&`/`|`）与诊断。
+- `src/ast.zig`：语法树结构（结构体/错误集声明、类型表达式、复合字面量、索引/切片/范围、`switch`/`for`）。
+- `src/parser.zig`：语法分析，拒绝分号与不支持结构；处理换行分隔语句与接收者方法语法。
+- `src/sema.zig`：类型检查、作用域、结构体/错误集/`Result`/`Optional` 类型解析、左值与可变性、穷尽性检查、返回路径、调用解析（记录到 `Checked`）。
+- `src/codegen.zig`：LLVM IR 文本生成（结构体/数组/切片/指针、`Result`/`Optional` 标签结构、`switch`/`for` 控制流、defer、`printf`/`puts` 降级）。
 - `src/llvm_c.zig`：LLVM-C API 绑定：解析 IR、验证、优化、生成目标文件。
-- `src/fmt.zig`：规范化格式化与行级 LCS diff。
+- `src/fmt.zig`：规范化格式化与行级 LCS diff（支持里程碑 3 新语法）。
 - `src/mod.zig`：`klang.mod` 解析与产物名推导。
 - `src/driver.zig`：`build`/`run`/`test`/`fmt` 工具链流程。
 - `src/main.zig`：CLI 参数解析与退出码。

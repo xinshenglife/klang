@@ -5,15 +5,6 @@ const lexer = @import("lexer.zig");
 
 const Type = sema.Type;
 
-fn llvmType(t: Type, buf: []u8) []const u8 {
-    return switch (t) {
-        .void => "void",
-        .bool_t => "i1",
-        .int => |it| std.fmt.bufPrint(buf, "i{d}", .{it.bits}) catch "i64",
-        .str => "%klang.str",
-    };
-}
-
 fn appendIrBytes(allocator: std.mem.Allocator, buf: *std.ArrayList(u8), bytes: []const u8) !void {
     const hex = "0123456789ABCDEF";
     for (bytes) |b| {
@@ -32,6 +23,11 @@ const Val = struct {
     ty: Type,
 };
 
+const LVal = struct {
+    ptr: []const u8,
+    ty: Type,
+};
+
 const VarSlot = struct {
     alloca: []const u8,
     ty: Type,
@@ -42,6 +38,12 @@ const Scope = struct {
     defers: std.ArrayList(*const ast.Expr) = .empty,
 };
 
+const LoopCtx = struct {
+    break_label: []const u8,
+    continue_label: []const u8,
+    scope_depth: usize,
+};
+
 const Gen = struct {
     allocator: std.mem.Allocator,
     checked: *const sema.Checked,
@@ -50,6 +52,7 @@ const Gen = struct {
     body: std.ArrayList(u8) = .empty,
     allocas: std.ArrayList(u8) = .empty,
     scopes: std.ArrayList(Scope) = .empty,
+    loops: std.ArrayList(LoopCtx) = .empty,
     val_counter: usize = 0,
     label_counter: usize = 0,
     var_counter: usize = 0,
@@ -62,6 +65,7 @@ const Gen = struct {
     uses_fmt_u64: bool = false,
     uses_fmt_str: bool = false,
     uses_bool_puts: bool = false,
+    last_switch_diverged: bool = false,
 
     fn newTemp(self: *Gen) ![]const u8 {
         const id = self.val_counter;
@@ -88,6 +92,42 @@ const Gen = struct {
         self.current_label = label;
     }
 
+    fn payloadType(self: *Gen, t: Type) ![]const u8 {
+        if (t == .void) return "i8";
+        return self.llvmTypeAlloc(t);
+    }
+
+    fn llvmTypeAlloc(self: *Gen, t: Type) anyerror![]const u8 {
+        return switch (t) {
+            .void => "void",
+            .bool_t => "i1",
+            .int => |it| try std.fmt.allocPrint(self.allocator, "i{d}", .{it.bits}),
+            .str => "%klang.str",
+            .array => |a| try std.fmt.allocPrint(self.allocator, "[{d} x {s}]", .{ a.len, try self.llvmTypeAlloc(a.elem.*) }),
+            .slice => "%klang.slice",
+            .pointer => "ptr",
+            .struct_t => |s| try std.fmt.allocPrint(self.allocator, "%struct.{s}", .{s.name}),
+            .error_set => "i32",
+            .result_t => |r| try std.fmt.allocPrint(self.allocator, "{{ i8, {s}, {s} }}", .{ try self.payloadType(r.ok.*), try self.payloadType(r.err.*) }),
+            .optional_t => |o| try std.fmt.allocPrint(self.allocator, "{{ i8, {s} }}", .{try self.payloadType(o.payload.*)}),
+        };
+    }
+
+    fn emitStructDefs(self: *Gen) !void {
+        for (self.checked.structs) |si| {
+            if (si.fields.len == 0) {
+                try self.globals.print(self.allocator, "%struct.{s} = type {{}}\n", .{si.name});
+                continue;
+            }
+            try self.globals.print(self.allocator, "%struct.{s} = type {{ ", .{si.name});
+            for (si.fields, 0..) |f, i| {
+                if (i > 0) try self.globals.appendSlice(self.allocator, ", ");
+                try self.globals.appendSlice(self.allocator, try self.llvmTypeAlloc(f.ty.*));
+            }
+            try self.globals.appendSlice(self.allocator, " }\n");
+        }
+    }
+
     fn pushScope(self: *Gen) !void {
         try self.scopes.append(self.allocator, .{});
     }
@@ -112,29 +152,174 @@ const Gen = struct {
         return null;
     }
 
-    fn emitDeferExpr(self: *Gen, expr: *const ast.Expr) !void {
-        _ = try self.genExpr(expr);
-    }
-
-    fn emitScopeDefers(self: *Gen) !void {
-        const scope = &self.scopes.items[self.scopes.items.len - 1];
-        var i = scope.defers.items.len;
-        while (i > 0) {
-            i -= 1;
-            try self.emitDeferExpr(scope.defers.items[i]);
-        }
-    }
-
-    fn emitAllDefers(self: *Gen) !void {
+    fn emitDefersFrom(self: *Gen, depth: usize) anyerror!void {
         var s = self.scopes.items.len;
-        while (s > 0) {
+        while (s > depth) {
             s -= 1;
             const scope = &self.scopes.items[s];
             var i = scope.defers.items.len;
             while (i > 0) {
                 i -= 1;
-                try self.emitDeferExpr(scope.defers.items[i]);
+                _ = try self.genExpr(scope.defers.items[i]);
             }
+        }
+    }
+
+    fn emitScopeDefers(self: *Gen) anyerror!void {
+        try self.emitDefersFrom(self.scopes.items.len - 1);
+    }
+
+    fn emitAllDefers(self: *Gen) anyerror!void {
+        try self.emitDefersFrom(0);
+    }
+
+    fn newAlloca(self: *Gen, lt: []const u8) ![]const u8 {
+        const id = self.var_counter;
+        self.var_counter += 1;
+        const name = try std.fmt.allocPrint(self.allocator, "%var.{d}", .{id});
+        try self.allocas.print(self.allocator, "  {s} = alloca {s}\n", .{ name, lt });
+        return name;
+    }
+
+    fn loadVal(self: *Gen, lv: LVal) !Val {
+        const lt = try self.llvmTypeAlloc(lv.ty);
+        const t = try self.newTemp();
+        try self.emit("  {s} = load {s}, ptr {s}\n", .{ t, lt, lv.ptr });
+        return .{ .repr = t, .ty = lv.ty };
+    }
+
+    fn materialize(self: *Gen, val: Val) ![]const u8 {
+        const lt = try self.llvmTypeAlloc(val.ty);
+        const ptr = try self.newAlloca(lt);
+        try self.emit("  store {s} {s}, ptr {s}\n", .{ lt, val.repr, ptr });
+        return ptr;
+    }
+
+    fn toI64(self: *Gen, val: Val) ![]const u8 {
+        if (val.ty != .int) unreachable;
+        const it = val.ty.int;
+        if (it.bits == 64) return val.repr;
+        const t = try self.newTemp();
+        if (it.bits < 64) {
+            try self.emit("  {s} = {s} i{d} {s} to i64\n", .{ t, if (it.signed) "sext" else "zext", it.bits, val.repr });
+        } else {
+            try self.emit("  {s} = trunc i{d} {s} to i64\n", .{ t, it.bits, val.repr });
+        }
+        return t;
+    }
+
+    fn genIndexI64(self: *Gen, expr: *const ast.Expr) ![]const u8 {
+        const v = try self.genExpr(expr);
+        return self.toI64(v);
+    }
+
+    fn fieldIndex(si: *const sema.StructInfo, name: []const u8) ?usize {
+        for (si.fields, 0..) |f, i| {
+            if (std.mem.eql(u8, f.name, name)) return i;
+        }
+        return null;
+    }
+
+    fn genAddr(self: *Gen, expr: *const ast.Expr) anyerror!LVal {
+        switch (expr.kind) {
+            .ident, .unary, .field, .index => {
+                if (expr.kind == .index and expr.kind.index.index.kind == .range) {
+                    const v = try self.genExpr(expr);
+                    const ptr = try self.materialize(v);
+                    return .{ .ptr = ptr, .ty = v.ty };
+                }
+                if (expr.kind == .field) {
+                    const f = expr.kind.field;
+                    const bt = self.checked.exprType(f.base);
+                    var cur = bt;
+                    if (cur == .pointer) cur = cur.pointer.elem.*;
+                    if (cur != .struct_t or fieldIndex(cur.struct_t, f.name) == null) {
+                        const v = try self.genExpr(expr);
+                        const ptr = try self.materialize(v);
+                        return .{ .ptr = ptr, .ty = v.ty };
+                    }
+                }
+                return self.genLVal(expr);
+            },
+            else => {
+                const v = try self.genExpr(expr);
+                const ptr = try self.materialize(v);
+                return .{ .ptr = ptr, .ty = v.ty };
+            },
+        }
+    }
+
+    fn genLVal(self: *Gen, expr: *const ast.Expr) anyerror!LVal {
+        switch (expr.kind) {
+            .ident => |name| {
+                const slot = self.lookupVar(name).?;
+                return .{ .ptr = slot.alloca, .ty = slot.ty };
+            },
+            .unary => |u| {
+                if (u.op != .deref) unreachable;
+                const pv = try self.genExpr(u.operand);
+                return .{ .ptr = pv.repr, .ty = pv.ty.pointer.elem.* };
+            },
+            .field => |f| {
+                const base_ty = self.checked.exprType(f.base);
+                var si: *const sema.StructInfo = undefined;
+                var base_ptr: []const u8 = undefined;
+                if (base_ty == .pointer and base_ty.pointer.elem.* == .struct_t) {
+                    const pv = try self.genExpr(f.base);
+                    base_ptr = pv.repr;
+                    si = base_ty.pointer.elem.struct_t;
+                } else if (base_ty == .struct_t) {
+                    si = base_ty.struct_t;
+                    const base_lv = try self.genAddr(f.base);
+                    base_ptr = base_lv.ptr;
+                } else unreachable;
+                const idx = fieldIndex(si, f.name) orelse unreachable;
+                const struct_lt = try std.fmt.allocPrint(self.allocator, "%struct.{s}", .{si.name});
+                const t = try self.newTemp();
+                try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i32 {d}\n", .{ t, struct_lt, base_ptr, idx });
+                return .{ .ptr = t, .ty = si.fields[idx].ty.* };
+            },
+            .index => |ix| {
+                const base_ty = self.checked.exprType(ix.base);
+                var cur = base_ty;
+                if (cur == .pointer) cur = cur.pointer.elem.*;
+                switch (cur) {
+                    .array => |a| {
+                        const base_ptr = if (base_ty == .pointer) (try self.genExpr(ix.base)).repr else (try self.genAddr(ix.base)).ptr;
+                        const idx = try self.genIndexI64(ix.index);
+                        const arr_lt = try self.llvmTypeAlloc(cur);
+                        const t = try self.newTemp();
+                        try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i64 {s}\n", .{ t, arr_lt, base_ptr, idx });
+                        return .{ .ptr = t, .ty = a.elem.* };
+                    },
+                    .slice, .str => {
+                        const st_lt = try self.llvmTypeAlloc(cur);
+                        var slice_val: Val = undefined;
+                        if (base_ty == .pointer) {
+                            const pv = try self.genExpr(ix.base);
+                            const tmp = try self.newTemp();
+                            try self.emit("  {s} = load {s}, ptr {s}\n", .{ tmp, st_lt, pv.repr });
+                            slice_val = .{ .repr = tmp, .ty = cur };
+                        } else {
+                            slice_val = try self.genExpr(ix.base);
+                        }
+                        const elem_ty: Type = switch (cur) {
+                            .slice => |s| s.elem.*,
+                            .str => .{ .int = .{ .signed = false, .bits = 8 } },
+                            else => unreachable,
+                        };
+                        const data = try self.newTemp();
+                        try self.emit("  {s} = extractvalue {s} {s}, 0\n", .{ data, st_lt, slice_val.repr });
+                        const idx = try self.genIndexI64(ix.index);
+                        const elem_lt = try self.llvmTypeAlloc(elem_ty);
+                        const t = try self.newTemp();
+                        try self.emit("  {s} = getelementptr {s}, ptr {s}, i64 {s}\n", .{ t, elem_lt, data, idx });
+                        return .{ .ptr = t, .ty = elem_ty };
+                    },
+                    else => unreachable,
+                }
+            },
+            else => unreachable,
         }
     }
 
@@ -152,64 +337,66 @@ const Gen = struct {
         return terminated;
     }
 
+    fn emitReturn(self: *Gen, maybe: ?*const ast.Expr) anyerror!void {
+        if (maybe) |value| {
+            const val = try self.genExpr(value);
+            try self.emitAllDefers();
+            if (self.is_main) {
+                try self.emit("  ret i32 0\n", .{});
+            } else {
+                const lt = try self.llvmTypeAlloc(val.ty);
+                try self.emit("  ret {s} {s}\n", .{ lt, val.repr });
+            }
+        } else {
+            try self.emitAllDefers();
+            if (self.is_main) {
+                try self.emit("  ret i32 0\n", .{});
+            } else {
+                try self.emit("  ret void\n", .{});
+            }
+        }
+    }
+
     fn genStmt(self: *Gen, stmt: *const ast.Stmt) anyerror!bool {
         switch (stmt.kind) {
             .var_decl => |d| {
-                const val = try self.genExpr(d.init);
                 const ty = self.checked.decl_types.get(stmt).?;
-                const id = self.var_counter;
-                self.var_counter += 1;
-                const alloca_name = try std.fmt.allocPrint(self.allocator, "%var.{d}", .{id});
-                var ty_buf: [16]u8 = undefined;
-                const lt = llvmType(ty, &ty_buf);
-                try self.allocas.print(self.allocator, "  {s} = alloca {s}\n", .{ alloca_name, lt });
-                try self.emit("  store {s} {s}, ptr {s}\n", .{ lt, val.repr, alloca_name });
+                const lt = try self.llvmTypeAlloc(ty);
+                const alloca_name = try self.newAlloca(lt);
+                if (d.init.kind == .composite) {
+                    try self.genCompositeInto(d.init, alloca_name);
+                } else {
+                    const val = try self.genExpr(d.init);
+                    try self.emit("  store {s} {s}, ptr {s}\n", .{ lt, val.repr, alloca_name });
+                }
                 try self.bindVar(d.name, .{ .alloca = alloca_name, .ty = ty });
                 return false;
             },
             .assign => |a| {
-                const slot = self.lookupVar(a.target).?;
-                var ty_buf: [16]u8 = undefined;
-                const lt = llvmType(slot.ty, &ty_buf);
+                const lv = try self.genLVal(a.target);
+                const lt = try self.llvmTypeAlloc(lv.ty);
                 const val = try self.genExpr(a.value);
                 if (a.op == .assign) {
-                    try self.emit("  store {s} {s}, ptr {s}\n", .{ lt, val.repr, slot.alloca });
+                    try self.emit("  store {s} {s}, ptr {s}\n", .{ lt, val.repr, lv.ptr });
                 } else {
                     const old = try self.newTemp();
-                    try self.emit("  {s} = load {s}, ptr {s}\n", .{ old, lt, slot.alloca });
+                    try self.emit("  {s} = load {s}, ptr {s}\n", .{ old, lt, lv.ptr });
                     const res = try self.newTemp();
                     const opcode: []const u8 = switch (a.op) {
                         .add => "add",
                         .sub => "sub",
                         .mul => "mul",
-                        .div => if (slot.ty.int.signed) "sdiv" else "udiv",
-                        .mod => if (slot.ty.int.signed) "srem" else "urem",
+                        .div => if (lv.ty.int.signed) "sdiv" else "udiv",
+                        .mod => if (lv.ty.int.signed) "srem" else "urem",
                         .assign => unreachable,
                     };
                     try self.emit("  {s} = {s} {s} {s}, {s}\n", .{ res, opcode, lt, old, val.repr });
-                    try self.emit("  store {s} {s}, ptr {s}\n", .{ lt, res, slot.alloca });
+                    try self.emit("  store {s} {s}, ptr {s}\n", .{ lt, res, lv.ptr });
                 }
                 return false;
             },
             .return_stmt => |maybe| {
-                if (maybe) |value| {
-                    const val = try self.genExpr(value);
-                    try self.emitAllDefers();
-                    var ty_buf: [16]u8 = undefined;
-                    const lt = llvmType(val.ty, &ty_buf);
-                    if (self.is_main) {
-                        try self.emit("  ret i32 0\n", .{});
-                    } else {
-                        try self.emit("  ret {s} {s}\n", .{ lt, val.repr });
-                    }
-                } else {
-                    try self.emitAllDefers();
-                    if (self.is_main) {
-                        try self.emit("  ret i32 0\n", .{});
-                    } else {
-                        try self.emit("  ret void\n", .{});
-                    }
-                }
+                try self.emitReturn(maybe);
                 return true;
             },
             .if_stmt => |if_s| {
@@ -249,11 +436,21 @@ const Gen = struct {
                 const cond = try self.genExpr(w.cond);
                 try self.emit("  br i1 {s}, label %{s}, label %{s}\n", .{ cond.repr, body_lbl, exit_lbl });
                 self.startBlock(body_lbl);
+                try self.loops.append(self.allocator, .{
+                    .break_label = exit_lbl,
+                    .continue_label = cond_lbl,
+                    .scope_depth = self.scopes.items.len,
+                });
                 const body_term = try self.genBlock(w.body);
+                _ = self.loops.pop();
                 if (!body_term) {
                     try self.emit("  br label %{s}\n", .{cond_lbl});
                 }
                 self.startBlock(exit_lbl);
+                return false;
+            },
+            .for_stmt => {
+                try self.genFor(stmt);
                 return false;
             },
             .defer_stmt => |expr| {
@@ -263,10 +460,191 @@ const Gen = struct {
             },
             .block => |b| return self.genBlock(b),
             .expr_stmt => |expr| {
+                const is_switch = expr.kind == .switch_expr;
+                self.last_switch_diverged = false;
                 _ = try self.genExpr(expr);
+                if (is_switch and self.last_switch_diverged) return true;
                 return false;
             },
+            .break_stmt => {
+                const ctx = self.loops.items[self.loops.items.len - 1];
+                try self.emitDefersFrom(ctx.scope_depth);
+                try self.emit("  br label %{s}\n", .{ctx.break_label});
+                return true;
+            },
+            .continue_stmt => {
+                const ctx = self.loops.items[self.loops.items.len - 1];
+                try self.emitDefersFrom(ctx.scope_depth);
+                try self.emit("  br label %{s}\n", .{ctx.continue_label});
+                return true;
+            },
         }
+    }
+
+    fn genFor(self: *Gen, stmt: *const ast.Stmt) anyerror!void {
+        const f = stmt.kind.for_stmt;
+        const item_ty = self.checked.for_item_types.get(stmt).?;
+        const item_lt = try self.llvmTypeAlloc(item_ty);
+        const item_alloca = try self.newAlloca(item_lt);
+        var idx_alloca: ?[]const u8 = null;
+        if (f.index_name != null) {
+            idx_alloca = try self.newAlloca("i64");
+        }
+
+        const IterKind = enum { range, array, slice };
+        var kind: IterKind = .slice;
+        var data_ptr: []const u8 = "";
+        var len_repr: []const u8 = "";
+        var range_end: []const u8 = "";
+        var range_signed: bool = true;
+        var array_lt: []const u8 = "";
+        var pos_alloca: ?[]const u8 = null;
+
+        if (f.iterable.kind == .range) {
+            kind = .range;
+            const r = f.iterable.kind.range;
+            const start_v = try self.genExpr(r.start.?);
+            range_signed = item_ty.int.signed;
+            try self.emit("  store {s} {s}, ptr {s}\n", .{ item_lt, start_v.repr, item_alloca });
+            const end_v = try self.genExpr(r.end.?);
+            range_end = end_v.repr;
+            if (idx_alloca) |ia| {
+                try self.emit("  store i64 0, ptr {s}\n", .{ia});
+            }
+        } else {
+            const it = self.checked.exprType(f.iterable);
+            var base = it;
+            var ptr_base: ?[]const u8 = null;
+            if (it == .pointer) {
+                base = it.pointer.elem.*;
+                ptr_base = (try self.genExpr(f.iterable)).repr;
+            }
+            switch (base) {
+                .array => |a| {
+                    kind = .array;
+                    array_lt = try self.llvmTypeAlloc(base);
+                    if (ptr_base) |pb| {
+                        data_ptr = pb;
+                    } else {
+                        const lv = try self.genAddr(f.iterable);
+                        data_ptr = lv.ptr;
+                    }
+                    len_repr = try std.fmt.allocPrint(self.allocator, "{d}", .{a.len});
+                },
+                .slice => |s| {
+                    kind = .slice;
+                    _ = s;
+                    const st_lt = try self.llvmTypeAlloc(base);
+                    var sv: Val = undefined;
+                    if (ptr_base) |pb| {
+                        const tmp = try self.newTemp();
+                        try self.emit("  {s} = load {s}, ptr {s}\n", .{ tmp, st_lt, pb });
+                        sv = .{ .repr = tmp, .ty = base };
+                    } else {
+                        sv = try self.genExpr(f.iterable);
+                    }
+                    data_ptr = try self.newTemp();
+                    len_repr = try self.newTemp();
+                    try self.emit("  {s} = extractvalue {s} {s}, 0\n", .{ data_ptr, st_lt, sv.repr });
+                    try self.emit("  {s} = extractvalue {s} {s}, 1\n", .{ len_repr, st_lt, sv.repr });
+                },
+                .str => {
+                    kind = .slice;
+                    var sv: Val = undefined;
+                    if (ptr_base) |pb| {
+                        const tmp = try self.newTemp();
+                        try self.emit("  {s} = load %klang.str, ptr {s}\n", .{ tmp, pb });
+                        sv = .{ .repr = tmp, .ty = base };
+                    } else {
+                        sv = try self.genExpr(f.iterable);
+                    }
+                    data_ptr = try self.newTemp();
+                    len_repr = try self.newTemp();
+                    try self.emit("  {s} = extractvalue %klang.str {s}, 0\n", .{ data_ptr, sv.repr });
+                    try self.emit("  {s} = extractvalue %klang.str {s}, 1\n", .{ len_repr, sv.repr });
+                },
+                else => unreachable,
+            }
+            pos_alloca = try self.newAlloca("i64");
+            try self.emit("  store i64 0, ptr {s}\n", .{pos_alloca.?});
+        }
+
+        const cond_lbl = try self.newLabel();
+        const body_lbl = try self.newLabel();
+        const inc_lbl = try self.newLabel();
+        const exit_lbl = try self.newLabel();
+        try self.emit("  br label %{s}\n", .{cond_lbl});
+        self.startBlock(cond_lbl);
+        if (kind == .range) {
+            const cur = try self.newTemp();
+            try self.emit("  {s} = load {s}, ptr {s}\n", .{ cur, item_lt, item_alloca });
+            const cmp = try self.newTemp();
+            const pred: []const u8 = if (range_signed) "slt" else "ult";
+            try self.emit("  {s} = icmp {s} {s} {s}, {s}\n", .{ cmp, pred, item_lt, cur, range_end });
+            try self.emit("  br i1 {s}, label %{s}, label %{s}\n", .{ cmp, body_lbl, exit_lbl });
+        } else {
+            const pos = try self.newTemp();
+            try self.emit("  {s} = load i64, ptr {s}\n", .{ pos, pos_alloca.? });
+            const cmp = try self.newTemp();
+            try self.emit("  {s} = icmp slt i64 {s}, {s}\n", .{ cmp, pos, len_repr });
+            try self.emit("  br i1 {s}, label %{s}, label %{s}\n", .{ cmp, body_lbl, exit_lbl });
+        }
+        self.startBlock(body_lbl);
+        if (kind != .range) {
+            const pos = try self.newTemp();
+            try self.emit("  {s} = load i64, ptr {s}\n", .{ pos, pos_alloca.? });
+            const elem_ptr = try self.newTemp();
+            if (kind == .array) {
+                try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i64 {s}\n", .{ elem_ptr, array_lt, data_ptr, pos });
+            } else {
+                const elem_lt = try self.llvmTypeAlloc(item_ty);
+                try self.emit("  {s} = getelementptr {s}, ptr {s}, i64 {s}\n", .{ elem_ptr, elem_lt, data_ptr, pos });
+            }
+            const elem_val = try self.newTemp();
+            try self.emit("  {s} = load {s}, ptr {s}\n", .{ elem_val, item_lt, elem_ptr });
+            try self.emit("  store {s} {s}, ptr {s}\n", .{ item_lt, elem_val, item_alloca });
+        }
+
+        try self.loops.append(self.allocator, .{
+            .break_label = exit_lbl,
+            .continue_label = inc_lbl,
+            .scope_depth = self.scopes.items.len,
+        });
+        try self.pushScope();
+        try self.bindVar(f.item_name, .{ .alloca = item_alloca, .ty = item_ty });
+        if (f.index_name) |iname| {
+            const ia = if (kind == .range) idx_alloca.? else pos_alloca.?;
+            try self.bindVar(iname, .{ .alloca = ia, .ty = .{ .int = .{ .signed = false, .bits = 64 } } });
+        }
+        const body_term = try self.genBlock(f.body);
+        self.popScope();
+        _ = self.loops.pop();
+        if (!body_term) {
+            try self.emit("  br label %{s}\n", .{inc_lbl});
+        }
+        self.startBlock(inc_lbl);
+        if (kind == .range) {
+            const cur = try self.newTemp();
+            try self.emit("  {s} = load {s}, ptr {s}\n", .{ cur, item_lt, item_alloca });
+            const nxt = try self.newTemp();
+            try self.emit("  {s} = add {s} {s}, 1\n", .{ nxt, item_lt, cur });
+            try self.emit("  store {s} {s}, ptr {s}\n", .{ item_lt, nxt, item_alloca });
+            if (idx_alloca) |ia| {
+                const ic = try self.newTemp();
+                try self.emit("  {s} = load i64, ptr {s}\n", .{ ic, ia });
+                const inxt = try self.newTemp();
+                try self.emit("  {s} = add i64 {s}, 1\n", .{ inxt, ic });
+                try self.emit("  store i64 {s}, ptr {s}\n", .{ inxt, ia });
+            }
+        } else {
+            const pos = try self.newTemp();
+            try self.emit("  {s} = load i64, ptr {s}\n", .{ pos, pos_alloca.? });
+            const nxt = try self.newTemp();
+            try self.emit("  {s} = add i64 {s}, 1\n", .{ nxt, pos });
+            try self.emit("  store i64 {s}, ptr {s}\n", .{ nxt, pos_alloca.? });
+        }
+        try self.emit("  br label %{s}\n", .{cond_lbl});
+        self.startBlock(exit_lbl);
     }
 
     fn genExpr(self: *Gen, expr: *const ast.Expr) anyerror!Val {
@@ -295,19 +673,405 @@ const Gen = struct {
                 return .{ .repr = t2, .ty = .str };
             },
             .ident => |name| {
-                const slot = self.lookupVar(name).?;
-                var ty_buf: [16]u8 = undefined;
-                const lt = llvmType(slot.ty, &ty_buf);
-                const t = try self.newTemp();
-                try self.emit("  {s} = load {s}, ptr {s}\n", .{ t, lt, slot.alloca });
-                return .{ .repr = t, .ty = slot.ty };
+                if (self.lookupVar(name)) |slot| {
+                    const lt = try self.llvmTypeAlloc(slot.ty);
+                    const t = try self.newTemp();
+                    try self.emit("  {s} = load {s}, ptr {s}\n", .{ t, lt, slot.alloca });
+                    return .{ .repr = t, .ty = slot.ty };
+                }
+                if (std.mem.eql(u8, name, "void")) {
+                    return .{ .repr = "", .ty = .void };
+                }
+                unreachable;
             },
-            .path => unreachable,
-            .unary => |u| return self.genUnary(expr, u.op, u.operand),
+            .enum_lit => |tag| {
+                const id = self.checked.errorTagId(tag).?;
+                const repr = try std.fmt.allocPrint(self.allocator, "{d}", .{id});
+                return .{ .repr = repr, .ty = self.checked.exprType(expr) };
+            },
+            .composite => return self.genComposite(expr),
+            .unary => |u| {
+                switch (u.op) {
+                    .addr_of => {
+                        const lv = try self.genLVal(u.operand);
+                        return .{ .repr = lv.ptr, .ty = self.checked.exprType(expr) };
+                    },
+                    .deref => {
+                        const lv = try self.genLVal(expr);
+                        return self.loadVal(lv);
+                    },
+                    .neg, .not => return self.genUnary(expr, u.op, u.operand),
+                }
+            },
             .binary => |bin| return self.genBinary(expr, bin.op, bin.lhs, bin.rhs),
             .call => |c| return self.genCall(expr, c.callee, c.args),
             .method_call => |mc| return self.genMethodCall(expr, mc.receiver, mc.name, mc.args),
+            .field => |f| {
+                const bt = self.checked.exprType(f.base);
+                var cur = bt;
+                if (cur == .pointer) cur = cur.pointer.elem.*;
+                if (cur == .struct_t and fieldIndex(cur.struct_t, f.name) != null) {
+                    const lv = try self.genLVal(expr);
+                    return self.loadVal(lv);
+                }
+                if (std.mem.eql(u8, f.name, "len")) return self.genLen(f.base, bt);
+                unreachable;
+            },
+            .index => |ix| {
+                if (ix.index.kind == .range) return self.genSlice(expr);
+                const lv = try self.genLVal(expr);
+                return self.loadVal(lv);
+            },
+            .range => unreachable,
+            .switch_expr => return self.genSwitch(expr),
         }
+    }
+
+    fn genLen(self: *Gen, base: *const ast.Expr, bt: Type) anyerror!Val {
+        var cur = bt;
+        if (cur == .pointer) cur = cur.pointer.elem.*;
+        const usize_ty = Type{ .int = .{ .signed = false, .bits = 64 } };
+        switch (cur) {
+            .array => |a| {
+                const repr = try std.fmt.allocPrint(self.allocator, "{d}", .{a.len});
+                return .{ .repr = repr, .ty = usize_ty };
+            },
+            .slice, .str => {
+                const st_lt = try self.llvmTypeAlloc(cur);
+                var sv: Val = undefined;
+                if (bt == .pointer) {
+                    const pv = try self.genExpr(base);
+                    const tmp = try self.newTemp();
+                    try self.emit("  {s} = load {s}, ptr {s}\n", .{ tmp, st_lt, pv.repr });
+                    sv = .{ .repr = tmp, .ty = cur };
+                } else {
+                    sv = try self.genExpr(base);
+                }
+                const len_t = try self.newTemp();
+                try self.emit("  {s} = extractvalue {s} {s}, 1\n", .{ len_t, st_lt, sv.repr });
+                return .{ .repr = len_t, .ty = usize_ty };
+            },
+            else => unreachable,
+        }
+    }
+
+    fn genSlice(self: *Gen, expr: *const ast.Expr) anyerror!Val {
+        const ix = expr.kind.index;
+        const r = ix.index.kind.range;
+        const result_ty = self.checked.exprType(expr);
+        const bt = self.checked.exprType(ix.base);
+        var cur = bt;
+        if (cur == .pointer) cur = cur.pointer.elem.*;
+
+        var data: []const u8 = undefined;
+        var len_repr: []const u8 = undefined;
+        var elem_ty: Type = undefined;
+
+        switch (cur) {
+            .array => |a| {
+                elem_ty = a.elem.*;
+                const base_ptr = if (bt == .pointer) (try self.genExpr(ix.base)).repr else (try self.genAddr(ix.base)).ptr;
+                const arr_lt = try self.llvmTypeAlloc(cur);
+                data = try self.newTemp();
+                try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i32 0\n", .{ data, arr_lt, base_ptr });
+                len_repr = try std.fmt.allocPrint(self.allocator, "{d}", .{a.len});
+            },
+            .slice, .str => {
+                elem_ty = switch (cur) {
+                    .slice => |s| s.elem.*,
+                    .str => .{ .int = .{ .signed = false, .bits = 8 } },
+                    else => unreachable,
+                };
+                const st_lt = try self.llvmTypeAlloc(cur);
+                var sv: Val = undefined;
+                if (bt == .pointer) {
+                    const pv = try self.genExpr(ix.base);
+                    const tmp = try self.newTemp();
+                    try self.emit("  {s} = load {s}, ptr {s}\n", .{ tmp, st_lt, pv.repr });
+                    sv = .{ .repr = tmp, .ty = cur };
+                } else {
+                    sv = try self.genExpr(ix.base);
+                }
+                data = try self.newTemp();
+                len_repr = try self.newTemp();
+                try self.emit("  {s} = extractvalue {s} {s}, 0\n", .{ data, st_lt, sv.repr });
+                try self.emit("  {s} = extractvalue {s} {s}, 1\n", .{ len_repr, st_lt, sv.repr });
+            },
+            else => unreachable,
+        }
+
+        const start_repr: []const u8 = if (r.start) |s| try self.genIndexI64(s) else "0";
+        const end_repr: []const u8 = if (r.end) |e| try self.genIndexI64(e) else len_repr;
+        const new_len = try self.newTemp();
+        try self.emit("  {s} = sub i64 {s}, {s}\n", .{ new_len, end_repr, start_repr });
+        const elem_lt = try self.llvmTypeAlloc(elem_ty);
+        const new_ptr = try self.newTemp();
+        try self.emit("  {s} = getelementptr {s}, ptr {s}, i64 {s}\n", .{ new_ptr, elem_lt, data, start_repr });
+        const res_lt = try self.llvmTypeAlloc(result_ty);
+        const t1 = try self.newTemp();
+        try self.emit("  {s} = insertvalue {s} zeroinitializer, ptr {s}, 0\n", .{ t1, res_lt, new_ptr });
+        const t2 = try self.newTemp();
+        try self.emit("  {s} = insertvalue {s} {s}, i64 {s}, 1\n", .{ t2, res_lt, t1, new_len });
+        return .{ .repr = t2, .ty = result_ty };
+    }
+
+    fn genComposite(self: *Gen, expr: *const ast.Expr) anyerror!Val {
+        const ty = self.checked.exprType(expr);
+        const lt = try self.llvmTypeAlloc(ty);
+        const ptr = try self.newAlloca(lt);
+        try self.genCompositeInto(expr, ptr);
+        const t = try self.newTemp();
+        try self.emit("  {s} = load {s}, ptr {s}\n", .{ t, lt, ptr });
+        return .{ .repr = t, .ty = ty };
+    }
+
+    fn genCompositeInto(self: *Gen, expr: *const ast.Expr, ptr: []const u8) anyerror!void {
+        const ty = self.checked.exprType(expr);
+        const comp = expr.kind.composite;
+        const lt = try self.llvmTypeAlloc(ty);
+        switch (ty) {
+            .struct_t => |si| {
+                const struct_lt = try std.fmt.allocPrint(self.allocator, "%struct.{s}", .{si.name});
+                for (comp.entries) |entry| {
+                    const idx = fieldIndex(si, entry.name.?).?;
+                    const val = try self.genExpr(entry.value.?);
+                    const fty = si.fields[idx].ty.*;
+                    const flt = try self.llvmTypeAlloc(fty);
+                    const fptr = try self.newTemp();
+                    try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i32 {d}\n", .{ fptr, struct_lt, ptr, idx });
+                    try self.emit("  store {s} {s}, ptr {s}\n", .{ flt, val.repr, fptr });
+                }
+            },
+            .array => |a| {
+                for (comp.entries, 0..) |entry, i| {
+                    const val: Val = if (entry.value) |ev| try self.genExpr(ev) else blk: {
+                        const nm = entry.name.?;
+                        const id = self.checked.errorTagId(nm).?;
+                        const repr = try std.fmt.allocPrint(self.allocator, "{d}", .{id});
+                        break :blk .{ .repr = repr, .ty = a.elem.* };
+                    };
+                    const elem_lt = try self.llvmTypeAlloc(a.elem.*);
+                    const eptr = try self.newTemp();
+                    try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i64 {d}\n", .{ eptr, lt, ptr, i });
+                    try self.emit("  store {s} {s}, ptr {s}\n", .{ elem_lt, val.repr, eptr });
+                }
+            },
+            .result_t => |ri| {
+                const entry = comp.entries[0];
+                const is_ok = std.mem.eql(u8, entry.name.?, "ok");
+                const tag_ptr = try self.newTemp();
+                try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i32 0\n", .{ tag_ptr, lt, ptr });
+                try self.emit("  store i8 {s}, ptr {s}\n", .{ if (is_ok) "0" else "1", tag_ptr });
+                const payload_ty = if (is_ok) ri.ok.* else ri.err.*;
+                const field_idx: usize = if (is_ok) 1 else 2;
+                const plt = try self.payloadType(payload_ty);
+                const pptr = try self.newTemp();
+                try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i32 {d}\n", .{ pptr, lt, ptr, field_idx });
+                if (payload_ty == .void) {
+                    try self.emit("  store {s} zeroinitializer, ptr {s}\n", .{ plt, pptr });
+                } else {
+                    const val = try self.genExpr(entry.value.?);
+                    try self.emit("  store {s} {s}, ptr {s}\n", .{ plt, val.repr, pptr });
+                }
+            },
+            .optional_t => |oi| {
+                const entry = comp.entries[0];
+                const is_some = std.mem.eql(u8, entry.name.?, "some");
+                const tag_ptr = try self.newTemp();
+                try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i32 0\n", .{ tag_ptr, lt, ptr });
+                try self.emit("  store i8 {s}, ptr {s}\n", .{ if (is_some) "1" else "0", tag_ptr });
+                const plt = try self.payloadType(oi.payload.*);
+                const pptr = try self.newTemp();
+                try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i32 1\n", .{ pptr, lt, ptr });
+                if (is_some) {
+                    const val = try self.genExpr(entry.value.?);
+                    try self.emit("  store {s} {s}, ptr {s}\n", .{ plt, val.repr, pptr });
+                } else {
+                    try self.emit("  store {s} zeroinitializer, ptr {s}\n", .{ plt, pptr });
+                }
+            },
+            else => unreachable,
+        }
+    }
+
+    fn genProngCond(self: *Gen, st: Type, scrut_repr: []const u8, scrut_ptr: ?[]const u8, scrut_ty_str: []const u8, pattern: ast.Pattern) anyerror![]const u8 {
+        switch (st) {
+            .int => {
+                const lt = try self.llvmTypeAlloc(st);
+                const signed = st.int.signed;
+                switch (pattern) {
+                    .int_lit => |raw| {
+                        const v = lexer.parseIntLiteral(raw) catch unreachable;
+                        const t = try self.newTemp();
+                        try self.emit("  {s} = icmp eq {s} {s}, {d}\n", .{ t, lt, scrut_repr, v });
+                        return t;
+                    },
+                    .int_range => |r| {
+                        const lo = lexer.parseIntLiteral(r.start) catch unreachable;
+                        const hi = lexer.parseIntLiteral(r.end) catch unreachable;
+                        const t1 = try self.newTemp();
+                        const p1: []const u8 = if (signed) "sge" else "uge";
+                        try self.emit("  {s} = icmp {s} {s} {s}, {d}\n", .{ t1, p1, lt, scrut_repr, lo });
+                        const t2 = try self.newTemp();
+                        const p2: []const u8 = if (signed) "sle" else "ule";
+                        try self.emit("  {s} = icmp {s} {s} {s}, {d}\n", .{ t2, p2, lt, scrut_repr, hi });
+                        const t3 = try self.newTemp();
+                        try self.emit("  {s} = and i1 {s}, {s}\n", .{ t3, t1, t2 });
+                        return t3;
+                    },
+                    else => unreachable,
+                }
+            },
+            .error_set => {
+                switch (pattern) {
+                    .tag => |tag| {
+                        const id = self.checked.errorTagId(tag).?;
+                        const t = try self.newTemp();
+                        try self.emit("  {s} = icmp eq i32 {s}, {d}\n", .{ t, scrut_repr, id });
+                        return t;
+                    },
+                    else => unreachable,
+                }
+            },
+            .result_t, .optional_t => {
+                const tag_ptr = try self.newTemp();
+                try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i32 0\n", .{ tag_ptr, scrut_ty_str, scrut_ptr.? });
+                const tag = try self.newTemp();
+                try self.emit("  {s} = load i8, ptr {s}\n", .{ tag, tag_ptr });
+                const want: []const u8 = switch (st) {
+                    .result_t => if (std.mem.eql(u8, pattern.tag, "ok")) "0" else "1",
+                    .optional_t => if (std.mem.eql(u8, pattern.tag, "some")) "1" else "0",
+                    else => unreachable,
+                };
+                const t = try self.newTemp();
+                try self.emit("  {s} = icmp eq i8 {s}, {s}\n", .{ t, tag, want });
+                return t;
+            },
+            else => unreachable,
+        }
+    }
+
+    fn prongCaptureType(self: *Gen, st: Type, pattern: ast.Pattern) Type {
+        _ = self;
+        switch (st) {
+            .result_t => |ri| return if (std.mem.eql(u8, pattern.tag, "ok")) ri.ok.* else ri.err.*,
+            .optional_t => |oi| return oi.payload.*,
+            else => unreachable,
+        }
+    }
+
+    fn genSwitch(self: *Gen, expr: *const ast.Expr) anyerror!Val {
+        const sw = expr.kind.switch_expr;
+        const st = self.checked.exprType(sw.scrutinee);
+        const result_ty = self.checked.exprType(expr);
+        self.last_switch_diverged = false;
+        const merge_lbl = try self.newLabel();
+
+        var scrut_repr: []const u8 = "";
+        var scrut_ptr: ?[]const u8 = null;
+        var scrut_ty_str: []const u8 = "";
+
+        if (st == .result_t or st == .optional_t) {
+            const sv = try self.genExpr(sw.scrutinee);
+            scrut_ty_str = try self.llvmTypeAlloc(st);
+            const p = try self.newAlloca(scrut_ty_str);
+            try self.emit("  store {s} {s}, ptr {s}\n", .{ scrut_ty_str, sv.repr, p });
+            scrut_ptr = p;
+        } else if (st == .error_set or st == .int) {
+            const sv = try self.genExpr(sw.scrutinee);
+            scrut_repr = sv.repr;
+            scrut_ty_str = try self.llvmTypeAlloc(st);
+        }
+
+        var result_alloca: ?[]const u8 = null;
+        if (result_ty != .void) {
+            const rlt = try self.llvmTypeAlloc(result_ty);
+            result_alloca = try self.newAlloca(rlt);
+        }
+
+        var all_diverged = true;
+        var last_was_else = false;
+        for (sw.prongs) |*prong| {
+            last_was_else = prong.pattern == .else_pattern;
+            var case_lbl: []const u8 = undefined;
+            var next_lbl: ?[]const u8 = null;
+            if (prong.pattern == .else_pattern) {
+                case_lbl = try self.newLabel();
+                try self.emit("  br label %{s}\n", .{case_lbl});
+            } else {
+                case_lbl = try self.newLabel();
+                next_lbl = try self.newLabel();
+                const cond = try self.genProngCond(st, scrut_repr, scrut_ptr, scrut_ty_str, prong.pattern);
+                try self.emit("  br i1 {s}, label %{s}, label %{s}\n", .{ cond, case_lbl, next_lbl.? });
+            }
+            self.startBlock(case_lbl);
+            var pushed = false;
+            if (prong.capture) |cap| {
+                const cap_ty = self.prongCaptureType(st, prong.pattern);
+                const clt = try self.llvmTypeAlloc(cap_ty);
+                const cptr = try self.newAlloca(clt);
+                const field_idx: usize = switch (st) {
+                    .result_t => if (std.mem.eql(u8, prong.pattern.tag, "ok")) 1 else 2,
+                    .optional_t => 1,
+                    else => unreachable,
+                };
+                const pptr = try self.newTemp();
+                try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i32 {d}\n", .{ pptr, scrut_ty_str, scrut_ptr.?, field_idx });
+                const pval = try self.newTemp();
+                try self.emit("  {s} = load {s}, ptr {s}\n", .{ pval, clt, pptr });
+                try self.emit("  store {s} {s}, ptr {s}\n", .{ clt, pval, cptr });
+                try self.pushScope();
+                pushed = true;
+                try self.bindVar(cap, .{ .alloca = cptr, .ty = cap_ty });
+            }
+            var body_diverged = false;
+            switch (prong.body) {
+                .return_stmt => |maybe| {
+                    try self.emitReturn(maybe);
+                    body_diverged = true;
+                },
+                .expr => |e| {
+                    const v = try self.genExpr(e);
+                    const nested_div = e.kind == .switch_expr and self.last_switch_diverged;
+                    if (nested_div) {
+                        body_diverged = true;
+                    } else {
+                        if (result_ty != .void) {
+                            const rlt = try self.llvmTypeAlloc(result_ty);
+                            try self.emit("  store {s} {s}, ptr {s}\n", .{ rlt, v.repr, result_alloca.? });
+                        }
+                        try self.emit("  br label %{s}\n", .{merge_lbl});
+                    }
+                },
+                .block => |b| {
+                    body_diverged = try self.genBlock(b);
+                    if (!body_diverged) {
+                        if (result_ty != .void) {
+                            const rlt = try self.llvmTypeAlloc(result_ty);
+                            try self.emit("  store {s} zeroinitializer, ptr {s}\n", .{ rlt, result_alloca.? });
+                        }
+                        try self.emit("  br label %{s}\n", .{merge_lbl});
+                    }
+                },
+            }
+            if (pushed) self.popScope();
+            if (!body_diverged) all_diverged = false;
+            if (next_lbl) |nl| self.startBlock(nl);
+        }
+        if (!last_was_else) {
+            try self.emit("  unreachable\n", .{});
+        }
+        self.startBlock(merge_lbl);
+        if (all_diverged) {
+            try self.emit("  unreachable\n", .{});
+            self.last_switch_diverged = true;
+            return .{ .repr = "", .ty = result_ty };
+        }
+        if (result_ty == .void) return .{ .repr = "", .ty = .void };
+        const rlt = try self.llvmTypeAlloc(result_ty);
+        const t = try self.newTemp();
+        try self.emit("  {s} = load {s}, ptr {s}\n", .{ t, rlt, result_alloca.? });
+        return .{ .repr = t, .ty = result_ty };
     }
 
     fn genUnary(self: *Gen, expr: *const ast.Expr, op: ast.UnaryOp, operand: *const ast.Expr) anyerror!Val {
@@ -320,8 +1084,7 @@ const Gen = struct {
                     return .{ .repr = repr, .ty = ty };
                 }
                 const val = try self.genExpr(operand);
-                var ty_buf: [16]u8 = undefined;
-                const lt = llvmType(ty, &ty_buf);
+                const lt = try self.llvmTypeAlloc(ty);
                 const t = try self.newTemp();
                 try self.emit("  {s} = sub {s} 0, {s}\n", .{ t, lt, val.repr });
                 return .{ .repr = t, .ty = ty };
@@ -332,6 +1095,7 @@ const Gen = struct {
                 try self.emit("  {s} = xor i1 {s}, true\n", .{ t, val.repr });
                 return .{ .repr = t, .ty = .bool_t };
             },
+            .addr_of, .deref => unreachable,
         }
     }
 
@@ -363,8 +1127,7 @@ const Gen = struct {
                 const ty = self.checked.exprType(expr);
                 const l = try self.genExpr(lhs);
                 const r = try self.genExpr(rhs);
-                var ty_buf: [16]u8 = undefined;
-                const lt = llvmType(ty, &ty_buf);
+                const lt = try self.llvmTypeAlloc(ty);
                 const opcode: []const u8 = switch (op) {
                     .add => "add",
                     .sub => "sub",
@@ -381,8 +1144,7 @@ const Gen = struct {
                 const ty = self.checked.exprType(lhs);
                 const l = try self.genExpr(lhs);
                 const r = try self.genExpr(rhs);
-                var ty_buf: [16]u8 = undefined;
-                const lt = llvmType(ty, &ty_buf);
+                const lt = try self.llvmTypeAlloc(ty);
                 const pred: []const u8 = switch (op) {
                     .eq => "eq",
                     .ne => "ne",
@@ -404,17 +1166,15 @@ const Gen = struct {
         for (args, 0..) |arg, i| {
             if (i > 0) try buf.appendSlice(self.allocator, ", ");
             const val = try self.genExpr(arg);
-            var ty_buf: [16]u8 = undefined;
-            const lt = llvmType(f.params[i], &ty_buf);
+            const lt = try self.llvmTypeAlloc(f.params[i]);
             try buf.print(self.allocator, "{s} {s}", .{ lt, val.repr });
         }
         return buf.toOwnedSlice(self.allocator);
     }
 
-    fn genCall(self: *Gen, expr: *const ast.Expr, callee: []const []const u8, args: []const *ast.Expr) anyerror!Val {
+    fn genCall(self: *Gen, expr: *const ast.Expr, callee: []const u8, args: []const *ast.Expr) anyerror!Val {
         _ = expr;
-        const name = callee[0];
-        const f = self.checked.lookupFunc(name).?;
+        const f = self.checked.lookupFunc(callee).?;
         const arg_str = try self.genArgs(f, args);
         return self.emitUserCall(f, arg_str);
     }
@@ -424,8 +1184,7 @@ const Gen = struct {
             try self.emit("  call void @{s}({s})\n", .{ f.name, arg_str });
             return .{ .repr = "", .ty = .void };
         }
-        var ty_buf: [16]u8 = undefined;
-        const rt = llvmType(f.ret, &ty_buf);
+        const rt = try self.llvmTypeAlloc(f.ret);
         const t = try self.newTemp();
         try self.emit("  {s} = call {s} @{s}({s})\n", .{ t, rt, f.name, arg_str });
         return .{ .repr = t, .ty = f.ret };
@@ -444,14 +1203,27 @@ const Gen = struct {
             .user => |fname| {
                 const f = self.checked.lookupFunc(fname).?;
                 var buf: std.ArrayList(u8) = .empty;
-                const recv_val = try self.genExpr(receiver);
-                var ty0_buf: [16]u8 = undefined;
-                const lt0 = llvmType(f.params[0], &ty0_buf);
+                const recv_param = f.params[0];
+                const recv_ty = self.checked.exprType(receiver);
+                var recv_val: Val = undefined;
+                if (recv_param == .pointer and recv_ty.eql(recv_param.pointer.elem.*)) {
+                    const lv = try self.genLVal(receiver);
+                    recv_val = .{ .repr = lv.ptr, .ty = recv_param };
+                } else if (recv_ty == .pointer and recv_param.eql(recv_ty.pointer.elem.*)) {
+                    const pv = try self.genExpr(receiver);
+                    const elem_ty = recv_ty.pointer.elem.*;
+                    const elem_lt = try self.llvmTypeAlloc(elem_ty);
+                    const t = try self.newTemp();
+                    try self.emit("  {s} = load {s}, ptr {s}\n", .{ t, elem_lt, pv.repr });
+                    recv_val = .{ .repr = t, .ty = elem_ty };
+                } else {
+                    recv_val = try self.genExpr(receiver);
+                }
+                const lt0 = try self.llvmTypeAlloc(f.params[0]);
                 try buf.print(self.allocator, "{s} {s}", .{ lt0, recv_val.repr });
                 for (args, 0..) |arg, i| {
                     const val = try self.genExpr(arg);
-                    var ty_buf: [16]u8 = undefined;
-                    const lt = llvmType(f.params[i + 1], &ty_buf);
+                    const lt = try self.llvmTypeAlloc(f.params[i + 1]);
                     try buf.print(self.allocator, ", {s} {s}", .{ lt, val.repr });
                 }
                 return self.emitUserCall(f, try buf.toOwnedSlice(self.allocator));
@@ -551,7 +1323,7 @@ const Gen = struct {
                     }
                 }
             },
-            .void => unreachable,
+            else => unreachable,
         }
     }
 
@@ -559,10 +1331,12 @@ const Gen = struct {
         self.body = .empty;
         self.allocas = .empty;
         self.scopes = .empty;
+        self.loops = .empty;
         self.val_counter = 0;
         self.label_counter = 0;
         self.current_label = "entry";
         self.is_main = std.mem.eql(u8, func.name, "main");
+        self.last_switch_diverged = false;
 
         try self.pushScope();
         const info = self.checked.lookupFunc(func.name).?;
@@ -570,19 +1344,13 @@ const Gen = struct {
         var sig: std.ArrayList(u8) = .empty;
         for (func.params, 0..) |_, i| {
             if (i > 0) try sig.appendSlice(self.allocator, ", ");
-            var ty_buf: [16]u8 = undefined;
-            const lt = llvmType(info.params[i], &ty_buf);
+            const lt = try self.llvmTypeAlloc(info.params[i]);
             try sig.print(self.allocator, "{s} %arg.{d}", .{ lt, i });
         }
 
-        // Store parameters into allocas.
         for (func.params, 0..) |*param, i| {
-            var ty_buf: [16]u8 = undefined;
-            const lt = llvmType(info.params[i], &ty_buf);
-            const id = self.var_counter;
-            self.var_counter += 1;
-            const alloca_name = try std.fmt.allocPrint(self.allocator, "%var.{d}", .{id});
-            try self.allocas.print(self.allocator, "  {s} = alloca {s}\n", .{ alloca_name, lt });
+            const lt = try self.llvmTypeAlloc(info.params[i]);
+            const alloca_name = try self.newAlloca(lt);
             try self.allocas.print(self.allocator, "  store {s} %arg.{d}, ptr {s}\n", .{ lt, i, alloca_name });
             try self.bindVar(param.name, .{ .alloca = alloca_name, .ty = info.params[i] });
         }
@@ -610,8 +1378,7 @@ const Gen = struct {
         if (self.is_main) {
             try self.funcs.print(self.allocator, "define i32 @main() {{\nentry:\n", .{});
         } else {
-            var ret_buf: [16]u8 = undefined;
-            const rt = llvmType(info.ret, &ret_buf);
+            const rt = try self.llvmTypeAlloc(info.ret);
             try self.funcs.print(self.allocator, "define {s} @{s}({s}) {{\nentry:\n", .{ rt, func.name, sig.items });
         }
         try self.funcs.appendSlice(self.allocator, self.allocas.items);
@@ -622,13 +1389,14 @@ const Gen = struct {
 
 pub fn emit(allocator: std.mem.Allocator, checked: *const sema.Checked, program: *const ast.Program, source_name: []const u8) ![]u8 {
     var gen = Gen{ .allocator = allocator, .checked = checked };
+    try gen.emitStructDefs();
     for (program.funcs) |*func| {
         try gen.genFunc(func);
     }
 
     var out: std.ArrayList(u8) = .empty;
     try out.print(allocator, "; Generated by klang 0.1.0-dev\nsource_filename = \"{s}\"\n\n", .{source_name});
-    try out.appendSlice(allocator, "%klang.str = type { ptr, i64 }\n\n");
+    try out.appendSlice(allocator, "%klang.str = type { ptr, i64 }\n%klang.slice = type { ptr, i64 }\n\n");
     try out.appendSlice(allocator, gen.globals.items);
     try out.appendSlice(allocator, "\ndeclare i32 @printf(ptr, ...)\ndeclare i32 @puts(ptr)\n\n");
     try out.appendSlice(allocator, gen.funcs.items);

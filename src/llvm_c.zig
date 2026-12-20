@@ -106,7 +106,7 @@ pub fn emitObject(allocator: std.mem.Allocator, ir: []const u8, obj_path: []cons
 
     const opts = LLVMCreatePassBuilderOptions();
     defer LLVMDisposePassBuilderOptions(opts);
-    if (LLVMRunPasses(mod, "mem2reg,instcombine,simplifycfg", tm, opts)) |pass_err| {
+    if (LLVMRunPasses(mod, "mem2reg,instcombine<no-verify-fixpoint>,simplifycfg", tm, opts)) |pass_err| {
         const em = LLVMGetErrorMessage(pass_err);
         const text = std.mem.span(em);
         const ok = setErr(allocator, err_out, "LLVM optimization failed: {s}", .{text});

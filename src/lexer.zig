@@ -11,6 +11,13 @@ pub const TokenKind = enum {
     keyword_defer,
     keyword_true,
     keyword_false,
+    keyword_struct,
+    keyword_error,
+    keyword_switch,
+    keyword_for,
+    keyword_as,
+    keyword_break,
+    keyword_continue,
     identifier,
     int_literal,
     string_literal,
@@ -22,6 +29,8 @@ pub const TokenKind = enum {
     l_bracket,
     r_bracket,
     dot,
+    dot_dot,
+    dot_dot_dot,
     comma,
     colon,
     semicolon,
@@ -37,9 +46,12 @@ pub const TokenKind = enum {
     gt,
     ge,
     amp_amp,
+    amp,
     pipe_pipe,
+    pipe,
     bang,
     eq,
+    fat_arrow,
     plus_eq,
     minus_eq,
     star_eq,
@@ -78,6 +90,13 @@ fn keywordKind(lexeme: []const u8) ?TokenKind {
         .{ "defer", TokenKind.keyword_defer },
         .{ "true", TokenKind.keyword_true },
         .{ "false", TokenKind.keyword_false },
+        .{ "struct", TokenKind.keyword_struct },
+        .{ "error", TokenKind.keyword_error },
+        .{ "switch", TokenKind.keyword_switch },
+        .{ "for", TokenKind.keyword_for },
+        .{ "as", TokenKind.keyword_as },
+        .{ "break", TokenKind.keyword_break },
+        .{ "continue", TokenKind.keyword_continue },
     };
     inline for (table) |entry| {
         if (std.mem.eql(u8, lexeme, entry[0])) return entry[1];
@@ -272,6 +291,14 @@ pub const Lexer = struct {
             },
             '.' => {
                 self.advance();
+                if (self.pos < self.source.len and self.source[self.pos] == '.') {
+                    self.advance();
+                    if (self.pos < self.source.len and self.source[self.pos] == '.') {
+                        self.advance();
+                        return self.single(.dot_dot_dot, start_pos, start_line, start_col);
+                    }
+                    return self.single(.dot_dot, start_pos, start_line, start_col);
+                }
                 return self.single(.dot, start_pos, start_line, start_col);
             },
             ',' => {
@@ -338,6 +365,10 @@ pub const Lexer = struct {
                     self.advance();
                     return self.single(.eq_eq, start_pos, start_line, start_col);
                 }
+                if (next_c == '>') {
+                    self.advance();
+                    return self.single(.fat_arrow, start_pos, start_line, start_col);
+                }
                 return self.single(.eq, start_pos, start_line, start_col);
             },
             '!' => {
@@ -370,11 +401,7 @@ pub const Lexer = struct {
                     self.advance();
                     return self.single(.amp_amp, start_pos, start_line, start_col);
                 }
-                return .{ .diagnostic = .{
-                    .line = start_line,
-                    .col = start_col,
-                    .message = "unexpected character '&'",
-                } };
+                return self.single(.amp, start_pos, start_line, start_col);
             },
             '|' => {
                 self.advance();
@@ -382,11 +409,7 @@ pub const Lexer = struct {
                     self.advance();
                     return self.single(.pipe_pipe, start_pos, start_line, start_col);
                 }
-                return .{ .diagnostic = .{
-                    .line = start_line,
-                    .col = start_col,
-                    .message = "unexpected character '|'",
-                } };
+                return self.single(.pipe, start_pos, start_line, start_col);
             },
             '"' => return self.scanString(start_pos, start_line, start_col),
             else => {
@@ -567,4 +590,20 @@ test "parse integer literals" {
     try std.testing.expectEqual(@as(u128, 5), try parseIntLiteral("0b101"));
     try std.testing.expectEqual(@as(u128, 3000), try parseIntLiteral("3_000"));
     try std.testing.expectError(error.Overflow, parseIntLiteral("999999999999999999999999999999999999999999"));
+}
+
+test "lex milestone 3 tokens" {
+    var lex = Lexer.init("struct error switch for as break continue => .. ... & | *");
+    const expected = [_]TokenKind{
+        .keyword_struct, .keyword_error, .keyword_switch,   .keyword_for,
+        .keyword_as,     .keyword_break, .keyword_continue, .fat_arrow,
+        .dot_dot,        .dot_dot_dot,   .amp,              .pipe,
+        .star,
+    };
+    for (expected) |kind| {
+        switch (lex.next()) {
+            .token => |tok| try std.testing.expectEqual(kind, tok.kind),
+            .diagnostic => return error.TestUnexpectedResult,
+        }
+    }
 }

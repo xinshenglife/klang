@@ -9,9 +9,9 @@ pub const FormatResult = union(enum) {
 fn isUnaryContext(prev: ?lexer.TokenKind) bool {
     const p = prev orelse return true;
     return switch (p) {
-        .l_paren, .l_bracket, .comma, .colon, .eq, .plus_eq, .minus_eq, .star_eq, .slash_eq, .percent_eq => true,
-        .plus, .minus, .star, .slash, .percent, .eq_eq, .not_eq, .lt, .le, .gt, .ge, .amp_amp, .pipe_pipe, .bang => true,
-        .keyword_return, .keyword_if, .keyword_while, .keyword_defer, .keyword_const, .keyword_var, .keyword_else => true,
+        .l_paren, .l_bracket, .l_brace, .comma, .colon, .eq, .fat_arrow, .plus_eq, .minus_eq, .star_eq, .slash_eq, .percent_eq => true,
+        .plus, .minus, .star, .slash, .percent, .eq_eq, .not_eq, .lt, .le, .gt, .ge, .amp_amp, .pipe_pipe, .bang, .amp => true,
+        .keyword_return, .keyword_if, .keyword_while, .keyword_for, .keyword_defer, .keyword_const, .keyword_var, .keyword_else, .keyword_as => true,
         else => false,
     };
 }
@@ -19,15 +19,20 @@ fn isUnaryContext(prev: ?lexer.TokenKind) bool {
 fn needsSpace(prev: ?lexer.TokenKind, cur: lexer.TokenKind, prev_unary: bool) bool {
     if (prev_unary) return false;
     const p = prev orelse return false;
-    if (p == .dot or cur == .dot) return false;
+    if (p == .dot or p == .dot_dot or p == .dot_dot_dot or cur == .dot_dot or cur == .dot_dot_dot) return false;
+    if (cur == .dot) {
+        return !(p == .identifier or p == .r_paren or p == .r_bracket or p == .r_brace);
+    }
     if (cur == .l_paren) {
-        return p == .keyword_if or p == .keyword_while;
+        return p == .keyword_if or p == .keyword_while or p == .keyword_switch or p == .keyword_for or p == .keyword_fn;
     }
     if (cur == .r_paren or cur == .r_bracket) return false;
     if (p == .l_paren or p == .l_bracket) return false;
+    if (cur == .l_bracket) return p == .colon;
     if (cur == .comma or cur == .colon) return false;
     if (p == .comma or p == .colon) return true;
-    if (p == .r_bracket and cur == .keyword_const) return false;
+    if (p == .r_bracket and (cur == .keyword_const or cur == .identifier)) return false;
+    if (p == .keyword_error and cur == .l_brace) return false;
     return true;
 }
 
@@ -63,10 +68,35 @@ pub fn format(allocator: std.mem.Allocator, source: []const u8) error{OutOfMemor
     var prev: ?lexer.TokenKind = null;
     var prev_unary = false;
     var prev_line: u32 = 0;
+    var fn_header = false;
+    var capture_open = false;
 
     var i: usize = 0;
     while (i < tokens.items.len) : (i += 1) {
         const tok = tokens.items[i];
+        if (tok.kind == .pipe) {
+            if (!capture_open and prev != null and prev.? == .fat_arrow) {
+                if (!at_line_start and needsSpace(prev, tok.kind, prev_unary)) {
+                    try buf.append(allocator, ' ');
+                }
+                try buf.append(allocator, '|');
+                capture_open = true;
+                prev = .pipe;
+                prev_unary = true;
+                prev_line = tok.line;
+                at_line_start = false;
+                continue;
+            }
+            if (capture_open) {
+                try buf.append(allocator, '|');
+                capture_open = false;
+                prev = .pipe;
+                prev_unary = false;
+                prev_line = tok.line;
+                at_line_start = false;
+                continue;
+            }
+        }
         switch (tok.kind) {
             .semicolon => continue,
             .line_comment => {
@@ -109,6 +139,11 @@ pub fn format(allocator: std.mem.Allocator, source: []const u8) error{OutOfMemor
                         prev_unary = false;
                     }
                 } else {
+                    if (i + 1 < tokens.items.len and tokens.items[i + 1].kind == .comma) {
+                        i += 1;
+                        try buf.append(allocator, ',');
+                        prev_line = tokens.items[i].line;
+                    }
                     try buf.append(allocator, '\n');
                     at_line_start = true;
                     prev = .r_brace;
@@ -118,6 +153,8 @@ pub fn format(allocator: std.mem.Allocator, source: []const u8) error{OutOfMemor
             .l_brace => {
                 if (at_line_start) {
                     try appendIndent(allocator, &buf, depth);
+                } else if (prev != null and prev.? == .identifier and !fn_header) {
+                    // struct literal: Name{
                 } else if (needsSpace(prev, .l_brace, prev_unary)) {
                     try buf.append(allocator, ' ');
                 }
@@ -128,12 +165,14 @@ pub fn format(allocator: std.mem.Allocator, source: []const u8) error{OutOfMemor
                 prev = null;
                 prev_unary = false;
                 prev_line = tok.line;
+                fn_header = false;
             },
             else => {
                 if (!at_line_start and tok.line > prev_line) {
                     try buf.append(allocator, '\n');
                     at_line_start = true;
                 }
+                const started_line = at_line_start;
                 if (at_line_start) {
                     if (prev_line != 0 and tok.line > prev_line + 1) {
                         try buf.append(allocator, '\n');
@@ -144,7 +183,8 @@ pub fn format(allocator: std.mem.Allocator, source: []const u8) error{OutOfMemor
                     try buf.append(allocator, ' ');
                 }
                 try buf.appendSlice(allocator, tok.lexeme);
-                const unary = (tok.kind == .minus or tok.kind == .bang) and isUnaryContext(prev);
+                const unary = (tok.kind == .minus or tok.kind == .bang or tok.kind == .star or tok.kind == .amp) and (started_line or isUnaryContext(prev));
+                if (tok.kind == .keyword_fn or tok.kind == .keyword_for) fn_header = true;
                 prev = tok.kind;
                 prev_unary = unary;
                 prev_line = tok.line;
@@ -329,6 +369,52 @@ test "format empty source" {
         .formatted => |out| {
             defer allocator.free(out);
             try std.testing.expectEqualStrings("", out);
+        },
+        .diagnostic => return error.TestUnexpectedResult,
+    }
+}
+
+test "format milestone 3 syntax and idempotence" {
+    const allocator = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const source =
+        \\const E=error{A,B}
+        \\fn main()void{
+        \\const r:Result(i32,E)=.{.ok=1}
+        \\const v:i32=switch(r){.ok=>|x|x,.err=>|e|0}
+        \\for 0..3 as i:usize{std.io.println(i)}
+        \\}
+        \\
+    ;
+    const expected =
+        \\const E = error{
+        \\    A, B
+        \\}
+        \\fn main() void {
+        \\    const r: Result(i32, E) = .{
+        \\        .ok = 1
+        \\    }
+        \\    const v: i32 = switch (r) {
+        \\        .ok => |x| x, .err => |e| 0
+        \\    }
+        \\    for 0..3 as i: usize {
+        \\        std.io.println(i)
+        \\    }
+        \\}
+        \\
+    ;
+    const res = try format(a, source);
+    switch (res) {
+        .formatted => |out| {
+            try std.testing.expectEqualStrings(expected, out);
+            const again = try format(a, out);
+            switch (again) {
+                .formatted => |out2| try std.testing.expectEqualStrings(expected, out2),
+                .diagnostic => return error.TestUnexpectedResult,
+            }
         },
         .diagnostic => return error.TestUnexpectedResult,
     }
