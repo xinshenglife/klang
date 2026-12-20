@@ -1,0 +1,17 @@
+.{
+    .name = .klang,
+    .version = "0.1.0",
+    .fingerprint = 0x388dea3ff59c6b1a,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{},
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "tests",
+        "examples",
+        "docs",
+        "AGENTS.md",
+        "README.md",
+    },
+}
