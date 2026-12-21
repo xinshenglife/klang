@@ -324,6 +324,27 @@ test "format interface declaration and conversions idempotent" {
     }
 }
 
+test "format generic function where constraint and if expression idempotent" {
+    const allocator = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const source = "fn max(comptime T:type where T:Ordered,a:T,b:T)T{return if(a.gt(b))a else b}";
+    const first = try format(a, source);
+    const text = switch (first) {
+        .formatted => |out| out,
+        .diagnostic => return error.TestUnexpectedResult,
+    };
+    try std.testing.expect(std.mem.indexOf(u8, text, "fn max(comptime T: type where T: Ordered, a: T, b: T) T {") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "return if (a.gt(b)) a else b") != null);
+    const second = try format(a, text);
+    switch (second) {
+        .formatted => |out| try std.testing.expectEqualStrings(text, out),
+        .diagnostic => return error.TestUnexpectedResult,
+    }
+}
+
 test "format keeps comments and removes semicolons" {
     const allocator = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(allocator);

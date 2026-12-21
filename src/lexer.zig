@@ -19,6 +19,8 @@ pub const TokenKind = enum {
     keyword_break,
     keyword_continue,
     keyword_interface,
+    keyword_comptime,
+    keyword_where,
     identifier,
     int_literal,
     string_literal,
@@ -99,6 +101,8 @@ fn keywordKind(lexeme: []const u8) ?TokenKind {
         .{ "break", TokenKind.keyword_break },
         .{ "continue", TokenKind.keyword_continue },
         .{ "interface", TokenKind.keyword_interface },
+        .{ "comptime", TokenKind.keyword_comptime },
+        .{ "where", TokenKind.keyword_where },
     };
     inline for (table) |entry| {
         if (std.mem.eql(u8, lexeme, entry[0])) return entry[1];
@@ -619,5 +623,19 @@ test "lex interface keyword" {
     switch (lex.next()) {
         .token => |tok| try std.testing.expectEqual(TokenKind.identifier, tok.kind),
         .diagnostic => return error.TestUnexpectedResult,
+    }
+}
+
+test "lex comptime and where keywords" {
+    var lex = Lexer.init("comptime T: type where T: Ordered");
+    const expected = [_]TokenKind{
+        .keyword_comptime, .identifier, .colon,      .identifier, .keyword_where,
+        .identifier,       .colon,      .identifier,
+    };
+    for (expected) |kind| {
+        switch (lex.next()) {
+            .token => |tok| try std.testing.expectEqual(kind, tok.kind),
+            .diagnostic => return error.TestUnexpectedResult,
+        }
     }
 }

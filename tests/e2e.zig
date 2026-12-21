@@ -1724,13 +1724,18 @@ test "e2e: build errors for milestone 4 interfaces and conversions" {
     , "does not satisfy interface 'Reader'");
 
     try expectBuildError(arena, &tmp,
-        \\interface Bad {
-        \\    fn f(self: *Self, other: Self) i32
+        \\interface Ordered {
+        \\    fn gt(self: Self, other: Self) bool
+        \\}
+        \\fn (self: i32) gt(other: i32) bool {
+        \\    return self > other
         \\}
         \\fn main() void {
+        \\    var a: i32 = 1
+        \\    const o: Ordered = Ordered.from(i32, &a)
         \\}
         \\
-    , "cannot use 'Self' outside its receiver in milestone 4");
+    , "interface 'Ordered' uses 'Self' outside its receiver and only supports static dispatch");
 
     try expectBuildError(arena, &tmp,
         \\interface Reader {
@@ -1806,6 +1811,154 @@ test "e2e: fmt milestone 4 interface and conversions idempotent and runnable" {
         \\const v:u8=switch(r){.ok=>|x|x,.err=>|e|u8.wrap(9)}
         \\std.io.println(g.get())
         \\std.io.println(v)
+        \\}
+        \\
+    ;
+    try writeProject(&tmp, src);
+
+    const w = try runKlang(arena, tmp.dir, &.{ "fmt", "-w", "main.klang" });
+    defer gpa.free(w.stdout);
+    defer gpa.free(w.stderr);
+    try expectExit(w, 0);
+    try std.testing.expectEqualStrings("", w.stderr);
+
+    const d = try runKlang(arena, tmp.dir, &.{ "fmt", "-d", "main.klang" });
+    defer gpa.free(d.stdout);
+    defer gpa.free(d.stderr);
+    try expectExit(d, 0);
+    try std.testing.expectEqualStrings("", d.stdout);
+    try std.testing.expectEqualStrings("", d.stderr);
+
+    const res = try runKlang(arena, tmp.dir, &.{"run"});
+    defer gpa.free(res.stdout);
+    defer gpa.free(res.stderr);
+    try expectExit(res, 0);
+    try std.testing.expectEqualStrings("", res.stderr);
+    try std.testing.expectEqualStrings("7\n9\n", try normalizeNewlines(arena, res.stdout));
+}
+
+test "e2e: run generic functions static dispatch and if expressions" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\interface Ordered {
+        \\    fn gt(self: Self, other: Self) bool
+        \\}
+        \\fn (self: i32) gt(other: i32) bool {
+        \\    return self > other
+        \\}
+        \\const Point = struct {
+        \\    x: i32,
+        \\}
+        \\fn (self: Point) gt(other: Point) bool {
+        \\    return self.x > other.x
+        \\}
+        \\fn max(comptime T: type where T: Ordered, a: T, b: T) T {
+        \\    return if (a.gt(b)) a else b
+        \\}
+        \\fn max3(comptime T: type where T: Ordered, a: T, b: T, c: T) T {
+        \\    return max(T, max(T, a, b), c)
+        \\}
+        \\fn main() void {
+        \\    std.io.println(max(i32, 3, 7))
+        \\    std.io.println(max(i32, 9, 2))
+        \\    const p1: Point = .{ .x = 1 }
+        \\    const p2: Point = .{ .x = 5 }
+        \\    const m: Point = max(Point, p1, p2)
+        \\    std.io.println(m.x)
+        \\    std.io.println(max3(i32, 4, 8, 2))
+        \\}
+        \\
+    ;
+    try writeProject(&tmp, src);
+    const res = try runKlang(arena, tmp.dir, &.{"run"});
+    defer gpa.free(res.stdout);
+    defer gpa.free(res.stderr);
+    try expectExit(res, 0);
+    try std.testing.expectEqualStrings("", res.stderr);
+    try std.testing.expectEqualStrings("7\n9\n5\n8\n", try normalizeNewlines(arena, res.stdout));
+
+    const ir = try tmp.dir.readFileAlloc(io, ".klang/out/myapp.ll", arena, .limited(1 << 20));
+    try expectContains(ir, "@max__mono_");
+    try expectContains(ir, "@gt__");
+}
+
+test "e2e: build errors for milestone 5 generics and if expressions" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try expectBuildError(arena, &tmp,
+        \\interface Ordered {
+        \\    fn gt(self: Self, other: Self) bool
+        \\}
+        \\const Plain = struct {
+        \\    x: i32,
+        \\}
+        \\fn max(comptime T: type where T: Ordered, a: T, b: T) T {
+        \\    return if (a.gt(b)) a else b
+        \\}
+        \\fn main() void {
+        \\    const a: Plain = .{ .x = 1 }
+        \\    const m: Plain = max(Plain, a, a)
+        \\}
+        \\
+    , "type 'Plain' does not satisfy interface 'Ordered': missing or mismatched method 'gt'");
+
+    try expectBuildError(arena, &tmp,
+        \\fn identity(comptime T: type, a: T) T {
+        \\    return a
+        \\}
+        \\fn main() void {
+        \\    const x: i32 = identity(Missing, 1)
+        \\}
+        \\
+    , "unknown type 'Missing'");
+
+    try expectBuildError(arena, &tmp,
+        \\fn max(comptime T: type, a: T, b: T) T {
+        \\    return if (a > b) a else b
+        \\}
+        \\fn main() void {
+        \\    const x: i32 = max(i32, 1)
+        \\}
+        \\
+    , "generic function 'max' expects 2 argument(s), found 1");
+
+    try expectBuildError(arena, &tmp,
+        \\fn main() void {
+        \\    const x: i32 = if (true) 1 else "no"
+        \\}
+        \\
+    , "expected type 'i32', found '[]const u8'");
+
+    try expectBuildError(arena, &tmp,
+        \\fn main(comptime T: type) void {
+        \\}
+        \\
+    , "main cannot be generic");
+}
+
+test "e2e: fmt milestone 5 generics and if expression idempotent and runnable" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\interface Ordered{fn gt(self:Self,other:Self)bool}
+        \\fn(self:i32)gt(other:i32)bool{return self>other}
+        \\fn max(comptime T:type where T:Ordered,a:T,b:T)T{return if(a.gt(b))a else b}
+        \\fn main()void{
+        \\std.io.println(max(i32,3,7))
+        \\std.io.println(max(i32,9,2))
         \\}
         \\
     ;

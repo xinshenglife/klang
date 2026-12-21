@@ -2,7 +2,7 @@
 
 klang 是一门底层系统语言：显式优先，隐式付费。完整语言规范见 [docs/spec-v1.1.md](docs/spec-v1.1.md)。
 
-当前仓库是 klang 工具链的里程碑 4：用 Zig 0.17.1 实现的 `klang` 命令行工具，进程内调用 LLVM-C API 完成后端优化与目标文件生成；在核心语法之上支持结构体、数组/切片、指针、`switch`、错误集/`Result`/`Optional`、`for`、结构体方法、`interface`/vtable 动态分发与整数类型转换。
+当前仓库是 klang 工具链的里程碑 5：用 Zig 0.17.1 实现的 `klang` 命令行工具，进程内调用 LLVM-C API 完成后端优化与目标文件生成；在核心语法之上支持结构体、数组/切片、指针、`switch`、错误集/`Result`/`Optional`、`for`、结构体方法、`interface`/vtable 动态分发、整数类型转换、`comptime` 泛型函数与 `where` 静态分发、`if` 表达式。
 
 ## 怎么跑
 
@@ -36,6 +36,18 @@ cd examples/hello
 ```klang
 interface Greeter {
     fn greet(self: *Self) i32
+}
+
+interface Ordered {
+    fn gt(self: Self, other: Self) bool
+}
+
+fn (self: i32) gt(other: i32) bool {
+    return self > other
+}
+
+fn max(comptime T: type where T: Ordered, a: T, b: T) T {
+    return if (a.gt(b)) a else b
 }
 
 const Point = struct {
@@ -85,13 +97,15 @@ fn main() void {
         .err => |e| 0,
     }
     std.io.println(n)
+    std.io.println(max(i32, 3, 7))
 }
 ```
 
 - 类型：`void`、`bool`、`i8..i128`、`u8..u128`、`usize`、`isize`、`[]const u8`、`[N]T`、`[]T`/`[]const T`、`*T`/`*const T`、命名结构体、错误集 `error{...}` / `A | B`、`Result(T, E)`、`Optional(T)`、`interface` 类型。
 - 顶层声明：`const Name = struct { ... }`、`const Name = error{...}`、`interface Name { fn method(self: *Self, ...) Ret ... }`、函数与接收者方法 `fn (self: T) name(...) Ret`；同名方法可按接收者类型区分。
-- 接口：`Interface.from(T, &value)` 构造接口值并检查 `T` 方法集，`r.method(...)` 经 vtable 动态分发；支持 `*Self`、`*const Self`、`Self` 接收者，接口方法中 `Self` 仅可用于接收者。
+- 接口：`Interface.from(T, &value)` 构造接口值并检查 `T` 方法集，`r.method(...)` 经 vtable 动态分发；支持 `*Self`、`*const Self`、`Self` 接收者；接口方法签名可在其他参数/返回值使用 `Self`，此类接口仅支持 `where` 静态分发。
 - 类型转换：整数支持 `T.from(x)`（返回 `Result(T, CastError)`，`CastError = error{Overflow}`）、`T.truncate(x)`、`T.bitCast(x)`（同宽）、`T.wrap(x)`。
+- 泛型：`fn f(comptime T: type where T: Interface, ...) Ret` 以 `f(i32, ...)` 显式类型实参调用；在调用点检查约束、按具体类型单态化并静态分发方法；`if (cond) a else b` 可作表达式（分支类型必须一致）。
 - 语句无分号；`//` 行注释；字符串支持 `\n \r \t \\ \" \0`；语句按换行分隔。
 - 支持 `const`/`var`、算术/比较/逻辑（短路）表达式、多函数与递归、`if/else if/else`、`while`、`for`（数组/切片/字符串/范围，支持 `break`/`continue`）、`return`、`defer`（块级逆序执行，覆盖 return/break/continue）、方法调用糖 `x.f(y)` → `f(x, y)`（自动取址/解引用接收者）、结构体字段读写、数组/切片索引与切片、`&`/`*` 指针、复合字面量 `.{ ... }` / `Name{ ... }`、`switch`（整数/区间/错误标签/`Result`/`Optional`，穷尽检查与 payload 捕获）。
 - `std.io.println` 支持字符串、布尔与 ≤64 位整数。
@@ -100,16 +114,16 @@ fn main() void {
 
 ## 架构
 
-- 前端：`src/lexer.zig` → `src/parser.zig`（AST 见 `src/ast.zig`）→ `src/sema.zig`（结构体/错误集/`Result`/`Optional` 类型与穷尽性检查）。
-- 后端：`src/codegen.zig` 生成 LLVM IR 文本（结构体命名类型、切片 `{ptr, i64}`、`Result`/`Optional` 标签结构、接口值/vtable/thunk、`switch`/`for` 控制流、整数转换）；`src/llvm_c.zig` 经 LLVM-C API 解析、验证、运行 `mem2reg,instcombine<no-verify-fixpoint>,simplifycfg` 并输出目标文件；`src/driver.zig` 调用 `zig cc` 链接。
+- 前端：`src/lexer.zig` → `src/parser.zig`（AST 见 `src/ast.zig`）→ `src/sema.zig`（结构体/错误集/接口/`Result`/`Optional` 类型、穷尽性检查、泛型约束与单态化）。
+- 后端：`src/codegen.zig` 生成 LLVM IR 文本（结构体命名类型、切片 `{ptr, i64}`、`Result`/`Optional` 标签结构、接口值/vtable/thunk、泛型特化函数、`switch`/`for`/`if` 表达式控制流、整数转换）；`src/llvm_c.zig` 经 LLVM-C API 解析、验证、运行 `mem2reg,instcombine<no-verify-fixpoint>,simplifycfg` 并输出目标文件；`src/driver.zig` 调用 `zig cc` 链接。
 - 工具链：`src/main.zig`（CLI）、`src/driver.zig`（build/run/test/fmt）、`src/mod.zig`（klang.mod）、`src/fmt.zig`（格式化与 diff）。
 - 测试：各模块内单元测试 + `tests/e2e.zig`（黑盒调用已安装的 `klang` 可执行文件）。
 
 ## 已知限制
 
-- 尚未支持 `comptime`/`where` 静态分发、泛型接口（如 `Iterator(Item)`）、模块/import、`klang.lock`、`klang_path`、`build.klang`、线程/协程、浮点类型与浮点转换。
+- 尚未支持通用 comptime 解释器、comptime 值参数/编译期函数、泛型结构体与泛型接口（如 `Iterator(Item)`）、模块/import、`klang.lock`、`klang_path`、`build.klang`、线程/协程、浮点类型与浮点转换。
 - `for` 仅支持内建数组/切片/字符串/整数范围，不支持用户自定义迭代器协议；标准库容器/allocator 尚未实现。
-- 接口方法中 `Self` 仅支持接收者位置；`Interface.from` 第二参数仅支持指向具体值的指针；`T.from` 等转换仅支持整数类型。
+- 泛型类型实参仅支持具名类型标识符且需显式写出；使用 `Self` 非接收者位置的接口仅支持静态分发；`Interface.from` 第二参数仅支持指向具体值的指针；`T.from` 等转换仅支持整数类型。
 - 无运行时数组越界检查、无隐式数组退化；`std.io.println` 不支持 128 位整数，也不能打印结构体/错误集/`Result`/`Optional`。
 - 链接阶段依赖 `zig cc` 提供的 C 运行时；LLVM 后端目前只覆盖 x86_64。
 - Windows 下编译产物经 C 运行时管道输出时行尾为 CRLF（控制台显示正常）。

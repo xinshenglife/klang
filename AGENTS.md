@@ -4,14 +4,15 @@
 
 ## 目标
 
-按 `docs/spec-v1.1.md` 实现 klang 语言编译器与工具链。当前处于里程碑 4：Zig 0.17.1 实现，进程内 LLVM-C API 完成 IR 解析/验证/优化/目标文件生成，`zig cc` 负责链接；在里程碑 3 基础上支持 `interface`/vtable 动态分发与整数类型转换。
+按 `docs/spec-v1.1.md` 实现 klang 语言编译器与工具链。当前处于里程碑 5：Zig 0.17.1 实现，进程内 LLVM-C API 完成 IR 解析/验证/优化/目标文件生成，`zig cc` 负责链接；在里程碑 4 基础上支持 `comptime` 泛型函数、`where` 接口约束、单态化静态分发与 `if` 表达式。
 
-## 边界（里程碑 4 已实现）
+## 边界（里程碑 5 已实现）
 
 - 类型：`void`、`bool`、`i8/i16/i32/i64/i128`、`u8/u16/u32/u64/u128`、`usize`(=u64)、`isize`(=i64)、`[]const u8`（字符串/字节切片）、`[N]T`、`[]T`/`[]const T`、`*T`/`*const T`、命名结构体、错误集 `error{...}` 与并集 `A | B`、`Result(T, E)`、`Optional(T)`、`interface` 类型。
 - 顶层声明：`const Name = struct { field: Type, ... }`、`const Name = error{Tag, ...}`、`interface Name { fn method(self: *Self, ...) Ret ... }`、函数；接收者方法语法 `fn (self: T) name(...) Ret { ... }` 等价于首参 `self: T` 的普通函数；同名方法可按接收者类型区分。
-- 接口：`Interface.from(T, &value)` 在构造点检查 `T` 的方法集并生成 vtable，接口值布局 `{ptr, ptr}`；`r.method(...)` 通过 vtable 动态分发；支持 `self: *Self`、`self: *const Self`、`self: Self` 接收者；接口方法中 `Self` 仅允许用于接收者。
+- 接口：`Interface.from(T, &value)` 在构造点检查 `T` 的方法集并生成 vtable，接口值布局 `{ptr, ptr}`；`r.method(...)` 通过 vtable 动态分发；支持 `self: *Self`、`self: *const Self`、`self: Self` 接收者；接口方法签名允许在其他参数/返回值使用 `Self`，但此类接口仅支持 `where` 静态分发，动态 `Interface.from` 构造报错。
 - 类型转换：整数类型支持 `T.from(x)`（返回 `Result(T, CastError)`，`CastError = error{Overflow}`）、`T.truncate(x)`、`T.bitCast(x)`（同宽）、`T.wrap(x)`；`truncate`/`wrap` 目标不得宽于源类型。
+- 泛型：支持 `fn f(comptime T: type where T: Interface, ...) Ret` 显式类型实参调用 `f(i32, ...)`；在调用点检查 `where` 约束、按具体类型单态化函数体并静态分发方法；`if (cond) a else b` 可作表达式（分支类型必须一致）。
 - 声明：`var name: Type = expr`、`const name: Type = expr`；省略类型时由初始化表达式推断（整数字面量推断为 `i64`）。
 - 表达式：整数字面量（十进制、`0x`、`0b`、下划线）、布尔、字符串、标识符、`void`、`.Tag` 错误标签、一元 `-` `!` `&` `*`、算术 `+ - * / %`、比较 `== != < <= > >=`、逻辑 `&& ||`（短路）、括号、函数调用、方法调用糖 `x.f(...)` → `f(x, ...)`（首参为 `*T` 且接收者为可变左值时自动取址，首参为值且接收者为指针时自动解引用）、字段访问 `x.f` 与 `.len`、索引 `a[i]`、切片 `a[start..end]`/`a[start..]`、复合字面量 `.{ ... }` / `Name{ ... }`、`switch` 表达式。
 - 语句：声明、左值赋值与复合赋值 `= += -= *= /= %=`（目标可为标识符、字段、索引、解引用）、`if/else if/else`、`while`、`for`、`break`/`continue`、`return`、`defer`（块级作用域，逆序执行，覆盖 return/break/continue 路径）、嵌套块、表达式语句（函数调用、方法调用、`switch`）。
@@ -31,7 +32,7 @@
 
 ## 非目标（当前里程碑不做）
 
-`comptime`/`where` 静态分发、泛型接口（如 `Iterator(Item)`）、模块/import、`klang.lock`/`klang_path`、`build.klang`、线程/协程、浮点类型与浮点转换（解析后报错）、128 位整数的 `std.io.println`、用户自定义迭代器协议（`for` 仅支持内建数组/切片/字符串/范围）、标准库容器与 allocator、运行时数组越界检查、隐式数组退化、错误 payload 打印、跨模块 ABI；接口方法中 `Self` 仅支持接收者位置，`Interface.from` 第二参数仅支持指向具体值的指针。
+通用 comptime 解释器、comptime 值参数/编译期函数、泛型结构体与泛型接口（如 `Iterator(Item)`）、模块/import、`klang.lock`/`klang_path`、`build.klang`、线程/协程、浮点类型与浮点转换（解析后报错）、128 位整数的 `std.io.println`、用户自定义迭代器协议（`for` 仅支持内建数组/切片/字符串/范围）、标准库容器与 allocator、运行时数组越界检查、隐式数组退化、错误 payload 打印、跨模块 ABI；泛型类型实参仅支持具名类型标识符且需显式写出；使用 `Self` 非接收者位置的接口仅支持静态分发，`Interface.from` 第二参数仅支持指向具体值的指针。
 
 ## 命令
 
@@ -52,13 +53,13 @@
 
 ## 分层
 
-- `src/lexer.zig`：词法，输出 Token（含注释、关键字、运算符、整数/字符串字面量、`=>`/`..`/`...`/`&`/`|`、`interface`）与诊断。
-- `src/ast.zig`：语法树结构（结构体/错误集/接口声明、类型表达式、复合字面量、索引/切片/范围、`switch`/`for`）。
-- `src/parser.zig`：语法分析，拒绝分号与不支持结构；处理换行分隔语句、接收者方法语法与接口方法签名。
-- `src/sema.zig`：类型检查、作用域、结构体/错误集/接口/`Result`/`Optional` 类型解析、接口满足检查与 vtable 记录、整数转换语义、左值与可变性、穷尽性检查、返回路径、调用解析（记录到 `Checked`）。
-- `src/codegen.zig`：LLVM IR 文本生成（结构体/数组/切片/指针、`Result`/`Optional` 标签结构、接口值/vtable/thunk/动态调用、整数转换、`switch`/`for` 控制流、defer、`printf`/`puts` 降级）。
+- `src/lexer.zig`：词法，输出 Token（含注释、关键字、运算符、整数/字符串字面量、`=>`/`..`/`...`/`&`/`|`、`interface`/`comptime`/`where`）与诊断。
+- `src/ast.zig`：语法树结构（结构体/错误集/接口声明、类型表达式、复合字面量、索引/切片/范围、`switch`/`for`/`if` 表达式、泛型 AST 克隆与类型参数替换）。
+- `src/parser.zig`：语法分析，拒绝分号与不支持结构；处理换行分隔语句、接收者方法语法、接口方法签名、`comptime`/`where` 参数与 `if` 表达式。
+- `src/sema.zig`：类型检查、作用域、结构体/错误集/接口/`Result`/`Optional` 类型解析、接口满足检查与 vtable 记录、泛型模板注册/约束检查/单态化、整数转换语义、左值与可变性、穷尽性检查、返回路径、调用解析（记录到 `Checked`）。
+- `src/codegen.zig`：LLVM IR 文本生成（结构体/数组/切片/指针、`Result`/`Optional` 标签结构、接口值/vtable/thunk/动态调用、泛型特化函数、整数转换、`switch`/`for`/`if` 表达式控制流、defer、`printf`/`puts` 降级）。
 - `src/llvm_c.zig`：LLVM-C API 绑定：解析 IR、验证、优化、生成目标文件。
-- `src/fmt.zig`：规范化格式化与行级 LCS diff（支持里程碑 4 接口与转换语法）。
+- `src/fmt.zig`：规范化格式化与行级 LCS diff（支持里程碑 5 泛型、`where`、`if` 表达式与既有语法）。
 - `src/mod.zig`：`klang.mod` 解析与产物名推导。
 - `src/driver.zig`：`build`/`run`/`test`/`fmt` 工具链流程。
 - `src/main.zig`：CLI 参数解析与退出码。

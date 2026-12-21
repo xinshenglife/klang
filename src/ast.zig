@@ -1,3 +1,5 @@
+const std = @import("std");
+
 pub const Loc = struct {
     line: u32,
     col: u32,
@@ -5,6 +7,7 @@ pub const Loc = struct {
 
 pub const TypeExpr = union(enum) {
     named: struct { name: []const u8, loc: Loc },
+    type_kw: struct { loc: Loc },
     slice: struct { elem: *TypeExpr, is_const: bool, loc: Loc },
     array: struct { len: []const u8, elem: *TypeExpr, loc: Loc },
     pointer: struct { elem: *TypeExpr, is_const: bool, loc: Loc },
@@ -17,6 +20,8 @@ pub const Param = struct {
     name: []const u8,
     ty: TypeExpr,
     loc: Loc,
+    is_comptime: bool = false,
+    constraint: ?[]const u8 = null,
 };
 
 pub const BinaryOp = enum {
@@ -84,6 +89,7 @@ pub const Expr = struct {
         index: struct { base: *Expr, index: *Expr },
         range: struct { start: ?*Expr, end: ?*Expr },
         switch_expr: struct { scrutinee: *Expr, prongs: []const Prong },
+        if_expr: struct { cond: *Expr, then_expr: *Expr, else_expr: *Expr },
     };
 };
 
@@ -169,3 +175,208 @@ pub const Program = struct {
     interfaces: []const InterfaceDecl = &.{},
     funcs: []const Func = &.{},
 };
+
+pub const TypeSubst = std.StringHashMapUnmanaged([]const u8);
+
+pub fn cloneTypeExpr(a: std.mem.Allocator, te: TypeExpr, subst: *const TypeSubst) error{OutOfMemory}!TypeExpr {
+    return switch (te) {
+        .named => |n| if (subst.get(n.name)) |rep|
+            .{ .named = .{ .name = rep, .loc = n.loc } }
+        else
+            te,
+        .type_kw => te,
+        .slice => |s| blk: {
+            const elem = try a.create(TypeExpr);
+            elem.* = try cloneTypeExpr(a, s.elem.*, subst);
+            break :blk .{ .slice = .{ .elem = elem, .is_const = s.is_const, .loc = s.loc } };
+        },
+        .array => |ar| blk: {
+            const elem = try a.create(TypeExpr);
+            elem.* = try cloneTypeExpr(a, ar.elem.*, subst);
+            break :blk .{ .array = .{ .len = ar.len, .elem = elem, .loc = ar.loc } };
+        },
+        .pointer => |p| blk: {
+            const elem = try a.create(TypeExpr);
+            elem.* = try cloneTypeExpr(a, p.elem.*, subst);
+            break :blk .{ .pointer = .{ .elem = elem, .is_const = p.is_const, .loc = p.loc } };
+        },
+        .error_set => te,
+        .error_union => |u| blk: {
+            const lhs = try a.create(TypeExpr);
+            lhs.* = try cloneTypeExpr(a, u.lhs.*, subst);
+            const rhs = try a.create(TypeExpr);
+            rhs.* = try cloneTypeExpr(a, u.rhs.*, subst);
+            break :blk .{ .error_union = .{ .lhs = lhs, .rhs = rhs, .loc = u.loc } };
+        },
+        .generic => |g| blk: {
+            const args = try a.alloc(*TypeExpr, g.args.len);
+            for (g.args, 0..) |arg, i| {
+                const na = try a.create(TypeExpr);
+                na.* = try cloneTypeExpr(a, arg.*, subst);
+                args[i] = na;
+            }
+            break :blk .{ .generic = .{ .name = g.name, .args = args, .loc = g.loc } };
+        },
+    };
+}
+
+pub fn cloneExpr(a: std.mem.Allocator, expr: *const Expr, subst: *const TypeSubst) anyerror!*Expr {
+    const out = try a.create(Expr);
+    out.* = .{ .loc = expr.loc, .kind = undefined };
+    out.kind = switch (expr.kind) {
+        .int_lit => |v| .{ .int_lit = v },
+        .bool_lit => |v| .{ .bool_lit = v },
+        .string_lit => |v| .{ .string_lit = v },
+        .ident => |name| .{ .ident = subst.get(name) orelse name },
+        .enum_lit => |tag| .{ .enum_lit = tag },
+        .composite => |c| blk: {
+            const entries = try a.alloc(CompositeEntry, c.entries.len);
+            for (c.entries, 0..) |entry, i| {
+                entries[i] = .{
+                    .name = entry.name,
+                    .value = if (entry.value) |v| try cloneExpr(a, v, subst) else null,
+                    .loc = entry.loc,
+                };
+            }
+            break :blk .{ .composite = .{ .type_name = c.type_name, .entries = entries } };
+        },
+        .unary => |u| .{ .unary = .{ .op = u.op, .operand = try cloneExpr(a, u.operand, subst) } },
+        .binary => |b| .{ .binary = .{
+            .op = b.op,
+            .lhs = try cloneExpr(a, b.lhs, subst),
+            .rhs = try cloneExpr(a, b.rhs, subst),
+        } },
+        .call => |c| blk: {
+            const args = try a.alloc(*Expr, c.args.len);
+            for (c.args, 0..) |arg, i| args[i] = try cloneExpr(a, arg, subst);
+            break :blk .{ .call = .{ .callee = c.callee, .args = args } };
+        },
+        .method_call => |m| blk: {
+            const args = try a.alloc(*Expr, m.args.len);
+            for (m.args, 0..) |arg, i| args[i] = try cloneExpr(a, arg, subst);
+            break :blk .{ .method_call = .{
+                .receiver = try cloneExpr(a, m.receiver, subst),
+                .name = m.name,
+                .args = args,
+            } };
+        },
+        .field => |f| .{ .field = .{ .base = try cloneExpr(a, f.base, subst), .name = f.name } },
+        .index => |ix| .{ .index = .{
+            .base = try cloneExpr(a, ix.base, subst),
+            .index = try cloneExpr(a, ix.index, subst),
+        } },
+        .range => |r| .{ .range = .{
+            .start = if (r.start) |s| try cloneExpr(a, s, subst) else null,
+            .end = if (r.end) |e| try cloneExpr(a, e, subst) else null,
+        } },
+        .switch_expr => |sw| blk: {
+            const prongs = try a.alloc(Prong, sw.prongs.len);
+            for (sw.prongs, 0..) |p, i| {
+                prongs[i] = .{
+                    .pattern = p.pattern,
+                    .capture = p.capture,
+                    .loc = p.loc,
+                    .body = switch (p.body) {
+                        .expr => |e| .{ .expr = try cloneExpr(a, e, subst) },
+                        .block => |b| .{ .block = try cloneBlock(a, b, subst) },
+                        .return_stmt => |r| .{ .return_stmt = if (r) |e| try cloneExpr(a, e, subst) else null },
+                    },
+                };
+            }
+            break :blk .{ .switch_expr = .{
+                .scrutinee = try cloneExpr(a, sw.scrutinee, subst),
+                .prongs = prongs,
+            } };
+        },
+        .if_expr => |ie| .{ .if_expr = .{
+            .cond = try cloneExpr(a, ie.cond, subst),
+            .then_expr = try cloneExpr(a, ie.then_expr, subst),
+            .else_expr = try cloneExpr(a, ie.else_expr, subst),
+        } },
+    };
+    return out;
+}
+
+pub fn cloneBlock(a: std.mem.Allocator, block: *const Block, subst: *const TypeSubst) anyerror!*Block {
+    const out = try a.create(Block);
+    const stmts = try a.alloc(Stmt, block.stmts.len);
+    for (block.stmts, 0..) |stmt, i| {
+        stmts[i] = .{ .loc = stmt.loc, .kind = undefined };
+        stmts[i].kind = switch (stmt.kind) {
+            .var_decl => |d| .{ .var_decl = .{
+                .is_const = d.is_const,
+                .name = d.name,
+                .ty = if (d.ty) |te| try cloneTypeExpr(a, te, subst) else null,
+                .init = try cloneExpr(a, d.init, subst),
+            } },
+            .return_stmt => |maybe| .{ .return_stmt = if (maybe) |e| try cloneExpr(a, e, subst) else null },
+            .if_stmt => |is| .{ .if_stmt = .{
+                .cond = try cloneExpr(a, is.cond, subst),
+                .then_block = try cloneBlock(a, is.then_block, subst),
+                .else_branch = if (is.else_branch) |eb| switch (eb) {
+                    .block => |b| .{ .block = try cloneBlock(a, b, subst) },
+                    .if_stmt => |s| .{ .if_stmt = try cloneStmt(a, s, subst) },
+                } else null,
+            } },
+            .while_stmt => |w| .{ .while_stmt = .{
+                .cond = try cloneExpr(a, w.cond, subst),
+                .body = try cloneBlock(a, w.body, subst),
+            } },
+            .for_stmt => |f| .{ .for_stmt = .{
+                .iterable = try cloneExpr(a, f.iterable, subst),
+                .item_name = f.item_name,
+                .item_ty = if (f.item_ty) |te| try cloneTypeExpr(a, te, subst) else null,
+                .index_name = f.index_name,
+                .index_ty = if (f.index_ty) |te| try cloneTypeExpr(a, te, subst) else null,
+                .body = try cloneBlock(a, f.body, subst),
+            } },
+            .defer_stmt => |e| .{ .defer_stmt = try cloneExpr(a, e, subst) },
+            .block => |b| .{ .block = try cloneBlock(a, b, subst) },
+            .assign => |as| .{ .assign = .{
+                .target = try cloneExpr(a, as.target, subst),
+                .op = as.op,
+                .value = try cloneExpr(a, as.value, subst),
+            } },
+            .expr_stmt => |e| .{ .expr_stmt = try cloneExpr(a, e, subst) },
+            .break_stmt => .break_stmt,
+            .continue_stmt => .continue_stmt,
+        };
+    }
+    out.* = .{ .stmts = stmts, .loc = block.loc };
+    return out;
+}
+
+fn cloneStmt(a: std.mem.Allocator, stmt: *const Stmt, subst: *const TypeSubst) anyerror!*Stmt {
+    const one = try a.alloc(Stmt, 1);
+    one[0] = .{ .loc = stmt.loc, .kind = undefined };
+    one[0].kind = switch (stmt.kind) {
+        .if_stmt => |is| .{ .if_stmt = .{
+            .cond = try cloneExpr(a, is.cond, subst),
+            .then_block = try cloneBlock(a, is.then_block, subst),
+            .else_branch = if (is.else_branch) |eb| switch (eb) {
+                .block => |b| .{ .block = try cloneBlock(a, b, subst) },
+                .if_stmt => |s| .{ .if_stmt = try cloneStmt(a, s, subst) },
+            } else null,
+        } },
+        else => stmt.kind,
+    };
+    return &one[0];
+}
+
+pub fn cloneFunc(a: std.mem.Allocator, func: *const Func, subst: *const TypeSubst, new_name: []const u8) anyerror!Func {
+    var params: std.ArrayList(Param) = .empty;
+    for (func.params) |p| {
+        if (p.is_comptime) continue;
+        var np = p;
+        np.ty = try cloneTypeExpr(a, p.ty, subst);
+        try params.append(a, np);
+    }
+    return .{
+        .name = new_name,
+        .params = try params.toOwnedSlice(a),
+        .return_type = try cloneTypeExpr(a, func.return_type, subst),
+        .body = try cloneBlock(a, func.body, subst),
+        .loc = func.loc,
+        .is_method = func.is_method,
+    };
+}

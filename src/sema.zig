@@ -70,6 +70,25 @@ pub const IfaceVtable = struct {
 
 pub const IntConvOp = enum { from, truncate, bitcast, wrap };
 
+pub const GenericTypeParam = struct {
+    name: []const u8,
+    constraint: ?*const InterfaceInfo,
+};
+
+pub const GenericFuncInfo = struct {
+    name: []const u8,
+    ast: *const ast.Func,
+    type_params: []const GenericTypeParam,
+    runtime_param_count: usize,
+    loc: ast.Loc,
+};
+
+pub const Specialization = struct {
+    generic_index: usize,
+    type_args: []const Type,
+    func_index: usize,
+};
+
 pub const Type = union(enum) {
     void,
     bool_t,
@@ -83,6 +102,7 @@ pub const Type = union(enum) {
     result_t: *const ResultInfo,
     optional_t: *const OptionalInfo,
     interface_t: *const InterfaceInfo,
+    self_t,
 
     pub fn eql(a: Type, b: Type) bool {
         return switch (a) {
@@ -125,6 +145,7 @@ pub const Type = union(enum) {
                 .interface_t => |bi| ai == bi,
                 else => false,
             },
+            .self_t => b == .self_t,
         };
     }
 
@@ -197,6 +218,7 @@ pub const Checked = struct {
     switch_diverges: std.AutoHashMapUnmanaged(*const ast.Expr, bool) = .empty,
     error_tag_ids: std.StringHashMapUnmanaged(i32) = .empty,
     funcs: []const FuncInfo = &.{},
+    func_asts: []const *const ast.Func = &.{},
     structs: []const *StructInfo = &.{},
     interfaces: []const *InterfaceInfo = &.{},
     iface_vtables: []const IfaceVtable = &.{},
@@ -255,6 +277,12 @@ pub const Sema = struct {
     struct_infos: std.ArrayList(*StructInfo) = .empty,
     iface_infos: std.ArrayList(*InterfaceInfo) = .empty,
     iface_vtables: std.ArrayList(IfaceVtable) = .empty,
+    generic_funcs: std.ArrayList(GenericFuncInfo) = .empty,
+    func_asts: std.ArrayList(*const ast.Func) = .empty,
+    pending_specs: std.ArrayList(usize) = .empty,
+    specs: std.ArrayList(Specialization) = .empty,
+    next_mono_id: usize = 0,
+    allow_self_type: bool = false,
     resolving_types: std.StringHashMapUnmanaged(void) = .empty,
     loop_depth: usize = 0,
     next_error_tag_id: i32 = 0,
@@ -295,6 +323,7 @@ pub const Sema = struct {
             .result_t => |r| try std.fmt.allocPrint(self.allocator, "Result({s}, {s})", .{ try self.typeDesc(r.ok.*), try self.typeDesc(r.err.*) }),
             .optional_t => |o| try std.fmt.allocPrint(self.allocator, "Optional({s})", .{try self.typeDesc(o.payload.*)}),
             .interface_t => |i| i.name,
+            .self_t => "Self",
         };
     }
 
@@ -355,6 +384,10 @@ pub const Sema = struct {
         switch (te) {
             .named => |n| {
                 const name = n.name;
+                if (std.mem.eql(u8, name, "Self")) {
+                    if (self.allow_self_type) return .self_t;
+                    return self.fail(n.loc, "unknown type '{s}'", .{name});
+                }
                 if (std.mem.eql(u8, name, "void")) return .void;
                 if (std.mem.eql(u8, name, "bool")) return .bool_t;
                 if (std.mem.eql(u8, name, "usize")) return .{ .int = .{ .signed = false, .bits = 64 } };
@@ -380,6 +413,7 @@ pub const Sema = struct {
                 }
                 return self.fail(n.loc, "unknown type '{s}'", .{name});
             },
+            .type_kw => return self.fail(te.type_kw.loc, "'type' is only allowed as a comptime parameter type", .{}),
             .slice => |s| {
                 const elem = try self.resolveTypeCtx(s.elem.*, true);
                 if (elem == .void) return self.fail(s.loc, "slice element type cannot be 'void'", .{});
@@ -547,19 +581,15 @@ pub const Sema = struct {
                     else => return self.fail(m.params[0].loc, "interface method '{s}' receiver must be *Self, *const Self, or Self", .{m.name}),
                 };
                 var params = try self.allocator.alloc(Type, m.params.len - 1);
+                self.allow_self_type = true;
+                defer self.allow_self_type = false;
                 for (m.params[1..], 0..) |*param, pi| {
-                    if (typeExprMentionsSelf(param.ty)) {
-                        return self.fail(param.loc, "interface method '{s}' cannot use 'Self' outside its receiver in milestone 4", .{m.name});
-                    }
                     const pty = try self.resolveType(param.ty);
                     if (pty == .void) {
                         return self.fail(param.loc, "parameter '{s}' cannot have type 'void'", .{param.name});
                     }
                     params[pi] = pty;
                     try self.checked.param_types.put(self.allocator, param, pty);
-                }
-                if (typeExprMentionsSelf(m.return_type)) {
-                    return self.fail(m.loc, "interface method '{s}' cannot use 'Self' outside its receiver in milestone 4", .{m.name});
                 }
                 const ret = try self.resolveType(m.return_type);
                 try methods.append(self.allocator, .{
@@ -573,8 +603,59 @@ pub const Sema = struct {
         }
         self.checked.interfaces = self.iface_infos.items;
 
-        // Pass 3: collect function signatures.
+        // Pass 3: collect function signatures and generic templates.
         for (program.funcs) |*func| {
+            var comptime_count: usize = 0;
+            for (func.params) |p| {
+                if (p.is_comptime) comptime_count += 1;
+            }
+            if (comptime_count > 0) {
+                if (std.mem.eql(u8, func.name, "main")) {
+                    return self.fail(func.loc, "main cannot be generic", .{});
+                }
+                for (self.funcs.items) |existing| {
+                    if (std.mem.eql(u8, existing.name, func.name)) {
+                        return self.fail(func.loc, "duplicate function '{s}'", .{func.name});
+                    }
+                }
+                for (self.generic_funcs.items) |existing| {
+                    if (std.mem.eql(u8, existing.name, func.name)) {
+                        return self.fail(func.loc, "duplicate function '{s}'", .{func.name});
+                    }
+                }
+                var tps = try self.allocator.alloc(GenericTypeParam, comptime_count);
+                for (func.params, 0..) |p, pi| {
+                    if (pi < comptime_count) {
+                        if (!p.is_comptime) {
+                            return self.fail(p.loc, "comptime parameters must appear before runtime parameters", .{});
+                        }
+                        if (p.ty != .type_kw) {
+                            return self.fail(p.loc, "only 'comptime T: type' parameters are supported in milestone 5", .{});
+                        }
+                        var iface_ptr: ?*const InterfaceInfo = null;
+                        if (p.constraint) |cname| {
+                            const ct = self.types.get(cname) orelse {
+                                return self.fail(p.loc, "unknown interface '{s}' in where constraint", .{cname});
+                            };
+                            if (ct != .interface_t) {
+                                return self.fail(p.loc, "where constraint '{s}' is not an interface", .{cname});
+                            }
+                            iface_ptr = ct.interface_t;
+                        }
+                        tps[pi] = .{ .name = p.name, .constraint = iface_ptr };
+                    } else if (p.is_comptime) {
+                        return self.fail(p.loc, "comptime parameters must appear before runtime parameters", .{});
+                    }
+                }
+                try self.generic_funcs.append(self.allocator, .{
+                    .name = func.name,
+                    .ast = func,
+                    .type_params = tps,
+                    .runtime_param_count = func.params.len - comptime_count,
+                    .loc = func.loc,
+                });
+                continue;
+            }
             const ret = try self.resolveType(func.return_type);
             var param_types = try self.allocator.alloc(Type, func.params.len);
             for (func.params, 0..) |*param, i| {
@@ -602,6 +683,7 @@ pub const Sema = struct {
                 .ret = ret,
                 .is_method = method_like,
             });
+            try self.func_asts.append(self.allocator, func);
         }
         for (self.funcs.items, 0..) |*f, i| {
             var count: usize = 0;
@@ -610,7 +692,6 @@ pub const Sema = struct {
             }
             f.symbol = if (count == 1) f.name else try std.fmt.allocPrint(self.allocator, "{s}__{d}", .{ f.name, i });
         }
-        self.checked.funcs = self.funcs.items;
 
         // Pass 4: validate main.
         var main_func: ?*const ast.Func = null;
@@ -628,23 +709,38 @@ pub const Sema = struct {
             return self.fail(main.loc, "main must return void", .{});
         }
 
-        // Pass 5: check function bodies.
-        for (program.funcs, 0..) |*func, fi| {
-            const info = &self.funcs.items[fi];
-            self.current_ret = info.ret;
-            self.loop_depth = 0;
-            try self.pushScope();
-            for (func.params) |*param| {
-                const pty = self.checked.param_types.get(param).?;
-                try self.defineVar(param.loc, param.name, .{ .ty = pty, .mutable = false });
-            }
-            const terminates = try self.checkStmts(func.body.stmts);
-            self.popScope();
-            if (info.ret != .void and !terminates) {
-                return self.fail(func.loc, "missing return in function '{s}'", .{func.name});
-            }
+        // Pass 5: check function bodies and monomorphized specializations.
+        const initial_func_count = self.func_asts.items.len;
+        var fi: usize = 0;
+        while (fi < initial_func_count) : (fi += 1) {
+            try self.checkFuncBody(fi);
         }
+        while (self.pending_specs.items.len > 0) {
+            const idx = self.pending_specs.pop().?;
+            try self.checkFuncBody(idx);
+        }
+        self.checked.funcs = self.funcs.items;
+        self.checked.func_asts = self.func_asts.items;
         self.checked.iface_vtables = try self.iface_vtables.toOwnedSlice(self.allocator);
+    }
+
+    fn checkFuncBody(self: *Sema, func_index: usize) error{ Semantic, OutOfMemory }!void {
+        const func = self.func_asts.items[func_index];
+        const ret_ty = self.funcs.items[func_index].ret;
+        self.current_ret = ret_ty;
+        self.loop_depth = 0;
+        try self.pushScope();
+        for (func.params) |*param| {
+            const pty = self.checked.param_types.get(param) orelse {
+                return self.fail(param.loc, "internal error: missing parameter type", .{});
+            };
+            try self.defineVar(param.loc, param.name, .{ .ty = pty, .mutable = false });
+        }
+        const terminates = try self.checkStmts(func.body.stmts);
+        self.popScope();
+        if (ret_ty != .void and !terminates) {
+            return self.fail(func.loc, "missing return in function '{s}'", .{func.name});
+        }
     }
 
     fn pushScope(self: *Sema) error{OutOfMemory}!void {
@@ -998,6 +1094,17 @@ pub const Sema = struct {
             .index => |ix| try self.checkIndex(expr, ix.base, ix.index),
             .range => return self.fail(expr.loc, "range expression is only allowed in slicing or for loops", .{}),
             .switch_expr => |sw| try self.checkSwitch(expr, sw.scrutinee, sw.prongs, expected),
+            .if_expr => |ie| blk: {
+                _ = try self.checkExprWith(ie.cond, .bool_t);
+                const then_ty = try self.checkExprWith(ie.then_expr, expected);
+                const else_ty = try self.checkExprWith(ie.else_expr, if (expected) |e| e else then_ty);
+                if (!then_ty.eql(else_ty)) {
+                    const d1 = try self.typeDesc(then_ty);
+                    const d2 = try self.typeDesc(else_ty);
+                    return self.fail(expr.loc, "if expression branches have different types: '{s}' and '{s}'", .{ d1, d2 });
+                }
+                break :blk then_ty;
+            },
         };
         try self.checked.expr_types.put(self.allocator, expr, t);
         return t;
@@ -1501,6 +1608,11 @@ pub const Sema = struct {
     }
 
     fn checkCall(self: *Sema, expr: *const ast.Expr, callee: []const u8, args: []const *ast.Expr) error{ Semantic, OutOfMemory }!Type {
+        for (self.generic_funcs.items, 0..) |g, gi| {
+            if (std.mem.eql(u8, g.name, callee)) {
+                return self.checkGenericCall(expr, gi, args);
+            }
+        }
         var count: usize = 0;
         var first: ?*const FuncInfo = null;
         for (self.funcs.items) |*f| {
@@ -1530,10 +1642,128 @@ pub const Sema = struct {
             }
             if (chosen == null) return self.fail(expr.loc, "ambiguous call to overloaded function '{s}'", .{callee});
         }
-        const f = chosen.?;
-        try self.checkArgs(expr.loc, f, args);
+        const f = chosen.?.*;
+        try self.checkArgs(expr.loc, &f, args);
         try self.checked.call_targets.put(self.allocator, expr, .{ .user = f.symbol });
         return f.ret;
+    }
+
+    fn checkGenericCall(self: *Sema, expr: *const ast.Expr, generic_index: usize, args: []const *ast.Expr) error{ Semantic, OutOfMemory }!Type {
+        const g = self.generic_funcs.items[generic_index];
+        const type_arg_count = g.type_params.len;
+        if (args.len < type_arg_count) {
+            return self.fail(expr.loc, "generic function '{s}' expects {d} type argument(s), found {d}", .{ g.name, type_arg_count, args.len });
+        }
+        if (args.len - type_arg_count != g.runtime_param_count) {
+            return self.fail(expr.loc, "generic function '{s}' expects {d} argument(s), found {d}", .{ g.name, g.runtime_param_count, args.len - type_arg_count });
+        }
+        var type_args = try self.allocator.alloc(Type, type_arg_count);
+        var subst: ast.TypeSubst = .empty;
+        for (g.type_params, 0..) |tp, pi| {
+            const arg = args[pi];
+            const tname = switch (arg.kind) {
+                .ident => |n| n,
+                else => return self.fail(arg.loc, "type argument must be a named type", .{}),
+            };
+            const ty = self.lookupTypeByName(tname) orelse return self.fail(arg.loc, "unknown type '{s}'", .{tname});
+            type_args[pi] = ty;
+            try subst.put(self.allocator, tp.name, tname);
+            if (tp.constraint) |iface| {
+                try self.checkTypeSatisfiesInterface(ty, iface, arg.loc, tname);
+            }
+        }
+        var func_index: ?usize = null;
+        for (self.specs.items) |sp| {
+            if (sp.generic_index != generic_index or sp.type_args.len != type_args.len) continue;
+            var same = true;
+            for (sp.type_args, type_args) |a, b| {
+                if (!a.eql(b)) {
+                    same = false;
+                    break;
+                }
+            }
+            if (same) {
+                func_index = sp.func_index;
+                break;
+            }
+        }
+        if (func_index == null) {
+            const symbol = try self.makeMonoSymbol(g.name);
+            const cloned = try self.allocator.create(ast.Func);
+            cloned.* = ast.cloneFunc(self.allocator, g.ast, &subst, symbol) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => unreachable,
+            };
+            var params = try self.allocator.alloc(Type, cloned.params.len);
+            for (cloned.params, 0..) |*p, pi| {
+                const pt = try self.resolveType(p.ty);
+                if (pt == .void) return self.fail(p.loc, "parameter '{s}' cannot have type 'void'", .{p.name});
+                params[pi] = pt;
+                try self.checked.param_types.put(self.allocator, p, pt);
+            }
+            const ret = try self.resolveType(cloned.return_type);
+            const idx = self.funcs.items.len;
+            try self.funcs.append(self.allocator, .{
+                .name = g.name,
+                .params = params,
+                .ret = ret,
+                .symbol = symbol,
+                .is_method = cloned.is_method,
+            });
+            try self.func_asts.append(self.allocator, cloned);
+            try self.pending_specs.append(self.allocator, idx);
+            try self.specs.append(self.allocator, .{
+                .generic_index = generic_index,
+                .type_args = type_args,
+                .func_index = idx,
+            });
+            func_index = idx;
+        }
+        const f = self.funcs.items[func_index.?];
+        try self.checkArgs(expr.loc, &f, args[type_arg_count..]);
+        try self.checked.call_targets.put(self.allocator, expr, .{ .user = f.symbol });
+        return f.ret;
+    }
+
+    fn makeMonoSymbol(self: *Sema, base: []const u8) error{OutOfMemory}![]const u8 {
+        while (true) {
+            const candidate = try std.fmt.allocPrint(self.allocator, "{s}__mono_{d}", .{ base, self.next_mono_id });
+            self.next_mono_id += 1;
+            var taken = false;
+            for (self.funcs.items) |f| {
+                if (std.mem.eql(u8, f.symbol, candidate)) {
+                    taken = true;
+                    break;
+                }
+            }
+            if (!taken) return candidate;
+        }
+    }
+
+    fn findInterfaceMethodFunc(self: *Sema, m: InterfaceMethodInfo, concrete: Type) ?*const FuncInfo {
+        for (self.funcs.items) |*f| {
+            if (!std.mem.eql(u8, f.name, m.name)) continue;
+            if (f.params.len != m.params.len + 1) continue;
+            if (!concreteReceiverMatches(m.recv_kind, concrete, f.params[0])) continue;
+            if (!typeEqlWithSelf(m.ret, f.ret, concrete)) continue;
+            var ok = true;
+            for (m.params, 0..) |pt, pi| {
+                if (!typeEqlWithSelf(pt, f.params[pi + 1], concrete)) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (ok) return f;
+        }
+        return null;
+    }
+
+    fn checkTypeSatisfiesInterface(self: *Sema, concrete: Type, iface: *const InterfaceInfo, loc: ast.Loc, concrete_name: []const u8) error{ Semantic, OutOfMemory }!void {
+        for (iface.methods) |m| {
+            if (self.findInterfaceMethodFunc(m, concrete) == null) {
+                return self.fail(loc, "type '{s}' does not satisfy interface '{s}': missing or mismatched method '{s}'", .{ concrete_name, iface.name, m.name });
+            }
+        }
     }
 
     fn checkMethodCall(self: *Sema, expr: *const ast.Expr, receiver: *const ast.Expr, name: []const u8, args: []const *ast.Expr) error{ Semantic, OutOfMemory }!Type {
@@ -1605,6 +1835,14 @@ pub const Sema = struct {
             }
             const mi = found orelse return self.fail(expr.loc, "interface '{s}' has no method '{s}'", .{ iface.name, name });
             const m = iface.methods[mi];
+            if (typeHasSelf(m.ret)) {
+                return self.fail(expr.loc, "interface method '{s}' uses 'Self' outside its receiver and only supports static dispatch", .{name});
+            }
+            for (m.params) |pt| {
+                if (typeHasSelf(pt)) {
+                    return self.fail(expr.loc, "interface method '{s}' uses 'Self' outside its receiver and only supports static dispatch", .{name});
+                }
+            }
             if (args.len != m.params.len) {
                 return self.fail(expr.loc, "method '{s}' expects {d} argument(s), found {d}", .{ name, m.params.len, args.len });
             }
@@ -1626,9 +1864,9 @@ pub const Sema = struct {
                 break;
             }
         }
-        const f = chosen orelse first orelse {
+        const f = (chosen orelse first orelse {
             return self.fail(expr.loc, "undefined function '{s}'", .{name});
-        };
+        }).*;
         if (f.params.len == 0) {
             return self.fail(expr.loc, "function '{s}' has no receiver parameter", .{name});
         }
@@ -1707,9 +1945,14 @@ pub const Sema = struct {
         }
         var needs_mutable = false;
         for (iface.methods) |m| {
-            if (m.recv_kind == .ptr) {
-                needs_mutable = true;
-                break;
+            if (m.recv_kind == .ptr) needs_mutable = true;
+            if (typeHasSelf(m.ret)) {
+                return self.fail(expr.loc, "interface '{s}' uses 'Self' outside its receiver and only supports static dispatch", .{iface.name});
+            }
+            for (m.params) |pt| {
+                if (typeHasSelf(pt)) {
+                    return self.fail(expr.loc, "interface '{s}' uses 'Self' outside its receiver and only supports static dispatch", .{iface.name});
+                }
             }
         }
         if (needs_mutable and arg_ty.pointer.is_const) {
@@ -1717,26 +1960,7 @@ pub const Sema = struct {
         }
         var symbols = try self.allocator.alloc([]const u8, iface.methods.len);
         for (iface.methods, 0..) |m, mi| {
-            var found: ?*const FuncInfo = null;
-            for (self.funcs.items) |*f| {
-                if (!std.mem.eql(u8, f.name, m.name)) continue;
-                if (f.params.len != m.params.len + 1) continue;
-                if (!concreteReceiverMatches(m.recv_kind, concrete, f.params[0])) continue;
-                var ok = f.ret.eql(m.ret);
-                if (ok) {
-                    for (m.params, 0..) |pt, pi| {
-                        if (!f.params[pi + 1].eql(pt)) {
-                            ok = false;
-                            break;
-                        }
-                    }
-                }
-                if (ok) {
-                    found = f;
-                    break;
-                }
-            }
-            const f = found orelse {
+            const f = self.findInterfaceMethodFunc(m, concrete) orelse {
                 return self.fail(expr.loc, "type '{s}' does not satisfy interface '{s}': missing or mismatched method '{s}'", .{ concrete_name, iface.name, m.name });
             };
             symbols[mi] = f.symbol;
@@ -1816,20 +2040,42 @@ fn parseBuiltinIntTypeName(name: []const u8) ?IntType {
     return null;
 }
 
-fn typeExprMentionsSelf(te: ast.TypeExpr) bool {
-    return switch (te) {
-        .named => |n| std.mem.eql(u8, n.name, "Self"),
-        .slice => |s| typeExprMentionsSelf(s.elem.*),
-        .array => |a| typeExprMentionsSelf(a.elem.*),
-        .pointer => |p| typeExprMentionsSelf(p.elem.*),
-        .error_set => false,
-        .error_union => |u| typeExprMentionsSelf(u.lhs.*) or typeExprMentionsSelf(u.rhs.*),
-        .generic => |g| blk: {
-            for (g.args) |arg| {
-                if (typeExprMentionsSelf(arg.*)) break :blk true;
-            }
-            break :blk false;
+fn typeHasSelf(t: Type) bool {
+    return switch (t) {
+        .self_t => true,
+        .slice => |s| typeHasSelf(s.elem.*),
+        .array => |a| typeHasSelf(a.elem.*),
+        .pointer => |p| typeHasSelf(p.elem.*),
+        .result_t => |r| typeHasSelf(r.ok.*) or typeHasSelf(r.err.*),
+        .optional_t => |o| typeHasSelf(o.payload.*),
+        else => false,
+    };
+}
+
+fn typeEqlWithSelf(a: Type, b: Type, self_ty: Type) bool {
+    if (a == .self_t) return b.eql(self_ty);
+    return switch (a) {
+        .slice => |sa| switch (b) {
+            .slice => |sb| sa.is_const == sb.is_const and typeEqlWithSelf(sa.elem.*, sb.elem.*, self_ty),
+            else => false,
         },
+        .array => |aa| switch (b) {
+            .array => |ab| aa.len == ab.len and typeEqlWithSelf(aa.elem.*, ab.elem.*, self_ty),
+            else => false,
+        },
+        .pointer => |pa| switch (b) {
+            .pointer => |pb| pa.is_const == pb.is_const and typeEqlWithSelf(pa.elem.*, pb.elem.*, self_ty),
+            else => false,
+        },
+        .result_t => |ra| switch (b) {
+            .result_t => |rb| typeEqlWithSelf(ra.ok.*, rb.ok.*, self_ty) and typeEqlWithSelf(ra.err.*, rb.err.*, self_ty),
+            else => false,
+        },
+        .optional_t => |oa| switch (b) {
+            .optional_t => |ob| typeEqlWithSelf(oa.payload.*, ob.payload.*, self_ty),
+            else => false,
+        },
+        else => a.eql(b),
     };
 }
 
@@ -2267,15 +2513,80 @@ test "sema rejects interface not satisfied" {
     , "type 'NotAReader' does not satisfy interface 'Reader': missing or mismatched method 'read'");
 }
 
-test "sema rejects Self outside interface receiver" {
-    try expectSemaError(
-        \\interface Bad {
-        \\    fn f(self: *Self, other: Self) i32
+test "sema accepts generic functions static dispatch and if expressions" {
+    var ts = try TestSema.run(std.testing.allocator,
+        \\interface Ordered {
+        \\    fn gt(self: Self, other: Self) bool
+        \\}
+        \\fn (self: i32) gt(other: i32) bool {
+        \\    return self > other
+        \\}
+        \\fn max(comptime T: type where T: Ordered, a: T, b: T) T {
+        \\    return if (a.gt(b)) a else b
         \\}
         \\fn main() void {
+        \\    const x: i32 = max(i32, 3, 7)
         \\}
         \\
-    , "interface method 'f' cannot use 'Self' outside its receiver in milestone 4");
+    );
+    defer ts.deinit();
+    try std.testing.expect(ts.sema.diagnostic == null);
+}
+
+test "sema rejects generic constraint not satisfied" {
+    try expectSemaError(
+        \\interface Ordered {
+        \\    fn gt(self: Self, other: Self) bool
+        \\}
+        \\const Plain = struct {
+        \\    x: i32,
+        \\}
+        \\fn max(comptime T: type where T: Ordered, a: T, b: T) T {
+        \\    return if (a.gt(b)) a else b
+        \\}
+        \\fn main() void {
+        \\    const a: Plain = .{ .x = 1 }
+        \\    const m: Plain = max(Plain, a, a)
+        \\}
+        \\
+    , "type 'Plain' does not satisfy interface 'Ordered': missing or mismatched method 'gt'");
+}
+
+test "sema rejects unknown generic type argument" {
+    try expectSemaError(
+        \\fn identity(comptime T: type, a: T) T {
+        \\    return a
+        \\}
+        \\fn main() void {
+        \\    const x: i32 = identity(Missing, 1)
+        \\}
+        \\
+    , "unknown type 'Missing'");
+}
+
+test "sema rejects if expression branch type mismatch" {
+    try expectSemaError(
+        \\fn main() void {
+        \\    const x: i32 = if (true) 1 else "no"
+        \\}
+        \\
+    , "expected type 'i32', found '[]const u8'");
+}
+
+test "sema rejects dynamic construction of Self-parameter interface" {
+    try expectSemaError(
+        \\interface Ordered {
+        \\    fn gt(self: Self, other: Self) bool
+        \\}
+        \\fn (self: i32) gt(other: i32) bool {
+        \\    return self > other
+        \\}
+        \\fn main() void {
+        \\    var a: i32 = 1
+        \\    const o: Ordered = Ordered.from(i32, &a)
+        \\}
+        \\
+    , "interface 'Ordered' uses 'Self' outside its receiver and only supports static dispatch");
 }
 
 test "sema rejects unknown interface method" {

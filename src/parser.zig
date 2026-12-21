@@ -278,13 +278,34 @@ pub const Parser = struct {
         _ = try self.expect(.l_paren, "expected '(' before parameters");
         if (self.peek().kind != .r_paren) {
             while (true) {
+                var is_comptime = false;
+                if (self.peek().kind == .keyword_comptime) {
+                    _ = self.nextToken();
+                    is_comptime = true;
+                }
                 const p_name = try self.expect(.identifier, "expected parameter name");
                 _ = try self.expect(.colon, "expected ':' after parameter name");
                 const p_ty = try self.parseType();
+                var constraint: ?[]const u8 = null;
+                if (self.peek().kind == .keyword_where) {
+                    if (!is_comptime) {
+                        return self.fail(locOf(self.peek()), "'where' constraints require a comptime parameter");
+                    }
+                    _ = self.nextToken();
+                    const w_name = try self.expect(.identifier, "expected constrained parameter name after 'where'");
+                    if (!std.mem.eql(u8, w_name.lexeme, p_name.lexeme)) {
+                        return self.fail(locOf(w_name), "'where' constraint must refer to the preceding parameter");
+                    }
+                    _ = try self.expect(.colon, "expected ':' after 'where' parameter name");
+                    const iface_tok = try self.expect(.identifier, "expected interface name in 'where' constraint");
+                    constraint = iface_tok.lexeme;
+                }
                 try params.append(self.allocator, .{
                     .name = p_name.lexeme,
                     .ty = p_ty,
                     .loc = locOf(p_name),
+                    .is_comptime = is_comptime,
+                    .constraint = constraint,
                 });
                 if (self.peek().kind == .comma) {
                     _ = self.nextToken();
@@ -388,6 +409,9 @@ pub const Parser = struct {
             },
             .identifier => {
                 _ = self.nextToken();
+                if (std.mem.eql(u8, tok.lexeme, "type") and self.peek().kind != .l_paren) {
+                    return .{ .type_kw = .{ .loc = loc } };
+                }
                 if (self.peek().kind == .l_paren) {
                     _ = self.nextToken();
                     var args: std.ArrayList(*ast.TypeExpr) = .empty;
@@ -922,6 +946,10 @@ pub const Parser = struct {
                 self.pos -= 1;
                 return self.parseSwitch();
             },
+            .keyword_if => {
+                self.pos -= 1;
+                return self.parseIfExpr();
+            },
             .dot => {
                 if (self.peek().kind == .l_brace) {
                     const entries = try self.parseCompositeEntries();
@@ -939,6 +967,23 @@ pub const Parser = struct {
             },
             else => return self.fail(loc, "expected expression"),
         }
+    }
+
+    fn parseIfExpr(self: *Parser) error{ Syntax, OutOfMemory }!*ast.Expr {
+        const if_tok = try self.expect(.keyword_if, "expected 'if'");
+        _ = try self.expect(.l_paren, "expected '(' after 'if'");
+        self.nesting += 1;
+        const cond = try self.parseExpr();
+        self.nesting -= 1;
+        _ = try self.expect(.r_paren, "expected ')' after if condition");
+        const then_expr = try self.parseExpr();
+        _ = try self.expect(.keyword_else, "expected 'else' in if expression");
+        const else_expr = try self.parseExpr();
+        return self.makeExpr(locOf(if_tok), .{ .if_expr = .{
+            .cond = cond,
+            .then_expr = then_expr,
+            .else_expr = else_expr,
+        } });
     }
 };
 
@@ -1085,6 +1130,36 @@ test "parse interface declaration and static method calls" {
     const mc = stmt.init.kind.method_call;
     try std.testing.expectEqualStrings("from", mc.name);
     try std.testing.expectEqualStrings("Reader", mc.receiver.kind.ident);
+}
+
+test "parse generic function where constraint and if expression" {
+    const allocator = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const src =
+        \\fn max(comptime T: type where T: Ordered, a: T, b: T) T {
+        \\    return if (a.gt(b)) a else b
+        \\}
+        \\fn main() void {
+        \\}
+        \\
+    ;
+    var p = Parser.init(a, src);
+    const program = try p.parse();
+    const max_fn = program.funcs[0];
+    try std.testing.expectEqualStrings("max", max_fn.name);
+    try std.testing.expectEqual(@as(usize, 3), max_fn.params.len);
+    try std.testing.expect(max_fn.params[0].is_comptime);
+    try std.testing.expectEqualStrings("Ordered", max_fn.params[0].constraint.?);
+    try std.testing.expect(max_fn.params[0].ty == .type_kw);
+    try std.testing.expectEqualStrings("T", max_fn.return_type.named.name);
+    const ret = max_fn.body.stmts[0].kind.return_stmt.?;
+    const ie = ret.kind.if_expr;
+    try std.testing.expectEqualStrings("a", ie.then_expr.kind.ident);
+    try std.testing.expectEqualStrings("b", ie.else_expr.kind.ident);
+    try std.testing.expectEqualStrings("gt", ie.cond.kind.method_call.name);
 }
 
 test "parse struct error set switch for and pointers" {

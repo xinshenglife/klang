@@ -111,6 +111,7 @@ const Gen = struct {
             .result_t => |r| try std.fmt.allocPrint(self.allocator, "{{ i8, {s}, {s} }}", .{ try self.payloadType(r.ok.*), try self.payloadType(r.err.*) }),
             .optional_t => |o| try std.fmt.allocPrint(self.allocator, "{{ i8, {s} }}", .{try self.payloadType(o.payload.*)}),
             .interface_t => |i| try std.fmt.allocPrint(self.allocator, "%klang.iface.{s}", .{i.name}),
+            .self_t => unreachable,
         };
     }
 
@@ -779,7 +780,34 @@ const Gen = struct {
             },
             .range => unreachable,
             .switch_expr => return self.genSwitch(expr),
+            .if_expr => return self.genIfExpr(expr),
         }
+    }
+
+    fn genIfExpr(self: *Gen, expr: *const ast.Expr) anyerror!Val {
+        const ie = expr.kind.if_expr;
+        const ty = self.checked.exprType(expr);
+        const cond = try self.genExpr(ie.cond);
+        const then_lbl = try self.newLabel();
+        const else_lbl = try self.newLabel();
+        const merge_lbl = try self.newLabel();
+        const lt = try self.llvmTypeAlloc(ty);
+        var res_ptr: []const u8 = "";
+        if (ty != .void) res_ptr = try self.newAlloca(lt);
+        try self.emit("  br i1 {s}, label %{s}, label %{s}\n", .{ cond.repr, then_lbl, else_lbl });
+        self.startBlock(then_lbl);
+        const tv = try self.genExpr(ie.then_expr);
+        if (ty != .void) try self.emit("  store {s} {s}, ptr {s}\n", .{ lt, tv.repr, res_ptr });
+        try self.emit("  br label %{s}\n", .{merge_lbl});
+        self.startBlock(else_lbl);
+        const ev = try self.genExpr(ie.else_expr);
+        if (ty != .void) try self.emit("  store {s} {s}, ptr {s}\n", .{ lt, ev.repr, res_ptr });
+        try self.emit("  br label %{s}\n", .{merge_lbl});
+        self.startBlock(merge_lbl);
+        if (ty == .void) return .{ .repr = "", .ty = .void };
+        const t = try self.newTemp();
+        try self.emit("  {s} = load {s}, ptr {s}\n", .{ t, lt, res_ptr });
+        return .{ .repr = t, .ty = ty };
     }
 
     fn genLen(self: *Gen, base: *const ast.Expr, bt: Type) anyerror!Val {
@@ -1228,10 +1256,17 @@ const Gen = struct {
     }
 
     fn genCall(self: *Gen, expr: *const ast.Expr, callee: []const u8, args: []const *ast.Expr) anyerror!Val {
-        _ = expr;
-        const f = self.checked.lookupFuncBySymbol(callee).?;
-        const arg_str = try self.genArgs(f, args);
-        return self.emitUserCall(f, arg_str);
+        _ = callee;
+        const target = self.checked.call_targets.get(expr).?;
+        switch (target) {
+            .user => |symbol| {
+                const f = self.checked.lookupFuncBySymbol(symbol).?;
+                const skip = args.len - f.params.len;
+                const arg_str = try self.genArgs(f, args[skip..]);
+                return self.emitUserCall(f, arg_str);
+            },
+            else => unreachable,
+        }
     }
 
     fn emitUserCall(self: *Gen, f: *const sema.FuncInfo, arg_str: []const u8) !Val {
@@ -1564,10 +1599,11 @@ const Gen = struct {
 };
 
 pub fn emit(allocator: std.mem.Allocator, checked: *const sema.Checked, program: *const ast.Program, source_name: []const u8) ![]u8 {
+    _ = program;
     var gen = Gen{ .allocator = allocator, .checked = checked };
     try gen.emitStructDefs();
     try gen.emitInterfaceSupport();
-    for (program.funcs, 0..) |*func, i| {
+    for (checked.func_asts, 0..) |func, i| {
         try gen.genFunc(func, &checked.funcs[i]);
     }
 
