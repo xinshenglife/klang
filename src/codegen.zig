@@ -5,6 +5,13 @@ const lexer = @import("lexer.zig");
 
 const Type = sema.Type;
 
+fn isU8Type(t: Type) bool {
+    return switch (t) {
+        .int => |it| it.signed == false and it.bits == 8,
+        else => false,
+    };
+}
+
 fn appendIrBytes(allocator: std.mem.Allocator, buf: *std.ArrayList(u8), bytes: []const u8) !void {
     const hex = "0123456789ABCDEF";
     for (bytes) |b| {
@@ -73,6 +80,8 @@ const Gen = struct {
     uses_fmt_str_nonl: bool = false,
     uses_fmt_float_nonl: bool = false,
     uses_fmt_s: bool = false,
+    uses_fmt_ptr: bool = false,
+    uses_fmt_ptr_nonl: bool = false,
     uses_async: bool = false,
     uses_task_pool: bool = false,
     uses_atomic128: bool = false,
@@ -4416,12 +4425,14 @@ const Gen = struct {
             .builtin_println, .builtin_print => {
                 const arg = args[0];
                 const arg_ty = self.checked.exprType(arg);
-                const val = if (arg_ty == .array) try self.genArrayDecay(arg, .str) else try self.genExpr(arg);
-                const ty = if (arg_ty == .array) Type.str else arg_ty;
+                const is_u8_array = arg_ty == .array and isU8Type(arg_ty.array.elem.*);
+                const val = if (is_u8_array) try self.genArrayDecay(arg, .str) else try self.genExpr(arg);
+                const ty = if (is_u8_array) Type.str else arg_ty;
                 if (target == .builtin_println) {
                     try self.emitPrintln(val, ty);
                 } else switch (ty) {
-                    .optional_t, .result_t, .struct_t => try self.emitPrintValue(val, ty),
+                    .optional_t, .result_t, .struct_t, .array, .pointer, .interface_t, .func_t, .allocator => try self.emitPrintValue(val, ty),
+                    .slice => |sl| if (isU8Type(sl.elem.*)) try self.emitPrintScalar(val, ty, false) else try self.emitPrintValue(val, ty),
                     else => try self.emitPrintScalar(val, ty, false),
                 }
                 return .{ .repr = "", .ty = .void };
@@ -5502,6 +5513,21 @@ const Gen = struct {
         }
     }
 
+    fn ensurePtrFmt(self: *Gen, newline: bool) ![]const u8 {
+        if (newline) {
+            if (!self.uses_fmt_ptr) {
+                self.uses_fmt_ptr = true;
+                try self.emitGlobal("@.fmt.ptr = private unnamed_addr constant [8 x i8] c\"0x%llx\\0A\\00\", align 1\n", .{});
+            }
+            return "@.fmt.ptr";
+        }
+        if (!self.uses_fmt_ptr_nonl) {
+            self.uses_fmt_ptr_nonl = true;
+            try self.emitGlobal("@.fmt.ptr.nonl = private unnamed_addr constant [7 x i8] c\"0x%llx\\00\", align 1\n", .{});
+        }
+        return "@.fmt.ptr.nonl";
+    }
+
     fn ensurePrintfS(self: *Gen) ![]const u8 {
         if (!self.uses_fmt_s) {
             self.uses_fmt_s = true;
@@ -5527,17 +5553,34 @@ const Gen = struct {
 
     fn emitPrintln(self: *Gen, val: Val, ty: Type) !void {
         switch (ty) {
-            .optional_t, .result_t, .struct_t => {
+            .optional_t, .result_t, .struct_t, .array, .pointer, .interface_t, .func_t, .allocator => {
                 try self.emitPrintValue(val, ty);
                 try self.emit("  call i32 @putchar(i32 10)\n", .{});
+            },
+            .slice => |sl| {
+                if (isU8Type(sl.elem.*)) {
+                    try self.emitPrintScalar(val, ty, true);
+                } else {
+                    try self.emitPrintValue(val, ty);
+                    try self.emit("  call i32 @putchar(i32 10)\n", .{});
+                }
             },
             else => try self.emitPrintScalar(val, ty, true),
         }
     }
 
-    fn emitPrintValue(self: *Gen, val: Val, ty: Type) !void {
+    fn emitPrintValue(self: *Gen, val: Val, ty: Type) anyerror!void {
         switch (ty) {
             .void => try self.emitPrintLiteral("void"),
+            .str => try self.emitPrintQuotedString(val, ty),
+            .slice => |sl| {
+                if (isU8Type(sl.elem.*)) {
+                    try self.emitPrintQuotedString(val, ty);
+                } else {
+                    try self.emitPrintSlice(val, ty);
+                }
+            },
+            .pointer, .interface_t, .func_t, .allocator => try self.emitPrintSpecial(val, ty, false),
             .optional_t => |o| {
                 const lt = try self.llvmTypeAlloc(ty);
                 const tag = try self.newTemp();
@@ -5625,10 +5668,148 @@ const Gen = struct {
                 const s1 = try self.newTemp();
                 try self.emit("  {s} = insertvalue %klang.slice {s}, i64 {d}, 1\n", .{ s1, s0, a.len });
                 const slice_ty = Type{ .slice = .{ .elem = a.elem, .is_const = true } };
-                try self.emitPrintScalar(.{ .repr = s1, .ty = slice_ty }, slice_ty, false);
+                if (isU8Type(a.elem.*)) {
+                    try self.emitPrintQuotedString(.{ .repr = s1, .ty = slice_ty }, slice_ty);
+                } else {
+                    try self.emitPrintSlice(.{ .repr = s1, .ty = slice_ty }, slice_ty);
+                }
             },
             else => try self.emitPrintScalar(val, ty, false),
         }
+    }
+
+    fn emitPrintSpecial(self: *Gen, val: Val, ty: Type, newline: bool) !void {
+        switch (ty) {
+            .pointer => try self.emitPrintPtr("", val.repr, newline),
+            .func_t => try self.emitPrintPtr("fn@", val.repr, newline),
+            .interface_t => |iface| {
+                const lt = try self.llvmTypeAlloc(ty);
+                const data = try self.newTemp();
+                try self.emit("  {s} = extractvalue {s} {s}, 0\n", .{ data, lt, val.repr });
+                const prefix = try std.fmt.allocPrint(self.allocator, "{s}@", .{iface.name});
+                try self.emitPrintPtr(prefix, data, newline);
+            },
+            .allocator => {
+                try self.emitPrintLiteral("Allocator");
+                if (newline) try self.emit("  call i32 @putchar(i32 10)\n", .{});
+            },
+            else => unreachable,
+        }
+    }
+
+    fn emitPrintPtr(self: *Gen, prefix: []const u8, ptr: []const u8, newline: bool) !void {
+        if (prefix.len > 0) try self.emitPrintLiteral(prefix);
+        const p64 = try self.newTemp();
+        try self.emit("  {s} = ptrtoint ptr {s} to i64\n", .{ p64, ptr });
+        const fmt = try self.ensurePtrFmt(newline);
+        try self.emit("  call i32 (ptr, ...) @printf(ptr {s}, i64 {s})\n", .{ fmt, p64 });
+    }
+
+    fn emitPrintQuotedString(self: *Gen, val: Val, ty: Type) !void {
+        const lt = if (ty == .str) "%klang.str" else "%klang.slice";
+        const ptr = try self.newTemp();
+        const len = try self.newTemp();
+        try self.emit("  {s} = extractvalue {s} {s}, 0\n", .{ ptr, lt, val.repr });
+        try self.emit("  {s} = extractvalue {s} {s}, 1\n", .{ len, lt, val.repr });
+        try self.emitPrintLiteral("\"");
+        const idx_slot = try self.newAlloca("i64");
+        try self.emit("  store i64 0, ptr {s}\n", .{idx_slot});
+        const cond_lbl = try self.newLabel();
+        const body_lbl = try self.newLabel();
+        const done_lbl = try self.newLabel();
+        try self.emit("  br label %{s}\n", .{cond_lbl});
+        self.startBlock(cond_lbl);
+        const idx = try self.newTemp();
+        try self.emit("  {s} = load i64, ptr {s}\n", .{ idx, idx_slot });
+        const more = try self.newTemp();
+        try self.emit("  {s} = icmp slt i64 {s}, {s}\n", .{ more, idx, len });
+        try self.emit("  br i1 {s}, label %{s}, label %{s}\n", .{ more, body_lbl, done_lbl });
+        self.startBlock(body_lbl);
+        const bp = try self.newTemp();
+        try self.emit("  {s} = getelementptr i8, ptr {s}, i64 {s}\n", .{ bp, ptr, idx });
+        const byte = try self.newTemp();
+        try self.emit("  {s} = load i8, ptr {s}\n", .{ byte, bp });
+        const b32 = try self.newTemp();
+        try self.emit("  {s} = zext i8 {s} to i32\n", .{ b32, byte });
+        const next_lbl = try self.newLabel();
+        const escapes = [_]struct { code: u8, ch: u8 }{
+            .{ .code = 10, .ch = 'n' },
+            .{ .code = 9, .ch = 't' },
+            .{ .code = 13, .ch = 'r' },
+            .{ .code = 34, .ch = '"' },
+            .{ .code = 92, .ch = '\\' },
+        };
+        const cur = b32;
+        var cur_lbl = try self.newLabel();
+        try self.emit("  br label %{s}\n", .{cur_lbl});
+        for (escapes) |e| {
+            self.startBlock(cur_lbl);
+            const eq = try self.newTemp();
+            try self.emit("  {s} = icmp eq i32 {s}, {d}\n", .{ eq, cur, e.code });
+            const hit_lbl = try self.newLabel();
+            cur_lbl = try self.newLabel();
+            try self.emit("  br i1 {s}, label %{s}, label %{s}\n", .{ eq, hit_lbl, cur_lbl });
+            self.startBlock(hit_lbl);
+            try self.emit("  call i32 @putchar(i32 92)\n", .{});
+            const ch = try self.newTemp();
+            try self.emit("  {s} = call i32 @putchar(i32 {d})\n", .{ ch, e.ch });
+            try self.emit("  br label %{s}\n", .{next_lbl});
+        }
+        self.startBlock(cur_lbl);
+        const dflt = try self.newTemp();
+        try self.emit("  {s} = call i32 @putchar(i32 {s})\n", .{ dflt, cur });
+        try self.emit("  br label %{s}\n", .{next_lbl});
+        self.startBlock(next_lbl);
+        const nidx = try self.newTemp();
+        try self.emit("  {s} = add i64 {s}, 1\n", .{ nidx, idx });
+        try self.emit("  store i64 {s}, ptr {s}\n", .{ nidx, idx_slot });
+        try self.emit("  br label %{s}\n", .{cond_lbl});
+        self.startBlock(done_lbl);
+        try self.emitPrintLiteral("\"");
+    }
+
+    fn emitPrintSlice(self: *Gen, val: Val, ty: Type) anyerror!void {
+        const lt = if (ty == .str) "%klang.str" else "%klang.slice";
+        const ptr = try self.newTemp();
+        const len = try self.newTemp();
+        try self.emit("  {s} = extractvalue {s} {s}, 0\n", .{ ptr, lt, val.repr });
+        try self.emit("  {s} = extractvalue {s} {s}, 1\n", .{ len, lt, val.repr });
+        const elem_ty = ty.slice.elem.*;
+        const elem_lt = try self.llvmTypeAlloc(elem_ty);
+        try self.emitPrintLiteral("[");
+        const idx_slot = try self.newAlloca("i64");
+        try self.emit("  store i64 0, ptr {s}\n", .{idx_slot});
+        const cond_lbl = try self.newLabel();
+        const body_lbl = try self.newLabel();
+        const sep_lbl = try self.newLabel();
+        const nosep_lbl = try self.newLabel();
+        const done_lbl = try self.newLabel();
+        try self.emit("  br label %{s}\n", .{cond_lbl});
+        self.startBlock(cond_lbl);
+        const idx = try self.newTemp();
+        try self.emit("  {s} = load i64, ptr {s}\n", .{ idx, idx_slot });
+        const more = try self.newTemp();
+        try self.emit("  {s} = icmp slt i64 {s}, {s}\n", .{ more, idx, len });
+        try self.emit("  br i1 {s}, label %{s}, label %{s}\n", .{ more, body_lbl, done_lbl });
+        self.startBlock(body_lbl);
+        const nz = try self.newTemp();
+        try self.emit("  {s} = icmp ne i64 {s}, 0\n", .{ nz, idx });
+        try self.emit("  br i1 {s}, label %{s}, label %{s}\n", .{ nz, sep_lbl, nosep_lbl });
+        self.startBlock(sep_lbl);
+        try self.emitPrintLiteral(", ");
+        try self.emit("  br label %{s}\n", .{nosep_lbl});
+        self.startBlock(nosep_lbl);
+        const ep = try self.newTemp();
+        try self.emit("  {s} = getelementptr {s}, ptr {s}, i64 {s}\n", .{ ep, elem_lt, ptr, idx });
+        const ev = try self.newTemp();
+        try self.emit("  {s} = load {s}, ptr {s}\n", .{ ev, elem_lt, ep });
+        try self.emitPrintValue(.{ .repr = ev, .ty = elem_ty }, elem_ty);
+        const nidx = try self.newTemp();
+        try self.emit("  {s} = add i64 {s}, 1\n", .{ nidx, idx });
+        try self.emit("  store i64 {s}, ptr {s}\n", .{ nidx, idx_slot });
+        try self.emit("  br label %{s}\n", .{cond_lbl});
+        self.startBlock(done_lbl);
+        try self.emitPrintLiteral("]");
     }
 
     fn emitPrintScalar(self: *Gen, val: Val, ty: Type, newline: bool) !void {
@@ -5739,6 +5920,7 @@ const Gen = struct {
                     }
                 }
             },
+            .pointer, .interface_t, .func_t, .allocator => try self.emitPrintSpecial(val, ty, newline),
             else => unreachable,
         }
     }

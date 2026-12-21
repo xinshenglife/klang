@@ -2,11 +2,11 @@
 
 klang 是一门底层系统语言：显式优先，隐式付费。完整语言规范见 [docs/spec-v1.1.md](docs/spec-v1.1.md)。
 
-当前仓库是 klang 工具链的里程碑 56a：用 Zig 0.17.1 实现的 `klang` 命令行工具，进程内调用 LLVM-C API 完成后端优化与目标文件生成；在核心语法之上支持结构体、数组/切片、指针、`switch`、错误集/`Result`/`Optional`、`for`、结构体方法、`interface`/vtable 动态分发、整数与浮点类型转换、`comptime` 泛型函数与 `where` 静态分发、`if` 表达式、同模块多文件与 `pub` 可见性、自定义迭代器协议、同模块子包与 `import` 命名空间、`klang.mod` 依赖声明、`klang.lock` 与本地缓存外部模块导入、`klang get <module>@<version> [as <alias>]` 本地缓存依赖添加、浮点类型 `f16/f32/f64/f128` 与浮点字面量/算术/比较/打印、`-Dtarget`/`-Doptimize` 构建参数、`lib.klang` 静态库构建、128 位整数与错误集标签打印、数组/切片运行时越界检查、隐式数组退化、`std.mem.Allocator`/`std.heap.page_allocator` 显式分配（`alloc`/`dupe`/`realloc`/`free`）、内置 `std.ArrayList(T)`（`init`/`append`/`appendSlice`/`insert`/`pop`/`orderedRemove`/`swapRemove`/`ensureTotalCapacity`/`ensureUnusedCapacity`/`resize`/`shrinkRetainingCapacity`/`clearRetainingCapacity`/`deinit`/`toOwnedSlice`/`.items`）、`undefined` 初始化、函数类型 `fn(T1, T2) R` 与非捕获函数字面量/函数值调用、`Optional.unwrapOr`/`Optional.map`/`Result.map`/`Result.map_err` 组合子、元组类型 `(T1, T2)`、元组字面量 `(e1, e2, ...)` 与位置复合字面量 `. { e1, e2, ... }`、`std.iter.zip`/`enumerate`/`filter` 惰性迭代器（支持数组/切片/字符串、范围 `a..b`、自定义迭代器源与组合子串联）、`std.thread.spawn`/`Thread.join` 线程、`std.task.spawn`/`Task.join` 任务（join 传播 worker ok 结果）、`std.sync.Mutex` 互斥锁、`std.sync.Atomic(T)` 原子操作、`std.async.Future(T)` 与 `start`/`map`/`andThen`/`join`/`race`/`run`、`std.sync.Channel(T)` 通道、`Result.or_else`/`Result.context` 组合子、`std.sync.Atomic(T).cmpxchg`/`fetchAnd`/`fetchOr`/`fetchXor`、`std.sync.Mutex.tryLock`、`std.sync.Channel` 状态查询 `len`/`isEmpty`/`isClosed`、`std.sync.RwLock` 读写锁、`std.sync.Condvar` 条件变量、`std.io.println` 对结构体/元组/`Optional`/`Result` 的递归打印、`std.async.start` 与 `map`/`andThen`/`join`/`race` 线程化后台执行、`doc`/`vet`/`list`/`mod download`/`mod tidy` 命令与分组导入格式化排序。
+当前仓库是 klang 工具链的里程碑 56b：用 Zig 0.17.1 实现的 `klang` 命令行工具，进程内调用 LLVM-C API 完成后端优化与目标文件生成；在核心语法之上支持结构体、数组/切片、指针、`switch`、错误集/`Result`/`Optional`、`for`、结构体方法、`interface`/vtable 动态分发、整数与浮点类型转换、`comptime` 泛型函数与 `where` 静态分发、`if` 表达式、同模块多文件与 `pub` 可见性、自定义迭代器协议、同模块子包与 `import` 命名空间、`klang.mod` 依赖声明、`klang.lock` 与本地缓存外部模块导入、`klang get <module>@<version> [as <alias>]` 本地缓存依赖添加、浮点类型 `f16/f32/f64/f128` 与浮点字面量/算术/比较/打印、`-Dtarget`/`-Doptimize` 构建参数、`lib.klang` 静态库构建、128 位整数与错误集标签打印、数组/切片运行时越界检查、隐式数组退化、`std.mem.Allocator`/`std.heap.page_allocator` 显式分配（`alloc`/`dupe`/`realloc`/`free`）、内置 `std.ArrayList(T)`（`init`/`append`/`appendSlice`/`insert`/`pop`/`orderedRemove`/`swapRemove`/`ensureTotalCapacity`/`ensureUnusedCapacity`/`resize`/`shrinkRetainingCapacity`/`clearRetainingCapacity`/`deinit`/`toOwnedSlice`/`.items`）、`undefined` 初始化、函数类型 `fn(T1, T2) R` 与非捕获函数字面量/函数值调用、`Optional.unwrapOr`/`Optional.map`/`Result.map`/`Result.map_err` 组合子、元组类型 `(T1, T2)`、元组字面量 `(e1, e2, ...)` 与位置复合字面量 `. { e1, e2, ... }`、`std.iter.zip`/`enumerate`/`filter` 惰性迭代器（支持数组/切片/字符串、范围 `a..b`、自定义迭代器源与组合子串联）、`std.thread.spawn`/`Thread.join` 线程、`std.task.spawn`/`Task.join` 任务（join 传播 worker ok 结果）、`std.sync.Mutex` 互斥锁、`std.sync.Atomic(T)` 原子操作、`std.async.Future(T)` 与 `start`/`map`/`andThen`/`join`/`race`/`run`、`std.sync.Channel(T)` 通道、`Result.or_else`/`Result.context` 组合子、`std.sync.Atomic(T).cmpxchg`/`fetchAnd`/`fetchOr`/`fetchXor`、`std.sync.Mutex.tryLock`、`std.sync.Channel` 状态查询 `len`/`isEmpty`/`isClosed`、`std.sync.RwLock` 读写锁、`std.sync.Condvar` 条件变量、`std.io.println` 对结构体/元组/`Optional`/`Result` 的递归打印、`std.async.start` 与 `map`/`andThen`/`join`/`race` 线程化后台执行、`doc`/`vet`/`list`/`mod download`/`mod tidy` 命令与分组导入格式化排序。
 
 ## 里程碑表
 
-里程碑 1-53 与 54a/54b/55a/55b/56a 已完成；后续计划按顺序执行，状态随完成更新。
+里程碑 1-53 与 54a/54b/55a/55b/56a/56b 已完成；后续计划按顺序执行，状态随完成更新。
 
 | 里程碑 | 主题 | 内容 | 状态 |
 |---|---|---|---|
@@ -18,7 +18,8 @@ klang 是一门底层系统语言：显式优先，隐式付费。完整语言�
 | 55a | 浮点原子 | `std.sync.Atomic` 支持 f16/f32/f64 的 load/store/swap/cmpxchg 与 fetchAdd/fetchSub | 已完成 |
 | 55b | 128 位原子 | `std.sync.Atomic(i128/u128)` 原子操作（全局自旋锁串行化） | 已完成 |
 | 56a | 无换行打印 | `std.io.print(x)` 支持与 `println` 相同类型且不追加换行 | 已完成 |
-| 56b | 打印类型扩展 | 指针/接口/函数值/`Allocator`/非 u8 数组切片打印、嵌套字符串转义、`f128` 精度 | 待完成 |
+| 56b | 打印类型扩展 | 指针/接口/函数值/`Allocator`/非 u8 数组切片打印、嵌套字符串转义 | 已完成 |
+| 56c | `f128` 打印精度 | `f128` 输出保留超过 double 的十进制精度 | 待完成 |
 | 57 | 标准库容器与分配器 | `ArrayListUnmanaged`、更多容器方法、`Allocator` 自定义分配器 | 待完成 |
 | 58 | 错误与上下文 | 带 payload 错误结构打印与错误 payload 语义、`Result.context` 字符串/动态载荷上下文 | 待完成 |
 | 59 | 闭包与函数值 | 捕获型闭包、匿名函数递归、泛型函数值 | 待完成 |

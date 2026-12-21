@@ -4311,6 +4311,72 @@ test "e2e: task thread pool runs queued tasks" {
     );
 }
 
+test "e2e: print composites with strings arrays and allocator" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\const Holder = struct {
+        \\    name: []const u8,
+        \\    nums: [3]i32,
+        \\    alloc: std.mem.Allocator,
+        \\}
+        \\fn main() void {
+        \\    const arr: [3]i32 = .{ 1, 2, 3 }
+        \\    const s: []i32 = arr
+        \\    const h: Holder = .{ .name = "a\nb", .nums = arr, .alloc = std.heap.page_allocator }
+        \\    std.io.println(h)
+        \\    std.io.println(s)
+        \\}
+        \\
+    ;
+    try expectRunOutput(arena, &tmp, src,
+        \\Holder{ .name = "a\nb", .nums = [1, 2, 3], .alloc = Allocator }
+        \\[1, 2, 3]
+        \\
+    );
+}
+
+test "e2e: print interface value" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "klang.mod", .data = hello_mod });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "main.klang",
+        .data = "interface Value {\n    fn get(self: Self) i32\n}\nconst Point = struct {\n    x: i32,\n}\nfn (self: Point) get() i32 {\n    return self.x\n}\nfn main() void {\n    const p: Point = .{ .x = 5 }\n    const v: Value = Value.from(Point, &p)\n    std.io.println(v)\n}\n",
+    });
+    const res = try runKlang(arena, tmp.dir, &.{"run"});
+    defer gpa.free(res.stdout);
+    defer gpa.free(res.stderr);
+    try expectExit(res, 0);
+    try expectContains(res.stdout, "Value@0x");
+}
+
+test "e2e: print pointer and function value" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "klang.mod", .data = hello_mod });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "main.klang",
+        .data = "fn f() i32 {\n    return 1\n}\nfn main() void {\n    var x: i32 = 3\n    const p: *i32 = &x\n    std.io.println(f)\n    std.io.println(p)\n}\n",
+    });
+    const res = try runKlang(arena, tmp.dir, &.{"run"});
+    defer gpa.free(res.stdout);
+    defer gpa.free(res.stderr);
+    try expectExit(res, 0);
+    try expectContains(res.stdout, "fn@0x");
+    try expectContains(res.stdout, "\n0x");
+}
+
 test "e2e: Atomic float load store fetch swap cmpxchg" {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
@@ -5315,7 +5381,7 @@ test "e2e: println composites" {
     ;
     try expectRunOutput(arena, &tmp, src,
         \\Point{ .x = 1, .y = true }
-        \\Outer{ .inner = Point{ .x = 2, .y = false }, .name = hi, .bytes = hi }
+        \\Outer{ .inner = Point{ .x = 2, .y = false }, .name = "hi", .bytes = "hi" }
         \\Empty{}
         \\Big{ .n = 123456789012345678901234567890, .f = 1.500000 }
         \\some(Point{ .x = 1, .y = true })
@@ -5323,13 +5389,13 @@ test "e2e: println composites" {
         \\ok(7)
         \\err(Bad)
         \\ok(void)
-        \\(3, hi)
+        \\(3, "hi")
         \\((1, 2), true)
         \\
     );
 }
 
-test "e2e: println rejects unprintable composite" {
+test "e2e: println rejects void composite" {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -5337,17 +5403,12 @@ test "e2e: println rejects unprintable composite" {
     defer tmp.cleanup();
 
     const src =
-        \\const Holder = struct {
-        \\    p: *i32,
-        \\}
         \\fn main() void {
-        \\    var v: i32 = 1
-        \\    const h: Holder = .{ .p = &v }
-        \\    std.io.println(h)
+        \\    std.io.println(void)
         \\}
         \\
     ;
-    try expectBuildError(arena, &tmp, src, "'std.io.println' does not support type 'Holder'");
+    try expectBuildError(arena, &tmp, src, "'std.io.println' cannot print a void value");
 }
 
 test "e2e: get adds cached dependencies with alias" {

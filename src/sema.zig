@@ -267,9 +267,9 @@ fn isU8(t: Type) bool {
 
 fn isPrintableValue(t: Type) bool {
     return switch (t) {
-        .void, .bool_t, .str, .int, .float, .error_set => true,
-        .slice => |sl| isU8(sl.elem.*),
-        .array => |a| isU8(a.elem.*),
+        .void, .bool_t, .str, .int, .float, .error_set, .pointer, .interface_t, .func_t, .allocator => true,
+        .slice => |sl| isPrintableValue(sl.elem.*),
+        .array => |a| isPrintableValue(a.elem.*),
         .optional_t => |o| isPrintableValue(o.payload.*),
         .result_t => |r| isPrintableValue(r.ok.*) and isPrintableValue(r.err.*),
         .struct_t => |si| blk: {
@@ -2477,28 +2477,14 @@ pub const Sema = struct {
                     }
                     const t = try self.checkExpr(args[0], null);
                     switch (t) {
-                        .str, .bool_t => {},
-                        .slice => |sl| {
-                            if (!isU8(sl.elem.*)) {
-                                const d = try self.typeDesc(t);
-                                return self.fail(args[0].loc, "'{s}' does not support type '{s}'", .{ api, d });
-                            }
-                        },
-                        .int, .error_set => {},
-                        .float => {},
-                        .array => |a| {
-                            if (!isU8(a.elem.*)) {
-                                const d = try self.typeDesc(t);
-                                return self.fail(args[0].loc, "'{s}' does not support type '{s}'", .{ api, d });
-                            }
-                        },
-                        .void => return self.fail(args[0].loc, "'{s}' cannot print a void value", .{api}),
-                        .optional_t, .result_t, .struct_t => {
+                        .str, .bool_t, .int, .error_set, .float, .pointer, .interface_t, .func_t, .allocator => {},
+                        .slice, .array, .optional_t, .result_t, .struct_t => {
                             if (!isPrintableValue(t)) {
                                 const d = try self.typeDesc(t);
                                 return self.fail(args[0].loc, "'{s}' does not support type '{s}'", .{ api, d });
                             }
                         },
+                        .void => return self.fail(args[0].loc, "'{s}' cannot print a void value", .{api}),
                         else => {
                             const d = try self.typeDesc(t);
                             return self.fail(args[0].loc, "'{s}' does not support type '{s}'", .{ api, d });
@@ -5961,8 +5947,8 @@ test "sema accepts println for struct, tuple, Optional and Result" {
     try std.testing.expect(ts.sema.diagnostic == null);
 }
 
-test "sema rejects println for struct containing pointer" {
-    try expectSemaError(
+test "sema accepts println for struct containing pointer" {
+    var ts = try TestSema.run(std.testing.allocator,
         \\const Holder = struct {
         \\    p: *i32,
         \\}
@@ -5971,17 +5957,21 @@ test "sema rejects println for struct containing pointer" {
         \\    std.io.println(h)
         \\}
         \\
-    , "'std.io.println' does not support type 'Holder'");
+    );
+    defer ts.deinit();
+    try std.testing.expect(ts.sema.diagnostic == null);
 }
 
-test "sema rejects println for Optional of non-u8 slice" {
-    try expectSemaError(
+test "sema accepts println for Optional of non-u8 slice" {
+    var ts = try TestSema.run(std.testing.allocator,
         \\fn main() void {
         \\    const o: Optional([]i32) = .{ .none }
         \\    std.io.println(o)
         \\}
         \\
-    , "'std.io.println' does not support type 'Optional([]i32)'");
+    );
+    defer ts.deinit();
+    try std.testing.expect(ts.sema.diagnostic == null);
 }
 
 test "sema accepts Condvar methods" {

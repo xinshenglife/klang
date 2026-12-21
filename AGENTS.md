@@ -4,9 +4,9 @@
 
 ## 目标
 
-按 `docs/spec-v1.1.md` 实现 klang 语言编译器与工具链。当前处于里程碑 56a：Zig 0.17.1 实现，进程内 LLVM-C API 完成 IR 解析/验证/优化/目标文件生成，`zig cc` 负责链接；在里程碑 55b 基础上新增 `std.io.print(x)`（与 `println` 同类型支持但不追加换行）。
+按 `docs/spec-v1.1.md` 实现 klang 语言编译器与工具链。当前处于里程碑 56b：Zig 0.17.1 实现，进程内 LLVM-C API 完成 IR 解析/验证/优化/目标文件生成，`zig cc` 负责链接；在里程碑 56a 基础上 `println`/`print` 支持指针、接口、函数值、`Allocator`、非 u8 数组/切片与嵌套字符串转义。
 
-## 边界（里程碑 56a 已实现）
+## 边界（里程碑 56b 已实现）
 
 - 类型：`void`、`bool`、`i8/i16/i32/i64/i128`、`u8/u16/u32/u64/u128`、`usize`(=u64)、`isize`(=i64)、`f16/f32/f64/f128`、`[]const u8`（字符串/字节切片）、`[N]T`、`[]T`/`[]const T`、`*T`/`*const T`、函数类型 `fn(T1, T2) R`、元组类型 `(T1, T2)`、命名结构体、错误集 `error{...}` 与并集 `A | B`、`Result(T, E)`、`Optional(T)`、`interface` 类型。
 - 顶层声明：`const Name = struct { field: Type, ... }`、`const Name = error{Tag, ...}`、`interface Name { fn method(self: *Self, ...) Ret ... }`、函数；接收者方法语法 `fn (self: T) name(...) Ret { ... }` 等价于首参 `self: T` 的普通函数；同名方法可按接收者类型区分。
@@ -38,7 +38,7 @@
 - 自定义迭代器协议：非内建可迭代类型须有 `iterate(self) I` 方法，`I` 须有 `next(self) Optional(T)` 方法；`for` 展开为一次 `iterate()` 与循环 `next()`，`.some` 绑定元素、`.none` 结束，索引从 0 递增；`iterate`/`next` 的接收者支持值/指针/`*const` 与接口动态分发。
 - 语句**无分号**（§20 优先，全篇带分号的示例视为待修正）；解析器遇 `;` 报错，`klang fmt` 删除分号；语句按换行分隔，表达式内二元/后缀运算符须与左侧同行（括号/方括号/复合字面量内除外）。
 - 函数：多函数、参数与返回值、递归、前向引用；`main` 必须为 `fn main() void` 且无参数；非 void 函数必须保证有返回路径。
-- 标准库入口：`std.io.print(x)` 与 `std.io.println(x)` 支持相同类型集合，前者不追加换行、后者追加换行；`std.io.println(x)` 支持字符串、布尔、全部整数（含 `i128`/`u128`）、`f16/f32/f64/f128` 与错误集（打印标签名）（字符串经 `printf("%.*s\n")`，布尔经 `puts`，≤64 位整数经 `printf` 格式化，`i128`/`u128` 经 IR 辅助函数 `@klang.print.i128`/`@klang.print.u128` 逐位 `putchar` 输出，`f16/f32` 经 `fpext`、`f128` 经 `fptrunc` 转 `double` 后 `printf("%.6f\n")`，错误集经 `icmp`/`select` 选择标签字符串后 `puts`）；支持递归打印命名结构体（`Name{ .f = v, ... }`，空结构体 `Name{}`）、元组（`(a, b)`）、`Optional(T)`（`some(v)`/`none`）与 `Result(T, E)`（`ok(v)`/`err(e)`），嵌套原始值与字符串复用无换行格式，`void` 载荷打印 `void`，不可打印字段（指针、接口、函数值、`Allocator`、非 u8 切片/数组）报错。
+- 标准库入口：`std.io.print(x)` 与 `std.io.println(x)` 支持相同类型集合，前者不追加换行、后者追加换行；`std.io.println(x)` 支持字符串、布尔、全部整数（含 `i128`/`u128`）、`f16/f32/f64/f128` 与错误集（打印标签名）（字符串经 `printf("%.*s\n")`，布尔经 `puts`，≤64 位整数经 `printf` 格式化，`i128`/`u128` 经 IR 辅助函数 `@klang.print.i128`/`@klang.print.u128` 逐位 `putchar` 输出，`f16/f32` 经 `fpext`、`f128` 经 `fptrunc` 转 `double` 后 `printf("%.6f\n")`，错误集经 `icmp`/`select` 选择标签字符串后 `puts`）；支持递归打印命名结构体（`Name{ .f = v, ... }`，空结构体 `Name{}`）、元组（`(a, b)`）、`Optional(T)`（`some(v)`/`none`）与 `Result(T, E)`（`ok(v)`/`err(e)`），嵌套原始值复用无换行格式，嵌套字符串以双引号包裹并转义换行/制表/回车/引号/反斜杠，`void` 载荷打印 `void`，指针打印 `0x<hex>`、函数值打印 `fn@0x<hex>`、接口打印 `Name@0x<hex>`、`Allocator` 打印 `Allocator`、非 u8 数组/切片打印 `[a, b, ...]`。
 - 显式分配器：内置类型 `std.mem.Allocator`（LLVM `i8` 零值）与 `std.heap.page_allocator` 值；内置错误集 `AllocError = error{OutOfMemory}`；支持 `allocator.alloc(T, n)` 返回 `Result([]T, AllocError)`（`malloc` 分配、`n=0` 分配 1 字节、失败 tag=1 且 `err=OutOfMemory`）、`allocator.dupe(T, slice)`（`malloc` + `llvm.memcpy` 复制）、`allocator.realloc(slice, n)`（`realloc`，失败保留原切片）与 `allocator.free(slice|ptr)`（`free`）；支持作为函数参数/变量传递；`Allocator` 其他方法报错。
 - 标准库容器：内置 `std.ArrayList(T)`，支持 `std.ArrayList(T).init(allocator)`、`append(v)`、`appendSlice(slice)`、`clearRetainingCapacity()`、`pop()`（返回 `Optional(T)`）、`insert(index, v)`、`orderedRemove(index)`、`swapRemove(index)`（返回被移除元素）、`ensureTotalCapacity(n)`、`ensureUnusedCapacity(additional)`、`resize(new_len, value)`（均返回 `Result(void, AllocError)`）、`shrinkRetainingCapacity(new_len)`、`deinit()`、`toOwnedSlice()`（返回 `Result([]T, AllocError)`）与 `.items` 字段；列表布局为 `{ptr, len, cap, allocator}`，容量不足时按倍增策略 `realloc`，插入/删除使用 `llvm.memmove` 搬移元素。
 - `klang.mod` 仅支持 `module` 与 `version` 两条指令；其它指令报错。
