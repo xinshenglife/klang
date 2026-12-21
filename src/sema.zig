@@ -333,6 +333,11 @@ pub const CallTarget = union(enum) {
     rwlock_lock_write,
     rwlock_unlock_write,
     rwlock_deinit,
+    condvar_init,
+    condvar_wait,
+    condvar_signal,
+    condvar_broadcast,
+    condvar_deinit,
     atomic_init: Type,
     atomic_load: Type,
     atomic_store: Type,
@@ -471,6 +476,7 @@ pub const Sema = struct {
     task_type: ?Type = null,
     mutex_type: ?Type = null,
     rwlock_type: ?Type = null,
+    condvar_type: ?Type = null,
     atomic_cache: std.StringHashMapUnmanaged(Type) = .empty,
     future_cache: std.StringHashMapUnmanaged(Type) = .empty,
     channel_cache: std.StringHashMapUnmanaged(Type) = .empty,
@@ -533,6 +539,9 @@ pub const Sema = struct {
                 }
                 if (std.mem.eql(u8, s.name, "__klang.rwlock")) {
                     break :blk "std.sync.RwLock";
+                }
+                if (std.mem.eql(u8, s.name, "__klang.condvar")) {
+                    break :blk "std.sync.Condvar";
                 }
                 if (std.mem.startsWith(u8, s.name, "__klang.atomic.")) {
                     const ed = try self.typeDesc(s.fields[0].ty.*);
@@ -646,6 +655,7 @@ pub const Sema = struct {
                 if (std.mem.eql(u8, name, "std.mem.Allocator")) return .allocator;
                 if (std.mem.eql(u8, name, "std.sync.Mutex")) return self.getMutexType();
                 if (std.mem.eql(u8, name, "std.sync.RwLock")) return self.getRwLockType();
+                if (std.mem.eql(u8, name, "std.sync.Condvar")) return self.getCondvarType();
                 if (parseBuiltinFloatTypeName(name)) |ft| {
                     return .{ .float = ft };
                 }
@@ -2433,6 +2443,14 @@ pub const Sema = struct {
                 }
                 return self.fail(expr.loc, "std.sync.RwLock has no static method '{s}' (supported: init)", .{name});
             }
+            if (rf.base.kind == .field and rf.base.kind.field.base.kind == .ident and std.mem.eql(u8, rf.base.kind.field.base.kind.ident, "std") and std.mem.eql(u8, rf.base.kind.field.name, "sync") and std.mem.eql(u8, rf.name, "Condvar")) {
+                if (std.mem.eql(u8, name, "init")) {
+                    if (args.len != 0) return self.fail(expr.loc, "'std.sync.Condvar.init' expects 0 arguments, found {d}", .{args.len});
+                    try self.checked.call_targets.put(self.allocator, expr, .condvar_init);
+                    return self.getCondvarType();
+                }
+                return self.fail(expr.loc, "std.sync.Condvar has no static method '{s}' (supported: init)", .{name});
+            }
             if (rf.base.kind == .ident and std.mem.eql(u8, rf.base.kind.ident, "std") and std.mem.eql(u8, rf.name, "async")) {
                 if (std.mem.eql(u8, name, "start")) return self.checkAsyncStart(expr, args);
                 if (std.mem.eql(u8, name, "map")) return self.checkAsyncMap(expr, args);
@@ -2523,6 +2541,8 @@ pub const Sema = struct {
         const recv_ty = try self.checkExpr(receiver, null);
         const mutex_recv = (recv_ty == .struct_t and std.mem.eql(u8, recv_ty.struct_t.name, "__klang.mutex")) or
             (recv_ty == .pointer and recv_ty.pointer.elem.* == .struct_t and std.mem.eql(u8, recv_ty.pointer.elem.struct_t.name, "__klang.mutex"));
+        const condvar_recv = (recv_ty == .struct_t and std.mem.eql(u8, recv_ty.struct_t.name, "__klang.condvar")) or
+            (recv_ty == .pointer and recv_ty.pointer.elem.* == .struct_t and std.mem.eql(u8, recv_ty.pointer.elem.struct_t.name, "__klang.condvar"));
         const atomic_recv_ty: ?Type = if (recv_ty == .struct_t and std.mem.startsWith(u8, recv_ty.struct_t.name, "__klang.atomic."))
             recv_ty
         else if (recv_ty == .pointer and recv_ty.pointer.elem.* == .struct_t and std.mem.startsWith(u8, recv_ty.pointer.elem.struct_t.name, "__klang.atomic."))
@@ -2660,6 +2680,34 @@ pub const Sema = struct {
                 return .void;
             }
             return self.fail(expr.loc, "RwLock has no method '{s}' (supported: lockRead, unlockRead, lockWrite, unlockWrite, deinit)", .{name});
+        }
+        if (condvar_recv) {
+            if (std.mem.eql(u8, name, "wait")) {
+                if (args.len != 1) return self.fail(expr.loc, "'Condvar.wait' expects 1 argument, found {d}", .{args.len});
+                const mt = try self.checkExpr(args[0], null);
+                const is_mutex = (mt == .struct_t and std.mem.eql(u8, mt.struct_t.name, "__klang.mutex")) or
+                    (mt == .pointer and mt.pointer.elem.* == .struct_t and std.mem.eql(u8, mt.pointer.elem.struct_t.name, "__klang.mutex"));
+                if (!is_mutex) {
+                    const d = try self.typeDesc(mt);
+                    return self.fail(args[0].loc, "'Condvar.wait' expects a Mutex, found '{s}'", .{d});
+                }
+                try self.checked.call_targets.put(self.allocator, expr, .condvar_wait);
+                return .void;
+            }
+            if (args.len != 0) return self.fail(expr.loc, "'{s}' expects 0 arguments, found {d}", .{ name, args.len });
+            if (std.mem.eql(u8, name, "signal")) {
+                try self.checked.call_targets.put(self.allocator, expr, .condvar_signal);
+                return .void;
+            }
+            if (std.mem.eql(u8, name, "broadcast")) {
+                try self.checked.call_targets.put(self.allocator, expr, .condvar_broadcast);
+                return .void;
+            }
+            if (std.mem.eql(u8, name, "deinit")) {
+                try self.checked.call_targets.put(self.allocator, expr, .condvar_deinit);
+                return .void;
+            }
+            return self.fail(expr.loc, "Condvar has no method '{s}' (supported: wait, signal, broadcast, deinit)", .{name});
         }
         if (mutex_recv) {
             if (args.len != 0) return self.fail(expr.loc, "'{s}' expects 0 arguments, found {d}", .{ name, args.len });
@@ -3432,6 +3480,20 @@ pub const Sema = struct {
         self.checked.structs = self.struct_infos.items;
         const t = Type{ .struct_t = info };
         self.mutex_type = t;
+        return t;
+    }
+
+    fn getCondvarType(self: *Sema) error{OutOfMemory}!Type {
+        if (self.condvar_type) |t| return t;
+        const u8_ty = Type{ .int = .{ .signed = false, .bits = 8 } };
+        const fields = try self.allocator.alloc(StructField, 1);
+        fields[0] = .{ .name = "inner", .ty = try self.allocType(Type{ .pointer = .{ .elem = try self.allocType(u8_ty), .is_const = false } }) };
+        const info = try self.allocator.create(StructInfo);
+        info.* = .{ .name = "__klang.condvar", .fields = fields, .loc = .{ .line = 1, .col = 1 }, .file_id = 0, .is_pub = true };
+        try self.struct_infos.append(self.allocator, info);
+        self.checked.structs = self.struct_infos.items;
+        const t = Type{ .struct_t = info };
+        self.condvar_type = t;
         return t;
     }
 
@@ -5892,4 +5954,44 @@ test "sema rejects println for Optional of non-u8 slice" {
         \\}
         \\
     , "'std.io.println' does not support type 'Optional([]i32)'");
+}
+
+test "sema accepts Condvar methods" {
+    var ts = try TestSema.run(std.testing.allocator,
+        \\fn main() void {
+        \\    var m = std.sync.Mutex.init()
+        \\    var cv = std.sync.Condvar.init()
+        \\    m.lock()
+        \\    cv.wait(m)
+        \\    cv.wait(&m)
+        \\    cv.signal()
+        \\    cv.broadcast()
+        \\    m.unlock()
+        \\    cv.deinit()
+        \\    m.deinit()
+        \\}
+        \\
+    );
+    defer ts.deinit();
+    try std.testing.expect(ts.sema.diagnostic == null);
+}
+
+test "sema rejects Condvar.wait with non-Mutex argument" {
+    try expectSemaError(
+        \\fn main() void {
+        \\    var cv = std.sync.Condvar.init()
+        \\    cv.wait(1)
+        \\}
+        \\
+    , "'Condvar.wait' expects a Mutex, found 'i64'");
+}
+
+test "sema rejects unknown method on Condvar" {
+    try expectSemaError(
+        \\fn main() void {
+        \\    var cv = std.sync.Condvar.init()
+        \\    cv.destroy()
+        \\}
+        \\
+    , "Condvar has no method 'destroy' (supported: wait, signal, broadcast, deinit)");
 }

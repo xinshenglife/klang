@@ -3468,6 +3468,23 @@ const Gen = struct {
                 try self.emit("  {s} = load {s}, ptr {s}\n", .{ out, lt, ptr });
                 return .{ .repr = out, .ty = result_ty };
             },
+            .condvar_init => {
+                const result_ty = self.checked.exprType(expr);
+                const lt = try self.llvmTypeAlloc(result_ty);
+                const si = result_ty.struct_t;
+                const struct_lt = try std.fmt.allocPrint(self.allocator, "%struct.{s}", .{si.name});
+                const mem = try self.newTemp();
+                try self.emit("  {s} = call ptr @calloc(i64 1, i64 80)\n", .{mem});
+                const crc = try self.newTemp();
+                try self.emit("  {s} = call i32 @pthread_cond_init(ptr {s}, ptr null)\n", .{ crc, mem });
+                const ptr = try self.newAlloca(lt);
+                const f0 = try self.newTemp();
+                try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i32 0\n", .{ f0, struct_lt, ptr });
+                try self.emit("  store ptr {s}, ptr {s}\n", .{ mem, f0 });
+                const out = try self.newTemp();
+                try self.emit("  {s} = load {s}, ptr {s}\n", .{ out, lt, ptr });
+                return .{ .repr = out, .ty = result_ty };
+            },
             .rwlock_lock_read, .rwlock_unlock_read, .rwlock_lock_write, .rwlock_unlock_write, .rwlock_deinit => {
                 const rty = self.checked.exprType(receiver);
                 const si = if (rty == .pointer) rty.pointer.elem.struct_t else rty.struct_t;
@@ -3653,6 +3670,58 @@ const Gen = struct {
                         const ok = try self.newTemp();
                         try self.emit("  {s} = icmp eq i32 {s}, 0\n", .{ ok, rc });
                         return .{ .repr = ok, .ty = .bool_t };
+                    },
+                    else => unreachable,
+                }
+                return .{ .repr = "", .ty = .void };
+            },
+            .condvar_wait, .condvar_signal, .condvar_broadcast, .condvar_deinit => {
+                const rv = try self.genExpr(receiver);
+                const rty = self.checked.exprType(receiver);
+                var inner: []const u8 = undefined;
+                if (rty == .pointer) {
+                    const cond_struct_lt = try std.fmt.allocPrint(self.allocator, "%struct.{s}", .{rty.pointer.elem.struct_t.name});
+                    const f0 = try self.newTemp();
+                    try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i32 0\n", .{ f0, cond_struct_lt, rv.repr });
+                    inner = try self.newTemp();
+                    try self.emit("  {s} = load ptr, ptr {s}\n", .{ inner, f0 });
+                } else {
+                    const rlt = try self.llvmTypeAlloc(rty);
+                    inner = try self.newTemp();
+                    try self.emit("  {s} = extractvalue {s} {s}, 0\n", .{ inner, rlt, rv.repr });
+                }
+                switch (target) {
+                    .condvar_wait => {
+                        const av = try self.genExpr(args[0]);
+                        const aty = self.checked.exprType(args[0]);
+                        var mptr: []const u8 = undefined;
+                        if (aty == .pointer) {
+                            const m_si = aty.pointer.elem.struct_t;
+                            const m_struct_lt = try std.fmt.allocPrint(self.allocator, "%struct.{s}", .{m_si.name});
+                            const mf0 = try self.newTemp();
+                            try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i32 0\n", .{ mf0, m_struct_lt, av.repr });
+                            mptr = try self.newTemp();
+                            try self.emit("  {s} = load ptr, ptr {s}\n", .{ mptr, mf0 });
+                        } else {
+                            const mlt = try self.llvmTypeAlloc(aty);
+                            mptr = try self.newTemp();
+                            try self.emit("  {s} = extractvalue {s} {s}, 0\n", .{ mptr, mlt, av.repr });
+                        }
+                        const rc = try self.newTemp();
+                        try self.emit("  {s} = call i32 @pthread_cond_wait(ptr {s}, ptr {s})\n", .{ rc, inner, mptr });
+                    },
+                    .condvar_signal => {
+                        const rc = try self.newTemp();
+                        try self.emit("  {s} = call i32 @pthread_cond_signal(ptr {s})\n", .{ rc, inner });
+                    },
+                    .condvar_broadcast => {
+                        const rc = try self.newTemp();
+                        try self.emit("  {s} = call i32 @pthread_cond_broadcast(ptr {s})\n", .{ rc, inner });
+                    },
+                    .condvar_deinit => {
+                        const rc = try self.newTemp();
+                        try self.emit("  {s} = call i32 @pthread_cond_destroy(ptr {s})\n", .{ rc, inner });
+                        try self.emit("  call void @free(ptr {s})\n", .{inner});
                     },
                     else => unreachable,
                 }

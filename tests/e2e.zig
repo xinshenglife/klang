@@ -4380,6 +4380,67 @@ test "e2e: std.async.start runs worker concurrently" {
     );
 }
 
+test "e2e: run std.sync Condvar wait signal and broadcast" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\const WorkerError = error{Failed}
+        \\fn waiter(m: *std.sync.Mutex, cv: *std.sync.Condvar, ready: *std.sync.Atomic(i32)) Result(void, WorkerError) {
+        \\    m.lock()
+        \\    ready.fetchAdd(1)
+        \\    cv.wait(m)
+        \\    m.unlock()
+        \\    return .{ .ok = void }
+        \\}
+        \\fn main() void {
+        \\    var m = std.sync.Mutex.init()
+        \\    var cv = std.sync.Condvar.init()
+        \\    var ready = std.sync.Atomic(i32).init(0)
+        \\    const t1 = std.thread.spawn(waiter, .{ &m, &cv, &ready })
+        \\    const t2 = std.thread.spawn(waiter, .{ &m, &cv, &ready })
+        \\    const h1 = switch (t1) {
+        \\        .ok => |h| h,
+        \\        .err => |e| return,
+        \\    }
+        \\    const h2 = switch (t2) {
+        \\        .ok => |h| h,
+        \\        .err => |e| return,
+        \\    }
+        \\    while (ready.load() < 2) {
+        \\    }
+        \\    m.lock()
+        \\    cv.broadcast()
+        \\    m.unlock()
+        \\    const r1 = h1.join()
+        \\    const r2 = h2.join()
+        \\    switch (r1) {
+        \\        .ok => std.io.println("joined1"),
+        \\        .err => |e| switch (e) {
+        \\            .SpawnFailed => std.io.println("err1"),
+        \\        },
+        \\    }
+        \\    switch (r2) {
+        \\        .ok => std.io.println("joined2"),
+        \\        .err => |e| switch (e) {
+        \\            .SpawnFailed => std.io.println("err2"),
+        \\        },
+        \\    }
+        \\    m.deinit()
+        \\    cv.deinit()
+        \\}
+        \\
+    ;
+    try expectRunOutput(arena, &tmp, src,
+        \\joined1
+        \\joined2
+        \\
+    );
+}
+
 test "e2e: run std.sync Channel with threads" {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
