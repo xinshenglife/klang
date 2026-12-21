@@ -2,7 +2,7 @@
 
 klang 是一门底层系统语言：显式优先，隐式付费。完整语言规范见 [docs/spec-v1.1.md](docs/spec-v1.1.md)。
 
-当前仓库是 klang 工具链的里程碑 13：用 Zig 0.17.1 实现的 `klang` 命令行工具，进程内调用 LLVM-C API 完成后端优化与目标文件生成；在核心语法之上支持结构体、数组/切片、指针、`switch`、错误集/`Result`/`Optional`、`for`、结构体方法、`interface`/vtable 动态分发、整数与浮点类型转换、`comptime` 泛型函数与 `where` 静态分发、`if` 表达式、同模块多文件与 `pub` 可见性、自定义迭代器协议、同模块子包与 `import` 命名空间、`klang.mod` 依赖声明、`klang.lock` 与本地缓存外部模块导入、浮点类型 `f16/f32/f64/f128` 与浮点字面量/算术/比较/打印、`-Dtarget`/`-Doptimize` 构建参数与 `lib.klang` 静态库构建。
+当前仓库是 klang 工具链的里程碑 14：用 Zig 0.17.1 实现的 `klang` 命令行工具，进程内调用 LLVM-C API 完成后端优化与目标文件生成；在核心语法之上支持结构体、数组/切片、指针、`switch`、错误集/`Result`/`Optional`、`for`、结构体方法、`interface`/vtable 动态分发、整数与浮点类型转换、`comptime` 泛型函数与 `where` 静态分发、`if` 表达式、同模块多文件与 `pub` 可见性、自定义迭代器协议、同模块子包与 `import` 命名空间、`klang.mod` 依赖声明、`klang.lock` 与本地缓存外部模块导入、浮点类型 `f16/f32/f64/f128` 与浮点字面量/算术/比较/打印、`-Dtarget`/`-Doptimize` 构建参数、`lib.klang` 静态库构建与 128 位整数打印。
 
 ## 怎么跑
 
@@ -111,7 +111,7 @@ fn main() void {
 - 支持 `const`/`var`、算术/比较/逻辑（短路）表达式、多函数与递归、`if/else if/else`、`while`、`for`（数组/切片/字符串/范围/自定义迭代器，支持 `break`/`continue`）、`return`、`defer`（块级逆序执行，覆盖 return/break/continue）、方法调用糖 `x.f(y)` → `f(x, y)`（自动取址/解引用接收者）、结构体字段读写、数组/切片索引与切片、`&`/`*` 指针、复合字面量 `.{ ... }` / `Name{ ... }`、`switch`（整数/区间/错误标签/`Result`/`Optional`，穷尽检查与 payload 捕获）。
 - 自定义迭代器：`for` 对非内建类型查找 `iterate(self) I`，再对 `I` 查找 `next(self) Optional(T)`；每轮调用 `next()`，`.some` 绑定元素、`.none` 结束，可选索引从 0 递增。
 - 浮点：支持 `f16/f32/f64/f128` 类型、十进制小数/指数下划线字面量（默认 `f64`）、`-`、`+ - * / %`、比较与 `if` 条件；不支持整数与浮点隐式混合运算；`std.io.println` 支持 `f16/f32/f64`（6 位小数）。
-- `std.io.println` 支持字符串、布尔、≤64 位整数与 `f16/f32/f64`。
+- `std.io.println` 支持字符串、布尔、全部整数（含 `i128`/`u128`）与 `f16/f32/f64`。
 - 模块：项目根目录所有非测试 `.klang` 文件属于同一模块；顶层 `pub fn` / `pub const`（struct/error）/ `pub interface` 在模块内可见，非 `pub` 仅定义文件内可见；跨文件访问私有声明报错。
 - 子包：根目录下的子目录为独立子包；`import <module_path>/<rel_dir>`（支持 `import (...)` 分组）引入子包，以 `别名.<文件stem>.<声明>` 或 `别名.<声明>` 访问 `pub` 声明；支持函数、类型、接口、错误集、泛型与复合字面量；未知包、重复别名、导入根包、循环依赖与跨包私有访问报错。
 - 依赖：`klang.mod` 支持 `require (...)`/`require <module> <version> [as <alias>]` 与 `alias (...)`/`alias <name> = <module> <version>`；依赖从 `$KLANG_PATH/pkg/mod/<module>/<version>/`（未设置回退 `~/.klang`）加载，支持直接与传递依赖、完整模块路径/别名导入与多版本隔离；`klang.lock` 记录模块版本与 `h1:<sha256>` 哈希，构建/运行/测试时自动生成或校验，`klang get` 重新校验缓存并更新锁文件。

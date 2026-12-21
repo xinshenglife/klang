@@ -3173,3 +3173,35 @@ test "e2e: build library from lib.klang" {
     try expectExit(run_res, 1);
     try expectContains(run_res.stderr, "main.klang not found in current directory");
 }
+
+test "e2e: run 128-bit integer println" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\fn main() void {
+        \\    const a: i128 = 123456789012345678901234567890
+        \\    std.io.println(a)
+        \\    const b: i128 = -123456789012345678901234567890
+        \\    std.io.println(b)
+        \\    const c: u128 = 340282366920938463463374607431768211455
+        \\    std.io.println(c)
+        \\    const d: i128 = -170141183460469231731687303715884105728
+        \\    std.io.println(d)
+        \\    const z: u128 = 0
+        \\    std.io.println(z)
+        \\}
+        \\
+    ;
+    try expectRunOutput(arena, &tmp, src,
+        \\123456789012345678901234567890
+        \\-123456789012345678901234567890
+        \\340282366920938463463374607431768211455
+        \\-170141183460469231731687303715884105728
+        \\0
+        \\
+    );
+}
