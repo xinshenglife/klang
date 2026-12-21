@@ -80,6 +80,7 @@ pub const Expr = struct {
         bool_lit: bool,
         string_lit: []const u8,
         ident: []const u8,
+        undefined_lit,
         enum_lit: []const u8,
         composite: struct { type_name: ?[]const u8, entries: []const CompositeEntry },
         unary: struct { op: UnaryOp, operand: *Expr },
@@ -245,6 +246,7 @@ pub fn cloneExpr(a: std.mem.Allocator, expr: *const Expr, subst: *const TypeSubs
         .bool_lit => |v| .{ .bool_lit = v },
         .string_lit => |v| .{ .string_lit = v },
         .ident => |name| .{ .ident = subst.get(name) orelse name },
+        .undefined_lit => .undefined_lit,
         .enum_lit => |tag| .{ .enum_lit = tag },
         .composite => |c| blk: {
             const entries = try a.alloc(CompositeEntry, c.entries.len);

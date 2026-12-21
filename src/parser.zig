@@ -1043,7 +1043,12 @@ pub const Parser = struct {
             .string_literal => return self.makeExpr(loc, .{ .string_lit = tok.lexeme }),
             .keyword_true => return self.makeExpr(loc, .{ .bool_lit = true }),
             .keyword_false => return self.makeExpr(loc, .{ .bool_lit = false }),
-            .identifier => return self.makeExpr(loc, .{ .ident = tok.lexeme }),
+            .identifier => {
+                if (std.mem.eql(u8, tok.lexeme, "undefined")) {
+                    return self.makeExpr(loc, .undefined_lit);
+                }
+                return self.makeExpr(loc, .{ .ident = tok.lexeme });
+            },
             .keyword_switch => {
                 self.pos -= 1;
                 return self.parseSwitch();

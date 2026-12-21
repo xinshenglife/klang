@@ -4,9 +4,9 @@
 
 ## 目标
 
-按 `docs/spec-v1.1.md` 实现 klang 语言编译器与工具链。当前处于里程碑 19：Zig 0.17.1 实现，进程内 LLVM-C API 完成 IR 解析/验证/优化/目标文件生成，`zig cc` 负责链接；在里程碑 18 基础上支持 `std.mem.Allocator` 与 `std.heap.page_allocator` 的 `alloc`/`free`。
+按 `docs/spec-v1.1.md` 实现 klang 语言编译器与工具链。当前处于里程碑 20：Zig 0.17.1 实现，进程内 LLVM-C API 完成 IR 解析/验证/优化/目标文件生成，`zig cc` 负责链接；在里程碑 19 基础上支持 `undefined` 初始化表达式。
 
-## 边界（里程碑 19 已实现）
+## 边界（里程碑 20 已实现）
 
 - 类型：`void`、`bool`、`i8/i16/i32/i64/i128`、`u8/u16/u32/u64/u128`、`usize`(=u64)、`isize`(=i64)、`f16/f32/f64/f128`、`[]const u8`（字符串/字节切片）、`[N]T`、`[]T`/`[]const T`、`*T`/`*const T`、命名结构体、错误集 `error{...}` 与并集 `A | B`、`Result(T, E)`、`Optional(T)`、`interface` 类型。
 - 顶层声明：`const Name = struct { field: Type, ... }`、`const Name = error{Tag, ...}`、`interface Name { fn method(self: *Self, ...) Ret ... }`、函数；接收者方法语法 `fn (self: T) name(...) Ret { ... }` 等价于首参 `self: T` 的普通函数；同名方法可按接收者类型区分。
@@ -16,7 +16,7 @@
 - 模块：项目根目录全部非测试 `.klang` 文件合并为同一模块；顶层 `pub fn` / `pub const`（struct/error）/ `pub interface` 在模块内自动可见，非 `pub` 声明仅定义文件内可见；跨文件访问私有函数/类型/方法报错；同模块顶层声明共享命名空间且重名报错；`klang test` 测试文件链接同模块非 `main` 库文件中的 `pub` 声明。
 - 子包：项目根目录下的子目录（排除 `test/`、构建目录与 `*_test.klang`）各自为独立子包；支持 `import <module_path>/<rel_dir>` 与分组 `import (...)`；导入别名为相对目录最后一段，用 `别名.<文件stem>.<声明>` 或 `别名.<声明>` 访问子包 `pub` 声明（函数、类型、接口、错误集、泛型、复合字面量、接口 `from`）；子包内同包 `pub` 跨文件可见、非 `pub` 仅文件内可见；子包间支持相互导入，未知包、重复别名、导入根包、循环依赖与跨包私有访问报错。
 - 依赖：`klang.mod` 支持 `module`、`version`、`require (...)`/`require <module> <version> [as <alias>]`、`alias (...)`/`alias <name> = <module> <version>`，校验同一模块第二次 require 必须用别名、别名不得与模块路径最后一段冲突、别名指向已 require 的模块版本；`build`/`run`/`test` 从 `$KLANG_PATH/pkg/mod/<module>/<version>/`（未设置回退 `~/.klang`）加载直接与传递依赖（源码根为缓存版本目录下 `src/`（存在时）或版本目录），支持按完整模块路径、默认版本、require `as` 别名与 `alias` 声明导入外部包、多版本隔离；自动生成/校验 `klang.lock`（模块版本与每个依赖 `h1:<sha256>` 哈希，不匹配报错）；`klang get` 校验本地缓存并重写锁文件。
-- 声明：`var name: Type = expr`、`const name: Type = expr`；省略类型时由初始化表达式推断（整数字面量推断为 `i64`）。
+- 声明：`var name: Type = expr`、`const name: Type = expr`；省略类型时由初始化表达式推断（整数字面量推断为 `i64`）；`undefined` 仅可用于有明确期望类型的初始化/赋值位置（无期望类型或 `void` 报错），代码生成 `undef`。
 - 表达式：整数字面量（十进制、`0x`、`0b`、下划线）、浮点字面量（十进制小数/指数、下划线，默认 `f64`）、布尔、字符串、标识符、`void`、`.Tag` 错误标签、一元 `-` `!` `&` `*`、算术 `+ - * / %`、比较 `== != < <= > >=`、逻辑 `&& ||`（短路）、括号、函数调用、方法调用糖 `x.f(...)` → `f(x, ...)`（首参为 `*T` 且接收者为可变左值时自动取址，首参为值且接收者为指针时自动解引用）、字段访问 `x.f` 与 `.len`、索引 `a[i]`、切片 `a[start..end]`/`a[start..]`、复合字面量 `.{ ... }` / `Name{ ... }`、`switch` 表达式。
 - 语句：声明、左值赋值与复合赋值 `= += -= *= /= %=`（目标可为标识符、字段、索引、解引用）、`if/else if/else`、`while`、`for`、`break`/`continue`、`return`、`defer`（块级作用域，逆序执行，覆盖 return/break/continue 路径）、嵌套块、表达式语句（函数调用、方法调用、`switch`）。
 - 结构体：值语义传参/返回/赋值；字段读写与嵌套；结构体字面量字段顺序任意但须完整且不重复；递归结构体必须经指针/切片间接。

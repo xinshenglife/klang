@@ -3422,3 +3422,29 @@ test "e2e: run allocator alloc and free" {
         \\
     );
 }
+
+test "e2e: run undefined initializer" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\fn main() void {
+        \\    var buf: [4]u8 = undefined
+        \\    buf[0] = 65
+        \\    buf[1] = 66
+        \\    std.io.println(buf[0..2])
+        \\    var x: i32 = undefined
+        \\    x = 7
+        \\    std.io.println(x)
+        \\}
+        \\
+    ;
+    try expectRunOutput(arena, &tmp, src,
+        \\AB
+        \\7
+        \\
+    );
+}

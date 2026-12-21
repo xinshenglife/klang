@@ -1219,6 +1219,11 @@ pub const Sema = struct {
                 if (std.mem.eql(u8, name, "void")) break :blk .void;
                 return self.fail(expr.loc, "undefined identifier '{s}'", .{name});
             },
+            .undefined_lit => blk: {
+                const exp = expected orelse return self.fail(expr.loc, "cannot infer type of 'undefined'", .{});
+                if (exp == .void) return self.fail(expr.loc, "'undefined' cannot have type 'void'", .{});
+                break :blk exp;
+            },
             .enum_lit => |tag| blk: {
                 const exp = expected orelse return self.fail(expr.loc, "cannot infer error set for '.{s}'", .{tag});
                 if (exp != .error_set) {
@@ -2611,6 +2616,26 @@ test "sema accepts allocator alloc and free" {
     );
     defer ts.deinit();
     try std.testing.expect(ts.sema.diagnostic == null);
+}
+
+test "sema accepts undefined with expected type and rejects inference" {
+    var ts = try TestSema.run(std.testing.allocator,
+        \\fn main() void {
+        \\    var buf: [4]u8 = undefined
+        \\    var x: i32 = undefined
+        \\    x = 1
+        \\    buf[0] = 65
+        \\}
+        \\
+    );
+    defer ts.deinit();
+    try std.testing.expect(ts.sema.diagnostic == null);
+    try expectSemaError(
+        \\fn main() void {
+        \\    const x = undefined
+        \\}
+        \\
+    , "cannot infer type of 'undefined'");
 }
 
 test "sema rejects invalid allocator calls" {

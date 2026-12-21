@@ -859,6 +859,9 @@ const Gen = struct {
                 }
                 unreachable;
             },
+            .undefined_lit => {
+                return .{ .repr = "undef", .ty = self.checked.exprType(expr) };
+            },
             .enum_lit => |tag| {
                 const id = self.checked.errorTagId(tag).?;
                 const repr = try std.fmt.allocPrint(self.allocator, "{d}", .{id});
