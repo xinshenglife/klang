@@ -68,6 +68,7 @@ const Gen = struct {
     uses_print_u128: bool = false,
     uses_print_i128: bool = false,
     uses_bool_puts: bool = false,
+    emitted_err_tags: std.AutoHashMapUnmanaged(i32, void) = .empty,
     last_switch_diverged: bool = false,
 
     fn newTemp(self: *Gen) ![]const u8 {
@@ -1775,6 +1776,15 @@ const Gen = struct {
         }
     }
 
+    fn ensureErrorTagGlobal(self: *Gen, tag: []const u8, id: i32) ![]const u8 {
+        const name = try std.fmt.allocPrint(self.allocator, "@.err.{d}", .{id});
+        if (!self.emitted_err_tags.contains(id)) {
+            try self.emitted_err_tags.put(self.allocator, id, {});
+            try self.emitGlobal("{s} = private unnamed_addr constant [{d} x i8] c\"{s}\\00\", align 1\n", .{ name, tag.len + 1, tag });
+        }
+        return name;
+    }
+
     fn emitPrintln(self: *Gen, val: Val, ty: Type) !void {
         switch (ty) {
             .str, .slice => {
@@ -1787,6 +1797,24 @@ const Gen = struct {
                 try self.emit("  {s} = extractvalue {s} {s}, 1\n", .{ len_t, lt, val.repr });
                 try self.emit("  {s} = trunc i64 {s} to i32\n", .{ len32_t, len_t });
                 try self.emit("  call i32 (ptr, ...) @printf(ptr {s}, i32 {s}, ptr {s})\n", .{ fmt_name, len32_t, ptr_t });
+            },
+            .error_set => |es| {
+                if (es.tags.len == 0) {
+                    const p = try self.ensureErrorTagGlobal("error", -1);
+                    try self.emit("  call i32 @puts(ptr {s})\n", .{p});
+                    return;
+                }
+                var ptr_name = try self.ensureErrorTagGlobal(es.tags[es.tags.len - 1], self.checked.errorTagId(es.tags[es.tags.len - 1]).?);
+                for (es.tags[0 .. es.tags.len - 1]) |tag| {
+                    const id = self.checked.errorTagId(tag).?;
+                    const tag_ptr = try self.ensureErrorTagGlobal(tag, id);
+                    const cmp = try self.newTemp();
+                    const sel = try self.newTemp();
+                    try self.emit("  {s} = icmp eq i32 {s}, {d}\n", .{ cmp, val.repr, id });
+                    try self.emit("  {s} = select i1 {s}, ptr {s}, ptr {s}\n", .{ sel, cmp, tag_ptr, ptr_name });
+                    ptr_name = sel;
+                }
+                try self.emit("  call i32 @puts(ptr {s})\n", .{ptr_name});
             },
             .bool_t => {
                 if (!self.uses_bool_puts) {

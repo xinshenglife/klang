@@ -3289,3 +3289,30 @@ test "e2e: list vet and mod download commands" {
     try expectExit(bad_vet_args, 2);
     try expectContains(bad_vet_args.stderr, "'klang vet' takes no arguments");
 }
+
+test "e2e: run error set println" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\const E = error{FileNotFound, BadInput}
+        \\fn main() void {
+        \\    const e: E = .FileNotFound
+        \\    std.io.println(e)
+        \\    const r: Result(i32, E) = .{ .err = .BadInput }
+        \\    switch (r) {
+        \\        .ok => |v| std.io.println(v),
+        \\        .err => |err| std.io.println(err),
+        \\    }
+        \\}
+        \\
+    ;
+    try expectRunOutput(arena, &tmp, src,
+        \\FileNotFound
+        \\BadInput
+        \\
+    );
+}

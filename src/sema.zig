@@ -1958,7 +1958,7 @@ pub const Sema = struct {
                                 return self.fail(args[0].loc, "'std.io.println' does not support type '{s}' in milestone 2", .{d});
                             }
                         },
-                        .int => {},
+                        .int, .error_set => {},
                         .float => |ft| {
                             if (ft.bits > 64) {
                                 const d = try self.typeDesc(t);
@@ -2530,6 +2530,19 @@ test "sema rejects println for f128" {
         \\}
         \\
     , "'std.io.println' does not support type 'f128' in milestone 2");
+}
+
+test "sema accepts println for error sets" {
+    var ts = try TestSema.run(std.testing.allocator,
+        \\const E = error{A, B}
+        \\fn main() void {
+        \\    const e: E = .A
+        \\    std.io.println(e)
+        \\}
+        \\
+    );
+    defer ts.deinit();
+    try std.testing.expect(ts.sema.diagnostic == null);
 }
 
 test "sema accepts println for 128-bit integers" {
