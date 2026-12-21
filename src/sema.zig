@@ -312,6 +312,7 @@ pub const Sema = struct {
     specs: std.ArrayList(Specialization) = .empty,
     next_mono_id: usize = 0,
     allow_self_type: bool = false,
+    require_main: bool = true,
     resolving_types: std.StringHashMapUnmanaged(void) = .empty,
     loop_depth: usize = 0,
     next_error_tag_id: i32 = 0,
@@ -759,16 +760,17 @@ pub const Sema = struct {
         for (program.funcs) |*func| {
             if (std.mem.eql(u8, func.name, "main")) main_func = func;
         }
-        const main = main_func orelse {
+        if (main_func) |main| {
+            if (main.params.len != 0) {
+                return self.fail(main.loc, "main must take no parameters", .{});
+            }
+            self.current_file_id = main.file_id;
+            const main_ret = try self.resolveType(main.return_type);
+            if (main_ret != .void) {
+                return self.fail(main.loc, "main must return void", .{});
+            }
+        } else if (self.require_main) {
             return self.fail(.{ .line = 1, .col = 1 }, "missing main function", .{});
-        };
-        if (main.params.len != 0) {
-            return self.fail(main.loc, "main must take no parameters", .{});
-        }
-        self.current_file_id = main.file_id;
-        const main_ret = try self.resolveType(main.return_type);
-        if (main_ret != .void) {
-            return self.fail(main.loc, "main must return void", .{});
         }
 
         // Pass 5: check function bodies and monomorphized specializations.

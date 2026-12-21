@@ -2,7 +2,7 @@
 
 klang 是一门底层系统语言：显式优先，隐式付费。完整语言规范见 [docs/spec-v1.1.md](docs/spec-v1.1.md)。
 
-当前仓库是 klang 工具链的里程碑 12：用 Zig 0.17.1 实现的 `klang` 命令行工具，进程内调用 LLVM-C API 完成后端优化与目标文件生成；在核心语法之上支持结构体、数组/切片、指针、`switch`、错误集/`Result`/`Optional`、`for`、结构体方法、`interface`/vtable 动态分发、整数与浮点类型转换、`comptime` 泛型函数与 `where` 静态分发、`if` 表达式、同模块多文件与 `pub` 可见性、自定义迭代器协议、同模块子包与 `import` 命名空间、`klang.mod` 依赖声明、`klang.lock` 与本地缓存外部模块导入、浮点类型 `f16/f32/f64/f128` 与浮点字面量/算术/比较/打印、`-Dtarget`/`-Doptimize` 构建参数。
+当前仓库是 klang 工具链的里程碑 13：用 Zig 0.17.1 实现的 `klang` 命令行工具，进程内调用 LLVM-C API 完成后端优化与目标文件生成；在核心语法之上支持结构体、数组/切片、指针、`switch`、错误集/`Result`/`Optional`、`for`、结构体方法、`interface`/vtable 动态分发、整数与浮点类型转换、`comptime` 泛型函数与 `where` 静态分发、`if` 表达式、同模块多文件与 `pub` 可见性、自定义迭代器协议、同模块子包与 `import` 命名空间、`klang.mod` 依赖声明、`klang.lock` 与本地缓存外部模块导入、浮点类型 `f16/f32/f64/f128` 与浮点字面量/算术/比较/打印、`-Dtarget`/`-Doptimize` 构建参数与 `lib.klang` 静态库构建。
 
 ## 怎么跑
 
@@ -26,7 +26,7 @@ cd examples/hello
 | 命令 | 说明 |
 |---|---|
 | `klang version` | 输出版本 `klang 0.1.0-dev` |
-| `klang build [-Dtarget=...] [-Doptimize=...]` | 读取当前目录 `klang.mod`、根目录非测试 `.klang` 文件与子包目录 `.klang` 文件（含 `main.klang`），生成 `.klang/out/<name>.ll`、`.obj` 并链接为可执行文件；支持 `Debug`/`ReleaseSafe`/`ReleaseFast`/`ReleaseSmall` 与交叉目标（如 `aarch64-linux`、`x86_64-windows`） |
+| `klang build [-Dtarget=...] [-Doptimize=...]` | 读取当前目录 `klang.mod`、根目录非测试 `.klang` 文件与子包目录 `.klang` 文件；含 `main.klang` 时生成 `.klang/out/<name>.ll`、`.obj` 并链接为可执行文件；仅含 `lib.klang` 时生成 `.klang/out/<name>.ll`、`.obj` 与静态库 `<name>.lib`（Windows）或 `<name>.a`；支持 `Debug`/`ReleaseSafe`/`ReleaseFast`/`ReleaseSmall` 与交叉目标（如 `aarch64-linux`、`x86_64-windows`） |
 | `klang run [-Dtarget=...] [-Doptimize=...]` | 构建并运行产物，透传退出码 |
 | `klang test [-Dtarget=...] [-Doptimize=...]` | 发现 `*_test.klang` 与 `test/` 下 `.klang` 文件，逐个与同模块库文件、子包及外部依赖合并编译运行；退出码 0 记 `ok`，否则 `FAIL` |
 | `klang get` | 校验本地缓存中的依赖并生成/更新 `klang.lock`（不联网） |

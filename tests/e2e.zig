@@ -3140,3 +3140,36 @@ test "e2e: build optimize modes and cross target" {
         try expectContains(empty_target.stderr, "-Dtarget requires a value");
     }
 }
+
+test "e2e: build library from lib.klang" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "klang.mod", .data = hello_mod });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "lib.klang",
+        .data = "pub fn add(a: i32, b: i32) i32 {\n    return a + b\n}\n",
+    });
+    const res = try runKlang(arena, tmp.dir, &.{"build"});
+    defer gpa.free(res.stdout);
+    defer gpa.free(res.stderr);
+    try expectExit(res, 0);
+    try std.testing.expectEqualStrings("", res.stderr);
+
+    const ll = try tmp.dir.readFileAlloc(io, ".klang/out/myapp.ll", arena, .limited(1 << 20));
+    try expectContains(ll, "define i32 @add(i32 %arg.0, i32 %arg.1)");
+    const lib_suffix = if (builtin.os.tag == .windows) ".lib" else ".a";
+    const lib_path = try std.fmt.allocPrint(arena, ".klang/out/myapp{s}", .{lib_suffix});
+    const archive = try tmp.dir.readFileAlloc(io, lib_path, arena, .limited(1 << 20));
+    try std.testing.expect(archive.len >= 8);
+    try std.testing.expectEqualStrings("!<arch>\n", archive[0..8]);
+
+    const run_res = try runKlang(arena, tmp.dir, &.{"run"});
+    defer gpa.free(run_res.stdout);
+    defer gpa.free(run_res.stderr);
+    try expectExit(run_res, 1);
+    try expectContains(run_res.stderr, "main.klang not found in current directory");
+}

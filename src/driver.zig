@@ -164,8 +164,8 @@ fn parseModule(
     };
 }
 
-fn compileParsed(arena: std.mem.Allocator, stderr: *Io.Writer, parsed: *const ParsedModule) !?[]const u8 {
-    var s = sema.Sema{ .allocator = arena };
+fn compileParsed(arena: std.mem.Allocator, stderr: *Io.Writer, parsed: *const ParsedModule, require_main: bool) !?[]const u8 {
+    var s = sema.Sema{ .allocator = arena, .require_main = require_main };
     s.check(&parsed.program) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Semantic => {
@@ -265,7 +265,7 @@ fn compileAndLink(
     const resolved_target: ?ResolvedTarget = if (options.target) |t| ((try resolveTarget(arena, stderr, t)) orelse return error.Reported) else null;
     const opt_cfg = optimizeConfig(options.optimize);
     const parsed = (try parseModule(arena, stderr, files, modules)) orelse return error.Reported;
-    const ir = (try compileParsed(arena, stderr, &parsed)) orelse return error.Reported;
+    const ir = (try compileParsed(arena, stderr, &parsed, true)) orelse return error.Reported;
 
     cwd_dir.createDirPath(io, out_dir) catch |err| {
         try stderr.print("error: cannot create output directory '{s}': {s}\n", .{ out_dir, @errorName(err) });
@@ -313,6 +313,56 @@ fn compileAndLink(
     const cwd_path = try std.process.currentPathAlloc(io, arena);
     const exe_abs = try std.fs.path.join(arena, &.{ cwd_path, exe_rel });
     return .{ .exe_abs = exe_abs };
+}
+
+fn compileLibrary(
+    arena: std.mem.Allocator,
+    io: Io,
+    cwd_dir: Io.Dir,
+    stderr: *Io.Writer,
+    files: []const SourceFile,
+    modules: []const packages.ModuleSpec,
+    base_name: []const u8,
+    options: BuildOptions,
+) !void {
+    const resolved_target: ?ResolvedTarget = if (options.target) |t| ((try resolveTarget(arena, stderr, t)) orelse return error.Reported) else null;
+    const opt_cfg = optimizeConfig(options.optimize);
+    const parsed = (try parseModule(arena, stderr, files, modules)) orelse return error.Reported;
+    const ir = (try compileParsed(arena, stderr, &parsed, false)) orelse return error.Reported;
+
+    cwd_dir.createDirPath(io, out_dir) catch |err| {
+        try stderr.print("error: cannot create output directory '{s}': {s}\n", .{ out_dir, @errorName(err) });
+        return error.Reported;
+    };
+    const ir_rel = try std.fmt.allocPrint(arena, "{s}/{s}.ll", .{ out_dir, base_name });
+    const obj_rel = try std.fmt.allocPrint(arena, "{s}/{s}.obj", .{ out_dir, base_name });
+    const lib_suffix = if (builtin.os.tag == .windows) ".lib" else ".a";
+    const lib_rel = try std.fmt.allocPrint(arena, "{s}/{s}{s}", .{ out_dir, base_name, lib_suffix });
+
+    cwd_dir.writeFile(io, .{ .sub_path = ir_rel, .data = ir }) catch |err| {
+        try stderr.print("error: cannot write '{s}': {s}\n", .{ ir_rel, @errorName(err) });
+        return error.Reported;
+    };
+    var llvm_err: []const u8 = "";
+    const llvm_triple: ?[]const u8 = if (resolved_target) |rt| rt.llvm_triple else null;
+    if (!llvm_c.emitObject(arena, ir, obj_rel, llvm_triple, opt_cfg.level, opt_cfg.passes, &llvm_err)) {
+        try stderr.print("error: {s}\n", .{llvm_err});
+        return error.Reported;
+    }
+
+    const result = std.process.run(arena, io, .{
+        .argv = &.{ "zig", "ar", "rcs", lib_rel, obj_rel },
+        .cwd = .{ .dir = cwd_dir },
+        .stdout_limit = .limited(1 << 20),
+        .stderr_limit = .limited(1 << 20),
+    }) catch |err| {
+        try stderr.print("error: failed to invoke 'zig ar': {s}\n", .{@errorName(err)});
+        return error.Reported;
+    };
+    if (!result.term.success()) {
+        try stderr.print("error: 'zig ar' failed\n{s}", .{result.stderr});
+        return error.Reported;
+    }
 }
 
 fn runExecutable(io: Io, cwd_dir: Io.Dir, exe_abs: []const u8) !?u8 {
@@ -557,6 +607,27 @@ fn appendExternalFiles(
     return list.toOwnedSlice(arena);
 }
 
+const BuildSourceSet = struct {
+    files: []SourceFile,
+    is_library: bool,
+};
+
+fn loadBuildSources(arena: std.mem.Allocator, io: Io, cwd_dir: Io.Dir, stderr: *Io.Writer) !?BuildSourceSet {
+    const paths = (try collectRootModuleFiles(arena, io, cwd_dir, stderr)) orelse return null;
+    var has_main = false;
+    var has_lib = false;
+    for (paths.items) |path| {
+        if (std.mem.eql(u8, path, "main.klang")) has_main = true;
+        if (std.mem.eql(u8, path, "lib.klang")) has_lib = true;
+    }
+    if (!has_main and !has_lib) {
+        try stderr.writeAll("error: main.klang not found in current directory\n");
+        return null;
+    }
+    const files = (try loadSourceFiles(arena, io, cwd_dir, stderr, paths.items)) orelse return null;
+    return .{ .files = files, .is_library = !has_main and has_lib };
+}
+
 pub fn build(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, stderr: *Io.Writer, klang_path: []const u8, options: BuildOptions) !u8 {
     _ = stdout;
     const cwd_dir = Io.Dir.cwd();
@@ -565,12 +636,19 @@ pub fn build(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, stderr: *Io.W
         else => return err,
     };
     const deps = (try prepareDependencies(arena, io, cwd_dir, stderr, manifest, klang_path, false)) orelse return 1;
-    const root_files = (try loadModuleSources(arena, io, cwd_dir, stderr, true)) orelse return 1;
-    const files = try appendExternalFiles(arena, root_files, deps.files);
-    _ = compileAndLink(arena, io, cwd_dir, stderr, files, deps.modules, mod.artifactName(manifest.module_path), options) catch |err| switch (err) {
-        error.Reported => return 1,
-        else => return err,
-    };
+    const sources = (try loadBuildSources(arena, io, cwd_dir, stderr)) orelse return 1;
+    const files = try appendExternalFiles(arena, sources.files, deps.files);
+    if (sources.is_library) {
+        compileLibrary(arena, io, cwd_dir, stderr, files, deps.modules, mod.artifactName(manifest.module_path), options) catch |err| switch (err) {
+            error.Reported => return 1,
+            else => return err,
+        };
+    } else {
+        _ = compileAndLink(arena, io, cwd_dir, stderr, files, deps.modules, mod.artifactName(manifest.module_path), options) catch |err| switch (err) {
+            error.Reported => return 1,
+            else => return err,
+        };
+    }
     return 0;
 }
 
