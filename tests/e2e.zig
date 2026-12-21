@@ -3856,6 +3856,78 @@ test "e2e: run ArrayList resize and capacity helpers" {
     );
 }
 
+test "e2e: run function values and Optional Result combinators" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\const MyError = error{Bad, Worse}
+        \\const OtherError = error{Plain}
+        \\fn apply(x: i32, f: fn(i32) i32) i32 {
+        \\    return f(x)
+        \\}
+        \\fn makeAdder() fn(i32) i32 {
+        \\    return fn(x: i32) i32 { return x + 1 }
+        \\}
+        \\fn main() void {
+        \\    const f = fn(x: i32) i32 { return x * 2 }
+        \\    std.io.println(f(21))
+        \\    std.io.println(apply(5, fn(v: i32) i32 { return v + 1 }))
+        \\    const h = makeAdder()
+        \\    std.io.println(h(4))
+        \\    const opt: Optional(i32) = .{ .some = 5 }
+        \\    const none: Optional(i32) = .{ .none }
+        \\    std.io.println(Optional.unwrapOr(opt, 9))
+        \\    std.io.println(Optional.unwrapOr(none, 9))
+        \\    const mapped = Optional.map(opt, fn(v: i32) i32 { return v + 1 })
+        \\    std.io.println(switch (mapped) {
+        \\        .some => |v| v,
+        \\        .none => 0,
+        \\    })
+        \\    const mapped_none = Optional.map(none, fn(v: i32) i32 { return v + 1 })
+        \\    std.io.println(switch (mapped_none) {
+        \\        .some => |v| v,
+        \\        .none => 0,
+        \\    })
+        \\    const r: Result(i32, MyError) = .{ .ok = 10 }
+        \\    const rm = Result.map(r, fn(v: i32) i32 { return v * 3 })
+        \\    std.io.println(switch (rm) {
+        \\        .ok => |v| v,
+        \\        .err => |e| 0,
+        \\    })
+        \\    const re: Result(i32, MyError) = .{ .err = .Bad }
+        \\    const re2 = Result.map_err(re, fn(e: MyError) OtherError {
+        \\        return switch (e) {
+        \\            .Bad => .Plain,
+        \\            .Worse => .Plain,
+        \\        }
+        \\    })
+        \\    switch (re2) {
+        \\        .ok => |v| std.io.println(v),
+        \\        .err => |e| switch (e) {
+        \\            .Plain => std.io.println("plain"),
+        \\        },
+        \\    }
+        \\}
+        \\
+    ;
+    try expectRunOutput(arena, &tmp, src,
+        \\42
+        \\6
+        \\5
+        \\5
+        \\9
+        \\6
+        \\0
+        \\30
+        \\plain
+        \\
+    );
+}
+
 test "e2e: get adds cached dependencies with alias" {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();

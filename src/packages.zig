@@ -650,6 +650,10 @@ const Rewriter = struct {
             .generic => |*g| {
                 for (g.args) |arg| try self.rewriteType(@constCast(arg));
             },
+            .fn_type => |*ft| {
+                for (ft.params) |param| try self.rewriteType(@constCast(param));
+                try self.rewriteType(@constCast(ft.ret));
+            },
         }
     }
 
@@ -807,6 +811,17 @@ const Rewriter = struct {
                 try self.rewriteExpr(@constCast(ie.cond));
                 try self.rewriteExpr(@constCast(ie.then_expr));
                 try self.rewriteExpr(@constCast(ie.else_expr));
+            },
+            .func_lit => {
+                const fl = &expr.kind.func_lit;
+                for (@constCast(fl.params)) |*p| {
+                    try self.rewriteType(&p.ty);
+                }
+                try self.rewriteType(&fl.return_type);
+                try self.scopes.push();
+                for (fl.params) |p| try self.scopes.define(p.name);
+                try self.rewriteBlock(fl.body);
+                self.scopes.pop();
             },
         }
     }

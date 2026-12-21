@@ -124,6 +124,7 @@ const Gen = struct {
             .result_t => |r| try std.fmt.allocPrint(self.allocator, "{{ i8, {s}, {s} }}", .{ try self.payloadType(r.ok.*), try self.payloadType(r.err.*) }),
             .optional_t => |o| try std.fmt.allocPrint(self.allocator, "{{ i8, {s} }}", .{try self.payloadType(o.payload.*)}),
             .interface_t => |i| try std.fmt.allocPrint(self.allocator, "%klang.iface.{s}", .{i.name}),
+            .func_t => "ptr",
             .allocator => "i8",
             .self_t => unreachable,
         };
@@ -929,6 +930,13 @@ const Gen = struct {
             .range => unreachable,
             .switch_expr => return self.genSwitch(expr),
             .if_expr => return self.genIfExpr(expr),
+            .func_lit => {
+                const symbol = self.checked.func_lit_symbols.get(expr).?;
+                return .{
+                    .repr = try std.fmt.allocPrint(self.allocator, "@{s}", .{symbol}),
+                    .ty = self.checked.exprType(expr),
+                };
+            },
         }
     }
 
@@ -1518,7 +1526,6 @@ const Gen = struct {
     }
 
     fn genCall(self: *Gen, expr: *const ast.Expr, callee: []const u8, args: []const *ast.Expr) anyerror!Val {
-        _ = callee;
         const target = self.checked.call_targets.get(expr).?;
         switch (target) {
             .user => |symbol| {
@@ -1526,6 +1533,26 @@ const Gen = struct {
                 const skip = args.len - f.params.len;
                 const arg_str = try self.genArgs(f, args[skip..]);
                 return self.emitUserCall(f, arg_str);
+            },
+            .func_value => |ft| {
+                const slot = self.lookupVar(callee).?;
+                const fptr = try self.newTemp();
+                try self.emit("  {s} = load ptr, ptr {s}\n", .{ fptr, slot.alloca });
+                var buf: std.ArrayList(u8) = .empty;
+                for (args, 0..) |arg, i| {
+                    if (i > 0) try buf.appendSlice(self.allocator, ", ");
+                    const val = try self.genArgVal(arg, ft.params[i]);
+                    const lt = try self.llvmTypeAlloc(ft.params[i]);
+                    try buf.print(self.allocator, "{s} {s}", .{ lt, val.repr });
+                }
+                if (ft.ret == .void) {
+                    try self.emit("  call void {s}({s})\n", .{ fptr, buf.items });
+                    return .{ .repr = "", .ty = .void };
+                }
+                const rt = try self.llvmTypeAlloc(ft.ret);
+                const t = try self.newTemp();
+                try self.emit("  {s} = call {s} {s}({s})\n", .{ t, rt, fptr, buf.items });
+                return .{ .repr = t, .ty = ft.ret };
             },
             else => unreachable,
         }
@@ -1546,6 +1573,169 @@ const Gen = struct {
         _ = name;
         const target = self.checked.call_targets.get(expr).?;
         switch (target) {
+            .optional_unwrap_or => {
+                const opt_val = try self.genExpr(args[0]);
+                const ot = self.checked.exprType(args[0]);
+                const payload = ot.optional_t.payload.*;
+                const opt_lt = try self.llvmTypeAlloc(ot);
+                const plt = try self.payloadType(payload);
+                const tag = try self.newTemp();
+                try self.emit("  {s} = extractvalue {s} {s}, 0\n", .{ tag, opt_lt, opt_val.repr });
+                const some_val = try self.newTemp();
+                try self.emit("  {s} = extractvalue {s} {s}, 1\n", .{ some_val, opt_lt, opt_val.repr });
+                const def_val = try self.genArgVal(args[1], payload);
+                const res_ptr = try self.newAlloca(plt);
+                const is_some = try self.newTemp();
+                try self.emit("  {s} = icmp ne i8 {s}, 0\n", .{ is_some, tag });
+                const some_lbl = try self.newLabel();
+                const none_lbl = try self.newLabel();
+                const merge_lbl = try self.newLabel();
+                try self.emit("  br i1 {s}, label %{s}, label %{s}\n", .{ is_some, some_lbl, none_lbl });
+                self.startBlock(some_lbl);
+                try self.emit("  store {s} {s}, ptr {s}\n", .{ plt, some_val, res_ptr });
+                try self.emit("  br label %{s}\n", .{merge_lbl});
+                self.startBlock(none_lbl);
+                try self.emit("  store {s} {s}, ptr {s}\n", .{ plt, def_val.repr, res_ptr });
+                try self.emit("  br label %{s}\n", .{merge_lbl});
+                self.startBlock(merge_lbl);
+                const out = try self.newTemp();
+                try self.emit("  {s} = load {s}, ptr {s}\n", .{ out, plt, res_ptr });
+                return .{ .repr = out, .ty = payload };
+            },
+            .optional_map => {
+                const opt_val = try self.genExpr(args[0]);
+                const ot = self.checked.exprType(args[0]);
+                const payload = ot.optional_t.payload.*;
+                const opt_lt = try self.llvmTypeAlloc(ot);
+                const plt = try self.payloadType(payload);
+                const fv = try self.genExpr(args[1]);
+                const result_ty = self.checked.exprType(expr);
+                const ret_ty = result_ty.optional_t.payload.*;
+                const ret_lt = try self.payloadType(ret_ty);
+                const rlt = try self.llvmTypeAlloc(result_ty);
+                const res_ptr = try self.newAlloca(rlt);
+                const tag = try self.newTemp();
+                try self.emit("  {s} = extractvalue {s} {s}, 0\n", .{ tag, opt_lt, opt_val.repr });
+                const some_val = try self.newTemp();
+                try self.emit("  {s} = extractvalue {s} {s}, 1\n", .{ some_val, opt_lt, opt_val.repr });
+                const is_some = try self.newTemp();
+                try self.emit("  {s} = icmp ne i8 {s}, 0\n", .{ is_some, tag });
+                const some_lbl = try self.newLabel();
+                const none_lbl = try self.newLabel();
+                const merge_lbl = try self.newLabel();
+                try self.emit("  br i1 {s}, label %{s}, label %{s}\n", .{ is_some, some_lbl, none_lbl });
+                self.startBlock(some_lbl);
+                const mapped = try self.newTemp();
+                try self.emit("  {s} = call {s} {s}({s} {s})\n", .{ mapped, ret_lt, fv.repr, plt, some_val });
+                const r0 = try self.newTemp();
+                try self.emit("  {s} = insertvalue {s} zeroinitializer, i8 1, 0\n", .{ r0, rlt });
+                const r1 = try self.newTemp();
+                try self.emit("  {s} = insertvalue {s} {s}, {s} {s}, 1\n", .{ r1, rlt, r0, ret_lt, mapped });
+                try self.emit("  store {s} {s}, ptr {s}\n", .{ rlt, r1, res_ptr });
+                try self.emit("  br label %{s}\n", .{merge_lbl});
+                self.startBlock(none_lbl);
+                try self.emit("  store {s} zeroinitializer, ptr {s}\n", .{ rlt, res_ptr });
+                try self.emit("  br label %{s}\n", .{merge_lbl});
+                self.startBlock(merge_lbl);
+                const out = try self.newTemp();
+                try self.emit("  {s} = load {s}, ptr {s}\n", .{ out, rlt, res_ptr });
+                return .{ .repr = out, .ty = result_ty };
+            },
+            .result_map => {
+                const r_val = try self.genExpr(args[0]);
+                const rt = self.checked.exprType(args[0]);
+                const ok_ty = rt.result_t.ok.*;
+                const err_ty = rt.result_t.err.*;
+                const in_lt = try self.llvmTypeAlloc(rt);
+                const ok_lt = try self.payloadType(ok_ty);
+                const err_lt = try self.payloadType(err_ty);
+                const fv = try self.genExpr(args[1]);
+                const result_ty = self.checked.exprType(expr);
+                const ret_ty = result_ty.result_t.ok.*;
+                const ret_lt = try self.payloadType(ret_ty);
+                const rlt = try self.llvmTypeAlloc(result_ty);
+                const res_ptr = try self.newAlloca(rlt);
+                const tag = try self.newTemp();
+                try self.emit("  {s} = extractvalue {s} {s}, 0\n", .{ tag, in_lt, r_val.repr });
+                const ok_val = try self.newTemp();
+                try self.emit("  {s} = extractvalue {s} {s}, 1\n", .{ ok_val, in_lt, r_val.repr });
+                const err_val = try self.newTemp();
+                try self.emit("  {s} = extractvalue {s} {s}, 2\n", .{ err_val, in_lt, r_val.repr });
+                const is_ok = try self.newTemp();
+                try self.emit("  {s} = icmp eq i8 {s}, 0\n", .{ is_ok, tag });
+                const ok_lbl = try self.newLabel();
+                const err_lbl = try self.newLabel();
+                const merge_lbl = try self.newLabel();
+                try self.emit("  br i1 {s}, label %{s}, label %{s}\n", .{ is_ok, ok_lbl, err_lbl });
+                self.startBlock(ok_lbl);
+                const mapped = try self.newTemp();
+                try self.emit("  {s} = call {s} {s}({s} {s})\n", .{ mapped, ret_lt, fv.repr, ok_lt, ok_val });
+                const r0 = try self.newTemp();
+                try self.emit("  {s} = insertvalue {s} zeroinitializer, i8 0, 0\n", .{ r0, rlt });
+                const r1 = try self.newTemp();
+                try self.emit("  {s} = insertvalue {s} {s}, {s} {s}, 1\n", .{ r1, rlt, r0, ret_lt, mapped });
+                try self.emit("  store {s} {s}, ptr {s}\n", .{ rlt, r1, res_ptr });
+                try self.emit("  br label %{s}\n", .{merge_lbl});
+                self.startBlock(err_lbl);
+                const e0 = try self.newTemp();
+                try self.emit("  {s} = insertvalue {s} zeroinitializer, i8 1, 0\n", .{ e0, rlt });
+                const e1 = try self.newTemp();
+                try self.emit("  {s} = insertvalue {s} {s}, {s} {s}, 2\n", .{ e1, rlt, e0, err_lt, err_val });
+                try self.emit("  store {s} {s}, ptr {s}\n", .{ rlt, e1, res_ptr });
+                try self.emit("  br label %{s}\n", .{merge_lbl});
+                self.startBlock(merge_lbl);
+                const out = try self.newTemp();
+                try self.emit("  {s} = load {s}, ptr {s}\n", .{ out, rlt, res_ptr });
+                return .{ .repr = out, .ty = result_ty };
+            },
+            .result_map_err => {
+                const r_val = try self.genExpr(args[0]);
+                const rt = self.checked.exprType(args[0]);
+                const ok_ty = rt.result_t.ok.*;
+                const err_ty = rt.result_t.err.*;
+                const in_lt = try self.llvmTypeAlloc(rt);
+                const ok_lt = try self.payloadType(ok_ty);
+                const err_lt = try self.payloadType(err_ty);
+                const fv = try self.genExpr(args[1]);
+                const result_ty = self.checked.exprType(expr);
+                const ret_ty = result_ty.result_t.err.*;
+                const ret_lt = try self.payloadType(ret_ty);
+                const rlt = try self.llvmTypeAlloc(result_ty);
+                const res_ptr = try self.newAlloca(rlt);
+                const tag = try self.newTemp();
+                try self.emit("  {s} = extractvalue {s} {s}, 0\n", .{ tag, in_lt, r_val.repr });
+                const ok_val = try self.newTemp();
+                try self.emit("  {s} = extractvalue {s} {s}, 1\n", .{ ok_val, in_lt, r_val.repr });
+                const err_val = try self.newTemp();
+                try self.emit("  {s} = extractvalue {s} {s}, 2\n", .{ err_val, in_lt, r_val.repr });
+                const is_ok = try self.newTemp();
+                try self.emit("  {s} = icmp eq i8 {s}, 0\n", .{ is_ok, tag });
+                const ok_lbl = try self.newLabel();
+                const err_lbl = try self.newLabel();
+                const merge_lbl = try self.newLabel();
+                try self.emit("  br i1 {s}, label %{s}, label %{s}\n", .{ is_ok, ok_lbl, err_lbl });
+                self.startBlock(ok_lbl);
+                const o0 = try self.newTemp();
+                try self.emit("  {s} = insertvalue {s} zeroinitializer, i8 0, 0\n", .{ o0, rlt });
+                const o1 = try self.newTemp();
+                try self.emit("  {s} = insertvalue {s} {s}, {s} {s}, 1\n", .{ o1, rlt, o0, ok_lt, ok_val });
+                try self.emit("  store {s} {s}, ptr {s}\n", .{ rlt, o1, res_ptr });
+                try self.emit("  br label %{s}\n", .{merge_lbl});
+                self.startBlock(err_lbl);
+                const mapped = try self.newTemp();
+                try self.emit("  {s} = call {s} {s}({s} {s})\n", .{ mapped, ret_lt, fv.repr, err_lt, err_val });
+                const e0 = try self.newTemp();
+                try self.emit("  {s} = insertvalue {s} zeroinitializer, i8 1, 0\n", .{ e0, rlt });
+                const e1 = try self.newTemp();
+                try self.emit("  {s} = insertvalue {s} {s}, {s} {s}, 2\n", .{ e1, rlt, e0, ret_lt, mapped });
+                try self.emit("  store {s} {s}, ptr {s}\n", .{ rlt, e1, res_ptr });
+                try self.emit("  br label %{s}\n", .{merge_lbl});
+                self.startBlock(merge_lbl);
+                const out = try self.newTemp();
+                try self.emit("  {s} = load {s}, ptr {s}\n", .{ out, rlt, res_ptr });
+                return .{ .repr = out, .ty = result_ty };
+            },
+            .func_value => unreachable,
             .builtin_println => {
                 const arg = args[0];
                 const arg_ty = self.checked.exprType(arg);

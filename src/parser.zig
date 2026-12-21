@@ -495,6 +495,31 @@ pub const Parser = struct {
                 _ = try self.expect(.r_brace, "expected '}' after error tags");
                 return .{ .error_set = .{ .tags = try tags.toOwnedSlice(self.allocator), .loc = loc } };
             },
+            .keyword_fn => {
+                _ = self.nextToken();
+                _ = try self.expect(.l_paren, "expected '(' after 'fn' in function type");
+                var params: std.ArrayList(*ast.TypeExpr) = .empty;
+                errdefer params.deinit(self.allocator);
+                if (self.peek().kind != .r_paren) {
+                    while (true) {
+                        const pt = try self.parseType();
+                        try params.append(self.allocator, try self.allocType(pt));
+                        if (self.peek().kind == .comma) {
+                            _ = self.nextToken();
+                            if (self.peek().kind == .r_paren) break;
+                            continue;
+                        }
+                        break;
+                    }
+                }
+                _ = try self.expect(.r_paren, "expected ')' after function type parameters");
+                const ret = try self.parseType();
+                return .{ .fn_type = .{
+                    .params = try params.toOwnedSlice(self.allocator),
+                    .ret = try self.allocType(ret),
+                    .loc = loc,
+                } };
+            },
             .identifier => {
                 _ = self.nextToken();
                 if (std.mem.eql(u8, tok.lexeme, "type") and self.peek().kind != .l_paren) {
@@ -1090,6 +1115,10 @@ pub const Parser = struct {
                 self.pos -= 1;
                 return self.parseIfExpr();
             },
+            .keyword_fn => {
+                self.pos -= 1;
+                return self.parseFuncLit();
+            },
             .dot => {
                 if (self.peek().kind == .l_brace) {
                     const entries = try self.parseCompositeEntries();
@@ -1107,6 +1136,20 @@ pub const Parser = struct {
             },
             else => return self.fail(loc, "expected expression"),
         }
+    }
+
+    fn parseFuncLit(self: *Parser) error{ Syntax, OutOfMemory }!*ast.Expr {
+        const fn_tok = try self.expect(.keyword_fn, "expected 'fn'");
+        var params: std.ArrayList(ast.Param) = .empty;
+        errdefer params.deinit(self.allocator);
+        try self.parseParamList(&params);
+        const ret_ty = try self.parseType();
+        const body = try self.parseBlock();
+        return self.makeExpr(locOf(fn_tok), .{ .func_lit = .{
+            .params = try params.toOwnedSlice(self.allocator),
+            .return_type = ret_ty,
+            .body = body,
+        } });
     }
 
     fn parseIfExpr(self: *Parser) error{ Syntax, OutOfMemory }!*ast.Expr {
@@ -1414,4 +1457,34 @@ test "parse struct error set switch for and pointers" {
     try std.testing.expectEqual(@as(usize, 2), program.funcs[0].params.len);
     try std.testing.expectEqualStrings("self", program.funcs[0].params[0].name);
     try std.testing.expectEqualStrings("dx", program.funcs[0].params[1].name);
+}
+
+test "parse function type and function literal" {
+    const allocator = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const src =
+        \\fn apply(x: i32, f: fn(i32) i32) i32 {
+        \\    return f(x)
+        \\}
+        \\fn main() void {
+        \\    const g = fn(v: i32) i32 { return v + 1 }
+        \\}
+        \\
+    ;
+    var p = Parser.init(a, src);
+    const program = try p.parse();
+    try std.testing.expectEqual(@as(usize, 2), program.funcs.len);
+    const apply_ty = program.funcs[0].params[1].ty;
+    try std.testing.expect(apply_ty == .fn_type);
+    try std.testing.expectEqual(@as(usize, 1), apply_ty.fn_type.params.len);
+    try std.testing.expectEqualStrings("i32", apply_ty.fn_type.ret.named.name);
+    const main = program.funcs[1];
+    const decl = main.body.stmts[0].kind.var_decl;
+    try std.testing.expect(decl.init.kind == .func_lit);
+    try std.testing.expectEqual(@as(usize, 1), decl.init.kind.func_lit.params.len);
+    try std.testing.expectEqualStrings("v", decl.init.kind.func_lit.params[0].name);
+    try std.testing.expectEqual(@as(usize, 1), decl.init.kind.func_lit.body.stmts.len);
 }

@@ -14,6 +14,7 @@ pub const TypeExpr = union(enum) {
     error_set: struct { tags: []const []const u8, loc: Loc },
     error_union: struct { lhs: *TypeExpr, rhs: *TypeExpr, loc: Loc },
     generic: struct { name: []const u8, args: []const *TypeExpr, loc: Loc },
+    fn_type: struct { params: []const *TypeExpr, ret: *TypeExpr, loc: Loc },
 };
 
 pub const Param = struct {
@@ -93,6 +94,7 @@ pub const Expr = struct {
         range: struct { start: ?*Expr, end: ?*Expr },
         switch_expr: struct { scrutinee: *Expr, prongs: []const Prong },
         if_expr: struct { cond: *Expr, then_expr: *Expr, else_expr: *Expr },
+        func_lit: struct { params: []const Param, return_type: TypeExpr, body: *Block },
     };
 };
 
@@ -235,6 +237,17 @@ pub fn cloneTypeExpr(a: std.mem.Allocator, te: TypeExpr, subst: *const TypeSubst
             }
             break :blk .{ .generic = .{ .name = g.name, .args = args, .loc = g.loc } };
         },
+        .fn_type => |ft| blk: {
+            const params = try a.alloc(*TypeExpr, ft.params.len);
+            for (ft.params, 0..) |param, i| {
+                const np = try a.create(TypeExpr);
+                np.* = try cloneTypeExpr(a, param.*, subst);
+                params[i] = np;
+            }
+            const ret = try a.create(TypeExpr);
+            ret.* = try cloneTypeExpr(a, ft.ret.*, subst);
+            break :blk .{ .fn_type = .{ .params = params, .ret = ret, .loc = ft.loc } };
+        },
     };
 }
 
@@ -322,6 +335,18 @@ pub fn cloneExpr(a: std.mem.Allocator, expr: *const Expr, subst: *const TypeSubs
             .then_expr = try cloneExpr(a, ie.then_expr, subst),
             .else_expr = try cloneExpr(a, ie.else_expr, subst),
         } },
+        .func_lit => |fl| blk: {
+            const params = try a.alloc(Param, fl.params.len);
+            for (fl.params, 0..) |p, i| {
+                params[i] = p;
+                params[i].ty = try cloneTypeExpr(a, p.ty, subst);
+            }
+            break :blk .{ .func_lit = .{
+                .params = params,
+                .return_type = try cloneTypeExpr(a, fl.return_type, subst),
+                .body = try cloneBlock(a, fl.body, subst),
+            } };
+        },
     };
     return out;
 }

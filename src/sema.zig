@@ -40,6 +40,11 @@ pub const OptionalInfo = struct {
     payload: *const Type,
 };
 
+pub const FuncType = struct {
+    params: []const Type,
+    ret: Type,
+};
+
 pub const ArrayType = struct {
     len: u64,
     elem: *const Type,
@@ -115,6 +120,7 @@ pub const Type = union(enum) {
     result_t: *const ResultInfo,
     optional_t: *const OptionalInfo,
     interface_t: *const InterfaceInfo,
+    func_t: *const FuncType,
     allocator,
     self_t,
 
@@ -161,6 +167,16 @@ pub const Type = union(enum) {
             },
             .interface_t => |ai| switch (b) {
                 .interface_t => |bi| ai == bi,
+                else => false,
+            },
+            .func_t => |af| switch (b) {
+                .func_t => |bf| blk: {
+                    if (af.params.len != bf.params.len or !af.ret.eql(bf.ret)) break :blk false;
+                    for (af.params, bf.params) |ap, bp| {
+                        if (!ap.eql(bp)) break :blk false;
+                    }
+                    break :blk true;
+                },
                 else => false,
             },
             .allocator => b == .allocator,
@@ -242,6 +258,11 @@ pub const CallTarget = union(enum) {
     array_list_ensure_unused_capacity: Type,
     array_list_resize: Type,
     array_list_shrink: Type,
+    func_value: *const FuncType,
+    optional_unwrap_or,
+    optional_map,
+    result_map,
+    result_map_err,
 };
 
 pub const FuncInfo = struct {
@@ -257,6 +278,7 @@ pub const FuncInfo = struct {
 pub const Checked = struct {
     expr_types: std.AutoHashMapUnmanaged(*const ast.Expr, Type) = .empty,
     call_targets: std.AutoHashMapUnmanaged(*const ast.Expr, CallTarget) = .empty,
+    func_lit_symbols: std.AutoHashMapUnmanaged(*const ast.Expr, []const u8) = .empty,
     decl_types: std.AutoHashMapUnmanaged(*const ast.Stmt, Type) = .empty,
     param_types: std.AutoHashMapUnmanaged(*const ast.Param, Type) = .empty,
     for_item_types: std.AutoHashMapUnmanaged(*const ast.Stmt, Type) = .empty,
@@ -344,6 +366,7 @@ pub const Sema = struct {
     next_error_tag_id: i32 = 0,
     array_list_cache: std.StringHashMapUnmanaged(Type) = .empty,
     next_list_id: usize = 0,
+    next_fnlit_id: usize = 0,
 
     fn fail(self: *Sema, loc: ast.Loc, comptime fmt: []const u8, args: anytype) error{ Semantic, OutOfMemory } {
         const msg = try std.fmt.allocPrint(self.allocator, fmt, args);
@@ -391,6 +414,17 @@ pub const Sema = struct {
             .result_t => |r| try std.fmt.allocPrint(self.allocator, "Result({s}, {s})", .{ try self.typeDesc(r.ok.*), try self.typeDesc(r.err.*) }),
             .optional_t => |o| try std.fmt.allocPrint(self.allocator, "Optional({s})", .{try self.typeDesc(o.payload.*)}),
             .interface_t => |i| i.name,
+            .func_t => |ft| blk: {
+                var out: std.ArrayList(u8) = .empty;
+                try out.appendSlice(self.allocator, "fn(");
+                for (ft.params, 0..) |pt, i| {
+                    if (i > 0) try out.appendSlice(self.allocator, ", ");
+                    try out.appendSlice(self.allocator, try self.typeDesc(pt));
+                }
+                try out.appendSlice(self.allocator, ") ");
+                try out.appendSlice(self.allocator, try self.typeDesc(ft.ret));
+                break :blk try out.toOwnedSlice(self.allocator);
+            },
             .allocator => "std.mem.Allocator",
             .self_t => "Self",
         };
@@ -513,6 +547,20 @@ pub const Sema = struct {
                 }
                 return .{ .error_set = try self.mergeErrorSets(lt.error_set, rt.error_set) };
             },
+            .fn_type => |ft| {
+                var params = try self.allocator.alloc(Type, ft.params.len);
+                for (ft.params, 0..) |param, i| {
+                    const pty = try self.resolveType(param.*);
+                    if (pty == .void) {
+                        return self.fail(ft.loc, "function type parameter cannot be 'void'", .{});
+                    }
+                    params[i] = pty;
+                }
+                const ret = try self.resolveType(ft.ret.*);
+                const info = try self.allocator.create(FuncType);
+                info.* = .{ .params = params, .ret = ret };
+                return .{ .func_t = info };
+            },
             .generic => |g| {
                 if (std.mem.eql(u8, g.name, "Result")) {
                     if (g.args.len != 2) {
@@ -567,6 +615,10 @@ pub const Sema = struct {
             .result_t => |r| {
                 try self.visitTypeEdges(r.ok.*, state);
                 try self.visitTypeEdges(r.err.*, state);
+            },
+            .func_t => |ft| {
+                for (ft.params) |pt| try self.visitTypeEdges(pt, state);
+                try self.visitTypeEdges(ft.ret, state);
             },
             .optional_t => |o| try self.visitTypeEdges(o.payload.*, state),
             else => {},
@@ -1294,6 +1346,50 @@ pub const Sema = struct {
                 }
                 break :blk then_ty;
             },
+            .func_lit => |fl| blk: {
+                if (self.checked.expr_types.get(expr)) |existing| break :blk existing;
+                var param_types = try self.allocator.alloc(Type, fl.params.len);
+                for (fl.params, 0..) |*param, i| {
+                    if (param.is_comptime) {
+                        return self.fail(param.loc, "function literal parameters cannot be comptime", .{});
+                    }
+                    const pty = try self.resolveType(param.ty);
+                    if (pty == .void) {
+                        return self.fail(param.loc, "parameter '{s}' cannot have type 'void'", .{param.name});
+                    }
+                    param_types[i] = pty;
+                    try self.checked.param_types.put(self.allocator, param, pty);
+                }
+                const ret = try self.resolveType(fl.return_type);
+                const ft_info = try self.allocator.create(FuncType);
+                ft_info.* = .{ .params = param_types, .ret = ret };
+                const symbol = try self.makeFnLitSymbol();
+                const fn_ast = try self.allocator.create(ast.Func);
+                fn_ast.* = .{
+                    .name = symbol,
+                    .params = fl.params,
+                    .return_type = fl.return_type,
+                    .body = fl.body,
+                    .loc = expr.loc,
+                    .is_method = false,
+                    .is_pub = false,
+                    .file_id = self.current_file_id,
+                };
+                const idx = self.funcs.items.len;
+                try self.funcs.append(self.allocator, .{
+                    .name = symbol,
+                    .params = param_types,
+                    .ret = ret,
+                    .symbol = symbol,
+                    .is_method = false,
+                    .file_id = self.current_file_id,
+                    .is_pub = false,
+                });
+                try self.func_asts.append(self.allocator, fn_ast);
+                try self.pending_specs.append(self.allocator, idx);
+                try self.checked.func_lit_symbols.put(self.allocator, expr, symbol);
+                break :blk Type{ .func_t = ft_info };
+            },
         };
         try self.checked.expr_types.put(self.allocator, expr, t);
         return t;
@@ -1830,6 +1926,19 @@ pub const Sema = struct {
     }
 
     fn checkCall(self: *Sema, expr: *const ast.Expr, callee: []const u8, args: []const *ast.Expr) error{ Semantic, OutOfMemory }!Type {
+        if (self.lookupVar(callee)) |v| {
+            if (v.ty == .func_t) {
+                const ft = v.ty.func_t;
+                if (args.len != ft.params.len) {
+                    return self.fail(expr.loc, "function value '{s}' expects {d} argument(s), found {d}", .{ callee, ft.params.len, args.len });
+                }
+                for (args, ft.params) |arg, pty| {
+                    _ = try self.checkExprWith(arg, pty);
+                }
+                try self.checked.call_targets.put(self.allocator, expr, .{ .func_value = ft });
+                return ft.ret;
+            }
+        }
         var any_generic_named = false;
         for (self.generic_funcs.items, 0..) |g, gi| {
             if (std.mem.eql(u8, g.name, callee)) {
@@ -1978,6 +2087,21 @@ pub const Sema = struct {
         }
     }
 
+    fn makeFnLitSymbol(self: *Sema) error{OutOfMemory}![]const u8 {
+        while (true) {
+            const candidate = try std.fmt.allocPrint(self.allocator, "__klang.fnlit.{d}", .{self.next_fnlit_id});
+            self.next_fnlit_id += 1;
+            var taken = false;
+            for (self.funcs.items) |f| {
+                if (std.mem.eql(u8, f.symbol, candidate)) {
+                    taken = true;
+                    break;
+                }
+            }
+            if (!taken) return candidate;
+        }
+    }
+
     fn findInterfaceMethodFunc(self: *Sema, m: InterfaceMethodInfo, concrete: Type) ?*const FuncInfo {
         for (self.funcs.items) |*f| {
             if (!std.mem.eql(u8, f.name, m.name)) continue;
@@ -2065,6 +2189,8 @@ pub const Sema = struct {
 
         if (receiver.kind == .ident and self.lookupVar(receiver.kind.ident) == null) {
             const rname = receiver.kind.ident;
+            if (std.mem.eql(u8, rname, "Optional")) return self.checkOptionalStatic(expr, name, args);
+            if (std.mem.eql(u8, rname, "Result")) return self.checkResultStatic(expr, name, args);
             if (self.types.get(rname)) |rt| {
                 if (rt == .interface_t) {
                     if (std.mem.eql(u8, name, "from")) return self.checkInterfaceFrom(expr, rt.interface_t, args);
@@ -2298,6 +2424,106 @@ pub const Sema = struct {
         if (parseBuiltinIntTypeName(name)) |it| return .{ .int = it };
         if (parseBuiltinFloatTypeName(name)) |ft| return .{ .float = ft };
         return null;
+    }
+
+    fn checkOptionalStatic(self: *Sema, expr: *const ast.Expr, name: []const u8, args: []const *ast.Expr) error{ Semantic, OutOfMemory }!Type {
+        if (std.mem.eql(u8, name, "unwrapOr")) {
+            if (args.len != 2) return self.fail(expr.loc, "'Optional.unwrapOr' expects 2 arguments, found {d}", .{args.len});
+            const ot = try self.checkExpr(args[0], null);
+            if (ot != .optional_t) {
+                const d = try self.typeDesc(ot);
+                return self.fail(args[0].loc, "'Optional.unwrapOr' requires an Optional value, found '{s}'", .{d});
+            }
+            const payload = ot.optional_t.payload.*;
+            _ = try self.checkExprWith(args[1], payload);
+            try self.checked.call_targets.put(self.allocator, expr, .optional_unwrap_or);
+            return payload;
+        }
+        if (std.mem.eql(u8, name, "map")) {
+            if (args.len != 2) return self.fail(expr.loc, "'Optional.map' expects 2 arguments, found {d}", .{args.len});
+            const ot = try self.checkExpr(args[0], null);
+            if (ot != .optional_t) {
+                const d = try self.typeDesc(ot);
+                return self.fail(args[0].loc, "'Optional.map' requires an Optional value, found '{s}'", .{d});
+            }
+            const payload = ot.optional_t.payload.*;
+            const ft_val = try self.checkExpr(args[1], null);
+            if (ft_val != .func_t) {
+                const d = try self.typeDesc(ft_val);
+                return self.fail(args[1].loc, "'Optional.map' requires a function value, found '{s}'", .{d});
+            }
+            const ft = ft_val.func_t;
+            if (ft.params.len != 1 or !ft.params[0].eql(payload)) {
+                const d1 = try self.typeDesc(payload);
+                return self.fail(args[1].loc, "'Optional.map' function must take exactly one argument of type '{s}'", .{d1});
+            }
+            if (ft.ret == .void) {
+                return self.fail(args[1].loc, "'Optional.map' function cannot return 'void'", .{});
+            }
+            const info = try self.allocator.create(OptionalInfo);
+            info.* = .{ .payload = try self.allocType(ft.ret) };
+            try self.checked.call_targets.put(self.allocator, expr, .optional_map);
+            return .{ .optional_t = info };
+        }
+        return self.fail(expr.loc, "'Optional' has no static method '{s}' (supported: unwrapOr, map)", .{name});
+    }
+
+    fn checkResultStatic(self: *Sema, expr: *const ast.Expr, name: []const u8, args: []const *ast.Expr) error{ Semantic, OutOfMemory }!Type {
+        if (std.mem.eql(u8, name, "map")) {
+            if (args.len != 2) return self.fail(expr.loc, "'Result.map' expects 2 arguments, found {d}", .{args.len});
+            const rt = try self.checkExpr(args[0], null);
+            if (rt != .result_t) {
+                const d = try self.typeDesc(rt);
+                return self.fail(args[0].loc, "'Result.map' requires a Result value, found '{s}'", .{d});
+            }
+            const ok_ty = rt.result_t.ok.*;
+            const err_ty = rt.result_t.err.*;
+            if (ok_ty == .void) {
+                return self.fail(args[0].loc, "'Result.map' requires a non-void ok type", .{});
+            }
+            const ft_val = try self.checkExpr(args[1], null);
+            if (ft_val != .func_t) {
+                const d = try self.typeDesc(ft_val);
+                return self.fail(args[1].loc, "'Result.map' requires a function value, found '{s}'", .{d});
+            }
+            const ft = ft_val.func_t;
+            if (ft.params.len != 1 or !ft.params[0].eql(ok_ty)) {
+                const d1 = try self.typeDesc(ok_ty);
+                return self.fail(args[1].loc, "'Result.map' function must take exactly one argument of type '{s}'", .{d1});
+            }
+            const info = try self.allocator.create(ResultInfo);
+            info.* = .{ .ok = try self.allocType(ft.ret), .err = try self.allocType(err_ty) };
+            try self.checked.call_targets.put(self.allocator, expr, .result_map);
+            return .{ .result_t = info };
+        }
+        if (std.mem.eql(u8, name, "map_err")) {
+            if (args.len != 2) return self.fail(expr.loc, "'Result.map_err' expects 2 arguments, found {d}", .{args.len});
+            const rt = try self.checkExpr(args[0], null);
+            if (rt != .result_t) {
+                const d = try self.typeDesc(rt);
+                return self.fail(args[0].loc, "'Result.map_err' requires a Result value, found '{s}'", .{d});
+            }
+            const ok_ty = rt.result_t.ok.*;
+            const err_ty = rt.result_t.err.*;
+            const ft_val = try self.checkExpr(args[1], null);
+            if (ft_val != .func_t) {
+                const d = try self.typeDesc(ft_val);
+                return self.fail(args[1].loc, "'Result.map_err' requires a function value, found '{s}'", .{d});
+            }
+            const ft = ft_val.func_t;
+            if (ft.params.len != 1 or !ft.params[0].eql(err_ty)) {
+                const d1 = try self.typeDesc(err_ty);
+                return self.fail(args[1].loc, "'Result.map_err' function must take exactly one argument of type '{s}'", .{d1});
+            }
+            if (ft.ret == .void) {
+                return self.fail(args[1].loc, "'Result.map_err' function cannot return 'void'", .{});
+            }
+            const info = try self.allocator.create(ResultInfo);
+            info.* = .{ .ok = try self.allocType(ok_ty), .err = try self.allocType(ft.ret) };
+            try self.checked.call_targets.put(self.allocator, expr, .result_map_err);
+            return .{ .result_t = info };
+        }
+        return self.fail(expr.loc, "'Result' has no static method '{s}' (supported: map, map_err)", .{name});
     }
 
     fn checkAllocatorAlloc(self: *Sema, expr: *const ast.Expr, args: []const *ast.Expr) error{ Semantic, OutOfMemory }!Type {
@@ -2576,6 +2802,12 @@ fn typeHasSelf(t: Type) bool {
         .pointer => |p| typeHasSelf(p.elem.*),
         .result_t => |r| typeHasSelf(r.ok.*) or typeHasSelf(r.err.*),
         .optional_t => |o| typeHasSelf(o.payload.*),
+        .func_t => |ft| blk: {
+            for (ft.params) |pt| {
+                if (typeHasSelf(pt)) break :blk true;
+            }
+            break :blk typeHasSelf(ft.ret);
+        },
         else => false,
     };
 }
@@ -2601,6 +2833,16 @@ fn typeEqlWithSelf(a: Type, b: Type, self_ty: Type) bool {
         },
         .optional_t => |oa| switch (b) {
             .optional_t => |ob| typeEqlWithSelf(oa.payload.*, ob.payload.*, self_ty),
+            else => false,
+        },
+        .func_t => |fa| switch (b) {
+            .func_t => |fb| blk: {
+                if (fa.params.len != fb.params.len or !typeEqlWithSelf(fa.ret, fb.ret, self_ty)) break :blk false;
+                for (fa.params, fb.params) |ap, bp| {
+                    if (!typeEqlWithSelf(ap, bp, self_ty)) break :blk false;
+                }
+                break :blk true;
+            },
             else => false,
         },
         else => a.eql(b),
@@ -3436,4 +3678,75 @@ test "sema rejects duplicate method for same receiver" {
         \\}
         \\
     , "duplicate function 'f' for the same receiver type");
+}
+
+test "sema accepts function values and Optional Result combinators" {
+    var ts = try TestSema.run(std.testing.allocator,
+        \\const MyError = error{Bad}
+        \\const OtherError = error{Plain}
+        \\fn apply(x: i32, f: fn(i32) i32) i32 {
+        \\    return f(x)
+        \\}
+        \\fn makeAdder() fn(i32) i32 {
+        \\    return fn(x: i32) i32 { return x + 1 }
+        \\}
+        \\fn main() void {
+        \\    const f = fn(x: i32) i32 { return x * 2 }
+        \\    std.io.println(f(21))
+        \\    std.io.println(apply(5, fn(v: i32) i32 { return v + 1 }))
+        \\    const h = makeAdder()
+        \\    std.io.println(h(4))
+        \\    const o: Optional(i32) = .{ .some = 5 }
+        \\    std.io.println(Optional.unwrapOr(o, 9))
+        \\    const m = Optional.map(o, fn(v: i32) i32 { return v + 1 })
+        \\    const r: Result(i32, MyError) = .{ .ok = 10 }
+        \\    const rm = Result.map(r, fn(v: i32) i32 { return v * 3 })
+        \\    const re: Result(i32, MyError) = .{ .err = .Bad }
+        \\    const re2 = Result.map_err(re, fn(e: MyError) OtherError { return .Plain })
+        \\}
+        \\
+    );
+    defer ts.deinit();
+    try std.testing.expect(ts.sema.diagnostic == null);
+}
+
+test "sema rejects function literal capturing outer local" {
+    try expectSemaError(
+        \\fn main() void {
+        \\    const delta: i32 = 1
+        \\    const f = fn(x: i32) i32 { return x + delta }
+        \\    std.io.println(f(1))
+        \\}
+        \\
+    , "undefined identifier 'delta'");
+}
+
+test "sema rejects Optional.map function with wrong parameter type" {
+    try expectSemaError(
+        \\fn main() void {
+        \\    const o: Optional(i32) = .{ .some = 1 }
+        \\    const m = Optional.map(o, fn(v: i64) i64 { return v })
+        \\}
+        \\
+    , "'Optional.map' function must take exactly one argument of type 'i32'");
+}
+
+test "sema rejects Optional.map function returning void" {
+    try expectSemaError(
+        \\fn main() void {
+        \\    const o: Optional(i32) = .{ .some = 1 }
+        \\    const m = Optional.map(o, fn(v: i32) void { return })
+        \\}
+        \\
+    , "'Optional.map' function cannot return 'void'");
+}
+
+test "sema rejects calling function value with wrong arity" {
+    try expectSemaError(
+        \\fn main() void {
+        \\    const f = fn(x: i32) i32 { return x }
+        \\    const y = f(1, 2)
+        \\}
+        \\
+    , "function value 'f' expects 1 argument(s), found 2");
 }
