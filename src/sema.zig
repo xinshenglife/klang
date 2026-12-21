@@ -293,6 +293,7 @@ pub const CallTarget = union(enum) {
     atomic_fetch_add: Type,
     atomic_fetch_sub: Type,
     atomic_swap: Type,
+    atomic_cmpxchg: Type,
     async_start: Type,
     async_map: Type,
     async_run: Type,
@@ -2509,7 +2510,16 @@ pub const Sema = struct {
                 try self.checked.call_targets.put(self.allocator, expr, target);
                 return elem;
             }
-            return self.fail(expr.loc, "Atomic has no method '{s}' (supported: load, store, fetchAdd, fetchSub, swap)", .{name});
+            if (std.mem.eql(u8, name, "cmpxchg")) {
+                if (args.len != 2) return self.fail(expr.loc, "'Atomic.cmpxchg' expects 2 arguments, found {d}", .{args.len});
+                _ = try self.checkExprWith(args[0], elem);
+                _ = try self.checkExprWith(args[1], elem);
+                const elems = [2]Type{ .bool_t, elem };
+                const tuple_ty = try self.makeTupleType(&elems);
+                try self.checked.call_targets.put(self.allocator, expr, .{ .atomic_cmpxchg = elem });
+                return tuple_ty;
+            }
+            return self.fail(expr.loc, "Atomic has no method '{s}' (supported: load, store, fetchAdd, fetchSub, swap, cmpxchg)", .{name});
         }
         if (mutex_recv) {
             if (args.len != 0) return self.fail(expr.loc, "'{s}' expects 0 arguments, found {d}", .{ name, args.len });
@@ -4945,7 +4955,7 @@ test "sema rejects unknown method on Atomic" {
         \\    a.compareAndSwap(1, 2)
         \\}
         \\
-    , "Atomic has no method 'compareAndSwap' (supported: load, store, fetchAdd, fetchSub, swap)");
+    , "Atomic has no method 'compareAndSwap' (supported: load, store, fetchAdd, fetchSub, swap, cmpxchg)");
 }
 
 test "sema rejects non-integer Atomic element type" {
@@ -5339,4 +5349,44 @@ test "sema rejects Result.context with non-error argument" {
         \\}
         \\
     , "'Result.context' requires an error value, found 'i64'");
+}
+
+test "sema accepts Atomic.cmpxchg with pointer and value receivers" {
+    var ts = try TestSema.run(std.testing.allocator,
+        \\fn bump(a: *std.sync.Atomic(i32)) void {
+        \\    const r = a.cmpxchg(1, 2)
+        \\    std.io.println(r.0)
+        \\    std.io.println(r.1)
+        \\}
+        \\fn main() void {
+        \\    var a = std.sync.Atomic(i32).init(1)
+        \\    const r = a.cmpxchg(1, 2)
+        \\    std.io.println(r.0)
+        \\    std.io.println(r.1)
+        \\    bump(&a)
+        \\}
+        \\
+    );
+    defer ts.deinit();
+    try std.testing.expect(ts.sema.diagnostic == null);
+}
+
+test "sema rejects Atomic.cmpxchg with wrong argument count" {
+    try expectSemaError(
+        \\fn main() void {
+        \\    var a = std.sync.Atomic(i32).init(1)
+        \\    const r = a.cmpxchg(1)
+        \\}
+        \\
+    , "'Atomic.cmpxchg' expects 2 arguments, found 1");
+}
+
+test "sema rejects Atomic.cmpxchg with wrong argument type" {
+    try expectSemaError(
+        \\fn main() void {
+        \\    var a = std.sync.Atomic(i32).init(1)
+        \\    const r = a.cmpxchg(1, "x")
+        \\}
+        \\
+    , "expected type 'i32', found '[]const u8'");
 }

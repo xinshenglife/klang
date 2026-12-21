@@ -4442,6 +4442,38 @@ test "e2e: run Result or_else and context" {
     );
 }
 
+test "e2e: run Atomic cmpxchg" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\fn main() void {
+        \\    var a = std.sync.Atomic(i32).init(5)
+        \\    const r1 = a.cmpxchg(5, 9)
+        \\    std.io.println(r1.0)
+        \\    std.io.println(r1.1)
+        \\    std.io.println(a.load())
+        \\    const r2 = a.cmpxchg(5, 7)
+        \\    std.io.println(r2.0)
+        \\    std.io.println(r2.1)
+        \\    std.io.println(a.load())
+        \\}
+        \\
+    ;
+    try expectRunOutput(arena, &tmp, src,
+        \\true
+        \\5
+        \\9
+        \\false
+        \\9
+        \\9
+        \\
+    );
+}
+
 test "e2e: get adds cached dependencies with alias" {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();

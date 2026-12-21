@@ -2725,6 +2725,37 @@ const Gen = struct {
                 try self.emit("  {s} = load {s}, ptr {s}\n", .{ out, lt, ptr });
                 return .{ .repr = out, .ty = result_ty };
             },
+            .atomic_cmpxchg => |elem| {
+                const elem_lt = try self.llvmTypeAlloc(elem);
+                const rty = self.checked.exprType(receiver);
+                const si = if (rty == .pointer) rty.pointer.elem.struct_t else rty.struct_t;
+                const struct_lt = try std.fmt.allocPrint(self.allocator, "%struct.{s}", .{si.name});
+                var base_ptr: []const u8 = undefined;
+                if (rty == .pointer) {
+                    const rv = try self.genExpr(receiver);
+                    base_ptr = rv.repr;
+                } else {
+                    const lv = try self.genLVal(receiver);
+                    base_ptr = lv.ptr;
+                }
+                const p = try self.newTemp();
+                try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i32 0\n", .{ p, struct_lt, base_ptr });
+                const expected = try self.genArgVal(args[0], elem);
+                const desired = try self.genArgVal(args[1], elem);
+                const pair = try self.newTemp();
+                try self.emit("  {s} = cmpxchg ptr {s}, {s} {s}, {s} {s} seq_cst seq_cst\n", .{ pair, p, elem_lt, expected.repr, elem_lt, desired.repr });
+                const old = try self.newTemp();
+                try self.emit("  {s} = extractvalue {{ {s}, i1 }} {s}, 0\n", .{ old, elem_lt, pair });
+                const ok = try self.newTemp();
+                try self.emit("  {s} = extractvalue {{ {s}, i1 }} {s}, 1\n", .{ ok, elem_lt, pair });
+                const result_ty = self.checked.exprType(expr);
+                const rlt = try self.llvmTypeAlloc(result_ty);
+                const t0 = try self.newTemp();
+                try self.emit("  {s} = insertvalue {s} zeroinitializer, i1 {s}, 0\n", .{ t0, rlt, ok });
+                const t1 = try self.newTemp();
+                try self.emit("  {s} = insertvalue {s} {s}, {s} {s}, 1\n", .{ t1, rlt, t0, elem_lt, old });
+                return .{ .repr = t1, .ty = result_ty };
+            },
             .atomic_load, .atomic_store, .atomic_fetch_add, .atomic_fetch_sub, .atomic_swap => {
                 const elem: Type = switch (target) {
                     .atomic_load => |t| t,
