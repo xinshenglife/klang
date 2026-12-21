@@ -981,6 +981,31 @@ pub const Parser = struct {
             const tok = self.peek();
             if (tok.kind == .l_paren) {
                 const loc = expr.loc;
+                if (try self.exprAsPath(expr)) |path| {
+                    if (std.mem.eql(u8, path, "std.ArrayList") or std.mem.eql(u8, path, "ArrayList")) {
+                        _ = self.nextToken();
+                        self.nesting += 1;
+                        var targs: std.ArrayList(*ast.TypeExpr) = .empty;
+                        if (self.peek().kind != .r_paren) {
+                            while (true) {
+                                const targ = try self.parseType();
+                                try targs.append(self.allocator, try self.allocType(targ));
+                                if (self.peek().kind == .comma) {
+                                    _ = self.nextToken();
+                                    continue;
+                                }
+                                break;
+                            }
+                        }
+                        self.nesting -= 1;
+                        _ = try self.expect(.r_paren, "expected ')' after type arguments");
+                        expr = try self.makeExpr(loc, .{ .generic_type_value = .{
+                            .name = path,
+                            .args = try targs.toOwnedSlice(self.allocator),
+                        } });
+                        continue;
+                    }
+                }
                 const args = try self.parseArgs();
                 switch (expr.kind) {
                     .ident => |name| {
@@ -999,6 +1024,14 @@ pub const Parser = struct {
                 _ = self.nextToken();
                 const name_tok = try self.expect(.identifier, "expected identifier after '.'");
                 if (self.peek().kind == .l_paren) {
+                    const base_path = try self.exprAsPath(expr);
+                    if (base_path != null and std.mem.eql(u8, base_path.?, "std") and std.mem.eql(u8, name_tok.lexeme, "ArrayList")) {
+                        expr = try self.makeExpr(expr.loc, .{ .field = .{
+                            .base = expr,
+                            .name = name_tok.lexeme,
+                        } });
+                        continue;
+                    }
                     const args = try self.parseArgs();
                     expr = try self.makeExpr(expr.loc, .{ .method_call = .{
                         .receiver = expr,

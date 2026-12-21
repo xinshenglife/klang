@@ -228,6 +228,12 @@ pub const CallTarget = union(enum) {
     allocator_dupe: Type,
     allocator_realloc: Type,
     allocator_free,
+    array_list_init: Type,
+    array_list_append: Type,
+    array_list_append_slice: Type,
+    array_list_clear: Type,
+    array_list_deinit: Type,
+    array_list_to_owned: Type,
 };
 
 pub const FuncInfo = struct {
@@ -328,6 +334,8 @@ pub const Sema = struct {
     resolving_types: std.StringHashMapUnmanaged(void) = .empty,
     loop_depth: usize = 0,
     next_error_tag_id: i32 = 0,
+    array_list_cache: std.StringHashMapUnmanaged(Type) = .empty,
+    next_list_id: usize = 0,
 
     fn fail(self: *Sema, loc: ast.Loc, comptime fmt: []const u8, args: anytype) error{ Semantic, OutOfMemory } {
         const msg = try std.fmt.allocPrint(self.allocator, fmt, args);
@@ -518,6 +526,14 @@ pub const Sema = struct {
                     const info = try self.allocator.create(OptionalInfo);
                     info.* = .{ .payload = try self.allocType(payload) };
                     return .{ .optional_t = info };
+                }
+                if (std.mem.eql(u8, g.name, "std.ArrayList") or std.mem.eql(u8, g.name, "ArrayList")) {
+                    if (g.args.len != 1) {
+                        return self.fail(g.loc, "'ArrayList' expects 1 type argument, found {d}", .{g.args.len});
+                    }
+                    const elem = try self.resolveType(g.args[0].*);
+                    if (elem == .void) return self.fail(g.loc, "ArrayList element type cannot be 'void'", .{});
+                    return self.makeArrayListType(elem);
                 }
                 return self.fail(g.loc, "unknown generic type '{s}'", .{g.name});
             },
@@ -1227,6 +1243,13 @@ pub const Sema = struct {
                 if (std.mem.eql(u8, name, "void")) break :blk .void;
                 return self.fail(expr.loc, "undefined identifier '{s}'", .{name});
             },
+            .generic_type_value => |g| blk: {
+                if (g.args.len != 1) {
+                    return self.fail(expr.loc, "'{s}' expects 1 type argument, found {d}", .{ g.name, g.args.len });
+                }
+                const elem = try self.resolveTypeCtx(g.args[0].*, false);
+                break :blk try self.makeArrayListType(elem);
+            },
             .undefined_lit => blk: {
                 const exp = expected orelse return self.fail(expr.loc, "cannot infer type of 'undefined'", .{});
                 if (exp == .void) return self.fail(expr.loc, "'undefined' cannot have type 'void'", .{});
@@ -1279,6 +1302,11 @@ pub const Sema = struct {
         var cur = bt;
         if (cur == .pointer) cur = cur.pointer.elem.*;
         if (cur == .struct_t) {
+            if (self.arrayListElem(cur)) |elem| {
+                if (std.mem.eql(u8, name, "items")) {
+                    return .{ .slice = .{ .elem = try self.allocType(elem), .is_const = false } };
+                }
+            }
             const si = cur.struct_t;
             const idx = fieldIndexByName(si.fields, name) orelse {
                 const d = try self.typeDesc(cur);
@@ -1970,6 +1998,23 @@ pub const Sema = struct {
     }
 
     fn checkMethodCall(self: *Sema, expr: *const ast.Expr, receiver: *const ast.Expr, name: []const u8, args: []const *ast.Expr) error{ Semantic, OutOfMemory }!Type {
+        if (receiver.kind == .generic_type_value) {
+            const g = receiver.kind.generic_type_value;
+            if (g.args.len != 1) {
+                return self.fail(receiver.loc, "'{s}' expects 1 type argument, found {d}", .{ g.name, g.args.len });
+            }
+            const elem = try self.resolveTypeCtx(g.args[0].*, false);
+            const list_ty = try self.makeArrayListType(elem);
+            if (std.mem.eql(u8, name, "init")) {
+                if (args.len != 1) {
+                    return self.fail(expr.loc, "'ArrayList.init' expects 1 argument, found {d}", .{args.len});
+                }
+                _ = try self.checkExprWith(args[0], .allocator);
+                try self.checked.call_targets.put(self.allocator, expr, .{ .array_list_init = elem });
+                return list_ty;
+            }
+            return self.fail(expr.loc, "'ArrayList' has no static method '{s}'", .{name});
+        }
         if (receiver.kind == .field) {
             const rf = receiver.kind.field;
             if (rf.base.kind == .ident and std.mem.eql(u8, rf.base.kind.ident, "std") and std.mem.eql(u8, rf.name, "io")) {
@@ -2037,6 +2082,40 @@ pub const Sema = struct {
         }
 
         const recv_ty = try self.checkExpr(receiver, null);
+        if (self.arrayListElem(recv_ty)) |elem| {
+            if (std.mem.eql(u8, name, "append")) {
+                if (args.len != 1) return self.fail(expr.loc, "'ArrayList.append' expects 1 argument, found {d}", .{args.len});
+                _ = try self.checkExprWith(args[0], elem);
+                try self.checked.call_targets.put(self.allocator, expr, .{ .array_list_append = elem });
+                return self.makeAllocVoidResult();
+            }
+            if (std.mem.eql(u8, name, "appendSlice")) {
+                if (args.len != 1) return self.fail(expr.loc, "'ArrayList.appendSlice' expects 1 argument, found {d}", .{args.len});
+                const expected = if (isU8(elem)) Type.str else Type{ .slice = .{ .elem = try self.allocType(elem), .is_const = true } };
+                _ = try self.checkExprWith(args[0], expected);
+                try self.checked.call_targets.put(self.allocator, expr, .{ .array_list_append_slice = elem });
+                return self.makeAllocVoidResult();
+            }
+            if (std.mem.eql(u8, name, "deinit")) {
+                if (args.len != 0) return self.fail(expr.loc, "'ArrayList.deinit' expects 0 arguments, found {d}", .{args.len});
+                if (!isLValueExpr(receiver)) return self.fail(expr.loc, "'ArrayList.deinit' requires an assignable receiver", .{});
+                try self.checked.call_targets.put(self.allocator, expr, .{ .array_list_deinit = elem });
+                return .void;
+            }
+            if (std.mem.eql(u8, name, "clearRetainingCapacity")) {
+                if (args.len != 0) return self.fail(expr.loc, "'ArrayList.clearRetainingCapacity' expects 0 arguments, found {d}", .{args.len});
+                if (!isLValueExpr(receiver)) return self.fail(expr.loc, "'ArrayList.clearRetainingCapacity' requires an assignable receiver", .{});
+                try self.checked.call_targets.put(self.allocator, expr, .{ .array_list_clear = elem });
+                return .void;
+            }
+            if (std.mem.eql(u8, name, "toOwnedSlice")) {
+                if (args.len != 0) return self.fail(expr.loc, "'ArrayList.toOwnedSlice' expects 0 arguments, found {d}", .{args.len});
+                if (!isLValueExpr(receiver)) return self.fail(expr.loc, "'ArrayList.toOwnedSlice' requires an assignable receiver", .{});
+                try self.checked.call_targets.put(self.allocator, expr, .{ .array_list_to_owned = elem });
+                return self.makeAllocResult(elem);
+            }
+            return self.fail(expr.loc, "'ArrayList' has no method '{s}'", .{name});
+        }
         if (recv_ty == .allocator) {
             if (std.mem.eql(u8, name, "alloc")) return self.checkAllocatorAlloc(expr, args);
             if (std.mem.eql(u8, name, "dupe")) return self.checkAllocatorDupe(expr, args);
@@ -2189,6 +2268,45 @@ pub const Sema = struct {
         }
         if (elem == .void) return self.fail(args[0].loc, "'Allocator' cannot allocate 'void'", .{});
         return elem;
+    }
+
+    fn makeAllocVoidResult(self: *Sema) error{OutOfMemory}!Type {
+        const err_ty = self.types.get("AllocError").?;
+        const info = try self.allocator.create(ResultInfo);
+        info.* = .{ .ok = try self.allocType(.void), .err = try self.allocType(err_ty) };
+        return .{ .result_t = info };
+    }
+
+    fn arrayListElem(self: *const Sema, t: Type) ?Type {
+        _ = self;
+        if (t != .struct_t) return null;
+        const si = t.struct_t;
+        if (!std.mem.startsWith(u8, si.name, "__klang.ArrayList_")) return null;
+        if (si.fields.len != 4) return null;
+        const ptr_ty = si.fields[0].ty.*;
+        if (ptr_ty != .pointer) return null;
+        return ptr_ty.pointer.elem.*;
+    }
+
+    fn makeArrayListType(self: *Sema, elem: Type) error{OutOfMemory}!Type {
+        const key = try self.typeDesc(elem);
+        if (self.array_list_cache.get(key)) |t| return t;
+        const name = try std.fmt.allocPrint(self.allocator, "__klang.ArrayList_{d}", .{self.next_list_id});
+        self.next_list_id += 1;
+        const ptr_ty = Type{ .pointer = .{ .elem = try self.allocType(elem), .is_const = false } };
+        const usize_ty = Type{ .int = .{ .signed = false, .bits = 64 } };
+        const fields = try self.allocator.alloc(StructField, 4);
+        fields[0] = .{ .name = "ptr", .ty = try self.allocType(ptr_ty) };
+        fields[1] = .{ .name = "len", .ty = try self.allocType(usize_ty) };
+        fields[2] = .{ .name = "cap", .ty = try self.allocType(usize_ty) };
+        fields[3] = .{ .name = "allocator", .ty = try self.allocType(.allocator) };
+        const info = try self.allocator.create(StructInfo);
+        info.* = .{ .name = name, .fields = fields, .loc = .{ .line = 1, .col = 1 }, .file_id = 0, .is_pub = true };
+        try self.struct_infos.append(self.allocator, info);
+        self.checked.structs = self.struct_infos.items;
+        const t = Type{ .struct_t = info };
+        try self.array_list_cache.put(self.allocator, key, t);
+        return t;
     }
 
     fn makeAllocResult(self: *Sema, elem: Type) error{OutOfMemory}!Type {
@@ -2695,6 +2813,35 @@ test "sema accepts allocator alloc and free" {
     );
     defer ts.deinit();
     try std.testing.expect(ts.sema.diagnostic == null);
+}
+
+test "sema accepts ArrayList methods and rejects invalid usage" {
+    var ts = try TestSema.run(std.testing.allocator,
+        \\fn main() void {
+        \\    const a = std.heap.page_allocator
+        \\    var list = std.ArrayList(u8).init(a)
+        \\    defer list.deinit()
+        \\    list.append(65)
+        \\    list.appendSlice("BC")
+        \\    std.io.println(list.items)
+        \\    const owned = list.toOwnedSlice()
+        \\    switch (owned) {
+        \\        .ok => |s| std.io.println(s),
+        \\        .err => |e| std.io.println(e),
+        \\    }
+        \\}
+        \\
+    );
+    defer ts.deinit();
+    try std.testing.expect(ts.sema.diagnostic == null);
+    try expectSemaError(
+        \\fn main() void {
+        \\    const a = std.heap.page_allocator
+        \\    var list = std.ArrayList(u8).init(a)
+        \\    list.append(1.5)
+        \\}
+        \\
+    , "float literal cannot be used as type 'u8'");
 }
 
 test "sema accepts implicit array decay and rejects mismatched elements" {

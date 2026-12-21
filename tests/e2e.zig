@@ -3696,3 +3696,40 @@ test "e2e: run implicit array decay" {
         \\
     );
 }
+
+test "e2e: run ArrayList append and toOwnedSlice" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\fn main() void {
+        \\    const a = std.heap.page_allocator
+        \\    var list = std.ArrayList(u8).init(a)
+        \\    defer list.deinit()
+        \\    list.append(65)
+        \\    list.appendSlice("BC")
+        \\    std.io.println(list.items)
+        \\    list.clearRetainingCapacity()
+        \\    std.io.println(list.items.len)
+        \\    list.append(88)
+        \\    const owned = list.toOwnedSlice()
+        \\    switch (owned) {
+        \\        .ok => |s| {
+        \\            std.io.println(s)
+        \\            a.free(s)
+        \\        },
+        \\        .err => |e| std.io.println(e),
+        \\    }
+        \\}
+        \\
+    ;
+    try expectRunOutput(arena, &tmp, src,
+        \\ABC
+        \\0
+        \\X
+        \\
+    );
+}

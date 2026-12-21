@@ -80,6 +80,7 @@ pub const Expr = struct {
         bool_lit: bool,
         string_lit: []const u8,
         ident: []const u8,
+        generic_type_value: struct { name: []const u8, args: []const *TypeExpr },
         undefined_lit,
         enum_lit: []const u8,
         composite: struct { type_name: ?[]const u8, entries: []const CompositeEntry },
@@ -246,6 +247,15 @@ pub fn cloneExpr(a: std.mem.Allocator, expr: *const Expr, subst: *const TypeSubs
         .bool_lit => |v| .{ .bool_lit = v },
         .string_lit => |v| .{ .string_lit = v },
         .ident => |name| .{ .ident = subst.get(name) orelse name },
+        .generic_type_value => |g| blk: {
+            const args = try a.alloc(*TypeExpr, g.args.len);
+            for (g.args, 0..) |arg, i| {
+                const na = try a.create(TypeExpr);
+                na.* = try cloneTypeExpr(a, arg.*, subst);
+                args[i] = na;
+            }
+            break :blk .{ .generic_type_value = .{ .name = g.name, .args = args } };
+        },
         .undefined_lit => .undefined_lit,
         .enum_lit => |tag| .{ .enum_lit = tag },
         .composite => |c| blk: {

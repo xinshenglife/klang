@@ -4,9 +4,9 @@
 
 ## 目标
 
-按 `docs/spec-v1.1.md` 实现 klang 语言编译器与工具链。当前处于里程碑 25：Zig 0.17.1 实现，进程内 LLVM-C API 完成 IR 解析/验证/优化/目标文件生成，`zig cc` 负责链接；在里程碑 24 基础上支持数组到切片的隐式退化。
+按 `docs/spec-v1.1.md` 实现 klang 语言编译器与工具链。当前处于里程碑 26：Zig 0.17.1 实现，进程内 LLVM-C API 完成 IR 解析/验证/优化/目标文件生成，`zig cc` 负责链接；在里程碑 25 基础上支持内置 `std.ArrayList(T)` 基础操作。
 
-## 边界（里程碑 25 已实现）
+## 边界（里程碑 26 已实现）
 
 - 类型：`void`、`bool`、`i8/i16/i32/i64/i128`、`u8/u16/u32/u64/u128`、`usize`(=u64)、`isize`(=i64)、`f16/f32/f64/f128`、`[]const u8`（字符串/字节切片）、`[N]T`、`[]T`/`[]const T`、`*T`/`*const T`、命名结构体、错误集 `error{...}` 与并集 `A | B`、`Result(T, E)`、`Optional(T)`、`interface` 类型。
 - 顶层声明：`const Name = struct { field: Type, ... }`、`const Name = error{Tag, ...}`、`interface Name { fn method(self: *Self, ...) Ret ... }`、函数；接收者方法语法 `fn (self: T) name(...) Ret { ... }` 等价于首参 `self: T` 的普通函数；同名方法可按接收者类型区分。
@@ -30,6 +30,7 @@
 - 函数：多函数、参数与返回值、递归、前向引用；`main` 必须为 `fn main() void` 且无参数；非 void 函数必须保证有返回路径。
 - 标准库入口：`std.io.println(x)` 支持字符串、布尔、全部整数（含 `i128`/`u128`）、`f16/f32/f64/f128` 与错误集（打印标签名）（字符串经 `printf("%.*s\n")`，布尔经 `puts`，≤64 位整数经 `printf` 格式化，`i128`/`u128` 经 IR 辅助函数 `@klang.print.i128`/`@klang.print.u128` 逐位 `putchar` 输出，`f16/f32` 经 `fpext`、`f128` 经 `fptrunc` 转 `double` 后 `printf("%.6f\n")`，错误集经 `icmp`/`select` 选择标签字符串后 `puts`）；不支持打印结构体/Result/Optional。
 - 显式分配器：内置类型 `std.mem.Allocator`（LLVM `i8` 零值）与 `std.heap.page_allocator` 值；内置错误集 `AllocError = error{OutOfMemory}`；支持 `allocator.alloc(T, n)` 返回 `Result([]T, AllocError)`（`malloc` 分配、`n=0` 分配 1 字节、失败 tag=1 且 `err=OutOfMemory`）、`allocator.dupe(T, slice)`（`malloc` + `llvm.memcpy` 复制）、`allocator.realloc(slice, n)`（`realloc`，失败保留原切片）与 `allocator.free(slice|ptr)`（`free`）；支持作为函数参数/变量传递；`Allocator` 其他方法报错。
+- 标准库容器：内置 `std.ArrayList(T)`，支持 `std.ArrayList(T).init(allocator)`、`append(v)`、`appendSlice(slice)`、`clearRetainingCapacity()`、`deinit()`、`toOwnedSlice()`（返回 `Result([]T, AllocError)`）与 `.items` 字段；列表布局为 `{ptr, len, cap, allocator}`，容量不足时按倍增策略 `realloc`。
 - `klang.mod` 仅支持 `module` 与 `version` 两条指令；其它指令报错。
 - `klang test`：测试文件 = `*_test.klang` 或 `test/` 目录下的 `.klang`，按独立 klang 程序编译运行，退出码 0 即通过。
 - 产物目录 `.klang/out/`：可执行项目生成 `<name>.ll`、`<name>.obj`、`<name>.exe`；仅含 `lib.klang` 且无 `main.klang` 时 `klang build` 生成 `<name>.ll`、`<name>.obj` 与静态库 `<name>.lib`（Windows）或 `<name>.a`（其他平台，`zig ar rcs`），不要求 `main` 函数（模块路径最后一段为 `<name>`）；`klang run` 仍要求 `main.klang`。
@@ -39,7 +40,7 @@
 
 ## 非目标（当前里程碑不做）
 
-通用 comptime 解释器、comptime 值参数/编译期函数、泛型结构体与泛型接口（如 `Iterator(Item)`）及关联类型 `type Item`、`std.iter.zip`/`enumerate`/`filter`、联网下载/注册表与 `klang get` 网络拉取、语义化版本范围求解（仅精确版本）、Git 依赖、签名校验、并发下载、子包导入根包、跨包静态结构体方法、`build.klang`、库产物的跨模块链接消费、字段级 `pub`、线程/协程、`f128` 打印的 double 精度限制、标准库容器（如 `ArrayList`）、`Allocator` 自定义分配器、结构体与带 payload 错误结构打印、跨模块 ABI、`klang mod tidy` 联网补齐缺失依赖；泛型类型实参仅支持具名类型标识符且需显式写出；使用 `Self` 非接收者位置的接口仅支持静态分发，`Interface.from` 第二参数仅支持指向具体值的指针。
+通用 comptime 解释器、comptime 值参数/编译期函数、泛型结构体与泛型接口（如 `Iterator(Item)`）及关联类型 `type Item`、`std.iter.zip`/`enumerate`/`filter`、联网下载/注册表与 `klang get` 网络拉取、语义化版本范围求解（仅精确版本）、Git 依赖、签名校验、并发下载、子包导入根包、跨包静态结构体方法、`build.klang`、库产物的跨模块链接消费、字段级 `pub`、线程/协程、`f128` 打印的 double 精度限制、`ArrayList` 的 `pop`/`insert`/`orderedRemove` 等扩展方法与 `ArrayListUnmanaged`、`Allocator` 自定义分配器、结构体与带 payload 错误结构打印、跨模块 ABI、`klang mod tidy` 联网补齐缺失依赖；泛型类型实参仅支持具名类型标识符且需显式写出；使用 `Self` 非接收者位置的接口仅支持静态分发，`Interface.from` 第二参数仅支持指向具体值的指针。
 
 ## 命令
 
