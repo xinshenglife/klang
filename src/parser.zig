@@ -1151,10 +1151,24 @@ pub const Parser = struct {
             },
             .l_paren => {
                 self.nesting += 1;
-                const inner = try self.parseExpr();
+                const first = try self.parseExpr();
+                if (self.peek().kind == .comma) {
+                    var elems: std.ArrayList(*ast.Expr) = .empty;
+                    errdefer elems.deinit(self.allocator);
+                    try elems.append(self.allocator, first);
+                    while (self.peek().kind == .comma) {
+                        _ = self.nextToken();
+                        if (self.peek().kind == .r_paren) break;
+                        try elems.append(self.allocator, try self.parseExpr());
+                    }
+                    _ = try self.expect(.r_paren, "expected ')' after tuple literal");
+                    self.nesting -= 1;
+                    if (elems.items.len < 2) return self.fail(loc, "tuple literal requires at least 2 elements");
+                    return self.makeExpr(loc, .{ .tuple_lit = .{ .elems = try elems.toOwnedSlice(self.allocator) } });
+                }
                 self.nesting -= 1;
                 _ = try self.expect(.r_paren, "expected ')'");
-                return inner;
+                return first;
             },
             else => return self.fail(loc, "expected expression"),
         }
@@ -1532,4 +1546,23 @@ test "parse tuple type and numeric field access" {
     try std.testing.expectEqual(@as(usize, 2), pty.tuple.elems.len);
     const ret = program.funcs[0].body.stmts[0].kind.return_stmt.?;
     try std.testing.expectEqualStrings("0", ret.kind.field.name);
+}
+
+test "parse tuple literal" {
+    const allocator = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const src =
+        \\fn main() void {
+        \\    const p = (1, "a")
+        \\}
+        \\
+    ;
+    var p = Parser.init(a, src);
+    const program = try p.parse();
+    const init = program.funcs[0].body.stmts[0].kind.var_decl.init;
+    try std.testing.expect(init.kind == .tuple_lit);
+    try std.testing.expectEqual(@as(usize, 2), init.kind.tuple_lit.elems.len);
 }

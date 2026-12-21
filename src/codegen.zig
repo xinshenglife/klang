@@ -937,6 +937,24 @@ const Gen = struct {
                     .ty = self.checked.exprType(expr),
                 };
             },
+            .tuple_lit => {
+                const ty = self.checked.exprType(expr);
+                const si = ty.struct_t;
+                const lt = try self.llvmTypeAlloc(ty);
+                const struct_lt = try std.fmt.allocPrint(self.allocator, "%struct.{s}", .{si.name});
+                const ptr = try self.newAlloca(lt);
+                for (expr.kind.tuple_lit.elems, 0..) |el, i| {
+                    const fty = si.fields[i].ty.*;
+                    const val = try self.genArgVal(el, fty);
+                    const flt = try self.llvmTypeAlloc(fty);
+                    const fptr = try self.newTemp();
+                    try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i32 {d}\n", .{ fptr, struct_lt, ptr, i });
+                    try self.emit("  store {s} {s}, ptr {s}\n", .{ flt, val.repr, fptr });
+                }
+                const out = try self.newTemp();
+                try self.emit("  {s} = load {s}, ptr {s}\n", .{ out, lt, ptr });
+                return .{ .repr = out, .ty = ty };
+            },
         }
     }
 

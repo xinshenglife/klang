@@ -3974,6 +3974,48 @@ test "e2e: run std.iter zip enumerate and filter" {
     );
 }
 
+test "e2e: run tuple literals" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\fn makePair(x: i32, y: i32) (i32, i32) {
+        \\    return (x, y)
+        \\}
+        \\fn sum(p: (i32, i32)) i32 {
+        \\    return p.0 + p.1
+        \\}
+        \\fn main() void {
+        \\    const p = makePair(3, 4)
+        \\    std.io.println(p.0)
+        \\    std.io.println(p.1)
+        \\    std.io.println(sum(p))
+        \\    const q: (i32, []const u8) = (7, "ok")
+        \\    std.io.println(q.0)
+        \\    std.io.println(q.1)
+        \\    const t = (1, 2)
+        \\    std.io.println(t.0 + t.1)
+        \\    const arr: [2]i32 = .{ 10, 20 }
+        \\    const r: ([]const i32, i32) = (arr, 5)
+        \\    std.io.println(r.0[1] + r.1)
+        \\}
+        \\
+    ;
+    try expectRunOutput(arena, &tmp, src,
+        \\3
+        \\4
+        \\7
+        \\7
+        \\ok
+        \\3
+        \\25
+        \\
+    );
+}
+
 test "e2e: get adds cached dependencies with alias" {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();

@@ -96,6 +96,7 @@ pub const Expr = struct {
         switch_expr: struct { scrutinee: *Expr, prongs: []const Prong },
         if_expr: struct { cond: *Expr, then_expr: *Expr, else_expr: *Expr },
         func_lit: struct { params: []const Param, return_type: TypeExpr, body: *Block },
+        tuple_lit: struct { elems: []const *Expr },
     };
 };
 
@@ -356,6 +357,11 @@ pub fn cloneExpr(a: std.mem.Allocator, expr: *const Expr, subst: *const TypeSubs
                 .return_type = try cloneTypeExpr(a, fl.return_type, subst),
                 .body = try cloneBlock(a, fl.body, subst),
             } };
+        },
+        .tuple_lit => |tl| blk: {
+            const elems = try a.alloc(*Expr, tl.elems.len);
+            for (tl.elems, 0..) |el, i| elems[i] = try cloneExpr(a, el, subst);
+            break :blk .{ .tuple_lit = .{ .elems = elems } };
         },
     };
     return out;

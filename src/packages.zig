@@ -826,6 +826,10 @@ const Rewriter = struct {
                 try self.rewriteBlock(fl.body);
                 self.scopes.pop();
             },
+            .tuple_lit => {
+                const tl = &expr.kind.tuple_lit;
+                for (tl.elems) |el| try self.rewriteExpr(@constCast(el));
+            },
         }
     }
 

@@ -1296,6 +1296,21 @@ pub const Sema = struct {
     }
 
     fn checkExprWith(self: *Sema, expr: *const ast.Expr, expected: ?Type) error{ Semantic, OutOfMemory }!Type {
+        if (expr.kind == .tuple_lit) {
+            if (expected) |exp| {
+                if (exp == .struct_t and std.mem.startsWith(u8, exp.struct_t.name, "__klang.tuple.")) {
+                    const elems = expr.kind.tuple_lit.elems;
+                    if (exp.struct_t.fields.len != elems.len) {
+                        return self.fail(expr.loc, "expected tuple type with {d} elements, found {d}", .{ exp.struct_t.fields.len, elems.len });
+                    }
+                    for (elems, 0..) |el, i| {
+                        _ = try self.checkExprWith(el, exp.struct_t.fields[i].ty.*);
+                    }
+                    try self.checked.expr_types.put(self.allocator, expr, exp);
+                    return exp;
+                }
+            }
+        }
         const actual = try self.checkExpr(expr, expected);
         if (expected) |exp| {
             if (!exp.isAssignableFrom(actual)) {
@@ -1433,6 +1448,17 @@ pub const Sema = struct {
                 try self.pending_specs.append(self.allocator, idx);
                 try self.checked.func_lit_symbols.put(self.allocator, expr, symbol);
                 break :blk Type{ .func_t = ft_info };
+            },
+            .tuple_lit => |tl| blk: {
+                var elems = try self.allocator.alloc(Type, tl.elems.len);
+                for (tl.elems, 0..) |el, i| {
+                    const ety = try self.checkExpr(el, null);
+                    if (ety == .void) {
+                        return self.fail(el.loc, "tuple element cannot have type 'void'", .{});
+                    }
+                    elems[i] = ety;
+                }
+                break :blk try self.makeTupleType(elems);
             },
         };
         try self.checked.expr_types.put(self.allocator, expr, t);
@@ -4034,4 +4060,56 @@ test "sema rejects out-of-range tuple field" {
         \\}
         \\
     , "type '(i32, i32)' has no field '2'");
+}
+
+test "sema accepts tuple literals with expected tuple type" {
+    var ts = try TestSema.run(std.testing.allocator,
+        \\fn makePair(x: i32, y: i32) (i32, i32) {
+        \\    return (x, y)
+        \\}
+        \\fn sum(p: (i32, i32)) i32 {
+        \\    return p.0 + p.1
+        \\}
+        \\fn main() void {
+        \\    const p = makePair(3, 4)
+        \\    std.io.println(sum(p))
+        \\    const q: (i32, []const u8) = (7, "ok")
+        \\    std.io.println(q.1)
+        \\    const t = (1, 2)
+        \\    std.io.println(t.0 + t.1)
+        \\    const nested = ((1, 2), 3)
+        \\    const inner = nested.0
+        \\    std.io.println(inner.1 + nested.1)
+        \\}
+        \\
+    );
+    defer ts.deinit();
+    try std.testing.expect(ts.sema.diagnostic == null);
+}
+
+test "sema rejects tuple literal with wrong element count" {
+    try expectSemaError(
+        \\fn main() void {
+        \\    const p: (i32, i32) = (1, 2, 3)
+        \\}
+        \\
+    , "expected tuple type with 2 elements, found 3");
+}
+
+test "sema rejects tuple literal with wrong element type" {
+    try expectSemaError(
+        \\fn main() void {
+        \\    const p: (i32, i32) = (1, "a")
+        \\}
+        \\
+    , "expected type 'i32', found '[]const u8'");
+}
+
+test "sema rejects tuple literal with void element" {
+    try expectSemaError(
+        \\fn main() void {
+        \\    const p = (void, 1)
+        \\}
+        \\
+    , "tuple element cannot have type 'void'");
 }
