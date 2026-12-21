@@ -4,6 +4,33 @@ klang 是一门底层系统语言：显式优先，隐式付费。完整语言�
 
 当前仓库是 klang 工具链的里程碑 50：用 Zig 0.17.1 实现的 `klang` 命令行工具，进程内调用 LLVM-C API 完成后端优化与目标文件生成；在核心语法之上支持结构体、数组/切片、指针、`switch`、错误集/`Result`/`Optional`、`for`、结构体方法、`interface`/vtable 动态分发、整数与浮点类型转换、`comptime` 泛型函数与 `where` 静态分发、`if` 表达式、同模块多文件与 `pub` 可见性、自定义迭代器协议、同模块子包与 `import` 命名空间、`klang.mod` 依赖声明、`klang.lock` 与本地缓存外部模块导入、`klang get <module>@<version> [as <alias>]` 本地缓存依赖添加、浮点类型 `f16/f32/f64/f128` 与浮点字面量/算术/比较/打印、`-Dtarget`/`-Doptimize` 构建参数、`lib.klang` 静态库构建、128 位整数与错误集标签打印、数组/切片运行时越界检查、隐式数组退化、`std.mem.Allocator`/`std.heap.page_allocator` 显式分配（`alloc`/`dupe`/`realloc`/`free`）、内置 `std.ArrayList(T)`（`init`/`append`/`appendSlice`/`insert`/`pop`/`orderedRemove`/`swapRemove`/`ensureTotalCapacity`/`ensureUnusedCapacity`/`resize`/`shrinkRetainingCapacity`/`clearRetainingCapacity`/`deinit`/`toOwnedSlice`/`.items`）、`undefined` 初始化、函数类型 `fn(T1, T2) R` 与非捕获函数字面量/函数值调用、`Optional.unwrapOr`/`Optional.map`/`Result.map`/`Result.map_err` 组合子、元组类型 `(T1, T2)`、元组字面量 `(e1, e2, ...)` 与位置复合字面量 `. { e1, e2, ... }`、`std.iter.zip`/`enumerate`/`filter` 惰性迭代器、`std.thread.spawn`/`Thread.join` 线程、`std.task.spawn`/`Task.join` 任务、`std.sync.Mutex` 互斥锁、`std.sync.Atomic(T)` 原子操作、`std.async.Future(T)` 与 `start`/`map`/`andThen`/`join`/`race`/`run`、`std.sync.Channel(T)` 通道、`Result.or_else`/`Result.context` 组合子、`std.sync.Atomic(T).cmpxchg`/`fetchAnd`/`fetchOr`/`fetchXor`、`std.sync.Mutex.tryLock`、`std.sync.Channel` 状态查询 `len`/`isEmpty`/`isClosed`、`std.sync.RwLock` 读写锁、`std.io.println` 对结构体/元组/`Optional`/`Result` 的递归打印、`std.async.start` 线程化并发执行、`doc`/`vet`/`list`/`mod download`/`mod tidy` 命令与分组导入格式化排序。
 
+## 里程碑表
+
+里程碑 1-50 已完成；后续计划按顺序执行，状态随完成更新。
+
+| 里程碑 | 主题 | 内容 | 状态 |
+|---|---|---|---|
+| 51 | 迭代器源扩展 | `std.iter.zip`/`enumerate`/`filter` 支持范围源与自定义迭代器源及流式缓冲 | 待完成 |
+| 52 | 条件变量 API | `std.sync.Condvar` 公开条件变量（初始化、等待、通知、广播、销毁） | 待完成 |
+| 53 | 异步组合子调度 | `std.async.map`/`andThen`/`join`/`race` 后台异步调度，不阻塞调用方 | 待完成 |
+| 54 | 协程与任务 | `std.task` 栈式协程调度器、线程池、worker 返回值向 `join` 传播 | 待完成 |
+| 55 | 原子扩展 | `std.sync.Atomic` 支持非整数与 128 位类型 | 待完成 |
+| 56 | 打印完善 | `std.io.print`、指针/接口/函数值/`Allocator`/非 u8 数组切片打印、嵌套字符串转义、`f128` 精度 | 待完成 |
+| 57 | 标准库容器与分配器 | `ArrayListUnmanaged`、更多容器方法、`Allocator` 自定义分配器 | 待完成 |
+| 58 | 错误与上下文 | 带 payload 错误结构打印与错误 payload 语义、`Result.context` 字符串/动态载荷上下文 | 待完成 |
+| 59 | 闭包与函数值 | 捕获型闭包、匿名函数递归、泛型函数值 | 待完成 |
+| 60 | 元组语法扩展 | 元组解构语法、嵌套元组链式数字字段访问 | 待完成 |
+| 61 | 泛型扩展 | 泛型结构体、泛型接口、关联类型 `type Item`、泛型类型实参扩展 | 待完成 |
+| 62 | comptime | 通用 comptime 解释器、comptime 值参数、编译期函数 | 待完成 |
+| 63 | 模块可见性 | 字段级 `pub`、跨包静态结构体方法、子包导入根包 | 待完成 |
+| 64 | 接口扩展 | `Interface.from` 非指针第二参数、`Self` 非接收者位置动态分发 | 待完成 |
+| 65 | 构建脚本 | `build.klang` 与构建系统扩展 | 待完成 |
+| 66 | C 互操作与 ABI | 外部函数声明、C 互操作、内联汇编、跨模块 ABI、库产物跨模块链接消费 | 待完成 |
+| 67 | 调试信息 | DWARF 调试信息生成 | 待完成 |
+| 68 | 编译优化 | 增量编译与 LTO | 待完成 |
+| 69 | 依赖网络能力 | `klang get`/`mod tidy` 联网、语义化版本范围、Git 依赖、签名校验、并发下载 | 待完成 |
+| 70 | 跨目标与平台 | 跨目标运行线程/任务、Windows 输出行尾统一 | 待完成 |
+
 ## 怎么跑
 
 前置：Zig 0.17.1 在 `PATH` 中（提供 `zig build` 与 `zig cc`）；LLVM 开发文件可用（`LLVM_LIB_DIR` 指向含 `LLVM-C.lib` 的目录，默认 `C:\Users\hello\scoop\apps\llvm\current\lib`）。
