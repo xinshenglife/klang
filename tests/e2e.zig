@@ -3316,3 +3316,51 @@ test "e2e: run error set println" {
         \\
     );
 }
+
+test "e2e: runtime array and slice bounds checks" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const cases = [_][]const u8{
+        \\fn main() void {
+        \\    const a: [2]i32 = .{ 1, 2 }
+        \\    const i: usize = 2
+        \\    std.io.println(a[i])
+        \\}
+        \\
+        ,
+        \\fn main() void {
+        \\    var a: [3]i32 = .{ 1, 2, 3 }
+        \\    const s = a[0..2]
+        \\    const i: usize = 2
+        \\    std.io.println(s[i])
+        \\}
+        \\
+        ,
+        \\fn main() void {
+        \\    var a: [3]i32 = .{ 1, 2, 3 }
+        \\    const s = a[0..4]
+        \\    std.io.println(s.len)
+        \\}
+        \\
+        ,
+        \\fn main() void {
+        \\    var a: [3]i32 = .{ 1, 2, 3 }
+        \\    const s = a[2..1]
+        \\    std.io.println(s.len)
+        \\}
+        \\
+        ,
+    };
+    for (cases) |src| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try writeProject(&tmp, src);
+        const res = try runKlang(arena, tmp.dir, &.{"run"});
+        defer gpa.free(res.stdout);
+        defer gpa.free(res.stderr);
+        try expectExit(res, 1);
+        try expectContains(try normalizeNewlines(arena, res.stdout), "error: index out of bounds");
+    }
+}
