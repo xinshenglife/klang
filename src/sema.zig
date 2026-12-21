@@ -287,6 +287,7 @@ pub const CallTarget = union(enum) {
     mutex_lock,
     mutex_unlock,
     mutex_deinit,
+    mutex_try_lock,
     atomic_init: Type,
     atomic_load: Type,
     atomic_store: Type,
@@ -2565,7 +2566,11 @@ pub const Sema = struct {
                 try self.checked.call_targets.put(self.allocator, expr, .mutex_deinit);
                 return .void;
             }
-            return self.fail(expr.loc, "Mutex has no method '{s}' (supported: lock, unlock, deinit)", .{name});
+            if (std.mem.eql(u8, name, "tryLock")) {
+                try self.checked.call_targets.put(self.allocator, expr, .mutex_try_lock);
+                return .bool_t;
+            }
+            return self.fail(expr.loc, "Mutex has no method '{s}' (supported: lock, unlock, tryLock, deinit)", .{name});
         }
         if (recv_ty == .struct_t and (std.mem.eql(u8, recv_ty.struct_t.name, "__klang.thread") or std.mem.eql(u8, recv_ty.struct_t.name, "__klang.task"))) {
             const is_task = std.mem.eql(u8, recv_ty.struct_t.name, "__klang.task");
@@ -4941,10 +4946,10 @@ test "sema rejects unknown method on Mutex" {
     try expectSemaError(
         \\fn main() void {
         \\    var m = std.sync.Mutex.init()
-        \\    m.tryLock()
+        \\    m.destroy()
         \\}
         \\
-    , "Mutex has no method 'tryLock' (supported: lock, unlock, deinit)");
+    , "Mutex has no method 'destroy' (supported: lock, unlock, tryLock, deinit)");
 }
 
 test "sema rejects std.sync.Mutex.init with arguments" {
@@ -4954,6 +4959,35 @@ test "sema rejects std.sync.Mutex.init with arguments" {
         \\}
         \\
     , "'std.sync.Mutex.init' expects 0 arguments, found 1");
+}
+
+test "sema accepts Mutex tryLock with pointer and value receivers" {
+    var ts = try TestSema.run(std.testing.allocator,
+        \\fn probe(m: *std.sync.Mutex) void {
+        \\    std.io.println(m.tryLock())
+        \\    m.unlock()
+        \\}
+        \\fn main() void {
+        \\    var m = std.sync.Mutex.init()
+        \\    std.io.println(m.tryLock())
+        \\    m.unlock()
+        \\    probe(&m)
+        \\    m.deinit()
+        \\}
+        \\
+    );
+    defer ts.deinit();
+    try std.testing.expect(ts.sema.diagnostic == null);
+}
+
+test "sema rejects Mutex.tryLock with arguments" {
+    try expectSemaError(
+        \\fn main() void {
+        \\    var m = std.sync.Mutex.init()
+        \\    const ok = m.tryLock(1)
+        \\}
+        \\
+    , "'tryLock' expects 0 arguments, found 1");
 }
 
 test "sema accepts std.sync.Atomic with pointer and value receivers" {

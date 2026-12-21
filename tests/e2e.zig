@@ -4620,6 +4620,36 @@ test "e2e: run Atomic bitwise fetch ops" {
     );
 }
 
+test "e2e: run Mutex tryLock" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\fn main() void {
+        \\    var m = std.sync.Mutex.init()
+        \\    const a = m.tryLock()
+        \\    std.io.println(a)
+        \\    const b = m.tryLock()
+        \\    std.io.println(b)
+        \\    m.unlock()
+        \\    const c = m.tryLock()
+        \\    std.io.println(c)
+        \\    m.unlock()
+        \\    m.deinit()
+        \\}
+        \\
+    ;
+    try expectRunOutput(arena, &tmp, src,
+        \\true
+        \\false
+        \\true
+        \\
+    );
+}
+
 test "e2e: get adds cached dependencies with alias" {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
