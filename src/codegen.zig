@@ -4413,11 +4413,17 @@ const Gen = struct {
                 return .{ .repr = r1, .ty = result_ty };
             },
             .func_value => unreachable,
-            .builtin_println => {
+            .builtin_println, .builtin_print => {
                 const arg = args[0];
                 const arg_ty = self.checked.exprType(arg);
                 const val = if (arg_ty == .array) try self.genArrayDecay(arg, .str) else try self.genExpr(arg);
-                try self.emitPrintln(val, if (arg_ty == .array) .str else arg_ty);
+                const ty = if (arg_ty == .array) Type.str else arg_ty;
+                if (target == .builtin_println) {
+                    try self.emitPrintln(val, ty);
+                } else switch (ty) {
+                    .optional_t, .result_t, .struct_t => try self.emitPrintValue(val, ty),
+                    else => try self.emitPrintScalar(val, ty, false),
+                }
                 return .{ .repr = "", .ty = .void };
             },
             .array_list_init => |elem| {

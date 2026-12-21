@@ -285,6 +285,7 @@ fn isPrintableValue(t: Type) bool {
 pub const CallTarget = union(enum) {
     user: []const u8,
     builtin_println,
+    builtin_print,
     interface_from: usize,
     interface_method: struct { iface: *const InterfaceInfo, method_index: usize },
     int_conv: struct { op: IntConvOp, target: Type, source: Type },
@@ -2469,9 +2470,10 @@ pub const Sema = struct {
                 return self.fail(expr.loc, "std.iter has no method '{s}' (supported: zip, enumerate, filter)", .{name});
             }
             if (rf.base.kind == .ident and std.mem.eql(u8, rf.base.kind.ident, "std") and std.mem.eql(u8, rf.name, "io")) {
-                if (std.mem.eql(u8, name, "println")) {
+                if (std.mem.eql(u8, name, "println") or std.mem.eql(u8, name, "print")) {
+                    const api = if (std.mem.eql(u8, name, "println")) "std.io.println" else "std.io.print";
                     if (args.len != 1) {
-                        return self.fail(expr.loc, "'std.io.println' expects 1 argument, found {d}", .{args.len});
+                        return self.fail(expr.loc, "'{s}' expects 1 argument, found {d}", .{ api, args.len });
                     }
                     const t = try self.checkExpr(args[0], null);
                     switch (t) {
@@ -2479,7 +2481,7 @@ pub const Sema = struct {
                         .slice => |sl| {
                             if (!isU8(sl.elem.*)) {
                                 const d = try self.typeDesc(t);
-                                return self.fail(args[0].loc, "'std.io.println' does not support type '{s}' in milestone 2", .{d});
+                                return self.fail(args[0].loc, "'{s}' does not support type '{s}'", .{ api, d });
                             }
                         },
                         .int, .error_set => {},
@@ -2487,28 +2489,25 @@ pub const Sema = struct {
                         .array => |a| {
                             if (!isU8(a.elem.*)) {
                                 const d = try self.typeDesc(t);
-                                return self.fail(args[0].loc, "'std.io.println' does not support type '{s}'", .{d});
+                                return self.fail(args[0].loc, "'{s}' does not support type '{s}'", .{ api, d });
                             }
                         },
-                        .void => return self.fail(args[0].loc, "'std.io.println' cannot print a void value", .{}),
+                        .void => return self.fail(args[0].loc, "'{s}' cannot print a void value", .{api}),
                         .optional_t, .result_t, .struct_t => {
                             if (!isPrintableValue(t)) {
                                 const d = try self.typeDesc(t);
-                                return self.fail(args[0].loc, "'std.io.println' does not support type '{s}'", .{d});
+                                return self.fail(args[0].loc, "'{s}' does not support type '{s}'", .{ api, d });
                             }
                         },
                         else => {
                             const d = try self.typeDesc(t);
-                            return self.fail(args[0].loc, "'std.io.println' does not support type '{s}' in milestone 2", .{d});
+                            return self.fail(args[0].loc, "'{s}' does not support type '{s}'", .{ api, d });
                         },
                     }
-                    try self.checked.call_targets.put(self.allocator, expr, .builtin_println);
+                    try self.checked.call_targets.put(self.allocator, expr, if (std.mem.eql(u8, name, "println")) .builtin_println else .builtin_print);
                     return .void;
                 }
-                if (std.mem.eql(u8, name, "print")) {
-                    return self.fail(expr.loc, "unsupported call 'std.io.print' (milestone 2 supports only std.io.println)", .{});
-                }
-                return self.fail(expr.loc, "unsupported call 'std.io.{s}' (milestone 2 supports only std.io.println)", .{name});
+                return self.fail(expr.loc, "unsupported call 'std.io.{s}' (supported: println, print)", .{name});
             }
         }
 
@@ -4512,10 +4511,10 @@ test "sema rejects float wrap" {
 test "sema rejects unsupported call" {
     try expectSemaError(
         \\fn main() void {
-        \\    std.io.print("hi")
+        \\    std.io.eprintln("hi")
         \\}
         \\
-    , "unsupported call 'std.io.print' (milestone 2 supports only std.io.println)");
+    , "unsupported call 'std.io.eprintln' (supported: println, print)");
 }
 
 test "sema rejects NUL literal" {

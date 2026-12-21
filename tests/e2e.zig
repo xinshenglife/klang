@@ -276,14 +276,14 @@ test "e2e: unsupported call rejected" {
     try tmp.dir.writeFile(io, .{ .sub_path = "klang.mod", .data = hello_mod });
     try tmp.dir.writeFile(io, .{
         .sub_path = "main.klang",
-        .data = "fn main() void {\n    std.io.print(\"x\")\n}\n",
+        .data = "fn main() void {\n    std.io.eprintln(\"x\")\n}\n",
     });
 
     const res = try runKlang(arena, tmp.dir, &.{"build"});
     defer gpa.free(res.stdout);
     defer gpa.free(res.stderr);
     try expectExit(res, 1);
-    try expectContains(res.stderr, "main.klang:2:5: error: unsupported call 'std.io.print' (milestone 2 supports only std.io.println)");
+    try expectContains(res.stderr, "main.klang:2:5: error: unsupported call 'std.io.eprintln' (supported: println, print)");
 }
 
 test "e2e: missing main rejected" {
@@ -471,7 +471,7 @@ test "e2e: test failure" {
     try tmp.dir.writeFile(io, .{ .sub_path = "klang.mod", .data = hello_mod });
     try tmp.dir.writeFile(io, .{
         .sub_path = "bad_test.klang",
-        .data = "fn main() void {\n    std.io.print(\"x\")\n}\n",
+        .data = "fn main() void {\n    std.io.eprintln(\"x\")\n}\n",
     });
 
     const res = try runKlang(arena, tmp.dir, &.{"test"});
@@ -479,7 +479,7 @@ test "e2e: test failure" {
     defer gpa.free(res.stderr);
     try expectExit(res, 1);
     try expectContains(res.stdout, "FAIL bad_test.klang");
-    try expectContains(res.stderr, "unsupported call 'std.io.print'");
+    try expectContains(res.stderr, "unsupported call 'std.io.eprintln'");
 }
 
 test "e2e: fmt missing path" {
@@ -4347,6 +4347,29 @@ test "e2e: Atomic float load store fetch swap cmpxchg" {
         \\4.000000
         \\5.000000
         \\2.000000
+        \\
+    );
+}
+
+test "e2e: std.io.print writes without newline" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\fn main() void {
+        \\    std.io.print("a=")
+        \\    std.io.print(42)
+        \\    std.io.print(" ok=")
+        \\    std.io.print(true)
+        \\    std.io.println("")
+        \\}
+        \\
+    ;
+    try expectRunOutput(arena, &tmp, src,
+        \\a=42 ok=true
         \\
     );
 }
