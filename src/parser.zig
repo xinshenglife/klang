@@ -10,6 +10,7 @@ pub const Parser = struct {
     tokens: []const lexer.Token = &.{},
     pos: usize = 0,
     nesting: usize = 0,
+    file_id: u32 = 0,
     diagnostic: ?Diagnostic = null,
 
     pub fn init(allocator: std.mem.Allocator, source: []const u8) Parser {
@@ -117,30 +118,40 @@ pub const Parser = struct {
             if (tok.kind == .semicolon) {
                 return self.fail(locOf(tok), "semicolons are not allowed in klang");
             }
-            if (tok.kind == .keyword_fn) {
-                try funcs.append(self.allocator, try self.parseFunc());
+            var is_pub = false;
+            if (tok.kind == .keyword_pub) {
+                _ = self.nextToken();
+                is_pub = true;
+                const next = self.peek();
+                if (next.kind != .keyword_fn and next.kind != .keyword_const and next.kind != .keyword_interface) {
+                    return self.fail(locOf(next), "'pub' must precede a top-level fn, const, or interface declaration");
+                }
+            }
+            const decl_tok = self.peek();
+            if (decl_tok.kind == .keyword_fn) {
+                try funcs.append(self.allocator, try self.parseFunc(is_pub));
                 continue;
             }
-            if (tok.kind == .keyword_interface) {
-                try interfaces.append(self.allocator, try self.parseInterfaceDecl());
+            if (decl_tok.kind == .keyword_interface) {
+                try interfaces.append(self.allocator, try self.parseInterfaceDecl(is_pub));
                 continue;
             }
-            if (tok.kind == .keyword_const) {
+            if (decl_tok.kind == .keyword_const) {
                 _ = self.nextToken();
                 const name_tok = try self.expect(.identifier, "expected type name");
                 _ = try self.expect(.eq, "expected '=' in top-level declaration");
                 const kind_tok = self.peek();
                 if (kind_tok.kind == .keyword_struct) {
-                    try structs.append(self.allocator, try self.parseStructDecl(name_tok));
+                    try structs.append(self.allocator, try self.parseStructDecl(name_tok, is_pub));
                 } else if (kind_tok.kind == .keyword_error) {
-                    try error_sets.append(self.allocator, try self.parseErrorSetDecl(name_tok));
+                    try error_sets.append(self.allocator, try self.parseErrorSetDecl(name_tok, is_pub));
                 } else {
                     return self.fail(locOf(kind_tok), "top-level const must declare a struct or error set in milestone 3");
                 }
                 try self.checkNoSemicolon();
                 continue;
             }
-            return self.fail(locOf(tok), "expected 'fn' or top-level 'const' declaration");
+            return self.fail(locOf(decl_tok), "expected 'fn' or top-level 'const' declaration");
         }
         return .{
             .structs = try structs.toOwnedSlice(self.allocator),
@@ -150,7 +161,7 @@ pub const Parser = struct {
         };
     }
 
-    fn parseInterfaceDecl(self: *Parser) error{ Syntax, OutOfMemory }!ast.InterfaceDecl {
+    fn parseInterfaceDecl(self: *Parser, is_pub: bool) error{ Syntax, OutOfMemory }!ast.InterfaceDecl {
         const iface_tok = try self.expect(.keyword_interface, "expected 'interface'");
         const name_tok = try self.expect(.identifier, "expected interface name");
         _ = try self.expect(.l_brace, "expected '{' after interface name");
@@ -208,10 +219,12 @@ pub const Parser = struct {
             .name = name_tok.lexeme,
             .methods = try methods.toOwnedSlice(self.allocator),
             .loc = locOf(iface_tok),
+            .is_pub = is_pub,
+            .file_id = self.file_id,
         };
     }
 
-    fn parseStructDecl(self: *Parser, name_tok: lexer.Token) error{ Syntax, OutOfMemory }!ast.StructDecl {
+    fn parseStructDecl(self: *Parser, name_tok: lexer.Token, is_pub: bool) error{ Syntax, OutOfMemory }!ast.StructDecl {
         _ = try self.expect(.keyword_struct, "expected 'struct'");
         _ = try self.expect(.l_brace, "expected '{' after 'struct'");
         var fields: std.ArrayList(ast.FieldDecl) = .empty;
@@ -246,10 +259,12 @@ pub const Parser = struct {
             .name = name_tok.lexeme,
             .fields = try fields.toOwnedSlice(self.allocator),
             .loc = locOf(name_tok),
+            .is_pub = is_pub,
+            .file_id = self.file_id,
         };
     }
 
-    fn parseErrorSetDecl(self: *Parser, name_tok: lexer.Token) error{ Syntax, OutOfMemory }!ast.ErrorSetDecl {
+    fn parseErrorSetDecl(self: *Parser, name_tok: lexer.Token, is_pub: bool) error{ Syntax, OutOfMemory }!ast.ErrorSetDecl {
         _ = try self.expect(.keyword_error, "expected 'error'");
         _ = try self.expect(.l_brace, "expected '{' after 'error'");
         var tags: std.ArrayList([]const u8) = .empty;
@@ -271,6 +286,8 @@ pub const Parser = struct {
             .name = name_tok.lexeme,
             .tags = try tags.toOwnedSlice(self.allocator),
             .loc = locOf(name_tok),
+            .is_pub = is_pub,
+            .file_id = self.file_id,
         };
     }
 
@@ -318,7 +335,7 @@ pub const Parser = struct {
         _ = try self.expect(.r_paren, "expected ')' after parameters");
     }
 
-    fn parseFunc(self: *Parser) error{ Syntax, OutOfMemory }!ast.Func {
+    fn parseFunc(self: *Parser, is_pub: bool) error{ Syntax, OutOfMemory }!ast.Func {
         const fn_tok = try self.expect(.keyword_fn, "expected 'fn'");
         var params: std.ArrayList(ast.Param) = .empty;
         errdefer params.deinit(self.allocator);
@@ -353,6 +370,8 @@ pub const Parser = struct {
             .body = body,
             .loc = locOf(fn_tok),
             .is_method = is_method,
+            .is_pub = is_pub,
+            .file_id = self.file_id,
         };
     }
 
@@ -1160,6 +1179,38 @@ test "parse generic function where constraint and if expression" {
     try std.testing.expectEqualStrings("a", ie.then_expr.kind.ident);
     try std.testing.expectEqualStrings("b", ie.else_expr.kind.ident);
     try std.testing.expectEqualStrings("gt", ie.cond.kind.method_call.name);
+}
+
+test "parse pub declarations and file id" {
+    const allocator = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const src =
+        \\pub fn helper(x: i32) i32 {
+        \\    return x
+        \\}
+        \\pub const Point = struct {
+        \\    x: i32,
+        \\}
+        \\pub interface Reader {
+        \\    fn read(self: *Self) i32
+        \\}
+        \\fn hidden() void {
+        \\}
+        \\
+    ;
+    var p = Parser.init(a, src);
+    p.file_id = 7;
+    const program = try p.parse();
+    try std.testing.expect(program.funcs[0].is_pub);
+    try std.testing.expectEqual(@as(u32, 7), program.funcs[0].file_id);
+    try std.testing.expect(program.structs[0].is_pub);
+    try std.testing.expectEqual(@as(u32, 7), program.structs[0].file_id);
+    try std.testing.expect(program.interfaces[0].is_pub);
+    try std.testing.expectEqual(@as(u32, 7), program.interfaces[0].file_id);
+    try std.testing.expect(!program.funcs[1].is_pub);
 }
 
 test "parse struct error set switch for and pointers" {

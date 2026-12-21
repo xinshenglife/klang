@@ -345,6 +345,26 @@ test "format generic function where constraint and if expression idempotent" {
     }
 }
 
+test "format pub declarations idempotent" {
+    const allocator = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const source = "pub fn helper(x:i32)i32{return x}";
+    const first = try format(a, source);
+    const text = switch (first) {
+        .formatted => |out| out,
+        .diagnostic => return error.TestUnexpectedResult,
+    };
+    try std.testing.expect(std.mem.indexOf(u8, text, "pub fn helper(x: i32) i32 {") != null);
+    const second = try format(a, text);
+    switch (second) {
+        .formatted => |out| try std.testing.expectEqualStrings(text, out),
+        .diagnostic => return error.TestUnexpectedResult,
+    }
+}
+
 test "format keeps comments and removes semicolons" {
     const allocator = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(allocator);

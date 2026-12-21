@@ -1,5 +1,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
+const ast = @import("ast.zig");
 const parser = @import("parser.zig");
 const sema = @import("sema.zig");
 const codegen = @import("codegen.zig");
@@ -26,32 +27,114 @@ fn readFile(io: Io, dir: Io.Dir, path: []const u8, allocator: std.mem.Allocator)
     };
 }
 
-fn compileToIr(arena: std.mem.Allocator, stderr: *Io.Writer, source_name: []const u8, source: []const u8) ![]const u8 {
-    var p = parser.Parser.init(arena, source);
-    const program = p.parse() catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.Syntax => {
-            const d = p.diagnostic.?;
-            try stderr.print("{s}:{d}:{d}: error: {s}\n", .{ source_name, d.line, d.col, d.message });
-            return error.Reported;
+const SourceFile = struct {
+    name: []const u8,
+    source: []const u8,
+};
+
+const ParsedModule = struct {
+    program: ast.Program,
+    file_names: []const []const u8,
+};
+
+fn parseModule(arena: std.mem.Allocator, stderr: *Io.Writer, files: []const SourceFile) !?ParsedModule {
+    var structs: std.ArrayList(ast.StructDecl) = .empty;
+    var error_sets: std.ArrayList(ast.ErrorSetDecl) = .empty;
+    var interfaces: std.ArrayList(ast.InterfaceDecl) = .empty;
+    var funcs: std.ArrayList(ast.Func) = .empty;
+    var names = try arena.alloc([]const u8, files.len);
+    for (files, 0..) |file, i| {
+        names[i] = file.name;
+        var p = parser.Parser.init(arena, file.source);
+        p.file_id = @intCast(i);
+        const program = p.parse() catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Syntax => {
+                const d = p.diagnostic.?;
+                try stderr.print("{s}:{d}:{d}: error: {s}\n", .{ file.name, d.line, d.col, d.message });
+                return null;
+            },
+        };
+        try structs.appendSlice(arena, program.structs);
+        try error_sets.appendSlice(arena, program.error_sets);
+        try interfaces.appendSlice(arena, program.interfaces);
+        try funcs.appendSlice(arena, program.funcs);
+    }
+    return .{
+        .program = .{
+            .structs = try structs.toOwnedSlice(arena),
+            .error_sets = try error_sets.toOwnedSlice(arena),
+            .interfaces = try interfaces.toOwnedSlice(arena),
+            .funcs = try funcs.toOwnedSlice(arena),
         },
+        .file_names = names,
     };
+}
+
+fn compileParsed(arena: std.mem.Allocator, stderr: *Io.Writer, parsed: *const ParsedModule) !?[]const u8 {
     var s = sema.Sema{ .allocator = arena };
-    s.check(&program) catch |err| switch (err) {
+    s.check(&parsed.program) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Semantic => {
             const d = s.diagnostic.?;
-            try stderr.print("{s}:{d}:{d}: error: {s}\n", .{ source_name, d.line, d.col, d.message });
-            return error.Reported;
+            const name = if (d.file_id < parsed.file_names.len) parsed.file_names[d.file_id] else "module";
+            try stderr.print("{s}:{d}:{d}: error: {s}\n", .{ name, d.line, d.col, d.message });
+            return null;
         },
     };
-    return codegen.emit(arena, &s.checked, &program, source_name) catch |err| switch (err) {
+    return codegen.emit(arena, &s.checked, &parsed.program, parsed.file_names[0]) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {
-            try stderr.print("{s}: error: internal codegen failure: {s}\n", .{ source_name, @errorName(err) });
-            return error.Reported;
+            try stderr.print("module: error: internal codegen failure: {s}\n", .{@errorName(err)});
+            return null;
         },
     };
+}
+
+fn collectRootModuleFiles(arena: std.mem.Allocator, io: Io, cwd_dir: Io.Dir, stderr: *Io.Writer) !?std.ArrayList([]const u8) {
+    var list: std.ArrayList([]const u8) = .empty;
+    var dir = cwd_dir.openDir(io, ".", .{ .iterate = true }) catch |err| {
+        try stderr.print("error: cannot open current directory: {s}\n", .{@errorName(err)});
+        return null;
+    };
+    defer dir.close(io);
+    var walker = dir.walk(arena) catch |err| {
+        try stderr.print("error: cannot walk project directory: {s}\n", .{@errorName(err)});
+        return null;
+    };
+    defer walker.deinit();
+    while (true) {
+        const maybe_entry = walker.next(io) catch |err| {
+            try stderr.print("error: cannot walk project directory: {s}\n", .{@errorName(err)});
+            return null;
+        };
+        const entry = maybe_entry orelse break;
+        if (entry.kind != .file) continue;
+        if (std.mem.indexOfAny(u8, entry.path, "/\\") != null) continue;
+        if (!std.mem.endsWith(u8, entry.path, ".klang")) continue;
+        if (std.mem.endsWith(u8, entry.path, "_test.klang")) continue;
+        try list.append(arena, try arena.dupe(u8, entry.path));
+    }
+    sortStrings(list.items);
+    return list;
+}
+
+fn loadSourceFiles(
+    arena: std.mem.Allocator,
+    io: Io,
+    cwd_dir: Io.Dir,
+    stderr: *Io.Writer,
+    paths: []const []const u8,
+) !?[]SourceFile {
+    var files = try arena.alloc(SourceFile, paths.len);
+    for (paths, 0..) |path, i| {
+        const source = (try readFile(io, cwd_dir, path, arena)) orelse {
+            try stderr.print("error: cannot read '{s}': file not found\n", .{path});
+            return null;
+        };
+        files[i] = .{ .name = try normalizeSlashes(arena, path), .source = source };
+    }
+    return files;
 }
 
 fn loadManifest(arena: std.mem.Allocator, io: Io, cwd_dir: Io.Dir, stderr: *Io.Writer) !mod.Manifest {
@@ -74,11 +157,11 @@ fn compileAndLink(
     io: Io,
     cwd_dir: Io.Dir,
     stderr: *Io.Writer,
-    source_name: []const u8,
-    source: []const u8,
+    files: []const SourceFile,
     base_name: []const u8,
 ) !Artifacts {
-    const ir = try compileToIr(arena, stderr, source_name, source);
+    const parsed = (try parseModule(arena, stderr, files)) orelse return error.Reported;
+    const ir = (try compileParsed(arena, stderr, &parsed)) orelse return error.Reported;
 
     cwd_dir.createDirPath(io, out_dir) catch |err| {
         try stderr.print("error: cannot create output directory '{s}': {s}\n", .{ out_dir, @errorName(err) });
@@ -135,11 +218,23 @@ fn runExecutable(io: Io, cwd_dir: Io.Dir, exe_abs: []const u8) !?u8 {
     };
 }
 
-fn loadMainSource(arena: std.mem.Allocator, io: Io, cwd_dir: Io.Dir, stderr: *Io.Writer) !?[]const u8 {
-    return (try readFile(io, cwd_dir, "main.klang", arena)) orelse {
+fn loadModuleSources(
+    arena: std.mem.Allocator,
+    io: Io,
+    cwd_dir: Io.Dir,
+    stderr: *Io.Writer,
+    require_main: bool,
+) !?[]SourceFile {
+    const paths = (try collectRootModuleFiles(arena, io, cwd_dir, stderr)) orelse return null;
+    var has_main = false;
+    for (paths.items) |path| {
+        if (std.mem.eql(u8, path, "main.klang")) has_main = true;
+    }
+    if (require_main and !has_main) {
         try stderr.writeAll("error: main.klang not found in current directory\n");
         return null;
-    };
+    }
+    return loadSourceFiles(arena, io, cwd_dir, stderr, paths.items);
 }
 
 pub fn build(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, stderr: *Io.Writer) !u8 {
@@ -149,8 +244,8 @@ pub fn build(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, stderr: *Io.W
         error.Reported => return 1,
         else => return err,
     };
-    const source = (try loadMainSource(arena, io, cwd_dir, stderr)) orelse return 1;
-    _ = compileAndLink(arena, io, cwd_dir, stderr, "main.klang", source, mod.artifactName(manifest.module_path)) catch |err| switch (err) {
+    const files = (try loadModuleSources(arena, io, cwd_dir, stderr, true)) orelse return 1;
+    _ = compileAndLink(arena, io, cwd_dir, stderr, files, mod.artifactName(manifest.module_path)) catch |err| switch (err) {
         error.Reported => return 1,
         else => return err,
     };
@@ -164,8 +259,8 @@ pub fn run(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, stderr: *Io.Wri
         error.Reported => return 1,
         else => return err,
     };
-    const source = (try loadMainSource(arena, io, cwd_dir, stderr)) orelse return 1;
-    const artifacts = compileAndLink(arena, io, cwd_dir, stderr, "main.klang", source, mod.artifactName(manifest.module_path)) catch |err| switch (err) {
+    const files = (try loadModuleSources(arena, io, cwd_dir, stderr, true)) orelse return 1;
+    const artifacts = compileAndLink(arena, io, cwd_dir, stderr, files, mod.artifactName(manifest.module_path)) catch |err| switch (err) {
         error.Reported => return 1,
         else => return err,
     };
@@ -206,6 +301,15 @@ fn normalizeSlashes(arena: std.mem.Allocator, path: []const u8) ![]u8 {
         if (c.* == std.fs.path.sep) c.* = '/';
     }
     return out;
+}
+
+fn sourceHasMain(arena: std.mem.Allocator, source: []const u8) bool {
+    var p = parser.Parser.init(arena, source);
+    const program = p.parse() catch return false;
+    for (program.funcs) |f| {
+        if (std.mem.eql(u8, f.name, "main")) return true;
+    }
+    return false;
 }
 
 pub fn runTests(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, stderr: *Io.Writer) !u8 {
@@ -250,16 +354,25 @@ pub fn runTests(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, stderr: *I
         return 0;
     }
 
+    const root_paths = (try collectRootModuleFiles(arena, io, cwd_dir, stderr)) orelse return 1;
     var failed = false;
     for (test_files.items, 0..) |path, idx| {
         const display = try normalizeSlashes(arena, path);
-        const source = (try readFile(io, cwd_dir, path, arena)) orelse {
+        var module_paths: std.ArrayList([]const u8) = .empty;
+        for (root_paths.items) |root_path| {
+            if (std.mem.eql(u8, root_path, "main.klang")) continue;
+            const root_source = (try readFile(io, cwd_dir, root_path, arena)) orelse continue;
+            if (sourceHasMain(arena, root_source)) continue;
+            try module_paths.append(arena, root_path);
+        }
+        try module_paths.append(arena, path);
+        const files = (try loadSourceFiles(arena, io, cwd_dir, stderr, module_paths.items)) orelse {
             try stdout.print("FAIL {s}\n", .{display});
             failed = true;
             continue;
         };
         const base_name = try std.fmt.allocPrint(arena, "test_{d}", .{idx});
-        const artifacts = compileAndLink(arena, io, cwd_dir, stderr, display, source, base_name) catch |err| switch (err) {
+        const artifacts = compileAndLink(arena, io, cwd_dir, stderr, files, base_name) catch |err| switch (err) {
             error.Reported => {
                 try stdout.print("FAIL {s}\n", .{display});
                 failed = true;

@@ -16,11 +16,15 @@ pub const StructInfo = struct {
     name: []const u8,
     fields: []const StructField = &.{},
     loc: ast.Loc = .{ .line = 1, .col = 1 },
+    file_id: u32 = 0,
+    is_pub: bool = false,
 };
 
 pub const ErrorSetInfo = struct {
     name: ?[]const u8,
     tags: []const []const u8,
+    file_id: u32 = 0,
+    is_pub: bool = false,
 };
 
 pub const ResultInfo = struct {
@@ -60,6 +64,8 @@ pub const InterfaceInfo = struct {
     name: []const u8,
     methods: []const InterfaceMethodInfo = &.{},
     loc: ast.Loc = .{ .line = 1, .col = 1 },
+    file_id: u32 = 0,
+    is_pub: bool = false,
 };
 
 pub const IfaceVtable = struct {
@@ -81,6 +87,8 @@ pub const GenericFuncInfo = struct {
     type_params: []const GenericTypeParam,
     runtime_param_count: usize,
     loc: ast.Loc,
+    file_id: u32 = 0,
+    is_pub: bool = false,
 };
 
 pub const Specialization = struct {
@@ -207,6 +215,8 @@ pub const FuncInfo = struct {
     ret: Type,
     symbol: []const u8 = "",
     is_method: bool = false,
+    file_id: u32 = 0,
+    is_pub: bool = false,
 };
 
 pub const Checked = struct {
@@ -250,6 +260,12 @@ pub const Diagnostic = struct {
     line: u32,
     col: u32,
     message: []const u8,
+    file_id: u32 = 0,
+};
+
+const TypeVis = struct {
+    file_id: u32,
+    is_pub: bool,
 };
 
 const VarInfo = struct {
@@ -274,6 +290,8 @@ pub const Sema = struct {
     scopes: std.ArrayList(Scope) = .empty,
     current_ret: Type = .void,
     types: std.StringHashMapUnmanaged(Type) = .empty,
+    type_vis: std.StringHashMapUnmanaged(TypeVis) = .empty,
+    current_file_id: u32 = 0,
     struct_infos: std.ArrayList(*StructInfo) = .empty,
     iface_infos: std.ArrayList(*InterfaceInfo) = .empty,
     iface_vtables: std.ArrayList(IfaceVtable) = .empty,
@@ -289,8 +307,17 @@ pub const Sema = struct {
 
     fn fail(self: *Sema, loc: ast.Loc, comptime fmt: []const u8, args: anytype) error{ Semantic, OutOfMemory } {
         const msg = try std.fmt.allocPrint(self.allocator, fmt, args);
-        self.diagnostic = .{ .line = loc.line, .col = loc.col, .message = msg };
+        self.diagnostic = .{ .line = loc.line, .col = loc.col, .message = msg, .file_id = self.current_file_id };
         return error.Semantic;
+    }
+
+    fn isVisible(self: *const Sema, file_id: u32, is_pub: bool) bool {
+        return is_pub or file_id == self.current_file_id;
+    }
+
+    fn typeVisible(self: *const Sema, name: []const u8) bool {
+        if (self.type_vis.get(name)) |v| return v.is_pub or v.file_id == self.current_file_id;
+        return true;
     }
 
     fn allocType(self: *Sema, t: Type) error{OutOfMemory}!*const Type {
@@ -406,6 +433,9 @@ pub const Sema = struct {
                     }
                 }
                 if (self.types.get(name)) |t| {
+                    if (!self.typeVisible(name)) {
+                        return self.fail(n.loc, "type '{s}' is private to its file", .{name});
+                    }
                     if (t == .struct_t and !behind and self.resolving_types.contains(name)) {
                         return self.fail(n.loc, "recursive struct '{s}' must contain a pointer", .{name});
                     }
@@ -501,24 +531,34 @@ pub const Sema = struct {
 
         // Pass 1: register named error sets.
         for (program.error_sets) |*es| {
+            self.current_file_id = es.file_id;
             if (self.typeNameTaken(es.name)) {
                 return self.fail(es.loc, "duplicate type '{s}'", .{es.name});
             }
             const t = try self.makeErrorSet(es.name, es.tags, es.loc);
+            if (t == .error_set) {
+                const mutable_info = @constCast(t.error_set);
+                mutable_info.file_id = es.file_id;
+                mutable_info.is_pub = es.is_pub;
+            }
             try self.types.put(self.allocator, es.name, t);
+            try self.type_vis.put(self.allocator, es.name, .{ .file_id = es.file_id, .is_pub = es.is_pub });
         }
 
         // Pass 2: pre-register struct names, then resolve fields.
         for (program.structs) |*sd| {
+            self.current_file_id = sd.file_id;
             if (self.typeNameTaken(sd.name)) {
                 return self.fail(sd.loc, "duplicate type '{s}'", .{sd.name});
             }
             const info = try self.allocator.create(StructInfo);
-            info.* = .{ .name = sd.name, .loc = sd.loc };
+            info.* = .{ .name = sd.name, .loc = sd.loc, .file_id = sd.file_id, .is_pub = sd.is_pub };
             try self.struct_infos.append(self.allocator, info);
             try self.types.put(self.allocator, sd.name, .{ .struct_t = info });
+            try self.type_vis.put(self.allocator, sd.name, .{ .file_id = sd.file_id, .is_pub = sd.is_pub });
         }
         for (program.structs, 0..) |*sd, i| {
+            self.current_file_id = sd.file_id;
             const info = self.struct_infos.items[i];
             try self.resolving_types.put(self.allocator, sd.name, {});
             var fields: std.ArrayList(StructField) = .empty;
@@ -541,15 +581,18 @@ pub const Sema = struct {
 
         // Pass 2.5: register interfaces and resolve method signatures.
         for (program.interfaces) |*id| {
+            self.current_file_id = id.file_id;
             if (self.typeNameTaken(id.name)) {
                 return self.fail(id.loc, "duplicate type '{s}'", .{id.name});
             }
             const info = try self.allocator.create(InterfaceInfo);
-            info.* = .{ .name = id.name, .loc = id.loc };
+            info.* = .{ .name = id.name, .loc = id.loc, .file_id = id.file_id, .is_pub = id.is_pub };
             try self.iface_infos.append(self.allocator, info);
             try self.types.put(self.allocator, id.name, .{ .interface_t = info });
+            try self.type_vis.put(self.allocator, id.name, .{ .file_id = id.file_id, .is_pub = id.is_pub });
         }
         for (program.interfaces, 0..) |*id, i| {
+            self.current_file_id = id.file_id;
             const info = self.iface_infos.items[i];
             var methods: std.ArrayList(InterfaceMethodInfo) = .empty;
             for (id.methods) |*m| {
@@ -605,6 +648,7 @@ pub const Sema = struct {
 
         // Pass 3: collect function signatures and generic templates.
         for (program.funcs) |*func| {
+            self.current_file_id = func.file_id;
             var comptime_count: usize = 0;
             for (func.params) |p| {
                 if (p.is_comptime) comptime_count += 1;
@@ -637,6 +681,9 @@ pub const Sema = struct {
                             const ct = self.types.get(cname) orelse {
                                 return self.fail(p.loc, "unknown interface '{s}' in where constraint", .{cname});
                             };
+                            if (!self.typeVisible(cname)) {
+                                return self.fail(p.loc, "interface '{s}' is private to its file", .{cname});
+                            }
                             if (ct != .interface_t) {
                                 return self.fail(p.loc, "where constraint '{s}' is not an interface", .{cname});
                             }
@@ -653,6 +700,8 @@ pub const Sema = struct {
                     .type_params = tps,
                     .runtime_param_count = func.params.len - comptime_count,
                     .loc = func.loc,
+                    .file_id = func.file_id,
+                    .is_pub = func.is_pub,
                 });
                 continue;
             }
@@ -682,6 +731,8 @@ pub const Sema = struct {
                 .params = param_types,
                 .ret = ret,
                 .is_method = method_like,
+                .file_id = func.file_id,
+                .is_pub = func.is_pub,
             });
             try self.func_asts.append(self.allocator, func);
         }
@@ -704,6 +755,7 @@ pub const Sema = struct {
         if (main.params.len != 0) {
             return self.fail(main.loc, "main must take no parameters", .{});
         }
+        self.current_file_id = main.file_id;
         const main_ret = try self.resolveType(main.return_type);
         if (main_ret != .void) {
             return self.fail(main.loc, "main must return void", .{});
@@ -726,6 +778,7 @@ pub const Sema = struct {
 
     fn checkFuncBody(self: *Sema, func_index: usize) error{ Semantic, OutOfMemory }!void {
         const func = self.func_asts.items[func_index];
+        self.current_file_id = func.file_id;
         const ret_ty = self.funcs.items[func_index].ret;
         self.current_ret = ret_ty;
         self.loop_depth = 0;
@@ -1608,20 +1661,29 @@ pub const Sema = struct {
     }
 
     fn checkCall(self: *Sema, expr: *const ast.Expr, callee: []const u8, args: []const *ast.Expr) error{ Semantic, OutOfMemory }!Type {
+        var any_generic_named = false;
         for (self.generic_funcs.items, 0..) |g, gi| {
             if (std.mem.eql(u8, g.name, callee)) {
-                return self.checkGenericCall(expr, gi, args);
+                if (self.isVisible(g.file_id, g.is_pub)) return self.checkGenericCall(expr, gi, args);
+                any_generic_named = true;
             }
         }
+        if (any_generic_named) return self.fail(expr.loc, "function '{s}' is private to its file", .{callee});
         var count: usize = 0;
+        var any_named = false;
         var first: ?*const FuncInfo = null;
         for (self.funcs.items) |*f| {
             if (std.mem.eql(u8, f.name, callee)) {
+                any_named = true;
+                if (!self.isVisible(f.file_id, f.is_pub)) continue;
                 count += 1;
                 if (first == null) first = f;
             }
         }
-        if (count == 0) return self.fail(expr.loc, "undefined function '{s}'", .{callee});
+        if (count == 0) {
+            if (any_named) return self.fail(expr.loc, "function '{s}' is private to its file", .{callee});
+            return self.fail(expr.loc, "undefined function '{s}'", .{callee});
+        }
         var chosen: ?*const FuncInfo = null;
         if (count == 1) {
             chosen = first;
@@ -1630,6 +1692,7 @@ pub const Sema = struct {
                 const arg0_ty = try self.checkExpr(args[0], null);
                 for (self.funcs.items) |*f| {
                     if (!std.mem.eql(u8, f.name, callee)) continue;
+                    if (!self.isVisible(f.file_id, f.is_pub)) continue;
                     if (f.params.len != args.len or f.params.len == 0) continue;
                     if (f.params[0].isAssignableFrom(arg0_ty) or
                         (f.params[0] == .pointer and arg0_ty.eql(f.params[0].pointer.elem.*)) or
@@ -1650,6 +1713,9 @@ pub const Sema = struct {
 
     fn checkGenericCall(self: *Sema, expr: *const ast.Expr, generic_index: usize, args: []const *ast.Expr) error{ Semantic, OutOfMemory }!Type {
         const g = self.generic_funcs.items[generic_index];
+        if (!self.isVisible(g.file_id, g.is_pub)) {
+            return self.fail(expr.loc, "function '{s}' is private to its file", .{g.name});
+        }
         const type_arg_count = g.type_params.len;
         if (args.len < type_arg_count) {
             return self.fail(expr.loc, "generic function '{s}' expects {d} type argument(s), found {d}", .{ g.name, type_arg_count, args.len });
@@ -1666,6 +1732,7 @@ pub const Sema = struct {
                 else => return self.fail(arg.loc, "type argument must be a named type", .{}),
             };
             const ty = self.lookupTypeByName(tname) orelse return self.fail(arg.loc, "unknown type '{s}'", .{tname});
+            if (!self.typeVisible(tname)) return self.fail(arg.loc, "type '{s}' is private to its file", .{tname});
             type_args[pi] = ty;
             try subst.put(self.allocator, tp.name, tname);
             if (tp.constraint) |iface| {
@@ -1709,6 +1776,8 @@ pub const Sema = struct {
                 .ret = ret,
                 .symbol = symbol,
                 .is_method = cloned.is_method,
+                .file_id = g.file_id,
+                .is_pub = g.is_pub,
             });
             try self.func_asts.append(self.allocator, cloned);
             try self.pending_specs.append(self.allocator, idx);
@@ -1743,6 +1812,7 @@ pub const Sema = struct {
     fn findInterfaceMethodFunc(self: *Sema, m: InterfaceMethodInfo, concrete: Type) ?*const FuncInfo {
         for (self.funcs.items) |*f| {
             if (!std.mem.eql(u8, f.name, m.name)) continue;
+            if (!self.isVisible(f.file_id, f.is_pub)) continue;
             if (f.params.len != m.params.len + 1) continue;
             if (!concreteReceiverMatches(m.recv_kind, concrete, f.params[0])) continue;
             if (!typeEqlWithSelf(m.ret, f.ret, concrete)) continue;
@@ -1855,8 +1925,11 @@ pub const Sema = struct {
 
         var first: ?*const FuncInfo = null;
         var chosen: ?*const FuncInfo = null;
+        var any_named = false;
         for (self.funcs.items) |*f| {
             if (!std.mem.eql(u8, f.name, name)) continue;
+            any_named = true;
+            if (!self.isVisible(f.file_id, f.is_pub)) continue;
             if (first == null) first = f;
             if (f.params.len == 0 or args.len + 1 != f.params.len) continue;
             if (try self.methodReceiverMatches(f.params[0], recv_ty, receiver)) {
@@ -1864,9 +1937,11 @@ pub const Sema = struct {
                 break;
             }
         }
-        const f = (chosen orelse first orelse {
+        if (chosen == null and first == null) {
+            if (any_named) return self.fail(expr.loc, "function '{s}' is private to its file", .{name});
             return self.fail(expr.loc, "undefined function '{s}'", .{name});
-        }).*;
+        }
+        const f = (chosen orelse first.?).*;
         if (f.params.len == 0) {
             return self.fail(expr.loc, "function '{s}' has no receiver parameter", .{name});
         }
@@ -1934,6 +2009,9 @@ pub const Sema = struct {
         const concrete = self.lookupTypeByName(concrete_name) orelse {
             return self.fail(args[0].loc, "unknown type '{s}'", .{concrete_name});
         };
+        if (!self.typeVisible(concrete_name)) {
+            return self.fail(args[0].loc, "type '{s}' is private to its file", .{concrete_name});
+        }
         if (concrete == .interface_t or concrete == .void or concrete == .error_set) {
             return self.fail(args[0].loc, "type '{s}' cannot be used to construct interface '{s}'", .{ concrete_name, iface.name });
         }

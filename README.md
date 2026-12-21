@@ -2,7 +2,7 @@
 
 klang 是一门底层系统语言：显式优先，隐式付费。完整语言规范见 [docs/spec-v1.1.md](docs/spec-v1.1.md)。
 
-当前仓库是 klang 工具链的里程碑 5：用 Zig 0.17.1 实现的 `klang` 命令行工具，进程内调用 LLVM-C API 完成后端优化与目标文件生成；在核心语法之上支持结构体、数组/切片、指针、`switch`、错误集/`Result`/`Optional`、`for`、结构体方法、`interface`/vtable 动态分发、整数类型转换、`comptime` 泛型函数与 `where` 静态分发、`if` 表达式。
+当前仓库是 klang 工具链的里程碑 6：用 Zig 0.17.1 实现的 `klang` 命令行工具，进程内调用 LLVM-C API 完成后端优化与目标文件生成；在核心语法之上支持结构体、数组/切片、指针、`switch`、错误集/`Result`/`Optional`、`for`、结构体方法、`interface`/vtable 动态分发、整数类型转换、`comptime` 泛型函数与 `where` 静态分发、`if` 表达式、同模块多文件与 `pub` 可见性。
 
 ## 怎么跑
 
@@ -26,9 +26,9 @@ cd examples/hello
 | 命令 | 说明 |
 |---|---|
 | `klang version` | 输出版本 `klang 0.1.0-dev` |
-| `klang build` | 读取当前目录 `klang.mod` + `main.klang`，生成 `.klang/out/<name>.ll`、`.obj` 并链接为可执行文件 |
+| `klang build` | 读取当前目录 `klang.mod` 与根目录非测试 `.klang` 文件（含 `main.klang`），生成 `.klang/out/<name>.ll`、`.obj` 并链接为可执行文件 |
 | `klang run` | 构建并运行产物，透传退出码 |
-| `klang test` | 发现 `*_test.klang` 与 `test/` 下 `.klang` 文件，逐个编译运行；退出码 0 记 `ok`，否则 `FAIL` |
+| `klang test` | 发现 `*_test.klang` 与 `test/` 下 `.klang` 文件，逐个与同模块库文件合并编译运行；退出码 0 记 `ok`，否则 `FAIL` |
 | `klang fmt [-d\|-w] <path>...` | 默认输出格式化结果；`-d` 输出 diff 且有改动时退出码 1；`-w` 写回；目录会递归处理 `.klang` 文件 |
 
 ## 当前语言子集
@@ -109,19 +109,20 @@ fn main() void {
 - 语句无分号；`//` 行注释；字符串支持 `\n \r \t \\ \" \0`；语句按换行分隔。
 - 支持 `const`/`var`、算术/比较/逻辑（短路）表达式、多函数与递归、`if/else if/else`、`while`、`for`（数组/切片/字符串/范围，支持 `break`/`continue`）、`return`、`defer`（块级逆序执行，覆盖 return/break/continue）、方法调用糖 `x.f(y)` → `f(x, y)`（自动取址/解引用接收者）、结构体字段读写、数组/切片索引与切片、`&`/`*` 指针、复合字面量 `.{ ... }` / `Name{ ... }`、`switch`（整数/区间/错误标签/`Result`/`Optional`，穷尽检查与 payload 捕获）。
 - `std.io.println` 支持字符串、布尔与 ≤64 位整数。
+- 模块：项目根目录所有非测试 `.klang` 文件属于同一模块；顶层 `pub fn` / `pub const`（struct/error）/ `pub interface` 在模块内可见，非 `pub` 仅定义文件内可见；跨文件访问私有声明报错。
 - `klang.mod` 支持 `module <path>` 与 `version <v>`。
 - `klang fmt` 规则：4 空格缩进、`{` 不换行、运算符/逗号/冒号空格规范、去分号、保留源码换行、末尾单换行。
 
 ## 架构
 
-- 前端：`src/lexer.zig` → `src/parser.zig`（AST 见 `src/ast.zig`）→ `src/sema.zig`（结构体/错误集/接口/`Result`/`Optional` 类型、穷尽性检查、泛型约束与单态化）。
-- 后端：`src/codegen.zig` 生成 LLVM IR 文本（结构体命名类型、切片 `{ptr, i64}`、`Result`/`Optional` 标签结构、接口值/vtable/thunk、泛型特化函数、`switch`/`for`/`if` 表达式控制流、整数转换）；`src/llvm_c.zig` 经 LLVM-C API 解析、验证、运行 `mem2reg,instcombine<no-verify-fixpoint>,simplifycfg` 并输出目标文件；`src/driver.zig` 调用 `zig cc` 链接。
-- 工具链：`src/main.zig`（CLI）、`src/driver.zig`（build/run/test/fmt）、`src/mod.zig`（klang.mod）、`src/fmt.zig`（格式化与 diff）。
+- 前端：`src/lexer.zig` → `src/parser.zig`（AST 见 `src/ast.zig`）→ `src/sema.zig`（结构体/错误集/接口/`Result`/`Optional` 类型、跨文件 `pub` 可见性、穷尽性检查、泛型约束与单态化）。
+- 后端：`src/codegen.zig` 生成 LLVM IR 文本（结构体命名类型、切片 `{ptr, i64}`、`Result`/`Optional` 标签结构、接口值/vtable/thunk、泛型特化函数、`switch`/`for`/`if` 表达式控制流、整数转换）；`src/llvm_c.zig` 经 LLVM-C API 解析、验证、运行 `mem2reg,instcombine<no-verify-fixpoint>,simplifycfg` 并输出目标文件；`src/driver.zig` 合并解析同模块多文件并调用 `zig cc` 链接。
+- 工具链：`src/main.zig`（CLI）、`src/driver.zig`（build/run/test/fmt、多文件收集与按文件诊断）、`src/mod.zig`（klang.mod）、`src/fmt.zig`（格式化与 diff）。
 - 测试：各模块内单元测试 + `tests/e2e.zig`（黑盒调用已安装的 `klang` 可执行文件）。
 
 ## 已知限制
 
-- 尚未支持通用 comptime 解释器、comptime 值参数/编译期函数、泛型结构体与泛型接口（如 `Iterator(Item)`）、模块/import、`klang.lock`、`klang_path`、`build.klang`、线程/协程、浮点类型与浮点转换。
+- 尚未支持通用 comptime 解释器、comptime 值参数/编译期函数、泛型结构体与泛型接口（如 `Iterator(Item)`）、子包目录与 `import` 命名空间、`klang.mod` 的 `require`/`alias`、`klang.lock`、`klang_path`、`build.klang`、`lib.klang` 独立库产物、字段级 `pub`、线程/协程、浮点类型与浮点转换。
 - `for` 仅支持内建数组/切片/字符串/整数范围，不支持用户自定义迭代器协议；标准库容器/allocator 尚未实现。
 - 泛型类型实参仅支持具名类型标识符且需显式写出；使用 `Self` 非接收者位置的接口仅支持静态分发；`Interface.from` 第二参数仅支持指向具体值的指针；`T.from` 等转换仅支持整数类型。
 - 无运行时数组越界检查、无隐式数组退化；`std.io.println` 不支持 128 位整数，也不能打印结构体/错误集/`Result`/`Optional`。

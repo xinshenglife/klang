@@ -136,6 +136,8 @@ pub const Func = struct {
     body: *Block,
     loc: Loc,
     is_method: bool = false,
+    is_pub: bool = false,
+    file_id: u32 = 0,
 };
 
 pub const FieldDecl = struct {
@@ -148,12 +150,16 @@ pub const StructDecl = struct {
     name: []const u8,
     fields: []const FieldDecl,
     loc: Loc,
+    is_pub: bool = false,
+    file_id: u32 = 0,
 };
 
 pub const ErrorSetDecl = struct {
     name: []const u8,
     tags: []const []const u8,
     loc: Loc,
+    is_pub: bool = false,
+    file_id: u32 = 0,
 };
 
 pub const InterfaceMethod = struct {
@@ -167,6 +173,8 @@ pub const InterfaceDecl = struct {
     name: []const u8,
     methods: []const InterfaceMethod,
     loc: Loc,
+    is_pub: bool = false,
+    file_id: u32 = 0,
 };
 
 pub const Program = struct {
@@ -378,5 +386,7 @@ pub fn cloneFunc(a: std.mem.Allocator, func: *const Func, subst: *const TypeSubs
         .body = try cloneBlock(a, func.body, subst),
         .loc = func.loc,
         .is_method = func.is_method,
+        .is_pub = func.is_pub,
+        .file_id = func.file_id,
     };
 }

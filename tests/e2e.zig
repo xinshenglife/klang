@@ -1984,3 +1984,167 @@ test "e2e: fmt milestone 5 generics and if expression idempotent and runnable" {
     try std.testing.expectEqualStrings("", res.stderr);
     try std.testing.expectEqualStrings("7\n9\n", try normalizeNewlines(arena, res.stdout));
 }
+
+test "e2e: run multi-file module with pub visibility" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const util_src =
+        \\pub fn helper(x: i32) i32 {
+        \\    return x * 2
+        \\}
+        \\fn privateHelper(x: i32) i32 {
+        \\    return x + 1
+        \\}
+        \\pub fn callPrivate(x: i32) i32 {
+        \\    return privateHelper(x)
+        \\}
+        \\pub const Point = struct {
+        \\    x: i32,
+        \\}
+        \\pub fn (self: *Point) bump(dx: i32) void {
+        \\    self.x += dx
+        \\}
+        \\pub interface Adder {
+        \\    fn add(self: *Self, v: i32) i32
+        \\}
+        \\pub fn (self: *Point) add(v: i32) i32 {
+        \\    self.x += v
+        \\    return self.x
+        \\}
+        \\pub interface Ordered {
+        \\    fn gt(self: Self, other: Self) bool
+        \\}
+        \\pub fn (self: i32) gt(other: i32) bool {
+        \\    return self > other
+        \\}
+        \\pub fn max(comptime T: type where T: Ordered, a: T, b: T) T {
+        \\    return if (a.gt(b)) a else b
+        \\}
+        \\
+    ;
+    const main_src =
+        \\fn main() void {
+        \\    std.io.println(helper(21))
+        \\    std.io.println(callPrivate(41))
+        \\    var p: Point = .{ .x = 1 }
+        \\    p.bump(4)
+        \\    std.io.println(p.x)
+        \\    const a: Adder = Adder.from(Point, &p)
+        \\    std.io.println(a.add(5))
+        \\    std.io.println(max(i32, 3, 7))
+        \\}
+        \\
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "util.klang", .data = util_src });
+    try writeProject(&tmp, main_src);
+    const res = try runKlang(arena, tmp.dir, &.{"run"});
+    defer gpa.free(res.stdout);
+    defer gpa.free(res.stderr);
+    try expectExit(res, 0);
+    try std.testing.expectEqualStrings("", res.stderr);
+    try std.testing.expectEqualStrings("42\n42\n5\n10\n7\n", try normalizeNewlines(arena, res.stdout));
+}
+
+test "e2e: build errors for private cross-file declarations" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const util_src =
+        \\fn secret() i32 {
+        \\    return 1
+        \\}
+        \\const Secret = struct {
+        \\    x: i32,
+        \\}
+        \\pub const Box = struct {
+        \\    x: i32,
+        \\}
+        \\fn (self: *Box) hidden() i32 {
+        \\    return self.x
+        \\}
+        \\pub fn helper() i32 {
+        \\    return 1
+        \\}
+        \\
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "util.klang", .data = util_src });
+
+    try expectBuildError(arena, &tmp,
+        \\fn main() void {
+        \\    std.io.println(secret())
+        \\}
+        \\
+    , "function 'secret' is private to its file");
+
+    try expectBuildError(arena, &tmp,
+        \\fn main() void {
+        \\    const s: Secret = .{ .x = 1 }
+        \\}
+        \\
+    , "type 'Secret' is private to its file");
+
+    try expectBuildError(arena, &tmp,
+        \\fn main() void {
+        \\    var b: Box = .{ .x = 1 }
+        \\    std.io.println(b.hidden())
+        \\}
+        \\
+    , "function 'hidden' is private to its file");
+
+    try expectBuildError(arena, &tmp,
+        \\fn helper() i32 {
+        \\    return 2
+        \\}
+        \\fn main() void {
+        \\    std.io.println(helper())
+        \\}
+        \\
+    , "duplicate function 'helper'");
+}
+
+test "e2e: test command includes module pub declarations" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const util_src =
+        \\pub fn twice(x: i32) i32 {
+        \\    return x * 2
+        \\}
+        \\
+    ;
+    const main_src =
+        \\fn main() void {
+        \\    std.io.println(twice(21))
+        \\}
+        \\
+    ;
+    const test_src =
+        \\fn main() void {
+        \\    const v: i32 = twice(21)
+        \\    if (v != 42) {
+        \\        std.io.println("bad")
+        \\    }
+        \\}
+        \\
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "util.klang", .data = util_src });
+    try tmp.dir.writeFile(io, .{ .sub_path = "util_test.klang", .data = test_src });
+    try writeProject(&tmp, main_src);
+
+    const res = try runKlang(arena, tmp.dir, &.{"test"});
+    defer gpa.free(res.stdout);
+    defer gpa.free(res.stderr);
+    try expectExit(res, 0);
+    try std.testing.expectEqualStrings("", res.stderr);
+    try std.testing.expectEqualStrings("ok util_test.klang\n", try normalizeNewlines(arena, res.stdout));
+}

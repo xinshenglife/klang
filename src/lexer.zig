@@ -21,6 +21,7 @@ pub const TokenKind = enum {
     keyword_interface,
     keyword_comptime,
     keyword_where,
+    keyword_pub,
     identifier,
     int_literal,
     string_literal,
@@ -103,6 +104,7 @@ fn keywordKind(lexeme: []const u8) ?TokenKind {
         .{ "interface", TokenKind.keyword_interface },
         .{ "comptime", TokenKind.keyword_comptime },
         .{ "where", TokenKind.keyword_where },
+        .{ "pub", TokenKind.keyword_pub },
     };
     inline for (table) |entry| {
         if (std.mem.eql(u8, lexeme, entry[0])) return entry[1];
@@ -632,6 +634,17 @@ test "lex comptime and where keywords" {
         .keyword_comptime, .identifier, .colon,      .identifier, .keyword_where,
         .identifier,       .colon,      .identifier,
     };
+    for (expected) |kind| {
+        switch (lex.next()) {
+            .token => |tok| try std.testing.expectEqual(kind, tok.kind),
+            .diagnostic => return error.TestUnexpectedResult,
+        }
+    }
+}
+
+test "lex pub keyword" {
+    var lex = Lexer.init("pub fn helper() void {}");
+    const expected = [_]TokenKind{ .keyword_pub, .keyword_fn, .identifier };
     for (expected) |kind| {
         switch (lex.next()) {
             .token => |tok| try std.testing.expectEqual(kind, tok.kind),
