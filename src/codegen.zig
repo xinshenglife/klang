@@ -2077,6 +2077,69 @@ const Gen = struct {
                 try self.emit("  {s} = load {s}, ptr {s}\n", .{ out, rlt, res_ptr });
                 return .{ .repr = out, .ty = result_ty };
             },
+            .atomic_init => |elem| {
+                const result_ty = self.checked.exprType(expr);
+                const lt = try self.llvmTypeAlloc(result_ty);
+                const struct_lt = try std.fmt.allocPrint(self.allocator, "%struct.{s}", .{result_ty.struct_t.name});
+                const val = try self.genArgVal(args[0], elem);
+                const elt = try self.llvmTypeAlloc(elem);
+                const ptr = try self.newAlloca(lt);
+                const f0 = try self.newTemp();
+                try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i32 0\n", .{ f0, struct_lt, ptr });
+                try self.emit("  store {s} {s}, ptr {s}\n", .{ elt, val.repr, f0 });
+                const out = try self.newTemp();
+                try self.emit("  {s} = load {s}, ptr {s}\n", .{ out, lt, ptr });
+                return .{ .repr = out, .ty = result_ty };
+            },
+            .atomic_load, .atomic_store, .atomic_fetch_add, .atomic_fetch_sub, .atomic_swap => {
+                const elem: Type = switch (target) {
+                    .atomic_load => |t| t,
+                    .atomic_store => |t| t,
+                    .atomic_fetch_add => |t| t,
+                    .atomic_fetch_sub => |t| t,
+                    .atomic_swap => |t| t,
+                    else => unreachable,
+                };
+                const rty = self.checked.exprType(receiver);
+                const si = if (rty == .pointer) rty.pointer.elem.struct_t else rty.struct_t;
+                const struct_lt = try std.fmt.allocPrint(self.allocator, "%struct.{s}", .{si.name});
+                var base_ptr: []const u8 = undefined;
+                if (rty == .pointer) {
+                    const rv = try self.genExpr(receiver);
+                    base_ptr = rv.repr;
+                } else {
+                    const lv = try self.genLVal(receiver);
+                    base_ptr = lv.ptr;
+                }
+                const p = try self.newTemp();
+                try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i32 0\n", .{ p, struct_lt, base_ptr });
+                const elt = try self.llvmTypeAlloc(elem);
+                const align_bytes = @max(@as(u32, 1), elem.int.bits / 8);
+                switch (target) {
+                    .atomic_load => {
+                        const out = try self.newTemp();
+                        try self.emit("  {s} = load atomic {s}, ptr {s} seq_cst, align {d}\n", .{ out, elt, p, align_bytes });
+                        return .{ .repr = out, .ty = elem };
+                    },
+                    .atomic_store => {
+                        const val = try self.genArgVal(args[0], elem);
+                        try self.emit("  store atomic {s} {s}, ptr {s} seq_cst, align {d}\n", .{ elt, val.repr, p, align_bytes });
+                        return .{ .repr = "", .ty = .void };
+                    },
+                    .atomic_fetch_add, .atomic_fetch_sub, .atomic_swap => {
+                        const val = try self.genArgVal(args[0], elem);
+                        const op = switch (target) {
+                            .atomic_fetch_add => "add",
+                            .atomic_fetch_sub => "sub",
+                            else => "xchg",
+                        };
+                        const old = try self.newTemp();
+                        try self.emit("  {s} = atomicrmw {s} ptr {s}, {s} {s} seq_cst\n", .{ old, op, p, elt, val.repr });
+                        return .{ .repr = old, .ty = elem };
+                    },
+                    else => unreachable,
+                }
+            },
             .mutex_init => {
                 const result_ty = self.checked.exprType(expr);
                 const lt = try self.llvmTypeAlloc(result_ty);

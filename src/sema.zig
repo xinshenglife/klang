@@ -285,6 +285,12 @@ pub const CallTarget = union(enum) {
     mutex_lock,
     mutex_unlock,
     mutex_deinit,
+    atomic_init: Type,
+    atomic_load: Type,
+    atomic_store: Type,
+    atomic_fetch_add: Type,
+    atomic_fetch_sub: Type,
+    atomic_swap: Type,
 };
 
 pub const FuncInfo = struct {
@@ -396,6 +402,7 @@ pub const Sema = struct {
     thread_type: ?Type = null,
     task_type: ?Type = null,
     mutex_type: ?Type = null,
+    atomic_cache: std.StringHashMapUnmanaged(Type) = .empty,
 
     fn fail(self: *Sema, loc: ast.Loc, comptime fmt: []const u8, args: anytype) error{ Semantic, OutOfMemory } {
         const msg = try std.fmt.allocPrint(self.allocator, fmt, args);
@@ -450,6 +457,10 @@ pub const Sema = struct {
                 }
                 if (std.mem.eql(u8, s.name, "__klang.mutex")) {
                     break :blk "std.sync.Mutex";
+                }
+                if (std.mem.startsWith(u8, s.name, "__klang.atomic.")) {
+                    const ed = try self.typeDesc(s.fields[0].ty.*);
+                    break :blk try std.fmt.allocPrint(self.allocator, "std.sync.Atomic({s})", .{ed});
                 }
                 break :blk s.name;
             },
@@ -655,6 +666,13 @@ pub const Sema = struct {
                     const elem = try self.resolveType(g.args[0].*);
                     if (elem == .void) return self.fail(g.loc, "ArrayList element type cannot be 'void'", .{});
                     return self.makeArrayListType(elem);
+                }
+                if (std.mem.eql(u8, g.name, "std.sync.Atomic")) {
+                    if (g.args.len != 1) {
+                        return self.fail(g.loc, "'std.sync.Atomic' expects 1 type argument, found {d}", .{g.args.len});
+                    }
+                    const elem = try self.resolveType(g.args[0].*);
+                    return self.makeAtomicType(elem, g.loc);
                 }
                 return self.fail(g.loc, "unknown generic type '{s}'", .{g.name});
             },
@@ -2249,6 +2267,18 @@ pub const Sema = struct {
                 return self.fail(receiver.loc, "'{s}' expects 1 type argument, found {d}", .{ g.name, g.args.len });
             }
             const elem = try self.resolveTypeCtx(g.args[0].*, false);
+            if (std.mem.eql(u8, g.name, "std.sync.Atomic")) {
+                const atomic_ty = try self.makeAtomicType(elem, receiver.loc);
+                if (std.mem.eql(u8, name, "init")) {
+                    if (args.len != 1) {
+                        return self.fail(expr.loc, "'std.sync.Atomic.init' expects 1 argument, found {d}", .{args.len});
+                    }
+                    _ = try self.checkExprWith(args[0], elem);
+                    try self.checked.call_targets.put(self.allocator, expr, .{ .atomic_init = elem });
+                    return atomic_ty;
+                }
+                return self.fail(expr.loc, "'std.sync.Atomic' has no static method '{s}' (supported: init)", .{name});
+            }
             const list_ty = try self.makeArrayListType(elem);
             if (std.mem.eql(u8, name, "init")) {
                 if (args.len != 1) {
@@ -2353,6 +2383,42 @@ pub const Sema = struct {
         const recv_ty = try self.checkExpr(receiver, null);
         const mutex_recv = (recv_ty == .struct_t and std.mem.eql(u8, recv_ty.struct_t.name, "__klang.mutex")) or
             (recv_ty == .pointer and recv_ty.pointer.elem.* == .struct_t and std.mem.eql(u8, recv_ty.pointer.elem.struct_t.name, "__klang.mutex"));
+        const atomic_recv_ty: ?Type = if (recv_ty == .struct_t and std.mem.startsWith(u8, recv_ty.struct_t.name, "__klang.atomic."))
+            recv_ty
+        else if (recv_ty == .pointer and recv_ty.pointer.elem.* == .struct_t and std.mem.startsWith(u8, recv_ty.pointer.elem.struct_t.name, "__klang.atomic."))
+            recv_ty.pointer.elem.*
+        else
+            null;
+        if (atomic_recv_ty) |aty| {
+            const elem = aty.struct_t.fields[0].ty.*;
+            if (recv_ty == .struct_t and !isLValueExpr(receiver)) {
+                return self.fail(expr.loc, "'Atomic.{s}' requires an assignable receiver", .{name});
+            }
+            if (std.mem.eql(u8, name, "load")) {
+                if (args.len != 0) return self.fail(expr.loc, "'Atomic.load' expects 0 arguments, found {d}", .{args.len});
+                try self.checked.call_targets.put(self.allocator, expr, .{ .atomic_load = elem });
+                return elem;
+            }
+            if (std.mem.eql(u8, name, "store")) {
+                if (args.len != 1) return self.fail(expr.loc, "'Atomic.store' expects 1 argument, found {d}", .{args.len});
+                _ = try self.checkExprWith(args[0], elem);
+                try self.checked.call_targets.put(self.allocator, expr, .{ .atomic_store = elem });
+                return .void;
+            }
+            if (std.mem.eql(u8, name, "fetchAdd") or std.mem.eql(u8, name, "fetchSub") or std.mem.eql(u8, name, "swap")) {
+                if (args.len != 1) return self.fail(expr.loc, "'Atomic.{s}' expects 1 argument, found {d}", .{ name, args.len });
+                _ = try self.checkExprWith(args[0], elem);
+                const target: CallTarget = if (std.mem.eql(u8, name, "fetchAdd"))
+                    .{ .atomic_fetch_add = elem }
+                else if (std.mem.eql(u8, name, "fetchSub"))
+                    .{ .atomic_fetch_sub = elem }
+                else
+                    .{ .atomic_swap = elem };
+                try self.checked.call_targets.put(self.allocator, expr, target);
+                return elem;
+            }
+            return self.fail(expr.loc, "Atomic has no method '{s}' (supported: load, store, fetchAdd, fetchSub, swap)", .{name});
+        }
         if (mutex_recv) {
             if (args.len != 0) return self.fail(expr.loc, "'{s}' expects 0 arguments, found {d}", .{ name, args.len });
             if (std.mem.eql(u8, name, "lock")) {
@@ -2897,6 +2963,24 @@ pub const Sema = struct {
         if (self.task_type) |t| return t;
         const t = try self.makeSpawnType("__klang.task");
         self.task_type = t;
+        return t;
+    }
+
+    fn makeAtomicType(self: *Sema, elem: Type, loc: ast.Loc) error{ Semantic, OutOfMemory }!Type {
+        if (elem != .int or elem.int.bits > 64) {
+            const d = try self.typeDesc(elem);
+            return self.fail(loc, "'std.sync.Atomic' requires an integer type up to 64 bits, found '{s}'", .{d});
+        }
+        const key = try self.typeDesc(elem);
+        if (self.atomic_cache.get(key)) |t| return t;
+        const fields = try self.allocator.alloc(StructField, 1);
+        fields[0] = .{ .name = "value", .ty = try self.allocType(elem) };
+        const info = try self.allocator.create(StructInfo);
+        info.* = .{ .name = try std.fmt.allocPrint(self.allocator, "__klang.atomic.{s}", .{key}), .fields = fields, .loc = loc, .file_id = 0, .is_pub = true };
+        try self.struct_infos.append(self.allocator, info);
+        self.checked.structs = self.struct_infos.items;
+        const t = Type{ .struct_t = info };
+        try self.atomic_cache.put(self.allocator, key, t);
         return t;
     }
 
@@ -4498,4 +4582,54 @@ test "sema rejects std.sync.Mutex.init with arguments" {
         \\}
         \\
     , "'std.sync.Mutex.init' expects 0 arguments, found 1");
+}
+
+test "sema accepts std.sync.Atomic with pointer and value receivers" {
+    var ts = try TestSema.run(std.testing.allocator,
+        \\const WorkerError = error{Failed}
+        \\fn worker(a: *std.sync.Atomic(i32)) Result(void, WorkerError) {
+        \\    a.fetchAdd(1)
+        \\    return .{ .ok = void }
+        \\}
+        \\fn main() void {
+        \\    var a: std.sync.Atomic(i32) = std.sync.Atomic(i32).init(10)
+        \\    a.fetchAdd(1)
+        \\    a.fetchSub(1)
+        \\    const old = a.swap(20)
+        \\    a.store(old)
+        \\    std.io.println(a.load())
+        \\    const t = std.thread.spawn(worker, .{ &a })
+        \\}
+        \\
+    );
+    defer ts.deinit();
+    try std.testing.expect(ts.sema.diagnostic == null);
+}
+
+test "sema rejects unknown method on Atomic" {
+    try expectSemaError(
+        \\fn main() void {
+        \\    var a = std.sync.Atomic(i32).init(0)
+        \\    a.compareAndSwap(1, 2)
+        \\}
+        \\
+    , "Atomic has no method 'compareAndSwap' (supported: load, store, fetchAdd, fetchSub, swap)");
+}
+
+test "sema rejects non-integer Atomic element type" {
+    try expectSemaError(
+        \\fn main() void {
+        \\    var a = std.sync.Atomic(f64).init(1.0)
+        \\}
+        \\
+    , "'std.sync.Atomic' requires an integer type up to 64 bits, found 'f64'");
+}
+
+test "sema rejects Atomic.init with wrong argument type" {
+    try expectSemaError(
+        \\fn main() void {
+        \\    var a = std.sync.Atomic(i32).init("x")
+        \\}
+        \\
+    , "expected type 'i32', found '[]const u8'");
 }

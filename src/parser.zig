@@ -1026,7 +1026,7 @@ pub const Parser = struct {
             if (tok.kind == .l_paren) {
                 const loc = expr.loc;
                 if (try self.exprAsPath(expr)) |path| {
-                    if (std.mem.eql(u8, path, "std.ArrayList") or std.mem.eql(u8, path, "ArrayList")) {
+                    if (std.mem.eql(u8, path, "std.ArrayList") or std.mem.eql(u8, path, "ArrayList") or std.mem.eql(u8, path, "std.sync.Atomic")) {
                         _ = self.nextToken();
                         self.nesting += 1;
                         var targs: std.ArrayList(*ast.TypeExpr) = .empty;
@@ -1073,6 +1073,13 @@ pub const Parser = struct {
                 if (self.peek().kind == .l_paren) {
                     const base_path = try self.exprAsPath(expr);
                     if (base_path != null and std.mem.eql(u8, base_path.?, "std") and std.mem.eql(u8, name_tok.lexeme, "ArrayList")) {
+                        expr = try self.makeExpr(expr.loc, .{ .field = .{
+                            .base = expr,
+                            .name = name_tok.lexeme,
+                        } });
+                        continue;
+                    }
+                    if (base_path != null and std.mem.eql(u8, base_path.?, "std.sync") and std.mem.eql(u8, name_tok.lexeme, "Atomic")) {
                         expr = try self.makeExpr(expr.loc, .{ .field = .{
                             .base = expr,
                             .name = name_tok.lexeme,
