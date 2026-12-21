@@ -281,6 +281,10 @@ pub const CallTarget = union(enum) {
     thread_join,
     task_spawn,
     task_join,
+    mutex_init,
+    mutex_lock,
+    mutex_unlock,
+    mutex_deinit,
 };
 
 pub const FuncInfo = struct {
@@ -391,6 +395,7 @@ pub const Sema = struct {
     iter_types: std.AutoHashMapUnmanaged(*const StructInfo, *const IterInfo) = .empty,
     thread_type: ?Type = null,
     task_type: ?Type = null,
+    mutex_type: ?Type = null,
 
     fn fail(self: *Sema, loc: ast.Loc, comptime fmt: []const u8, args: anytype) error{ Semantic, OutOfMemory } {
         const msg = try std.fmt.allocPrint(self.allocator, fmt, args);
@@ -442,6 +447,9 @@ pub const Sema = struct {
                 }
                 if (std.mem.eql(u8, s.name, "__klang.task")) {
                     break :blk "std.task.Task";
+                }
+                if (std.mem.eql(u8, s.name, "__klang.mutex")) {
+                    break :blk "std.sync.Mutex";
                 }
                 break :blk s.name;
             },
@@ -541,6 +549,7 @@ pub const Sema = struct {
                 if (std.mem.eql(u8, name, "usize")) return .{ .int = .{ .signed = false, .bits = 64 } };
                 if (std.mem.eql(u8, name, "isize")) return .{ .int = .{ .signed = true, .bits = 64 } };
                 if (std.mem.eql(u8, name, "std.mem.Allocator")) return .allocator;
+                if (std.mem.eql(u8, name, "std.sync.Mutex")) return self.getMutexType();
                 if (parseBuiltinFloatTypeName(name)) |ft| {
                     return .{ .float = ft };
                 }
@@ -2261,6 +2270,14 @@ pub const Sema = struct {
                 if (std.mem.eql(u8, name, "spawn")) return self.checkTaskSpawn(expr, args);
                 return self.fail(expr.loc, "std.task has no method '{s}' (supported: spawn)", .{name});
             }
+            if (rf.base.kind == .field and rf.base.kind.field.base.kind == .ident and std.mem.eql(u8, rf.base.kind.field.base.kind.ident, "std") and std.mem.eql(u8, rf.base.kind.field.name, "sync") and std.mem.eql(u8, rf.name, "Mutex")) {
+                if (std.mem.eql(u8, name, "init")) {
+                    if (args.len != 0) return self.fail(expr.loc, "'std.sync.Mutex.init' expects 0 arguments, found {d}", .{args.len});
+                    try self.checked.call_targets.put(self.allocator, expr, .mutex_init);
+                    return self.getMutexType();
+                }
+                return self.fail(expr.loc, "std.sync.Mutex has no static method '{s}' (supported: init)", .{name});
+            }
             if (rf.base.kind == .ident and std.mem.eql(u8, rf.base.kind.ident, "std") and std.mem.eql(u8, rf.name, "iter")) {
                 if (std.mem.eql(u8, name, "zip")) return self.checkIterZip(expr, args);
                 if (std.mem.eql(u8, name, "enumerate")) return self.checkIterEnumerate(expr, args);
@@ -2334,6 +2351,24 @@ pub const Sema = struct {
         }
 
         const recv_ty = try self.checkExpr(receiver, null);
+        const mutex_recv = (recv_ty == .struct_t and std.mem.eql(u8, recv_ty.struct_t.name, "__klang.mutex")) or
+            (recv_ty == .pointer and recv_ty.pointer.elem.* == .struct_t and std.mem.eql(u8, recv_ty.pointer.elem.struct_t.name, "__klang.mutex"));
+        if (mutex_recv) {
+            if (args.len != 0) return self.fail(expr.loc, "'{s}' expects 0 arguments, found {d}", .{ name, args.len });
+            if (std.mem.eql(u8, name, "lock")) {
+                try self.checked.call_targets.put(self.allocator, expr, .mutex_lock);
+                return .void;
+            }
+            if (std.mem.eql(u8, name, "unlock")) {
+                try self.checked.call_targets.put(self.allocator, expr, .mutex_unlock);
+                return .void;
+            }
+            if (std.mem.eql(u8, name, "deinit")) {
+                try self.checked.call_targets.put(self.allocator, expr, .mutex_deinit);
+                return .void;
+            }
+            return self.fail(expr.loc, "Mutex has no method '{s}' (supported: lock, unlock, deinit)", .{name});
+        }
         if (recv_ty == .struct_t and (std.mem.eql(u8, recv_ty.struct_t.name, "__klang.thread") or std.mem.eql(u8, recv_ty.struct_t.name, "__klang.task"))) {
             const is_task = std.mem.eql(u8, recv_ty.struct_t.name, "__klang.task");
             if (std.mem.eql(u8, name, "join")) {
@@ -2862,6 +2897,20 @@ pub const Sema = struct {
         if (self.task_type) |t| return t;
         const t = try self.makeSpawnType("__klang.task");
         self.task_type = t;
+        return t;
+    }
+
+    fn getMutexType(self: *Sema) error{OutOfMemory}!Type {
+        if (self.mutex_type) |t| return t;
+        const u8_ty = Type{ .int = .{ .signed = false, .bits = 8 } };
+        const fields = try self.allocator.alloc(StructField, 1);
+        fields[0] = .{ .name = "inner", .ty = try self.allocType(Type{ .pointer = .{ .elem = try self.allocType(u8_ty), .is_const = false } }) };
+        const info = try self.allocator.create(StructInfo);
+        info.* = .{ .name = "__klang.mutex", .fields = fields, .loc = .{ .line = 1, .col = 1 }, .file_id = 0, .is_pub = true };
+        try self.struct_infos.append(self.allocator, info);
+        self.checked.structs = self.struct_infos.items;
+        const t = Type{ .struct_t = info };
+        self.mutex_type = t;
         return t;
     }
 
@@ -4407,4 +4456,46 @@ test "sema rejects unknown method on Task" {
         \\}
         \\
     , "Task has no method 'detach'");
+}
+
+test "sema accepts std.sync.Mutex with pointer and value receivers" {
+    var ts = try TestSema.run(std.testing.allocator,
+        \\const WorkerError = error{Failed}
+        \\fn worker(m: *std.sync.Mutex, p: *i32) Result(void, WorkerError) {
+        \\    m.lock()
+        \\    *p += 1
+        \\    m.unlock()
+        \\    return .{ .ok = void }
+        \\}
+        \\fn main() void {
+        \\    var counter: i32 = 0
+        \\    var m: std.sync.Mutex = std.sync.Mutex.init()
+        \\    m.lock()
+        \\    m.unlock()
+        \\    const t = std.thread.spawn(worker, .{ &m, &counter })
+        \\    m.deinit()
+        \\}
+        \\
+    );
+    defer ts.deinit();
+    try std.testing.expect(ts.sema.diagnostic == null);
+}
+
+test "sema rejects unknown method on Mutex" {
+    try expectSemaError(
+        \\fn main() void {
+        \\    var m = std.sync.Mutex.init()
+        \\    m.tryLock()
+        \\}
+        \\
+    , "Mutex has no method 'tryLock' (supported: lock, unlock, deinit)");
+}
+
+test "sema rejects std.sync.Mutex.init with arguments" {
+    try expectSemaError(
+        \\fn main() void {
+        \\    var m = std.sync.Mutex.init(1)
+        \\}
+        \\
+    , "'std.sync.Mutex.init' expects 0 arguments, found 1");
 }

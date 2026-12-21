@@ -4092,6 +4092,47 @@ test "e2e: run std.task spawn and join" {
     );
 }
 
+test "e2e: run std.sync Mutex with threads" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\const WorkerError = error{Failed}
+        \\fn worker(m: *std.sync.Mutex, p: *i32) Result(void, WorkerError) {
+        \\    m.lock()
+        \\    *p += 1
+        \\    m.unlock()
+        \\    return .{ .ok = void }
+        \\}
+        \\fn main() void {
+        \\    var counter: i32 = 0
+        \\    var m = std.sync.Mutex.init()
+        \\    const t1 = std.thread.spawn(worker, .{ &m, &counter })
+        \\    const h1 = switch (t1) {
+        \\        .ok => |h| h,
+        \\        .err => |e| return,
+        \\    }
+        \\    const t2 = std.thread.spawn(worker, .{ &m, &counter })
+        \\    const h2 = switch (t2) {
+        \\        .ok => |h| h,
+        \\        .err => |e| return,
+        \\    }
+        \\    const r1 = h1.join()
+        \\    const r2 = h2.join()
+        \\    std.io.println(counter)
+        \\    m.deinit()
+        \\}
+        \\
+    ;
+    try expectRunOutput(arena, &tmp, src,
+        \\2
+        \\
+    );
+}
+
 test "e2e: get adds cached dependencies with alias" {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
