@@ -2630,6 +2630,9 @@ pub const Sema = struct {
                 std.mem.eql(u8, name, "fetchAnd") or std.mem.eql(u8, name, "fetchOr") or std.mem.eql(u8, name, "fetchXor"))
             {
                 if (args.len != 1) return self.fail(expr.loc, "'Atomic.{s}' expects 1 argument, found {d}", .{ name, args.len });
+                if (elem == .float and (std.mem.eql(u8, name, "fetchAnd") or std.mem.eql(u8, name, "fetchOr") or std.mem.eql(u8, name, "fetchXor"))) {
+                    return self.fail(expr.loc, "'Atomic.{s}' requires an integer element type", .{name});
+                }
                 _ = try self.checkExprWith(args[0], elem);
                 const target: CallTarget = if (std.mem.eql(u8, name, "fetchAdd"))
                     .{ .atomic_fetch_add = elem }
@@ -3473,9 +3476,11 @@ pub const Sema = struct {
     }
 
     fn makeAtomicType(self: *Sema, elem: Type, loc: ast.Loc) error{ Semantic, OutOfMemory }!Type {
-        if (elem != .int or elem.int.bits > 64) {
+        const ok_int = elem == .int and elem.int.bits <= 128;
+        const ok_float = elem == .float and elem.float.bits <= 64;
+        if (!ok_int and !ok_float) {
             const d = try self.typeDesc(elem);
-            return self.fail(loc, "'std.sync.Atomic' requires an integer type up to 64 bits, found '{s}'", .{d});
+            return self.fail(loc, "'std.sync.Atomic' requires an integer type up to 128 bits or a floating-point type up to 64 bits, found '{s}'", .{d});
         }
         const key = try self.typeDesc(elem);
         if (self.atomic_cache.get(key)) |t| return t;
@@ -5376,13 +5381,13 @@ test "sema rejects unknown method on Atomic" {
     , "Atomic has no method 'compareAndSwap' (supported: load, store, fetchAdd, fetchSub, swap, fetchAnd, fetchOr, fetchXor, cmpxchg)");
 }
 
-test "sema rejects non-integer Atomic element type" {
+test "sema rejects unsupported Atomic element type" {
     try expectSemaError(
         \\fn main() void {
-        \\    var a = std.sync.Atomic(f64).init(1.0)
+        \\    var a = std.sync.Atomic(f128).init(1.0)
         \\}
         \\
-    , "'std.sync.Atomic' requires an integer type up to 64 bits, found 'f64'");
+    , "'std.sync.Atomic' requires an integer type up to 128 bits or a floating-point type up to 64 bits, found 'f128'");
 }
 
 test "sema rejects Atomic.init with wrong argument type" {

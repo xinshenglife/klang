@@ -75,6 +75,7 @@ const Gen = struct {
     uses_fmt_s: bool = false,
     uses_async: bool = false,
     uses_task_pool: bool = false,
+    uses_atomic128: bool = false,
     lit_counter: usize = 0,
     uses_print_u128: bool = false,
     uses_print_i128: bool = false,
@@ -3828,14 +3829,59 @@ const Gen = struct {
                 }
                 const p = try self.newTemp();
                 try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i32 0\n", .{ p, struct_lt, base_ptr });
+                if (elem == .int and elem.int.bits == 128) {
+                    self.uses_atomic128 = true;
+                    const expected = try self.genArgVal(args[0], elem);
+                    const desired = try self.genArgVal(args[1], elem);
+                    try self.emit("  call void @klang.atomic128.lock()\n", .{});
+                    const old = try self.newTemp();
+                    try self.emit("  {s} = load {s}, ptr {s}\n", .{ old, elem_lt, p });
+                    const eq = try self.newTemp();
+                    try self.emit("  {s} = icmp eq {s} {s}, {s}\n", .{ eq, elem_lt, old, expected.repr });
+                    const do_lbl = try self.newLabel();
+                    const merge_lbl = try self.newLabel();
+                    try self.emit("  br i1 {s}, label %{s}, label %{s}\n", .{ eq, do_lbl, merge_lbl });
+                    self.startBlock(do_lbl);
+                    try self.emit("  store {s} {s}, ptr {s}\n", .{ elem_lt, desired.repr, p });
+                    try self.emit("  br label %{s}\n", .{merge_lbl});
+                    self.startBlock(merge_lbl);
+                    try self.emit("  call void @klang.atomic128.unlock()\n", .{});
+                    const result_ty = self.checked.exprType(expr);
+                    const rlt = try self.llvmTypeAlloc(result_ty);
+                    const t0 = try self.newTemp();
+                    try self.emit("  {s} = insertvalue {s} zeroinitializer, i1 {s}, 0\n", .{ t0, rlt, eq });
+                    const t1 = try self.newTemp();
+                    try self.emit("  {s} = insertvalue {s} {s}, {s} {s}, 1\n", .{ t1, rlt, t0, elem_lt, old });
+                    return .{ .repr = t1, .ty = result_ty };
+                }
+                const is_float = elem == .float;
+                const op_lt = if (is_float) try std.fmt.allocPrint(self.allocator, "i{d}", .{elem.float.bits}) else elem_lt;
                 const expected = try self.genArgVal(args[0], elem);
                 const desired = try self.genArgVal(args[1], elem);
+                var exp_op = expected.repr;
+                if (is_float) {
+                    const b = try self.newTemp();
+                    try self.emit("  {s} = bitcast {s} {s} to {s}\n", .{ b, elem_lt, expected.repr, op_lt });
+                    exp_op = b;
+                }
+                var des_op = desired.repr;
+                if (is_float) {
+                    const b = try self.newTemp();
+                    try self.emit("  {s} = bitcast {s} {s} to {s}\n", .{ b, elem_lt, desired.repr, op_lt });
+                    des_op = b;
+                }
                 const pair = try self.newTemp();
-                try self.emit("  {s} = cmpxchg ptr {s}, {s} {s}, {s} {s} seq_cst seq_cst\n", .{ pair, p, elem_lt, expected.repr, elem_lt, desired.repr });
-                const old = try self.newTemp();
-                try self.emit("  {s} = extractvalue {{ {s}, i1 }} {s}, 0\n", .{ old, elem_lt, pair });
+                try self.emit("  {s} = cmpxchg ptr {s}, {s} {s}, {s} {s} seq_cst seq_cst\n", .{ pair, p, op_lt, exp_op, op_lt, des_op });
+                const old_op = try self.newTemp();
+                try self.emit("  {s} = extractvalue {{ {s}, i1 }} {s}, 0\n", .{ old_op, op_lt, pair });
+                var old = old_op;
+                if (is_float) {
+                    const b = try self.newTemp();
+                    try self.emit("  {s} = bitcast {s} {s} to {s}\n", .{ b, op_lt, old_op, elem_lt });
+                    old = b;
+                }
                 const ok = try self.newTemp();
-                try self.emit("  {s} = extractvalue {{ {s}, i1 }} {s}, 1\n", .{ ok, elem_lt, pair });
+                try self.emit("  {s} = extractvalue {{ {s}, i1 }} {s}, 1\n", .{ ok, op_lt, pair });
                 const result_ty = self.checked.exprType(expr);
                 const rlt = try self.llvmTypeAlloc(result_ty);
                 const t0 = try self.newTemp();
@@ -3870,31 +3916,97 @@ const Gen = struct {
                 const p = try self.newTemp();
                 try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i32 0\n", .{ p, struct_lt, base_ptr });
                 const elt = try self.llvmTypeAlloc(elem);
-                const align_bytes = @max(@as(u32, 1), elem.int.bits / 8);
+                if (elem == .int and elem.int.bits == 128) {
+                    self.uses_atomic128 = true;
+                    switch (target) {
+                        .atomic_load => {
+                            try self.emit("  call void @klang.atomic128.lock()\n", .{});
+                            const out = try self.newTemp();
+                            try self.emit("  {s} = load {s}, ptr {s}\n", .{ out, elt, p });
+                            try self.emit("  call void @klang.atomic128.unlock()\n", .{});
+                            return .{ .repr = out, .ty = elem };
+                        },
+                        .atomic_store => {
+                            const val = try self.genArgVal(args[0], elem);
+                            try self.emit("  call void @klang.atomic128.lock()\n", .{});
+                            try self.emit("  store {s} {s}, ptr {s}\n", .{ elt, val.repr, p });
+                            try self.emit("  call void @klang.atomic128.unlock()\n", .{});
+                            return .{ .repr = "", .ty = .void };
+                        },
+                        .atomic_fetch_add, .atomic_fetch_sub, .atomic_swap, .atomic_fetch_and, .atomic_fetch_or, .atomic_fetch_xor => {
+                            const val = try self.genArgVal(args[0], elem);
+                            try self.emit("  call void @klang.atomic128.lock()\n", .{});
+                            const old = try self.newTemp();
+                            try self.emit("  {s} = load {s}, ptr {s}\n", .{ old, elt, p });
+                            const nv = try self.newTemp();
+                            switch (target) {
+                                .atomic_swap => try self.emit("  {s} = add {s} {s}, 0\n", .{ nv, elt, val.repr }),
+                                .atomic_fetch_add => try self.emit("  {s} = add {s} {s}, {s}\n", .{ nv, elt, old, val.repr }),
+                                .atomic_fetch_sub => try self.emit("  {s} = sub {s} {s}, {s}\n", .{ nv, elt, old, val.repr }),
+                                .atomic_fetch_and => try self.emit("  {s} = and {s} {s}, {s}\n", .{ nv, elt, old, val.repr }),
+                                .atomic_fetch_or => try self.emit("  {s} = or {s} {s}, {s}\n", .{ nv, elt, old, val.repr }),
+                                .atomic_fetch_xor => try self.emit("  {s} = xor {s} {s}, {s}\n", .{ nv, elt, old, val.repr }),
+                                else => unreachable,
+                            }
+                            try self.emit("  store {s} {s}, ptr {s}\n", .{ elt, nv, p });
+                            try self.emit("  call void @klang.atomic128.unlock()\n", .{});
+                            return .{ .repr = old, .ty = elem };
+                        },
+                        else => unreachable,
+                    }
+                }
+                const is_float = elem == .float;
+                const bits: u32 = if (is_float) elem.float.bits else elem.int.bits;
+                const align_bytes = @max(@as(u32, 1), bits / 8);
+                const op_elt = if (is_float) try std.fmt.allocPrint(self.allocator, "i{d}", .{bits}) else elt;
                 switch (target) {
                     .atomic_load => {
-                        const out = try self.newTemp();
-                        try self.emit("  {s} = load atomic {s}, ptr {s} seq_cst, align {d}\n", .{ out, elt, p, align_bytes });
-                        return .{ .repr = out, .ty = elem };
+                        const raw = try self.newTemp();
+                        try self.emit("  {s} = load atomic {s}, ptr {s} seq_cst, align {d}\n", .{ raw, op_elt, p, align_bytes });
+                        if (is_float) {
+                            const out = try self.newTemp();
+                            try self.emit("  {s} = bitcast {s} {s} to {s}\n", .{ out, op_elt, raw, elt });
+                            return .{ .repr = out, .ty = elem };
+                        }
+                        return .{ .repr = raw, .ty = elem };
                     },
                     .atomic_store => {
                         const val = try self.genArgVal(args[0], elem);
-                        try self.emit("  store atomic {s} {s}, ptr {s} seq_cst, align {d}\n", .{ elt, val.repr, p, align_bytes });
+                        var v = val.repr;
+                        if (is_float) {
+                            const b = try self.newTemp();
+                            try self.emit("  {s} = bitcast {s} {s} to {s}\n", .{ b, elt, val.repr, op_elt });
+                            v = b;
+                        }
+                        try self.emit("  store atomic {s} {s}, ptr {s} seq_cst, align {d}\n", .{ op_elt, v, p, align_bytes });
                         return .{ .repr = "", .ty = .void };
                     },
                     .atomic_fetch_add, .atomic_fetch_sub, .atomic_swap, .atomic_fetch_and, .atomic_fetch_or, .atomic_fetch_xor => {
                         const val = try self.genArgVal(args[0], elem);
                         const op = switch (target) {
-                            .atomic_fetch_add => "add",
-                            .atomic_fetch_sub => "sub",
+                            .atomic_fetch_add => if (is_float) "fadd" else "add",
+                            .atomic_fetch_sub => if (is_float) "fsub" else "sub",
                             .atomic_fetch_and => "and",
                             .atomic_fetch_or => "or",
                             .atomic_fetch_xor => "xor",
                             else => "xchg",
                         };
-                        const old = try self.newTemp();
-                        try self.emit("  {s} = atomicrmw {s} ptr {s}, {s} {s} seq_cst\n", .{ old, op, p, elt, val.repr });
-                        return .{ .repr = old, .ty = elem };
+                        var v = val.repr;
+                        var rmw_elt = elt;
+                        if (is_float and target == .atomic_swap) {
+                            const b = try self.newTemp();
+                            try self.emit("  {s} = bitcast {s} {s} to {s}\n", .{ b, elt, val.repr, op_elt });
+                            v = b;
+                            rmw_elt = op_elt;
+                        }
+                        const old_raw = try self.newTemp();
+                        try self.emit("  {s} = atomicrmw {s} ptr {s}, {s} {s} seq_cst\n", .{ old_raw, op, p, rmw_elt, v });
+                        if (is_float and target == .atomic_swap) {
+                            const old = try self.newTemp();
+                            try self.emit("  {s} = bitcast {s} {s} to {s}\n", .{ old, op_elt, old_raw, elt });
+                            return .{ .repr = old, .ty = elem };
+                        }
+                        return .{ .repr = old_raw, .ty = elem };
                     },
                     else => unreachable,
                 }
@@ -5813,6 +5925,34 @@ pub fn emit(allocator: std.mem.Allocator, checked: *const sema.Checked, program:
             \\unlock_done:
             \\  %urc1 = call i32 @pthread_mutex_unlock(ptr %mptr)
             \\  ret ptr %res
+            \\}
+            \\
+            \\
+        );
+    }
+
+    if (gen.uses_atomic128) {
+        try gen.globals.appendSlice(allocator,
+            \\@klang.atomic128.state = global i32 0, align 4
+            \\
+            \\
+        );
+        try gen.funcs.appendSlice(allocator,
+            \\define void @klang.atomic128.lock() {
+            \\entry:
+            \\  br label %spin
+            \\spin:
+            \\  %old = atomicrmw xchg ptr @klang.atomic128.state, i32 1 seq_cst
+            \\  %ok = icmp eq i32 %old, 0
+            \\  br i1 %ok, label %done, label %spin
+            \\done:
+            \\  ret void
+            \\}
+            \\
+            \\define void @klang.atomic128.unlock() {
+            \\entry:
+            \\  store atomic i32 0, ptr @klang.atomic128.state seq_cst, align 4
+            \\  ret void
             \\}
             \\
             \\

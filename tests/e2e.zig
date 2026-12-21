@@ -4311,6 +4311,86 @@ test "e2e: task thread pool runs queued tasks" {
     );
 }
 
+test "e2e: Atomic float load store fetch swap cmpxchg" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\fn main() void {
+        \\    var a = std.sync.Atomic(f64).init(1.5)
+        \\    std.io.println(a.load())
+        \\    a.store(2.5)
+        \\    std.io.println(a.load())
+        \\    std.io.println(a.fetchAdd(1.0))
+        \\    std.io.println(a.load())
+        \\    std.io.println(a.swap(4.0))
+        \\    const c = a.cmpxchg(4.0, 5.0)
+        \\    std.io.println(c.0)
+        \\    std.io.println(c.1)
+        \\    std.io.println(a.load())
+        \\    var f = std.sync.Atomic(f32).init(1.0)
+        \\    f.store(2.0)
+        \\    std.io.println(f.load())
+        \\}
+        \\
+    ;
+    try expectRunOutput(arena, &tmp, src,
+        \\1.500000
+        \\2.500000
+        \\2.500000
+        \\3.500000
+        \\3.500000
+        \\true
+        \\4.000000
+        \\5.000000
+        \\2.000000
+        \\
+    );
+}
+
+test "e2e: Atomic 128-bit load store fetch swap cmpxchg" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\fn main() void {
+        \\    var a = std.sync.Atomic(i128).init(10)
+        \\    std.io.println(a.load())
+        \\    a.store(20)
+        \\    std.io.println(a.fetchAdd(5))
+        \\    std.io.println(a.load())
+        \\    std.io.println(a.swap(7))
+        \\    const c = a.cmpxchg(7, 9)
+        \\    std.io.println(c.0)
+        \\    std.io.println(c.1)
+        \\    std.io.println(a.load())
+        \\    var u = std.sync.Atomic(u128).init(3)
+        \\    u.store(4)
+        \\    std.io.println(u.fetchSub(1))
+        \\    std.io.println(u.load())
+        \\}
+        \\
+    ;
+    try expectRunOutput(arena, &tmp, src,
+        \\10
+        \\20
+        \\25
+        \\25
+        \\true
+        \\7
+        \\9
+        \\4
+        \\3
+        \\
+    );
+}
+
 test "e2e: run std.sync Mutex with threads" {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
