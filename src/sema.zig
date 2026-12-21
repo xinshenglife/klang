@@ -294,6 +294,9 @@ pub const CallTarget = union(enum) {
     async_start: Type,
     async_map: Type,
     async_run: Type,
+    async_and_then: Type,
+    async_join: Type,
+    async_race: Type,
     channel_init: Type,
     channel_send: Type,
     channel_receive: Type,
@@ -412,6 +415,8 @@ pub const Sema = struct {
     atomic_cache: std.StringHashMapUnmanaged(Type) = .empty,
     future_cache: std.StringHashMapUnmanaged(Type) = .empty,
     channel_cache: std.StringHashMapUnmanaged(Type) = .empty,
+    next_future_id: usize = 0,
+    next_channel_id: usize = 0,
 
     fn fail(self: *Sema, loc: ast.Loc, comptime fmt: []const u8, args: anytype) error{ Semantic, OutOfMemory } {
         const msg = try std.fmt.allocPrint(self.allocator, fmt, args);
@@ -2357,7 +2362,10 @@ pub const Sema = struct {
                 if (std.mem.eql(u8, name, "start")) return self.checkAsyncStart(expr, args);
                 if (std.mem.eql(u8, name, "map")) return self.checkAsyncMap(expr, args);
                 if (std.mem.eql(u8, name, "run")) return self.checkAsyncRun(expr, args);
-                return self.fail(expr.loc, "std.async has no method '{s}' (supported: start, map, run)", .{name});
+                if (std.mem.eql(u8, name, "andThen")) return self.checkAsyncAndThen(expr, args);
+                if (std.mem.eql(u8, name, "join")) return self.checkAsyncJoin(expr, args);
+                if (std.mem.eql(u8, name, "race")) return self.checkAsyncRace(expr, args);
+                return self.fail(expr.loc, "std.async has no method '{s}' (supported: start, map, andThen, join, race, run)", .{name});
             }
             if (rf.base.kind == .ident and std.mem.eql(u8, rf.base.kind.ident, "std") and std.mem.eql(u8, rf.name, "iter")) {
                 if (std.mem.eql(u8, name, "zip")) return self.checkIterZip(expr, args);
@@ -3057,7 +3065,8 @@ pub const Sema = struct {
         fields[0] = .{ .name = "inner", .ty = try self.allocType(Type{ .pointer = .{ .elem = try self.allocType(u8_ty), .is_const = false } }) };
         fields[1] = .{ .name = "elem", .ty = try self.allocType(elem) };
         const info = try self.allocator.create(StructInfo);
-        info.* = .{ .name = try std.fmt.allocPrint(self.allocator, "__klang.channel.{s}", .{key}), .fields = fields, .loc = loc, .file_id = 0, .is_pub = true };
+        info.* = .{ .name = try std.fmt.allocPrint(self.allocator, "__klang.channel.{d}", .{self.next_channel_id}), .fields = fields, .loc = loc, .file_id = 0, .is_pub = true };
+        self.next_channel_id += 1;
         try self.struct_infos.append(self.allocator, info);
         self.checked.structs = self.struct_infos.items;
         const t = Type{ .struct_t = info };
@@ -3074,7 +3083,8 @@ pub const Sema = struct {
         fields[0] = .{ .name = "cell", .ty = try self.allocType(Type{ .pointer = .{ .elem = try self.allocType(u8_ty), .is_const = false } }) };
         fields[1] = .{ .name = "elem", .ty = try self.allocType(elem) };
         const info = try self.allocator.create(StructInfo);
-        info.* = .{ .name = try std.fmt.allocPrint(self.allocator, "__klang.future.{s}", .{key}), .fields = fields, .loc = loc, .file_id = 0, .is_pub = true };
+        info.* = .{ .name = try std.fmt.allocPrint(self.allocator, "__klang.future.{d}", .{self.next_future_id}), .fields = fields, .loc = loc, .file_id = 0, .is_pub = true };
+        self.next_future_id += 1;
         try self.struct_infos.append(self.allocator, info);
         self.checked.structs = self.struct_infos.items;
         const t = Type{ .struct_t = info };
@@ -3183,6 +3193,82 @@ pub const Sema = struct {
         }
         try self.checked.call_targets.put(self.allocator, expr, .{ .async_map = out_ty });
         return self.makeFutureType(out_ty, expr.loc);
+    }
+
+    fn checkAsyncAndThen(self: *Sema, expr: *const ast.Expr, args: []const *ast.Expr) error{ Semantic, OutOfMemory }!Type {
+        if (args.len != 2) return self.fail(expr.loc, "'std.async.andThen' expects 2 arguments, found {d}", .{args.len});
+        const recv_ty = try self.checkExpr(args[0], null);
+        if (recv_ty != .struct_t or !std.mem.startsWith(u8, recv_ty.struct_t.name, "__klang.future.")) {
+            const d = try self.typeDesc(recv_ty);
+            return self.fail(args[0].loc, "'std.async.andThen' expects a Future as first argument, found '{s}'", .{d});
+        }
+        const in_ty = recv_ty.struct_t.fields[1].ty.*;
+        const fv = try self.checkExpr(args[1], null);
+        if (fv != .func_t) {
+            const d = try self.typeDesc(fv);
+            return self.fail(args[1].loc, "'std.async.andThen' requires a function value as second argument, found '{s}'", .{d});
+        }
+        const ft = fv.func_t;
+        if (ft.params.len != 1) {
+            return self.fail(args[1].loc, "'std.async.andThen' function expects 1 argument, found {d}", .{ft.params.len});
+        }
+        if (!ft.params[0].eql(in_ty)) {
+            const d1 = try self.typeDesc(in_ty);
+            const d2 = try self.typeDesc(ft.params[0]);
+            return self.fail(args[1].loc, "'std.async.andThen' function parameter type mismatch: expected '{s}', found '{s}'", .{ d1, d2 });
+        }
+        if (ft.ret != .struct_t or !std.mem.startsWith(u8, ft.ret.struct_t.name, "__klang.future.")) {
+            const d = try self.typeDesc(ft.ret);
+            return self.fail(args[1].loc, "'std.async.andThen' function must return a Future, found '{s}'", .{d});
+        }
+        const out_ty = ft.ret.struct_t.fields[1].ty.*;
+        try self.checked.call_targets.put(self.allocator, expr, .{ .async_and_then = out_ty });
+        return ft.ret;
+    }
+
+    fn checkAsyncJoin(self: *Sema, expr: *const ast.Expr, args: []const *ast.Expr) error{ Semantic, OutOfMemory }!Type {
+        if (args.len != 2) return self.fail(expr.loc, "'std.async.join' expects 2 arguments, found {d}", .{args.len});
+        const t1 = try self.checkExpr(args[0], null);
+        if (t1 != .struct_t or !std.mem.startsWith(u8, t1.struct_t.name, "__klang.future.")) {
+            const d = try self.typeDesc(t1);
+            return self.fail(args[0].loc, "'std.async.join' expects a Future as first argument, found '{s}'", .{d});
+        }
+        const t2 = try self.checkExpr(args[1], null);
+        if (t2 != .struct_t or !std.mem.startsWith(u8, t2.struct_t.name, "__klang.future.")) {
+            const d = try self.typeDesc(t2);
+            return self.fail(args[1].loc, "'std.async.join' expects a Future as second argument, found '{s}'", .{d});
+        }
+        const e1 = t1.struct_t.fields[1].ty.*;
+        const e2 = t2.struct_t.fields[1].ty.*;
+        const elems = try self.allocator.alloc(Type, 2);
+        elems[0] = e1;
+        elems[1] = e2;
+        const tuple_ty = try self.makeTupleType(elems);
+        try self.checked.call_targets.put(self.allocator, expr, .{ .async_join = tuple_ty });
+        return self.makeFutureType(tuple_ty, expr.loc);
+    }
+
+    fn checkAsyncRace(self: *Sema, expr: *const ast.Expr, args: []const *ast.Expr) error{ Semantic, OutOfMemory }!Type {
+        if (args.len != 2) return self.fail(expr.loc, "'std.async.race' expects 2 arguments, found {d}", .{args.len});
+        const t1 = try self.checkExpr(args[0], null);
+        if (t1 != .struct_t or !std.mem.startsWith(u8, t1.struct_t.name, "__klang.future.")) {
+            const d = try self.typeDesc(t1);
+            return self.fail(args[0].loc, "'std.async.race' expects a Future as first argument, found '{s}'", .{d});
+        }
+        const t2 = try self.checkExpr(args[1], null);
+        if (t2 != .struct_t or !std.mem.startsWith(u8, t2.struct_t.name, "__klang.future.")) {
+            const d = try self.typeDesc(t2);
+            return self.fail(args[1].loc, "'std.async.race' expects a Future as second argument, found '{s}'", .{d});
+        }
+        const e1 = t1.struct_t.fields[1].ty.*;
+        const e2 = t2.struct_t.fields[1].ty.*;
+        if (!e1.eql(e2)) {
+            const d1 = try self.typeDesc(e1);
+            const d2 = try self.typeDesc(e2);
+            return self.fail(expr.loc, "'std.async.race' requires Futures with the same element type, found '{s}' and '{s}'", .{ d1, d2 });
+        }
+        try self.checked.call_targets.put(self.allocator, expr, .{ .async_race = e1 });
+        return self.makeFutureType(e1, expr.loc);
     }
 
     fn checkAsyncRun(self: *Sema, expr: *const ast.Expr, args: []const *ast.Expr) error{ Semantic, OutOfMemory }!Type {
@@ -4917,10 +5003,10 @@ test "sema rejects unknown std.async method" {
         \\}
         \\fn main() void {
         \\    const fut = std.async.start(compute, .{ 1 })
-        \\    const j = std.async.join(fut, fut)
+        \\    const j = std.async.cancel(fut)
         \\}
         \\
-    , "std.async has no method 'join' (supported: start, map, run)");
+    , "std.async has no method 'cancel' (supported: start, map, andThen, join, race, run)");
 }
 
 test "sema rejects Future with void element type" {
@@ -4992,4 +5078,101 @@ test "sema rejects std.sync.Channel.init with arguments" {
         \\}
         \\
     , "'std.sync.Channel.init' expects 0 arguments, found 1");
+}
+
+test "sema accepts std.async andThen join race" {
+    var ts = try TestSema.run(std.testing.allocator,
+        \\const ComputeError = error{Invalid}
+        \\fn compute(x: i32) Result(i32, ComputeError) {
+        \\    return .{ .ok = x * 2 }
+        \\}
+        \\fn step(v: i32) std.async.Future(i32) {
+        \\    return std.async.start(compute, .{ v + 1 })
+        \\}
+        \\fn main() void {
+        \\    const a = std.async.start(compute, .{ 3 })
+        \\    const b = std.async.start(compute, .{ 4 })
+        \\    const chained = std.async.andThen(a, step)
+        \\    const r1 = std.async.run(chained)
+        \\    const joined = std.async.join(a, b)
+        \\    const r2 = std.async.run(joined)
+        \\    switch (r2) {
+        \\        .ok => |pair| {
+        \\            std.io.println(pair.0)
+        \\            std.io.println(pair.1)
+        \\        },
+        \\        .err => |e| switch (e) {
+        \\            .AsyncFailed => std.io.println("failed"),
+        \\        },
+        \\    }
+        \\    const raced = std.async.race(a, b)
+        \\    const r3 = std.async.run(raced)
+        \\}
+        \\
+    );
+    defer ts.deinit();
+    try std.testing.expect(ts.sema.diagnostic == null);
+}
+
+test "sema rejects std.async.andThen function returning non-Future" {
+    try expectSemaError(
+        \\const ComputeError = error{Invalid}
+        \\fn compute(x: i32) Result(i32, ComputeError) {
+        \\    return .{ .ok = x }
+        \\}
+        \\fn main() void {
+        \\    const fut = std.async.start(compute, .{ 1 })
+        \\    const chained = std.async.andThen(fut, fn(v: i32) i32 { return v })
+        \\}
+        \\
+    , "'std.async.andThen' function must return a Future, found 'i32'");
+}
+
+test "sema rejects std.async.andThen function with wrong parameter type" {
+    try expectSemaError(
+        \\const ComputeError = error{Invalid}
+        \\fn compute(x: i32) Result(i32, ComputeError) {
+        \\    return .{ .ok = x }
+        \\}
+        \\fn step(v: i64) std.async.Future(i32) {
+        \\    return std.async.start(compute, .{ 1 })
+        \\}
+        \\fn main() void {
+        \\    const fut = std.async.start(compute, .{ 1 })
+        \\    const chained = std.async.andThen(fut, step)
+        \\}
+        \\
+    , "'std.async.andThen' function parameter type mismatch: expected 'i32', found 'i64'");
+}
+
+test "sema rejects std.async.join with non-Future argument" {
+    try expectSemaError(
+        \\const ComputeError = error{Invalid}
+        \\fn compute(x: i32) Result(i32, ComputeError) {
+        \\    return .{ .ok = x }
+        \\}
+        \\fn main() void {
+        \\    const fut = std.async.start(compute, .{ 1 })
+        \\    const j = std.async.join(fut, 1)
+        \\}
+        \\
+    , "'std.async.join' expects a Future as second argument, found 'i64'");
+}
+
+test "sema rejects std.async.race with mismatched element types" {
+    try expectSemaError(
+        \\const ComputeError = error{Invalid}
+        \\fn compute32(x: i32) Result(i32, ComputeError) {
+        \\    return .{ .ok = x }
+        \\}
+        \\fn compute64(x: i64) Result(i64, ComputeError) {
+        \\    return .{ .ok = x }
+        \\}
+        \\fn main() void {
+        \\    const a = std.async.start(compute32, .{ 1 })
+        \\    const b = std.async.start(compute64, .{ 2 })
+        \\    const r = std.async.race(a, b)
+        \\}
+        \\
+    , "'std.async.race' requires Futures with the same element type, found 'i32' and 'i64'");
 }

@@ -4293,6 +4293,88 @@ test "e2e: run std.sync Channel with threads" {
     );
 }
 
+test "e2e: run std.async andThen join race" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\const ComputeError = error{Invalid}
+        \\fn compute(x: i32) Result(i32, ComputeError) {
+        \\    return .{ .ok = x * 2 }
+        \\}
+        \\fn failer(x: i32) Result(i32, ComputeError) {
+        \\    return .{ .err = .Invalid }
+        \\}
+        \\fn step(v: i32) std.async.Future(i32) {
+        \\    return std.async.start(compute, .{ v + 1 })
+        \\}
+        \\fn main() void {
+        \\    const fut = std.async.start(compute, .{ 10 })
+        \\    const chained = std.async.andThen(fut, step)
+        \\    const r = std.async.run(chained)
+        \\    switch (r) {
+        \\        .ok => |v| std.io.println(v),
+        \\        .err => |e| switch (e) {
+        \\            .AsyncFailed => std.io.println("failed"),
+        \\        },
+        \\    }
+        \\    const bad = std.async.start(failer, .{ 0 })
+        \\    const chained_bad = std.async.andThen(bad, step)
+        \\    const rb = std.async.run(chained_bad)
+        \\    switch (rb) {
+        \\        .ok => std.io.println("ok"),
+        \\        .err => |e| switch (e) {
+        \\            .AsyncFailed => std.io.println("failed"),
+        \\        },
+        \\    }
+        \\    const a = std.async.start(compute, .{ 3 })
+        \\    const b = std.async.start(compute, .{ 4 })
+        \\    const j = std.async.join(a, b)
+        \\    const rj = std.async.run(j)
+        \\    switch (rj) {
+        \\        .ok => |pair| {
+        \\            std.io.println(pair.0)
+        \\            std.io.println(pair.1)
+        \\        },
+        \\        .err => |e| switch (e) {
+        \\            .AsyncFailed => std.io.println("join-failed"),
+        \\        },
+        \\    }
+        \\    const jbad = std.async.join(a, std.async.start(failer, .{ 0 }))
+        \\    const rjb = std.async.run(jbad)
+        \\    switch (rjb) {
+        \\        .ok => |pair| std.io.println("ok"),
+        \\        .err => |e| switch (e) {
+        \\            .AsyncFailed => std.io.println("join-failed"),
+        \\        },
+        \\    }
+        \\    const c1 = std.async.start(failer, .{ 0 })
+        \\    const c2 = std.async.start(compute, .{ 9 })
+        \\    const race = std.async.race(c1, c2)
+        \\    const rr = std.async.run(race)
+        \\    switch (rr) {
+        \\        .ok => |v| std.io.println(v),
+        \\        .err => |e| switch (e) {
+        \\            .AsyncFailed => std.io.println("race-failed"),
+        \\        },
+        \\    }
+        \\}
+        \\
+    ;
+    try expectRunOutput(arena, &tmp, src,
+        \\42
+        \\failed
+        \\6
+        \\8
+        \\join-failed
+        \\18
+        \\
+    );
+}
+
 test "e2e: get adds cached dependencies with alias" {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
