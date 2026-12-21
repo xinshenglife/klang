@@ -4728,6 +4728,93 @@ test "e2e: run RwLock with threads" {
     );
 }
 
+test "e2e: println composites" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\const Point = struct {
+        \\    x: i32,
+        \\    y: bool,
+        \\}
+        \\const Outer = struct {
+        \\    inner: Point,
+        \\    name: []const u8,
+        \\    bytes: [2]u8,
+        \\}
+        \\const Big = struct {
+        \\    n: u128,
+        \\    f: f64,
+        \\}
+        \\const Empty = struct {
+        \\}
+        \\const Err = error{Empty, Bad}
+        \\fn main() void {
+        \\    const p: Point = .{ .x = 1, .y = true }
+        \\    std.io.println(p)
+        \\    const o: Outer = .{ .inner = .{ .x = 2, .y = false }, .name = "hi", .bytes = .{ 104, 105 } }
+        \\    std.io.println(o)
+        \\    const e: Empty = .{}
+        \\    std.io.println(e)
+        \\    const big: Big = .{ .n = 123456789012345678901234567890, .f = 1.5 }
+        \\    std.io.println(big)
+        \\    const some: Optional(Point) = .{ .some = p }
+        \\    std.io.println(some)
+        \\    const none: Optional(i32) = .{ .none }
+        \\    std.io.println(none)
+        \\    const ok: Result(i32, Err) = .{ .ok = 7 }
+        \\    std.io.println(ok)
+        \\    const err: Result(i32, Err) = .{ .err = .Bad }
+        \\    std.io.println(err)
+        \\    const rv: Result(void, Err) = .{ .ok = void }
+        \\    std.io.println(rv)
+        \\    const t: (i32, []const u8) = (3, "hi")
+        \\    std.io.println(t)
+        \\    const nested: ((i32, i32), bool) = ((1, 2), true)
+        \\    std.io.println(nested)
+        \\}
+        \\
+    ;
+    try expectRunOutput(arena, &tmp, src,
+        \\Point{ .x = 1, .y = true }
+        \\Outer{ .inner = Point{ .x = 2, .y = false }, .name = hi, .bytes = hi }
+        \\Empty{}
+        \\Big{ .n = 123456789012345678901234567890, .f = 1.500000 }
+        \\some(Point{ .x = 1, .y = true })
+        \\none
+        \\ok(7)
+        \\err(Bad)
+        \\ok(void)
+        \\(3, hi)
+        \\((1, 2), true)
+        \\
+    );
+}
+
+test "e2e: println rejects unprintable composite" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\const Holder = struct {
+        \\    p: *i32,
+        \\}
+        \\fn main() void {
+        \\    var v: i32 = 1
+        \\    const h: Holder = .{ .p = &v }
+        \\    std.io.println(h)
+        \\}
+        \\
+    ;
+    try expectBuildError(arena, &tmp, src, "'std.io.println' does not support type 'Holder'");
+}
+
 test "e2e: get adds cached dependencies with alias" {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();

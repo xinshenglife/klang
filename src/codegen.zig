@@ -66,6 +66,14 @@ const Gen = struct {
     uses_fmt_u64: bool = false,
     uses_fmt_str: bool = false,
     uses_fmt_float: bool = false,
+    uses_fmt_i32_nonl: bool = false,
+    uses_fmt_u32_nonl: bool = false,
+    uses_fmt_i64_nonl: bool = false,
+    uses_fmt_u64_nonl: bool = false,
+    uses_fmt_str_nonl: bool = false,
+    uses_fmt_float_nonl: bool = false,
+    uses_fmt_s: bool = false,
+    lit_counter: usize = 0,
     uses_print_u128: bool = false,
     uses_print_i128: bool = false,
     uses_bool_puts: bool = false,
@@ -4403,11 +4411,187 @@ const Gen = struct {
         return name;
     }
 
+    fn ensurePrintfGlobalNoNl(self: *Gen, kind: enum { i32, u32, i64, u64, str, float }) ![]const u8 {
+        switch (kind) {
+            .i32 => {
+                if (!self.uses_fmt_i32_nonl) {
+                    self.uses_fmt_i32_nonl = true;
+                    try self.emitGlobal("@.fmt.i32.nonl = private unnamed_addr constant [3 x i8] c\"%d\\00\", align 1\n", .{});
+                }
+                return "@.fmt.i32.nonl";
+            },
+            .u32 => {
+                if (!self.uses_fmt_u32_nonl) {
+                    self.uses_fmt_u32_nonl = true;
+                    try self.emitGlobal("@.fmt.u32.nonl = private unnamed_addr constant [3 x i8] c\"%u\\00\", align 1\n", .{});
+                }
+                return "@.fmt.u32.nonl";
+            },
+            .i64 => {
+                if (!self.uses_fmt_i64_nonl) {
+                    self.uses_fmt_i64_nonl = true;
+                    try self.emitGlobal("@.fmt.i64.nonl = private unnamed_addr constant [5 x i8] c\"%lld\\00\", align 1\n", .{});
+                }
+                return "@.fmt.i64.nonl";
+            },
+            .u64 => {
+                if (!self.uses_fmt_u64_nonl) {
+                    self.uses_fmt_u64_nonl = true;
+                    try self.emitGlobal("@.fmt.u64.nonl = private unnamed_addr constant [5 x i8] c\"%llu\\00\", align 1\n", .{});
+                }
+                return "@.fmt.u64.nonl";
+            },
+            .str => {
+                if (!self.uses_fmt_str_nonl) {
+                    self.uses_fmt_str_nonl = true;
+                    try self.emitGlobal("@.fmt.str.nonl = private unnamed_addr constant [5 x i8] c\"%.*s\\00\", align 1\n", .{});
+                }
+                return "@.fmt.str.nonl";
+            },
+            .float => {
+                if (!self.uses_fmt_float_nonl) {
+                    self.uses_fmt_float_nonl = true;
+                    try self.emitGlobal("@.fmt.float.nonl = private unnamed_addr constant [5 x i8] c\"%.6f\\00\", align 1\n", .{});
+                }
+                return "@.fmt.float.nonl";
+            },
+        }
+    }
+
+    fn ensurePrintfS(self: *Gen) ![]const u8 {
+        if (!self.uses_fmt_s) {
+            self.uses_fmt_s = true;
+            try self.emitGlobal("@.fmt.s = private unnamed_addr constant [3 x i8] c\"%s\\00\", align 1\n", .{});
+        }
+        return "@.fmt.s";
+    }
+
+    fn ensurePrintLiteral(self: *Gen, s: []const u8) ![]const u8 {
+        const id = self.lit_counter;
+        self.lit_counter += 1;
+        const name = try std.fmt.allocPrint(self.allocator, "@.lit.{d}", .{id});
+        var escaped: std.ArrayList(u8) = .empty;
+        try appendIrBytes(self.allocator, &escaped, s);
+        try self.emitGlobal("{s} = private unnamed_addr constant [{d} x i8] c\"{s}\\00\", align 1\n", .{ name, s.len + 1, escaped.items });
+        return name;
+    }
+
+    fn emitPrintLiteral(self: *Gen, s: []const u8) !void {
+        const name = try self.ensurePrintLiteral(s);
+        try self.emit("  call i32 (ptr, ...) @printf(ptr {s})\n", .{name});
+    }
+
     fn emitPrintln(self: *Gen, val: Val, ty: Type) !void {
+        switch (ty) {
+            .optional_t, .result_t, .struct_t => {
+                try self.emitPrintValue(val, ty);
+                try self.emit("  call i32 @putchar(i32 10)\n", .{});
+            },
+            else => try self.emitPrintScalar(val, ty, true),
+        }
+    }
+
+    fn emitPrintValue(self: *Gen, val: Val, ty: Type) !void {
+        switch (ty) {
+            .void => try self.emitPrintLiteral("void"),
+            .optional_t => |o| {
+                const lt = try self.llvmTypeAlloc(ty);
+                const tag = try self.newTemp();
+                try self.emit("  {s} = extractvalue {s} {s}, 0\n", .{ tag, lt, val.repr });
+                const payload = try self.newTemp();
+                try self.emit("  {s} = extractvalue {s} {s}, 1\n", .{ payload, lt, val.repr });
+                const some_lbl = try self.newLabel();
+                const none_lbl = try self.newLabel();
+                const done_lbl = try self.newLabel();
+                const is_some = try self.newTemp();
+                try self.emit("  {s} = icmp ne i8 {s}, 0\n", .{ is_some, tag });
+                try self.emit("  br i1 {s}, label %{s}, label %{s}\n", .{ is_some, some_lbl, none_lbl });
+                self.startBlock(some_lbl);
+                try self.emitPrintLiteral("some(");
+                try self.emitPrintValue(.{ .repr = payload, .ty = o.payload.* }, o.payload.*);
+                try self.emitPrintLiteral(")");
+                try self.emit("  br label %{s}\n", .{done_lbl});
+                self.startBlock(none_lbl);
+                try self.emitPrintLiteral("none");
+                try self.emit("  br label %{s}\n", .{done_lbl});
+                self.startBlock(done_lbl);
+            },
+            .result_t => |r| {
+                const lt = try self.llvmTypeAlloc(ty);
+                const tag = try self.newTemp();
+                try self.emit("  {s} = extractvalue {s} {s}, 0\n", .{ tag, lt, val.repr });
+                const ok_payload = try self.newTemp();
+                try self.emit("  {s} = extractvalue {s} {s}, 1\n", .{ ok_payload, lt, val.repr });
+                const err_payload = try self.newTemp();
+                try self.emit("  {s} = extractvalue {s} {s}, 2\n", .{ err_payload, lt, val.repr });
+                const ok_lbl = try self.newLabel();
+                const err_lbl = try self.newLabel();
+                const done_lbl = try self.newLabel();
+                const is_ok = try self.newTemp();
+                try self.emit("  {s} = icmp eq i8 {s}, 0\n", .{ is_ok, tag });
+                try self.emit("  br i1 {s}, label %{s}, label %{s}\n", .{ is_ok, ok_lbl, err_lbl });
+                self.startBlock(ok_lbl);
+                try self.emitPrintLiteral("ok(");
+                try self.emitPrintValue(.{ .repr = ok_payload, .ty = r.ok.* }, r.ok.*);
+                try self.emitPrintLiteral(")");
+                try self.emit("  br label %{s}\n", .{done_lbl});
+                self.startBlock(err_lbl);
+                try self.emitPrintLiteral("err(");
+                try self.emitPrintValue(.{ .repr = err_payload, .ty = r.err.* }, r.err.*);
+                try self.emitPrintLiteral(")");
+                try self.emit("  br label %{s}\n", .{done_lbl});
+                self.startBlock(done_lbl);
+            },
+            .struct_t => |si| {
+                const lt = try self.llvmTypeAlloc(ty);
+                if (std.mem.startsWith(u8, si.name, "__klang.tuple.")) {
+                    try self.emitPrintLiteral("(");
+                    for (si.fields, 0..) |f, i| {
+                        if (i > 0) try self.emitPrintLiteral(", ");
+                        const fv = try self.newTemp();
+                        try self.emit("  {s} = extractvalue {s} {s}, {d}\n", .{ fv, lt, val.repr, i });
+                        try self.emitPrintValue(.{ .repr = fv, .ty = f.ty.* }, f.ty.*);
+                    }
+                    try self.emitPrintLiteral(")");
+                } else if (si.fields.len == 0) {
+                    const text = try std.fmt.allocPrint(self.allocator, "{s}{{}}", .{si.name});
+                    try self.emitPrintLiteral(text);
+                } else {
+                    const open = try std.fmt.allocPrint(self.allocator, "{s}{{ ", .{si.name});
+                    try self.emitPrintLiteral(open);
+                    for (si.fields, 0..) |f, i| {
+                        if (i > 0) try self.emitPrintLiteral(", ");
+                        const prefix = try std.fmt.allocPrint(self.allocator, ".{s} = ", .{f.name});
+                        try self.emitPrintLiteral(prefix);
+                        const fv = try self.newTemp();
+                        try self.emit("  {s} = extractvalue {s} {s}, {d}\n", .{ fv, lt, val.repr, i });
+                        try self.emitPrintValue(.{ .repr = fv, .ty = f.ty.* }, f.ty.*);
+                    }
+                    try self.emitPrintLiteral(" }");
+                }
+            },
+            .array => |a| {
+                const lt = try self.llvmTypeAlloc(ty);
+                const slot = try self.newAlloca(lt);
+                try self.emit("  store {s} {s}, ptr {s}\n", .{ lt, val.repr, slot });
+                const ptr = try self.newTemp();
+                try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i32 0\n", .{ ptr, lt, slot });
+                const s0 = try self.newTemp();
+                try self.emit("  {s} = insertvalue %klang.slice zeroinitializer, ptr {s}, 0\n", .{ s0, ptr });
+                const s1 = try self.newTemp();
+                try self.emit("  {s} = insertvalue %klang.slice {s}, i64 {d}, 1\n", .{ s1, s0, a.len });
+                const slice_ty = Type{ .slice = .{ .elem = a.elem, .is_const = true } };
+                try self.emitPrintScalar(.{ .repr = s1, .ty = slice_ty }, slice_ty, false);
+            },
+            else => try self.emitPrintScalar(val, ty, false),
+        }
+    }
+
+    fn emitPrintScalar(self: *Gen, val: Val, ty: Type, newline: bool) !void {
         switch (ty) {
             .str, .slice => {
                 const lt = if (ty == .str) "%klang.str" else "%klang.slice";
-                const fmt_name = try self.ensurePrintfGlobal(.str);
+                const fmt_name = if (newline) try self.ensurePrintfGlobal(.str) else try self.ensurePrintfGlobalNoNl(.str);
                 const ptr_t = try self.newTemp();
                 const len_t = try self.newTemp();
                 const len32_t = try self.newTemp();
@@ -4417,22 +4601,27 @@ const Gen = struct {
                 try self.emit("  call i32 (ptr, ...) @printf(ptr {s}, i32 {s}, ptr {s})\n", .{ fmt_name, len32_t, ptr_t });
             },
             .error_set => |es| {
+                var ptr_name: []const u8 = undefined;
                 if (es.tags.len == 0) {
-                    const p = try self.ensureErrorTagGlobal("error", -1);
-                    try self.emit("  call i32 @puts(ptr {s})\n", .{p});
-                    return;
+                    ptr_name = try self.ensureErrorTagGlobal("error", -1);
+                } else {
+                    ptr_name = try self.ensureErrorTagGlobal(es.tags[es.tags.len - 1], self.checked.errorTagId(es.tags[es.tags.len - 1]).?);
+                    for (es.tags[0 .. es.tags.len - 1]) |tag| {
+                        const id = self.checked.errorTagId(tag).?;
+                        const tag_ptr = try self.ensureErrorTagGlobal(tag, id);
+                        const cmp = try self.newTemp();
+                        const sel = try self.newTemp();
+                        try self.emit("  {s} = icmp eq i32 {s}, {d}\n", .{ cmp, val.repr, id });
+                        try self.emit("  {s} = select i1 {s}, ptr {s}, ptr {s}\n", .{ sel, cmp, tag_ptr, ptr_name });
+                        ptr_name = sel;
+                    }
                 }
-                var ptr_name = try self.ensureErrorTagGlobal(es.tags[es.tags.len - 1], self.checked.errorTagId(es.tags[es.tags.len - 1]).?);
-                for (es.tags[0 .. es.tags.len - 1]) |tag| {
-                    const id = self.checked.errorTagId(tag).?;
-                    const tag_ptr = try self.ensureErrorTagGlobal(tag, id);
-                    const cmp = try self.newTemp();
-                    const sel = try self.newTemp();
-                    try self.emit("  {s} = icmp eq i32 {s}, {d}\n", .{ cmp, val.repr, id });
-                    try self.emit("  {s} = select i1 {s}, ptr {s}, ptr {s}\n", .{ sel, cmp, tag_ptr, ptr_name });
-                    ptr_name = sel;
+                if (newline) {
+                    try self.emit("  call i32 @puts(ptr {s})\n", .{ptr_name});
+                } else {
+                    const fmt = try self.ensurePrintfS();
+                    try self.emit("  call i32 (ptr, ...) @printf(ptr {s}, ptr {s})\n", .{ fmt, ptr_name });
                 }
-                try self.emit("  call i32 @puts(ptr {s})\n", .{ptr_name});
             },
             .bool_t => {
                 if (!self.uses_bool_puts) {
@@ -4442,10 +4631,15 @@ const Gen = struct {
                 }
                 const p = try self.newTemp();
                 try self.emit("  {s} = select i1 {s}, ptr @.bool.true, ptr @.bool.false\n", .{ p, val.repr });
-                try self.emit("  call i32 @puts(ptr {s})\n", .{p});
+                if (newline) {
+                    try self.emit("  call i32 @puts(ptr {s})\n", .{p});
+                } else {
+                    const fmt = try self.ensurePrintfS();
+                    try self.emit("  call i32 (ptr, ...) @printf(ptr {s}, ptr {s})\n", .{ fmt, p });
+                }
             },
             .float => |ft| {
-                const fmt_name = try self.ensurePrintfGlobal(.float);
+                const fmt_name = if (newline) try self.ensurePrintfGlobal(.float) else try self.ensurePrintfGlobalNoNl(.float);
                 var dbl = val.repr;
                 if (ft.bits == 16) {
                     const t = try self.newTemp();
@@ -4471,13 +4665,13 @@ const Gen = struct {
                         self.uses_print_u128 = true;
                         try self.emit("  call void @klang.print.u128(i128 {s})\n", .{val.repr});
                     }
-                    try self.emit("  call i32 @putchar(i32 10)\n", .{});
+                    if (newline) try self.emit("  call i32 @putchar(i32 10)\n", .{});
                 } else if (it.bits == 64) {
                     if (it.signed) {
-                        const fmt_name = try self.ensurePrintfGlobal(.i64);
+                        const fmt_name = if (newline) try self.ensurePrintfGlobal(.i64) else try self.ensurePrintfGlobalNoNl(.i64);
                         try self.emit("  call i32 (ptr, ...) @printf(ptr {s}, i64 {s})\n", .{ fmt_name, val.repr });
                     } else {
-                        const fmt_name = try self.ensurePrintfGlobal(.u64);
+                        const fmt_name = if (newline) try self.ensurePrintfGlobal(.u64) else try self.ensurePrintfGlobalNoNl(.u64);
                         try self.emit("  call i32 (ptr, ...) @printf(ptr {s}, i64 {s})\n", .{ fmt_name, val.repr });
                     }
                 } else {
@@ -4488,7 +4682,7 @@ const Gen = struct {
                         } else {
                             try self.emit("  {s} = add i32 {s}, 0\n", .{ ext, val.repr });
                         }
-                        const fmt_name = try self.ensurePrintfGlobal(.i32);
+                        const fmt_name = if (newline) try self.ensurePrintfGlobal(.i32) else try self.ensurePrintfGlobalNoNl(.i32);
                         try self.emit("  call i32 (ptr, ...) @printf(ptr {s}, i32 {s})\n", .{ fmt_name, ext });
                     } else {
                         if (it.bits < 32) {
@@ -4496,7 +4690,7 @@ const Gen = struct {
                         } else {
                             try self.emit("  {s} = add i32 {s}, 0\n", .{ ext, val.repr });
                         }
-                        const fmt_name = try self.ensurePrintfGlobal(.u32);
+                        const fmt_name = if (newline) try self.ensurePrintfGlobal(.u32) else try self.ensurePrintfGlobalNoNl(.u32);
                         try self.emit("  call i32 (ptr, ...) @printf(ptr {s}, i32 {s})\n", .{ fmt_name, ext });
                     }
                 }

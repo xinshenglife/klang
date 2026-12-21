@@ -243,6 +243,23 @@ fn isU8(t: Type) bool {
     };
 }
 
+fn isPrintableValue(t: Type) bool {
+    return switch (t) {
+        .void, .bool_t, .str, .int, .float, .error_set => true,
+        .slice => |sl| isU8(sl.elem.*),
+        .array => |a| isU8(a.elem.*),
+        .optional_t => |o| isPrintableValue(o.payload.*),
+        .result_t => |r| isPrintableValue(r.ok.*) and isPrintableValue(r.err.*),
+        .struct_t => |si| blk: {
+            for (si.fields) |f| {
+                if (!isPrintableValue(f.ty.*)) break :blk false;
+            }
+            break :blk true;
+        },
+        else => false,
+    };
+}
+
 pub const CallTarget = union(enum) {
     user: []const u8,
     builtin_println,
@@ -2431,6 +2448,12 @@ pub const Sema = struct {
                             }
                         },
                         .void => return self.fail(args[0].loc, "'std.io.println' cannot print a void value", .{}),
+                        .optional_t, .result_t, .struct_t => {
+                            if (!isPrintableValue(t)) {
+                                const d = try self.typeDesc(t);
+                                return self.fail(args[0].loc, "'std.io.println' does not support type '{s}'", .{d});
+                            }
+                        },
                         else => {
                             const d = try self.typeDesc(t);
                             return self.fail(args[0].loc, "'std.io.println' does not support type '{s}' in milestone 2", .{d});
@@ -5697,4 +5720,52 @@ test "sema rejects Atomic.fetchAnd with wrong argument type" {
         \\}
         \\
     , "expected type 'i32', found '[]const u8'");
+}
+
+test "sema accepts println for struct, tuple, Optional and Result" {
+    var ts = try TestSema.run(std.testing.allocator,
+        \\const Point = struct {
+        \\    x: i32,
+        \\    y: i32,
+        \\}
+        \\const Err = error{Empty}
+        \\fn main() void {
+        \\    const p: Point = .{ .x = 1, .y = 2 }
+        \\    std.io.println(p)
+        \\    const t: (i32, bool) = (3, true)
+        \\    std.io.println(t)
+        \\    const o: Optional(i32) = .{ .some = 4 }
+        \\    std.io.println(o)
+        \\    const r: Result(i32, Err) = .{ .err = .Empty }
+        \\    std.io.println(r)
+        \\    const n: Optional(i32) = .{ .none }
+        \\    std.io.println(n)
+        \\}
+        \\
+    );
+    defer ts.deinit();
+    try std.testing.expect(ts.sema.diagnostic == null);
+}
+
+test "sema rejects println for struct containing pointer" {
+    try expectSemaError(
+        \\const Holder = struct {
+        \\    p: *i32,
+        \\}
+        \\fn main() void {
+        \\    const h: Holder = undefined
+        \\    std.io.println(h)
+        \\}
+        \\
+    , "'std.io.println' does not support type 'Holder'");
+}
+
+test "sema rejects println for Optional of non-u8 slice" {
+    try expectSemaError(
+        \\fn main() void {
+        \\    const o: Optional([]i32) = .{ .none }
+        \\    std.io.println(o)
+        \\}
+        \\
+    , "'std.io.println' does not support type 'Optional([]i32)'");
 }
