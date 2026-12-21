@@ -1566,3 +1566,24 @@ test "parse tuple literal" {
     try std.testing.expect(init.kind == .tuple_lit);
     try std.testing.expectEqual(@as(usize, 2), init.kind.tuple_lit.elems.len);
 }
+
+test "parse positional composite entries" {
+    const allocator = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const src =
+        \\fn main() void {
+        \\    const p = .{ 1, "a" }
+        \\}
+        \\
+    ;
+    var p = Parser.init(a, src);
+    const program = try p.parse();
+    const init = program.funcs[0].body.stmts[0].kind.var_decl.init;
+    try std.testing.expect(init.kind == .composite);
+    try std.testing.expectEqual(@as(usize, 2), init.kind.composite.entries.len);
+    try std.testing.expect(init.kind.composite.entries[0].name == null);
+    try std.testing.expect(init.kind.composite.entries[1].name == null);
+}

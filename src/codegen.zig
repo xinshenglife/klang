@@ -72,6 +72,8 @@ const Gen = struct {
     uses_bounds_check: bool = false,
     emitted_err_tags: std.AutoHashMapUnmanaged(i32, void) = .empty,
     last_switch_diverged: bool = false,
+    trampolines: std.ArrayList([]const u8) = .empty,
+    next_tramp_id: usize = 0,
 
     fn newTemp(self: *Gen) ![]const u8 {
         const id = self.val_counter;
@@ -862,6 +864,14 @@ const Gen = struct {
                 if (std.mem.eql(u8, name, "void")) {
                     return .{ .repr = "", .ty = .void };
                 }
+                if (self.checked.lookupFunc(name)) |f| {
+                    if (!f.is_method) {
+                        return .{
+                            .repr = try std.fmt.allocPrint(self.allocator, "@{s}", .{f.symbol}),
+                            .ty = self.checked.exprType(expr),
+                        };
+                    }
+                }
                 unreachable;
             },
             .undefined_lit => {
@@ -1115,8 +1125,9 @@ const Gen = struct {
         switch (ty) {
             .struct_t => |si| {
                 const struct_lt = try std.fmt.allocPrint(self.allocator, "%struct.{s}", .{si.name});
-                for (comp.entries) |entry| {
-                    const idx = fieldIndex(si, entry.name.?).?;
+                const is_tuple = std.mem.startsWith(u8, si.name, "__klang.tuple.");
+                for (comp.entries, 0..) |entry, i| {
+                    const idx = if (is_tuple and entry.name == null) i else fieldIndex(si, entry.name.?).?;
                     const fty = si.fields[idx].ty.*;
                     const val = try self.genArgVal(entry.value.?, fty);
                     const flt = try self.llvmTypeAlloc(fty);
@@ -1962,6 +1973,134 @@ const Gen = struct {
                 const out = try self.newTemp();
                 try self.emit("  {s} = load {s}, ptr {s}\n", .{ out, rlt, res_ptr });
                 return .{ .repr = out, .ty = result_ty };
+            },
+            .thread_spawn => {
+                const result_ty = self.checked.exprType(expr);
+                const thread_ty = result_ty.result_t.ok.*;
+                const thread_si = thread_ty.struct_t;
+                const thread_lt = try self.llvmTypeAlloc(thread_ty);
+                const thread_struct_lt = try std.fmt.allocPrint(self.allocator, "%struct.{s}", .{thread_si.name});
+                const ctx_field_lt = try self.llvmTypeAlloc(thread_si.fields[0].ty.*);
+                const tid_field_lt = try self.llvmTypeAlloc(thread_si.fields[1].ty.*);
+                const fv = try self.genExpr(args[0]);
+                const ft = self.checked.exprType(args[0]).func_t;
+                const tuple_ty = self.checked.exprType(args[1]);
+                const tuple_lt = try self.llvmTypeAlloc(tuple_ty);
+                const args_val = try self.genExpr(args[1]);
+                const tramp_name = try std.fmt.allocPrint(self.allocator, "__klang.thread.tramp.{d}", .{self.next_tramp_id});
+                self.next_tramp_id += 1;
+                var tr: std.ArrayList(u8) = .empty;
+                try tr.print(self.allocator, "define ptr @{s}(ptr %ctx) {{\nentry:\n", .{tramp_name});
+                try tr.print(self.allocator, "  %fnp = getelementptr {{ ptr, {s} }}, ptr %ctx, i32 0, i32 0\n", .{tuple_lt});
+                try tr.appendSlice(self.allocator, "  %fn = load ptr, ptr %fnp\n");
+                try tr.print(self.allocator, "  %argp = getelementptr {{ ptr, {s} }}, ptr %ctx, i32 0, i32 1\n", .{tuple_lt});
+                try tr.print(self.allocator, "  %args = load {s}, ptr %argp\n", .{tuple_lt});
+                for (0..ft.params.len) |i| {
+                    try tr.print(self.allocator, "  %a{d} = extractvalue {s} %args, {d}\n", .{ i, tuple_lt, i });
+                }
+                var arg_buf: std.ArrayList(u8) = .empty;
+                for (ft.params, 0..) |pty, i| {
+                    if (i > 0) try arg_buf.appendSlice(self.allocator, ", ");
+                    const plt = try self.llvmTypeAlloc(pty);
+                    try arg_buf.print(self.allocator, "{s} %a{d}", .{ plt, i });
+                }
+                if (ft.ret == .void) {
+                    try tr.print(self.allocator, "  call void %fn({s})\n", .{arg_buf.items});
+                } else {
+                    const rlt = try self.llvmTypeAlloc(ft.ret);
+                    try tr.print(self.allocator, "  %r = call {s} %fn({s})\n", .{ rlt, arg_buf.items });
+                }
+                try tr.appendSlice(self.allocator, "  ret ptr null\n}\n\n");
+                try self.trampolines.append(self.allocator, try tr.toOwnedSlice(self.allocator));
+
+                const ctx_lt = try std.fmt.allocPrint(self.allocator, "{{ ptr, {s} }}", .{tuple_lt});
+                const size_ptr = try self.newTemp();
+                try self.emit("  {s} = getelementptr {s}, ptr null, i64 1\n", .{ size_ptr, ctx_lt });
+                const bytes = try self.newTemp();
+                try self.emit("  {s} = ptrtoint ptr {s} to i64\n", .{ bytes, size_ptr });
+                const ctx = try self.newTemp();
+                try self.emit("  {s} = call ptr @malloc(i64 {s})\n", .{ ctx, bytes });
+                const res_ptr = try self.newAlloca(try self.llvmTypeAlloc(result_ty));
+                const rlt = try self.llvmTypeAlloc(result_ty);
+                const alloc_ok = try self.newTemp();
+                try self.emit("  {s} = icmp ne ptr {s}, null\n", .{ alloc_ok, ctx });
+                const alloc_lbl = try self.newLabel();
+                const alloc_err_lbl = try self.newLabel();
+                const ok_lbl = try self.newLabel();
+                const err_lbl = try self.newLabel();
+                const merge_lbl = try self.newLabel();
+                try self.emit("  br i1 {s}, label %{s}, label %{s}\n", .{ alloc_ok, alloc_lbl, alloc_err_lbl });
+                self.startBlock(alloc_lbl);
+                const fnp = try self.newTemp();
+                try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i32 0\n", .{ fnp, ctx_lt, ctx });
+                try self.emit("  store ptr {s}, ptr {s}\n", .{ fv.repr, fnp });
+                const argp = try self.newTemp();
+                try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i32 1\n", .{ argp, ctx_lt, ctx });
+                try self.emit("  store {s} {s}, ptr {s}\n", .{ tuple_lt, args_val.repr, argp });
+                const tid_slot = try self.newAlloca("i64");
+                const rc = try self.newTemp();
+                try self.emit("  {s} = call i32 @pthread_create(ptr {s}, ptr null, ptr @{s}, ptr {s})\n", .{ rc, tid_slot, tramp_name, ctx });
+                const spawned = try self.newTemp();
+                try self.emit("  {s} = icmp eq i32 {s}, 0\n", .{ spawned, rc });
+                try self.emit("  br i1 {s}, label %{s}, label %{s}\n", .{ spawned, ok_lbl, err_lbl });
+                self.startBlock(alloc_err_lbl);
+                try self.emit("  br label %{s}\n", .{err_lbl});
+                self.startBlock(ok_lbl);
+                const tid = try self.newTemp();
+                try self.emit("  {s} = load i64, ptr {s}\n", .{ tid, tid_slot });
+                const thread_ptr = try self.newAlloca(thread_lt);
+                const tf0 = try self.newTemp();
+                try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i32 0\n", .{ tf0, thread_struct_lt, thread_ptr });
+                try self.emit("  store {s} {s}, ptr {s}\n", .{ ctx_field_lt, ctx, tf0 });
+                const tf1 = try self.newTemp();
+                try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i32 1\n", .{ tf1, thread_struct_lt, thread_ptr });
+                try self.emit("  store {s} {s}, ptr {s}\n", .{ tid_field_lt, tid, tf1 });
+                const thread_val = try self.newTemp();
+                try self.emit("  {s} = load {s}, ptr {s}\n", .{ thread_val, thread_lt, thread_ptr });
+                const ok0 = try self.newTemp();
+                try self.emit("  {s} = insertvalue {s} zeroinitializer, i8 0, 0\n", .{ ok0, rlt });
+                const ok1 = try self.newTemp();
+                try self.emit("  {s} = insertvalue {s} {s}, {s} {s}, 1\n", .{ ok1, rlt, ok0, thread_lt, thread_val });
+                try self.emit("  store {s} {s}, ptr {s}\n", .{ rlt, ok1, res_ptr });
+                try self.emit("  br label %{s}\n", .{merge_lbl});
+                self.startBlock(err_lbl);
+                try self.emit("  call void @free(ptr {s})\n", .{ctx});
+                const err_id = self.checked.errorTagId("SpawnFailed") orelse 0;
+                const er0 = try self.newTemp();
+                try self.emit("  {s} = insertvalue {s} zeroinitializer, i8 1, 0\n", .{ er0, rlt });
+                const er1 = try self.newTemp();
+                try self.emit("  {s} = insertvalue {s} {s}, i32 {d}, 2\n", .{ er1, rlt, er0, err_id });
+                try self.emit("  store {s} {s}, ptr {s}\n", .{ rlt, er1, res_ptr });
+                try self.emit("  br label %{s}\n", .{merge_lbl});
+                self.startBlock(merge_lbl);
+                const out = try self.newTemp();
+                try self.emit("  {s} = load {s}, ptr {s}\n", .{ out, rlt, res_ptr });
+                return .{ .repr = out, .ty = result_ty };
+            },
+            .thread_join => {
+                const recv_val = try self.genExpr(receiver);
+                const thread_ty = self.checked.exprType(receiver);
+                const thread_lt = try self.llvmTypeAlloc(thread_ty);
+                const tid_lt = try self.llvmTypeAlloc(thread_ty.struct_t.fields[1].ty.*);
+                const ctx = try self.newTemp();
+                try self.emit("  {s} = extractvalue {s} {s}, 0\n", .{ ctx, thread_lt, recv_val.repr });
+                const tid = try self.newTemp();
+                try self.emit("  {s} = extractvalue {s} {s}, 1\n", .{ tid, thread_lt, recv_val.repr });
+                const rc = try self.newTemp();
+                try self.emit("  {s} = call i32 @pthread_join({s} {s}, ptr null)\n", .{ rc, tid_lt, tid });
+                try self.emit("  call void @free(ptr {s})\n", .{ctx});
+                const result_ty = self.checked.exprType(expr);
+                const rlt = try self.llvmTypeAlloc(result_ty);
+                const ok = try self.newTemp();
+                try self.emit("  {s} = icmp eq i32 {s}, 0\n", .{ ok, rc });
+                const tag = try self.newTemp();
+                try self.emit("  {s} = select i1 {s}, i8 0, i8 1\n", .{ tag, ok });
+                const err_id = self.checked.errorTagId("SpawnFailed") orelse 0;
+                const r0 = try self.newTemp();
+                try self.emit("  {s} = insertvalue {s} zeroinitializer, i8 {s}, 0\n", .{ r0, rlt, tag });
+                const r1 = try self.newTemp();
+                try self.emit("  {s} = insertvalue {s} {s}, i32 {d}, 2\n", .{ r1, rlt, r0, err_id });
+                return .{ .repr = r1, .ty = result_ty };
             },
             .func_value => unreachable,
             .builtin_println => {
@@ -3253,7 +3392,8 @@ pub fn emit(allocator: std.mem.Allocator, checked: *const sema.Checked, program:
     try out.print(allocator, "; Generated by klang 0.1.0-dev\nsource_filename = \"{s}\"\n\n", .{source_name});
     try out.appendSlice(allocator, "%klang.str = type { ptr, i64 }\n%klang.slice = type { ptr, i64 }\n\n");
     try out.appendSlice(allocator, gen.globals.items);
-    try out.appendSlice(allocator, "\ndeclare i32 @printf(ptr, ...)\ndeclare i32 @puts(ptr)\ndeclare i32 @putchar(i32)\ndeclare void @exit(i32)\ndeclare ptr @malloc(i64)\ndeclare ptr @realloc(ptr, i64)\ndeclare void @free(ptr)\ndeclare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)\ndeclare void @llvm.memmove.p0.p0.i64(ptr, ptr, i64, i1)\n\n");
+    try out.appendSlice(allocator, "\ndeclare i32 @printf(ptr, ...)\ndeclare i32 @puts(ptr)\ndeclare i32 @putchar(i32)\ndeclare void @exit(i32)\ndeclare ptr @malloc(i64)\ndeclare ptr @realloc(ptr, i64)\ndeclare void @free(ptr)\ndeclare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)\ndeclare void @llvm.memmove.p0.p0.i64(ptr, ptr, i64, i1)\ndeclare i32 @pthread_create(ptr, ptr, ptr, ptr)\ndeclare i32 @pthread_join(i64, ptr)\n\n");
     try out.appendSlice(allocator, gen.funcs.items);
+    for (gen.trampolines.items) |tr| try out.appendSlice(allocator, tr);
     return out.toOwnedSlice(allocator);
 }

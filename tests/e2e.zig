@@ -4016,6 +4016,44 @@ test "e2e: run tuple literals" {
     );
 }
 
+test "e2e: run std.thread spawn and join" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\const WorkerError = error{Failed}
+        \\fn worker(id: usize, tag: i32) Result(void, WorkerError) {
+        \\    std.io.println(id)
+        \\    std.io.println(tag)
+        \\    return .{ .ok = void }
+        \\}
+        \\fn main() void {
+        \\    const t = std.thread.spawn(worker, .{ 7, 42 })
+        \\    const handle = switch (t) {
+        \\        .ok => |h| h,
+        \\        .err => |e| return,
+        \\    }
+        \\    const r = handle.join()
+        \\    switch (r) {
+        \\        .ok => std.io.println("joined"),
+        \\        .err => |e| switch (e) {
+        \\            .SpawnFailed => std.io.println("spawn failed"),
+        \\        },
+        \\    }
+        \\}
+        \\
+    ;
+    try expectRunOutput(arena, &tmp, src,
+        \\7
+        \\42
+        \\joined
+        \\
+    );
+}
+
 test "e2e: get adds cached dependencies with alias" {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();

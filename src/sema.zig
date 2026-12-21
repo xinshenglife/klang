@@ -277,6 +277,8 @@ pub const CallTarget = union(enum) {
     iter_filter,
     iter_self,
     iter_next: *const IterInfo,
+    thread_spawn,
+    thread_join,
 };
 
 pub const FuncInfo = struct {
@@ -385,6 +387,7 @@ pub const Sema = struct {
     next_tuple_id: usize = 0,
     next_iter_id: usize = 0,
     iter_types: std.AutoHashMapUnmanaged(*const StructInfo, *const IterInfo) = .empty,
+    thread_type: ?Type = null,
 
     fn fail(self: *Sema, loc: ast.Loc, comptime fmt: []const u8, args: anytype) error{ Semantic, OutOfMemory } {
         const msg = try std.fmt.allocPrint(self.allocator, fmt, args);
@@ -430,6 +433,9 @@ pub const Sema = struct {
                 }
                 if (std.mem.startsWith(u8, s.name, "__klang.iter.")) {
                     break :blk "std.iter.iterator";
+                }
+                if (std.mem.eql(u8, s.name, "__klang.thread")) {
+                    break :blk "std.thread.Thread";
                 }
                 break :blk s.name;
             },
@@ -676,6 +682,9 @@ pub const Sema = struct {
         const alloc_err = try self.makeErrorSet("AllocError", &.{"OutOfMemory"}, .{ .line = 1, .col = 1 });
         try self.types.put(self.allocator, "AllocError", alloc_err);
         try self.type_vis.put(self.allocator, "AllocError", .{ .file_id = 0, .is_pub = true });
+        const thread_err = try self.makeErrorSet("ThreadError", &.{"SpawnFailed"}, .{ .line = 1, .col = 1 });
+        try self.types.put(self.allocator, "ThreadError", thread_err);
+        try self.type_vis.put(self.allocator, "ThreadError", .{ .file_id = 0, .is_pub = true });
 
         // Pass 1: register named error sets.
         for (program.error_sets) |*es| {
@@ -973,7 +982,7 @@ pub const Sema = struct {
 
     fn lookupFuncInfo(self: *Sema, name: []const u8) ?*const FuncInfo {
         for (self.funcs.items) |*f| {
-            if (std.mem.eql(u8, f.name, name)) return f;
+            if (!f.is_method and std.mem.eql(u8, f.name, name)) return f;
         }
         return null;
     }
@@ -1359,6 +1368,11 @@ pub const Sema = struct {
             },
             .ident => |name| blk: {
                 if (self.lookupVar(name)) |v| break :blk v.ty;
+                if (self.lookupFuncInfo(name)) |fi| {
+                    const info = try self.allocator.create(FuncType);
+                    info.* = .{ .params = fi.params, .ret = fi.ret };
+                    break :blk Type{ .func_t = info };
+                }
                 if (std.mem.eql(u8, name, "void")) break :blk .void;
                 return self.fail(expr.loc, "undefined identifier '{s}'", .{name});
             },
@@ -1596,6 +1610,17 @@ pub const Sema = struct {
         const exp = expected orelse return self.fail(expr.loc, "cannot infer type of composite literal", .{});
         switch (exp) {
             .struct_t => |si| {
+                if (std.mem.startsWith(u8, si.name, "__klang.tuple.")) {
+                    if (comp.entries.len != si.fields.len) {
+                        return self.fail(expr.loc, "expected tuple type with {d} elements, found {d}", .{ si.fields.len, comp.entries.len });
+                    }
+                    for (comp.entries, 0..) |entry, i| {
+                        if (entry.name != null) return self.fail(entry.loc, "tuple literal does not accept field names", .{});
+                        const v = entry.value orelse return self.fail(entry.loc, "tuple literal element is missing a value", .{});
+                        _ = try self.checkExprWith(v, si.fields[i].ty.*);
+                    }
+                    return exp;
+                }
                 try self.checkStructLiteral(expr.loc, si, comp.entries);
                 return exp;
             },
@@ -2219,6 +2244,10 @@ pub const Sema = struct {
         }
         if (receiver.kind == .field) {
             const rf = receiver.kind.field;
+            if (rf.base.kind == .ident and std.mem.eql(u8, rf.base.kind.ident, "std") and std.mem.eql(u8, rf.name, "thread")) {
+                if (std.mem.eql(u8, name, "spawn")) return self.checkThreadSpawn(expr, args);
+                return self.fail(expr.loc, "std.thread has no method '{s}' (supported: spawn)", .{name});
+            }
             if (rf.base.kind == .ident and std.mem.eql(u8, rf.base.kind.ident, "std") and std.mem.eql(u8, rf.name, "iter")) {
                 if (std.mem.eql(u8, name, "zip")) return self.checkIterZip(expr, args);
                 if (std.mem.eql(u8, name, "enumerate")) return self.checkIterEnumerate(expr, args);
@@ -2292,6 +2321,17 @@ pub const Sema = struct {
         }
 
         const recv_ty = try self.checkExpr(receiver, null);
+        if (recv_ty == .struct_t and std.mem.eql(u8, recv_ty.struct_t.name, "__klang.thread")) {
+            if (std.mem.eql(u8, name, "join")) {
+                if (args.len != 0) return self.fail(expr.loc, "'join' expects 0 arguments, found {d}", .{args.len});
+                try self.checked.call_targets.put(self.allocator, expr, .thread_join);
+                const err_ty = self.types.get("ThreadError").?;
+                const info = try self.allocator.create(ResultInfo);
+                info.* = .{ .ok = try self.allocType(.void), .err = try self.allocType(err_ty) };
+                return .{ .result_t = info };
+            }
+            return self.fail(expr.loc, "Thread has no method '{s}'", .{name});
+        }
         if (recv_ty == .struct_t) {
             if (self.iter_types.get(recv_ty.struct_t)) |ii| {
                 if (std.mem.eql(u8, name, "iterate")) {
@@ -2782,6 +2822,55 @@ pub const Sema = struct {
         };
         try self.iter_types.put(self.allocator, info, ii);
         return .{ .struct_t = info };
+    }
+
+    fn getThreadType(self: *Sema) error{OutOfMemory}!Type {
+        if (self.thread_type) |t| return t;
+        const u8_ty = Type{ .int = .{ .signed = false, .bits = 8 } };
+        const usize_ty = Type{ .int = .{ .signed = false, .bits = 64 } };
+        const fields = try self.allocator.alloc(StructField, 2);
+        fields[0] = .{ .name = "ctx", .ty = try self.allocType(Type{ .pointer = .{ .elem = try self.allocType(u8_ty), .is_const = false } }) };
+        fields[1] = .{ .name = "tid", .ty = try self.allocType(usize_ty) };
+        const info = try self.allocator.create(StructInfo);
+        info.* = .{ .name = "__klang.thread", .fields = fields, .loc = .{ .line = 1, .col = 1 }, .file_id = 0, .is_pub = true };
+        try self.struct_infos.append(self.allocator, info);
+        self.checked.structs = self.struct_infos.items;
+        const t = Type{ .struct_t = info };
+        self.thread_type = t;
+        return t;
+    }
+
+    fn checkThreadSpawn(self: *Sema, expr: *const ast.Expr, args: []const *ast.Expr) error{ Semantic, OutOfMemory }!Type {
+        if (args.len != 2) return self.fail(expr.loc, "'std.thread.spawn' expects 2 arguments, found {d}", .{args.len});
+        const fv = try self.checkExpr(args[0], null);
+        if (fv != .func_t) {
+            const d = try self.typeDesc(fv);
+            return self.fail(args[0].loc, "'std.thread.spawn' requires a function value as first argument, found '{s}'", .{d});
+        }
+        const ft = fv.func_t;
+        const expected_args = try self.makeTupleType(ft.params);
+        const av = try self.checkExprWith(args[1], expected_args);
+        const tsi = av.struct_t;
+        if (ft.params.len != tsi.fields.len) {
+            return self.fail(args[1].loc, "'std.thread.spawn' function expects {d} argument(s), found {d}", .{ ft.params.len, tsi.fields.len });
+        }
+        for (ft.params, tsi.fields) |p, f| {
+            if (!p.eql(f.ty.*)) {
+                const d1 = try self.typeDesc(p);
+                const d2 = try self.typeDesc(f.ty.*);
+                return self.fail(args[1].loc, "'std.thread.spawn' argument type mismatch: expected '{s}', found '{s}'", .{ d1, d2 });
+            }
+        }
+        if (ft.ret != .result_t or ft.ret.result_t.ok.* != .void) {
+            const d = try self.typeDesc(ft.ret);
+            return self.fail(args[0].loc, "'std.thread.spawn' worker must return 'Result(void, E)', found '{s}'", .{d});
+        }
+        const thread_ty = try self.getThreadType();
+        const err_ty = self.types.get("ThreadError").?;
+        const info = try self.allocator.create(ResultInfo);
+        info.* = .{ .ok = try self.allocType(thread_ty), .err = try self.allocType(err_ty) };
+        try self.checked.call_targets.put(self.allocator, expr, .thread_spawn);
+        return .{ .result_t = info };
     }
 
     fn checkIterZip(self: *Sema, expr: *const ast.Expr, args: []const *ast.Expr) error{ Semantic, OutOfMemory }!Type {
@@ -4112,4 +4201,97 @@ test "sema rejects tuple literal with void element" {
         \\}
         \\
     , "tuple element cannot have type 'void'");
+}
+
+test "sema accepts std.thread spawn and join" {
+    var ts = try TestSema.run(std.testing.allocator,
+        \\const WorkerError = error{Failed}
+        \\fn worker(id: usize, tag: i32) Result(void, WorkerError) {
+        \\    std.io.println(id)
+        \\    std.io.println(tag)
+        \\    return .{ .ok = void }
+        \\}
+        \\fn main() void {
+        \\    const t = std.thread.spawn(worker, .{ 7, 42 })
+        \\    const handle = switch (t) {
+        \\        .ok => |h| h,
+        \\        .err => |e| return,
+        \\    }
+        \\    const r = handle.join()
+        \\    switch (r) {
+        \\        .ok => std.io.println("joined"),
+        \\        .err => |e| switch (e) {
+        \\            .SpawnFailed => std.io.println("spawn failed"),
+        \\        },
+        \\    }
+        \\}
+        \\
+    );
+    defer ts.deinit();
+    try std.testing.expect(ts.sema.diagnostic == null);
+}
+
+test "sema rejects std.thread.spawn with non-function worker" {
+    try expectSemaError(
+        \\fn main() void {
+        \\    const t = std.thread.spawn(1, .{ 1 })
+        \\}
+        \\
+    , "'std.thread.spawn' requires a function value as first argument, found 'i64'");
+}
+
+test "sema rejects std.thread.spawn with wrong argument count" {
+    try expectSemaError(
+        \\const WorkerError = error{Failed}
+        \\fn worker(a: i32, b: i32) Result(void, WorkerError) {
+        \\    return .{ .ok = void }
+        \\}
+        \\fn main() void {
+        \\    const t = std.thread.spawn(worker, .{ 1 })
+        \\}
+        \\
+    , "expected tuple type with 2 elements, found 1");
+}
+
+test "sema rejects std.thread.spawn with wrong argument type" {
+    try expectSemaError(
+        \\const WorkerError = error{Failed}
+        \\fn worker(a: i32) Result(void, WorkerError) {
+        \\    return .{ .ok = void }
+        \\}
+        \\fn main() void {
+        \\    const t = std.thread.spawn(worker, .{ "x" })
+        \\}
+        \\
+    , "expected type 'i32', found '[]const u8'");
+}
+
+test "sema rejects std.thread.spawn worker with invalid return type" {
+    try expectSemaError(
+        \\fn worker(a: i32) i32 {
+        \\    return a
+        \\}
+        \\fn main() void {
+        \\    const t = std.thread.spawn(worker, .{ 1 })
+        \\}
+        \\
+    , "'std.thread.spawn' worker must return 'Result(void, E)', found 'i32'");
+}
+
+test "sema rejects unknown method on Thread" {
+    try expectSemaError(
+        \\const WorkerError = error{Failed}
+        \\fn worker(a: i32) Result(void, WorkerError) {
+        \\    return .{ .ok = void }
+        \\}
+        \\fn main() void {
+        \\    const t = std.thread.spawn(worker, .{ 1 })
+        \\    const handle = switch (t) {
+        \\        .ok => |h| h,
+        \\        .err => |e| return,
+        \\    }
+        \\    handle.detach()
+        \\}
+        \\
+    , "Thread has no method 'detach'");
 }
