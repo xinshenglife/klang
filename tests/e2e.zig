@@ -4691,6 +4691,43 @@ test "e2e: run Channel introspection" {
     );
 }
 
+test "e2e: run RwLock with threads" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\const WorkerError = error{Failed}
+        \\fn writer(lock: *std.sync.RwLock, data: *i32) Result(void, WorkerError) {
+        \\    lock.lockWrite()
+        \\    *data = 42
+        \\    lock.unlockWrite()
+        \\    return .{ .ok = void }
+        \\}
+        \\fn main() void {
+        \\    var lock = std.sync.RwLock.init()
+        \\    var data: i32 = 0
+        \\    const t = std.thread.spawn(writer, .{ &lock, &data })
+        \\    const h = switch (t) {
+        \\        .ok => |x| x,
+        \\        .err => |e| return,
+        \\    }
+        \\    const jr = h.join()
+        \\    lock.lockRead()
+        \\    std.io.println(data)
+        \\    lock.unlockRead()
+        \\    lock.deinit()
+        \\}
+        \\
+    ;
+    try expectRunOutput(arena, &tmp, src,
+        \\42
+        \\
+    );
+}
+
 test "e2e: get adds cached dependencies with alias" {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();

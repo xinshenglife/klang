@@ -3130,6 +3130,175 @@ const Gen = struct {
                 try self.emit("  {s} = load {s}, ptr {s}\n", .{ out, lt, ptr });
                 return .{ .repr = out, .ty = result_ty };
             },
+            .rwlock_init => {
+                const result_ty = self.checked.exprType(expr);
+                const lt = try self.llvmTypeAlloc(result_ty);
+                const si = result_ty.struct_t;
+                const struct_lt = try std.fmt.allocPrint(self.allocator, "%struct.{s}", .{si.name});
+                const mem = try self.newTemp();
+                try self.emit("  {s} = call ptr @calloc(i64 1, i64 256)\n", .{mem});
+                const mrc = try self.newTemp();
+                try self.emit("  {s} = call i32 @pthread_mutex_init(ptr {s}, ptr null)\n", .{ mrc, mem });
+                const cptr = try self.newTemp();
+                try self.emit("  {s} = getelementptr i8, ptr {s}, i64 64\n", .{ cptr, mem });
+                const crc = try self.newTemp();
+                try self.emit("  {s} = call i32 @pthread_cond_init(ptr {s}, ptr null)\n", .{ crc, cptr });
+                const ptr = try self.newAlloca(lt);
+                const f0 = try self.newTemp();
+                try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i32 0\n", .{ f0, struct_lt, ptr });
+                try self.emit("  store ptr {s}, ptr {s}\n", .{ mem, f0 });
+                const out = try self.newTemp();
+                try self.emit("  {s} = load {s}, ptr {s}\n", .{ out, lt, ptr });
+                return .{ .repr = out, .ty = result_ty };
+            },
+            .rwlock_lock_read, .rwlock_unlock_read, .rwlock_lock_write, .rwlock_unlock_write, .rwlock_deinit => {
+                const rty = self.checked.exprType(receiver);
+                const si = if (rty == .pointer) rty.pointer.elem.struct_t else rty.struct_t;
+                const struct_lt = try std.fmt.allocPrint(self.allocator, "%struct.{s}", .{si.name});
+                var base_ptr: []const u8 = undefined;
+                if (rty == .pointer) {
+                    const rv = try self.genExpr(receiver);
+                    base_ptr = rv.repr;
+                } else {
+                    const lv = try self.genLVal(receiver);
+                    base_ptr = lv.ptr;
+                }
+                const f0 = try self.newTemp();
+                try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i32 0\n", .{ f0, struct_lt, base_ptr });
+                const inner = try self.newTemp();
+                try self.emit("  {s} = load ptr, ptr {s}\n", .{ inner, f0 });
+                const mptr = try self.newTemp();
+                try self.emit("  {s} = getelementptr i8, ptr {s}, i64 0\n", .{ mptr, inner });
+                const condp = try self.newTemp();
+                try self.emit("  {s} = getelementptr i8, ptr {s}, i64 64\n", .{ condp, inner });
+                switch (target) {
+                    .rwlock_lock_read => {
+                        const lrc = try self.newTemp();
+                        try self.emit("  {s} = call i32 @pthread_mutex_lock(ptr {s})\n", .{ lrc, mptr });
+                        const readerp = try self.newTemp();
+                        try self.emit("  {s} = getelementptr i8, ptr {s}, i64 128\n", .{ readerp, inner });
+                        const writerp = try self.newTemp();
+                        try self.emit("  {s} = getelementptr i8, ptr {s}, i64 132\n", .{ writerp, inner });
+                        const wwp = try self.newTemp();
+                        try self.emit("  {s} = getelementptr i8, ptr {s}, i64 136\n", .{ wwp, inner });
+                        const loop_lbl = try self.newLabel();
+                        const wait_lbl = try self.newLabel();
+                        const acquire_lbl = try self.newLabel();
+                        try self.emit("  br label %{s}\n", .{loop_lbl});
+                        self.startBlock(loop_lbl);
+                        const wr = try self.newTemp();
+                        try self.emit("  {s} = load i32, ptr {s}\n", .{ wr, writerp });
+                        const has_wr = try self.newTemp();
+                        try self.emit("  {s} = icmp ne i32 {s}, 0\n", .{ has_wr, wr });
+                        const ww = try self.newTemp();
+                        try self.emit("  {s} = load i32, ptr {s}\n", .{ ww, wwp });
+                        const has_ww = try self.newTemp();
+                        try self.emit("  {s} = icmp ne i32 {s}, 0\n", .{ has_ww, ww });
+                        const busy = try self.newTemp();
+                        try self.emit("  {s} = or i1 {s}, {s}\n", .{ busy, has_wr, has_ww });
+                        try self.emit("  br i1 {s}, label %{s}, label %{s}\n", .{ busy, wait_lbl, acquire_lbl });
+                        self.startBlock(wait_lbl);
+                        const wrc = try self.newTemp();
+                        try self.emit("  {s} = call i32 @pthread_cond_wait(ptr {s}, ptr {s})\n", .{ wrc, condp, mptr });
+                        try self.emit("  br label %{s}\n", .{loop_lbl});
+                        self.startBlock(acquire_lbl);
+                        const rd = try self.newTemp();
+                        try self.emit("  {s} = load i32, ptr {s}\n", .{ rd, readerp });
+                        const rd1 = try self.newTemp();
+                        try self.emit("  {s} = add i32 {s}, 1\n", .{ rd1, rd });
+                        try self.emit("  store i32 {s}, ptr {s}\n", .{ rd1, readerp });
+                        const urc = try self.newTemp();
+                        try self.emit("  {s} = call i32 @pthread_mutex_unlock(ptr {s})\n", .{ urc, mptr });
+                    },
+                    .rwlock_unlock_read => {
+                        const lrc = try self.newTemp();
+                        try self.emit("  {s} = call i32 @pthread_mutex_lock(ptr {s})\n", .{ lrc, mptr });
+                        const readerp = try self.newTemp();
+                        try self.emit("  {s} = getelementptr i8, ptr {s}, i64 128\n", .{ readerp, inner });
+                        const rd = try self.newTemp();
+                        try self.emit("  {s} = load i32, ptr {s}\n", .{ rd, readerp });
+                        const rd1 = try self.newTemp();
+                        try self.emit("  {s} = sub i32 {s}, 1\n", .{ rd1, rd });
+                        try self.emit("  store i32 {s}, ptr {s}\n", .{ rd1, readerp });
+                        const is_zero = try self.newTemp();
+                        try self.emit("  {s} = icmp eq i32 {s}, 0\n", .{ is_zero, rd1 });
+                        const bcast_lbl = try self.newLabel();
+                        const unlock_lbl = try self.newLabel();
+                        try self.emit("  br i1 {s}, label %{s}, label %{s}\n", .{ is_zero, bcast_lbl, unlock_lbl });
+                        self.startBlock(bcast_lbl);
+                        const brc = try self.newTemp();
+                        try self.emit("  {s} = call i32 @pthread_cond_broadcast(ptr {s})\n", .{ brc, condp });
+                        try self.emit("  br label %{s}\n", .{unlock_lbl});
+                        self.startBlock(unlock_lbl);
+                        const urc = try self.newTemp();
+                        try self.emit("  {s} = call i32 @pthread_mutex_unlock(ptr {s})\n", .{ urc, mptr });
+                    },
+                    .rwlock_lock_write => {
+                        const lrc = try self.newTemp();
+                        try self.emit("  {s} = call i32 @pthread_mutex_lock(ptr {s})\n", .{ lrc, mptr });
+                        const readerp = try self.newTemp();
+                        try self.emit("  {s} = getelementptr i8, ptr {s}, i64 128\n", .{ readerp, inner });
+                        const writerp = try self.newTemp();
+                        try self.emit("  {s} = getelementptr i8, ptr {s}, i64 132\n", .{ writerp, inner });
+                        const wwp = try self.newTemp();
+                        try self.emit("  {s} = getelementptr i8, ptr {s}, i64 136\n", .{ wwp, inner });
+                        const ww = try self.newTemp();
+                        try self.emit("  {s} = load i32, ptr {s}\n", .{ ww, wwp });
+                        const ww1 = try self.newTemp();
+                        try self.emit("  {s} = add i32 {s}, 1\n", .{ ww1, ww });
+                        try self.emit("  store i32 {s}, ptr {s}\n", .{ ww1, wwp });
+                        const loop_lbl = try self.newLabel();
+                        const wait_lbl = try self.newLabel();
+                        const acquire_lbl = try self.newLabel();
+                        try self.emit("  br label %{s}\n", .{loop_lbl});
+                        self.startBlock(loop_lbl);
+                        const wr = try self.newTemp();
+                        try self.emit("  {s} = load i32, ptr {s}\n", .{ wr, writerp });
+                        const has_wr = try self.newTemp();
+                        try self.emit("  {s} = icmp ne i32 {s}, 0\n", .{ has_wr, wr });
+                        const rd = try self.newTemp();
+                        try self.emit("  {s} = load i32, ptr {s}\n", .{ rd, readerp });
+                        const has_rd = try self.newTemp();
+                        try self.emit("  {s} = icmp ne i32 {s}, 0\n", .{ has_rd, rd });
+                        const busy = try self.newTemp();
+                        try self.emit("  {s} = or i1 {s}, {s}\n", .{ busy, has_wr, has_rd });
+                        try self.emit("  br i1 {s}, label %{s}, label %{s}\n", .{ busy, wait_lbl, acquire_lbl });
+                        self.startBlock(wait_lbl);
+                        const wrc = try self.newTemp();
+                        try self.emit("  {s} = call i32 @pthread_cond_wait(ptr {s}, ptr {s})\n", .{ wrc, condp, mptr });
+                        try self.emit("  br label %{s}\n", .{loop_lbl});
+                        self.startBlock(acquire_lbl);
+                        const ww2 = try self.newTemp();
+                        try self.emit("  {s} = load i32, ptr {s}\n", .{ ww2, wwp });
+                        const ww3 = try self.newTemp();
+                        try self.emit("  {s} = sub i32 {s}, 1\n", .{ ww3, ww2 });
+                        try self.emit("  store i32 {s}, ptr {s}\n", .{ ww3, wwp });
+                        try self.emit("  store i32 1, ptr {s}\n", .{writerp});
+                        const urc = try self.newTemp();
+                        try self.emit("  {s} = call i32 @pthread_mutex_unlock(ptr {s})\n", .{ urc, mptr });
+                    },
+                    .rwlock_unlock_write => {
+                        const lrc = try self.newTemp();
+                        try self.emit("  {s} = call i32 @pthread_mutex_lock(ptr {s})\n", .{ lrc, mptr });
+                        const writerp = try self.newTemp();
+                        try self.emit("  {s} = getelementptr i8, ptr {s}, i64 132\n", .{ writerp, inner });
+                        try self.emit("  store i32 0, ptr {s}\n", .{writerp});
+                        const brc = try self.newTemp();
+                        try self.emit("  {s} = call i32 @pthread_cond_broadcast(ptr {s})\n", .{ brc, condp });
+                        const urc = try self.newTemp();
+                        try self.emit("  {s} = call i32 @pthread_mutex_unlock(ptr {s})\n", .{ urc, mptr });
+                    },
+                    .rwlock_deinit => {
+                        const crc = try self.newTemp();
+                        try self.emit("  {s} = call i32 @pthread_cond_destroy(ptr {s})\n", .{ crc, condp });
+                        const mrc = try self.newTemp();
+                        try self.emit("  {s} = call i32 @pthread_mutex_destroy(ptr {s})\n", .{ mrc, mptr });
+                        try self.emit("  call void @free(ptr {s})\n", .{inner});
+                    },
+                    else => unreachable,
+                }
+                return .{ .repr = "", .ty = .void };
+            },
             .mutex_lock, .mutex_unlock, .mutex_deinit, .mutex_try_lock => {
                 const rv = try self.genExpr(receiver);
                 const rty = self.checked.exprType(receiver);
@@ -4487,7 +4656,7 @@ pub fn emit(allocator: std.mem.Allocator, checked: *const sema.Checked, program:
     try out.print(allocator, "; Generated by klang 0.1.0-dev\nsource_filename = \"{s}\"\n\n", .{source_name});
     try out.appendSlice(allocator, "%klang.str = type { ptr, i64 }\n%klang.slice = type { ptr, i64 }\n\n");
     try out.appendSlice(allocator, gen.globals.items);
-    try out.appendSlice(allocator, "\ndeclare i32 @printf(ptr, ...)\ndeclare i32 @puts(ptr)\ndeclare i32 @putchar(i32)\ndeclare void @exit(i32)\ndeclare ptr @malloc(i64)\ndeclare ptr @realloc(ptr, i64)\ndeclare void @free(ptr)\ndeclare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)\ndeclare void @llvm.memmove.p0.p0.i64(ptr, ptr, i64, i1)\ndeclare i32 @pthread_create(ptr, ptr, ptr, ptr)\ndeclare i32 @pthread_join(i64, ptr)\ndeclare i32 @pthread_mutex_init(ptr, ptr)\ndeclare i32 @pthread_mutex_lock(ptr)\ndeclare i32 @pthread_mutex_unlock(ptr)\ndeclare i32 @pthread_mutex_destroy(ptr)\ndeclare i32 @pthread_mutex_trylock(ptr)\ndeclare i32 @pthread_cond_init(ptr, ptr)\ndeclare i32 @pthread_cond_wait(ptr, ptr)\ndeclare i32 @pthread_cond_signal(ptr)\ndeclare i32 @pthread_cond_broadcast(ptr)\ndeclare ptr @calloc(i64, i64)\n\n");
+    try out.appendSlice(allocator, "\ndeclare i32 @printf(ptr, ...)\ndeclare i32 @puts(ptr)\ndeclare i32 @putchar(i32)\ndeclare void @exit(i32)\ndeclare ptr @malloc(i64)\ndeclare ptr @realloc(ptr, i64)\ndeclare void @free(ptr)\ndeclare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)\ndeclare void @llvm.memmove.p0.p0.i64(ptr, ptr, i64, i1)\ndeclare i32 @pthread_create(ptr, ptr, ptr, ptr)\ndeclare i32 @pthread_join(i64, ptr)\ndeclare i32 @pthread_mutex_init(ptr, ptr)\ndeclare i32 @pthread_mutex_lock(ptr)\ndeclare i32 @pthread_mutex_unlock(ptr)\ndeclare i32 @pthread_mutex_destroy(ptr)\ndeclare i32 @pthread_mutex_trylock(ptr)\ndeclare i32 @pthread_cond_init(ptr, ptr)\ndeclare i32 @pthread_cond_wait(ptr, ptr)\ndeclare i32 @pthread_cond_signal(ptr)\ndeclare i32 @pthread_cond_broadcast(ptr)\ndeclare i32 @pthread_cond_destroy(ptr)\ndeclare ptr @calloc(i64, i64)\n\n");
     try out.appendSlice(allocator, gen.funcs.items);
     for (gen.trampolines.items) |tr| try out.appendSlice(allocator, tr);
     return out.toOwnedSlice(allocator);

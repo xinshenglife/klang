@@ -288,6 +288,12 @@ pub const CallTarget = union(enum) {
     mutex_unlock,
     mutex_deinit,
     mutex_try_lock,
+    rwlock_init,
+    rwlock_lock_read,
+    rwlock_unlock_read,
+    rwlock_lock_write,
+    rwlock_unlock_write,
+    rwlock_deinit,
     atomic_init: Type,
     atomic_load: Type,
     atomic_store: Type,
@@ -424,6 +430,7 @@ pub const Sema = struct {
     thread_type: ?Type = null,
     task_type: ?Type = null,
     mutex_type: ?Type = null,
+    rwlock_type: ?Type = null,
     atomic_cache: std.StringHashMapUnmanaged(Type) = .empty,
     future_cache: std.StringHashMapUnmanaged(Type) = .empty,
     channel_cache: std.StringHashMapUnmanaged(Type) = .empty,
@@ -483,6 +490,9 @@ pub const Sema = struct {
                 }
                 if (std.mem.eql(u8, s.name, "__klang.mutex")) {
                     break :blk "std.sync.Mutex";
+                }
+                if (std.mem.eql(u8, s.name, "__klang.rwlock")) {
+                    break :blk "std.sync.RwLock";
                 }
                 if (std.mem.startsWith(u8, s.name, "__klang.atomic.")) {
                     const ed = try self.typeDesc(s.fields[0].ty.*);
@@ -595,6 +605,7 @@ pub const Sema = struct {
                 if (std.mem.eql(u8, name, "isize")) return .{ .int = .{ .signed = true, .bits = 64 } };
                 if (std.mem.eql(u8, name, "std.mem.Allocator")) return .allocator;
                 if (std.mem.eql(u8, name, "std.sync.Mutex")) return self.getMutexType();
+                if (std.mem.eql(u8, name, "std.sync.RwLock")) return self.getRwLockType();
                 if (parseBuiltinFloatTypeName(name)) |ft| {
                     return .{ .float = ft };
                 }
@@ -2374,6 +2385,14 @@ pub const Sema = struct {
                 }
                 return self.fail(expr.loc, "std.sync.Mutex has no static method '{s}' (supported: init)", .{name});
             }
+            if (rf.base.kind == .field and rf.base.kind.field.base.kind == .ident and std.mem.eql(u8, rf.base.kind.field.base.kind.ident, "std") and std.mem.eql(u8, rf.base.kind.field.name, "sync") and std.mem.eql(u8, rf.name, "RwLock")) {
+                if (std.mem.eql(u8, name, "init")) {
+                    if (args.len != 0) return self.fail(expr.loc, "'std.sync.RwLock.init' expects 0 arguments, found {d}", .{args.len});
+                    try self.checked.call_targets.put(self.allocator, expr, .rwlock_init);
+                    return self.getRwLockType();
+                }
+                return self.fail(expr.loc, "std.sync.RwLock has no static method '{s}' (supported: init)", .{name});
+            }
             if (rf.base.kind == .ident and std.mem.eql(u8, rf.base.kind.ident, "std") and std.mem.eql(u8, rf.name, "async")) {
                 if (std.mem.eql(u8, name, "start")) return self.checkAsyncStart(expr, args);
                 if (std.mem.eql(u8, name, "map")) return self.checkAsyncMap(expr, args);
@@ -2569,6 +2588,32 @@ pub const Sema = struct {
                 return tuple_ty;
             }
             return self.fail(expr.loc, "Atomic has no method '{s}' (supported: load, store, fetchAdd, fetchSub, swap, fetchAnd, fetchOr, fetchXor, cmpxchg)", .{name});
+        }
+        const rwlock_recv = (recv_ty == .struct_t and std.mem.eql(u8, recv_ty.struct_t.name, "__klang.rwlock")) or
+            (recv_ty == .pointer and recv_ty.pointer.elem.* == .struct_t and std.mem.eql(u8, recv_ty.pointer.elem.struct_t.name, "__klang.rwlock"));
+        if (rwlock_recv) {
+            if (args.len != 0) return self.fail(expr.loc, "'{s}' expects 0 arguments, found {d}", .{ name, args.len });
+            if (std.mem.eql(u8, name, "lockRead")) {
+                try self.checked.call_targets.put(self.allocator, expr, .rwlock_lock_read);
+                return .void;
+            }
+            if (std.mem.eql(u8, name, "unlockRead")) {
+                try self.checked.call_targets.put(self.allocator, expr, .rwlock_unlock_read);
+                return .void;
+            }
+            if (std.mem.eql(u8, name, "lockWrite")) {
+                try self.checked.call_targets.put(self.allocator, expr, .rwlock_lock_write);
+                return .void;
+            }
+            if (std.mem.eql(u8, name, "unlockWrite")) {
+                try self.checked.call_targets.put(self.allocator, expr, .rwlock_unlock_write);
+                return .void;
+            }
+            if (std.mem.eql(u8, name, "deinit")) {
+                try self.checked.call_targets.put(self.allocator, expr, .rwlock_deinit);
+                return .void;
+            }
+            return self.fail(expr.loc, "RwLock has no method '{s}' (supported: lockRead, unlockRead, lockWrite, unlockWrite, deinit)", .{name});
         }
         if (mutex_recv) {
             if (args.len != 0) return self.fail(expr.loc, "'{s}' expects 0 arguments, found {d}", .{ name, args.len });
@@ -3236,6 +3281,20 @@ pub const Sema = struct {
         self.checked.structs = self.struct_infos.items;
         const t = Type{ .struct_t = info };
         self.mutex_type = t;
+        return t;
+    }
+
+    fn getRwLockType(self: *Sema) error{OutOfMemory}!Type {
+        if (self.rwlock_type) |t| return t;
+        const u8_ty = Type{ .int = .{ .signed = false, .bits = 8 } };
+        const fields = try self.allocator.alloc(StructField, 1);
+        fields[0] = .{ .name = "inner", .ty = try self.allocType(Type{ .pointer = .{ .elem = try self.allocType(u8_ty), .is_const = false } }) };
+        const info = try self.allocator.create(StructInfo);
+        info.* = .{ .name = "__klang.rwlock", .fields = fields, .loc = .{ .line = 1, .col = 1 }, .file_id = 0, .is_pub = true };
+        try self.struct_infos.append(self.allocator, info);
+        self.checked.structs = self.struct_infos.items;
+        const t = Type{ .struct_t = info };
+        self.rwlock_type = t;
         return t;
     }
 
@@ -5006,6 +5065,50 @@ test "sema rejects Mutex.tryLock with arguments" {
         \\}
         \\
     , "'tryLock' expects 0 arguments, found 1");
+}
+
+test "sema accepts std.sync.RwLock with pointer and value receivers" {
+    var ts = try TestSema.run(std.testing.allocator,
+        \\const WorkerError = error{Failed}
+        \\fn writer(lock: *std.sync.RwLock, data: *i32) Result(void, WorkerError) {
+        \\    lock.lockWrite()
+        \\    *data = 42
+        \\    lock.unlockWrite()
+        \\    return .{ .ok = void }
+        \\}
+        \\fn main() void {
+        \\    var lock: std.sync.RwLock = std.sync.RwLock.init()
+        \\    var data: i32 = 0
+        \\    lock.lockRead()
+        \\    lock.unlockRead()
+        \\    lock.lockWrite()
+        \\    lock.unlockWrite()
+        \\    const t = std.thread.spawn(writer, .{ &lock, &data })
+        \\    lock.deinit()
+        \\}
+        \\
+    );
+    defer ts.deinit();
+    try std.testing.expect(ts.sema.diagnostic == null);
+}
+
+test "sema rejects unknown method on RwLock" {
+    try expectSemaError(
+        \\fn main() void {
+        \\    var lock = std.sync.RwLock.init()
+        \\    lock.tryLock()
+        \\}
+        \\
+    , "RwLock has no method 'tryLock' (supported: lockRead, unlockRead, lockWrite, unlockWrite, deinit)");
+}
+
+test "sema rejects std.sync.RwLock.init with arguments" {
+    try expectSemaError(
+        \\fn main() void {
+        \\    var lock = std.sync.RwLock.init(1)
+        \\}
+        \\
+    , "'std.sync.RwLock.init' expects 0 arguments, found 1");
 }
 
 test "sema accepts std.sync.Atomic with pointer and value receivers" {
