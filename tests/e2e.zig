@@ -3518,3 +3518,29 @@ test "e2e: mod tidy removes unused dependencies" {
     const manifest_text2 = try tmp.dir.readFileAlloc(io, "klang.mod", arena, .limited(1 << 20));
     try std.testing.expectEqualStrings(expected_manifest, try normalizeNewlines(arena, manifest_text2));
 }
+
+test "e2e: run f128 println" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\fn main() void {
+        \\    const a: f128 = 1.5
+        \\    std.io.println(a)
+        \\    const b: f128 = -2.25
+        \\    std.io.println(b)
+        \\    const c: f128 = 0.0
+        \\    std.io.println(c)
+        \\}
+        \\
+    ;
+    try expectRunOutput(arena, &tmp, src,
+        \\1.500000
+        \\-2.250000
+        \\0.000000
+        \\
+    );
+}

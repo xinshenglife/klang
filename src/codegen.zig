@@ -1925,6 +1925,10 @@ const Gen = struct {
                     const t = try self.newTemp();
                     try self.emit("  {s} = fpext float {s} to double\n", .{ t, val.repr });
                     dbl = t;
+                } else if (ft.bits == 128) {
+                    const t = try self.newTemp();
+                    try self.emit("  {s} = fptrunc fp128 {s} to double\n", .{ t, val.repr });
+                    dbl = t;
                 }
                 try self.emit("  call i32 (ptr, ...) @printf(ptr {s}, double {s})\n", .{ fmt_name, dbl });
             },
