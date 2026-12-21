@@ -310,6 +310,9 @@ pub const CallTarget = union(enum) {
     channel_close: Type,
     channel_try_send: Type,
     channel_try_receive: Type,
+    channel_len,
+    channel_is_empty,
+    channel_is_closed,
 };
 
 pub const FuncInfo = struct {
@@ -2503,7 +2506,22 @@ pub const Sema = struct {
                 try self.checked.call_targets.put(self.allocator, expr, .{ .channel_try_receive = elem });
                 return .{ .optional_t = info };
             }
-            return self.fail(expr.loc, "Channel has no method '{s}' (supported: send, trySend, receive, tryReceive, close)", .{name});
+            if (std.mem.eql(u8, name, "len")) {
+                if (args.len != 0) return self.fail(expr.loc, "'Channel.len' expects 0 arguments, found {d}", .{args.len});
+                try self.checked.call_targets.put(self.allocator, expr, .channel_len);
+                return Type{ .int = .{ .signed = false, .bits = 64 } };
+            }
+            if (std.mem.eql(u8, name, "isEmpty")) {
+                if (args.len != 0) return self.fail(expr.loc, "'Channel.isEmpty' expects 0 arguments, found {d}", .{args.len});
+                try self.checked.call_targets.put(self.allocator, expr, .channel_is_empty);
+                return .bool_t;
+            }
+            if (std.mem.eql(u8, name, "isClosed")) {
+                if (args.len != 0) return self.fail(expr.loc, "'Channel.isClosed' expects 0 arguments, found {d}", .{args.len});
+                try self.checked.call_targets.put(self.allocator, expr, .channel_is_closed);
+                return .bool_t;
+            }
+            return self.fail(expr.loc, "Channel has no method '{s}' (supported: send, trySend, receive, tryReceive, close, len, isEmpty, isClosed)", .{name});
         }
         if (atomic_recv_ty) |aty| {
             const elem = aty.struct_t.fields[0].ty.*;
@@ -5175,7 +5193,7 @@ test "sema rejects unknown method on Channel" {
         \\    ch.tryPop(1)
         \\}
         \\
-    , "Channel has no method 'tryPop' (supported: send, trySend, receive, tryReceive, close)");
+    , "Channel has no method 'tryPop' (supported: send, trySend, receive, tryReceive, close, len, isEmpty, isClosed)");
 }
 
 test "sema rejects Channel with void element type" {
@@ -5267,6 +5285,36 @@ test "sema rejects Channel.tryReceive with arguments" {
         \\}
         \\
     , "'Channel.tryReceive' expects 0 arguments, found 1");
+}
+
+test "sema accepts Channel introspection methods" {
+    var ts = try TestSema.run(std.testing.allocator,
+        \\fn probe(ch: *std.sync.Channel(i32)) void {
+        \\    std.io.println(ch.len())
+        \\    std.io.println(ch.isEmpty())
+        \\    std.io.println(ch.isClosed())
+        \\}
+        \\fn main() void {
+        \\    var ch = std.sync.Channel(i32).init()
+        \\    std.io.println(ch.len())
+        \\    std.io.println(ch.isEmpty())
+        \\    std.io.println(ch.isClosed())
+        \\    probe(&ch)
+        \\}
+        \\
+    );
+    defer ts.deinit();
+    try std.testing.expect(ts.sema.diagnostic == null);
+}
+
+test "sema rejects Channel.len with arguments" {
+    try expectSemaError(
+        \\fn main() void {
+        \\    var ch = std.sync.Channel(i32).init()
+        \\    const n = ch.len(1)
+        \\}
+        \\
+    , "'Channel.len' expects 0 arguments, found 1");
 }
 
 test "sema accepts std.async andThen join race" {

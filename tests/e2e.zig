@@ -4650,6 +4650,47 @@ test "e2e: run Mutex tryLock" {
     );
 }
 
+test "e2e: run Channel introspection" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\fn main() void {
+        \\    var ch = std.sync.Channel(i32).init(2)
+        \\    std.io.println(ch.len())
+        \\    std.io.println(ch.isEmpty())
+        \\    std.io.println(ch.isClosed())
+        \\    ch.send(1)
+        \\    ch.send(2)
+        \\    std.io.println(ch.len())
+        \\    std.io.println(ch.isEmpty())
+        \\    const r = ch.receive()
+        \\    std.io.println(ch.len())
+        \\    ch.close()
+        \\    std.io.println(ch.isClosed())
+        \\    const r2 = ch.receive()
+        \\    std.io.println(ch.len())
+        \\    std.io.println(ch.isEmpty())
+        \\}
+        \\
+    ;
+    try expectRunOutput(arena, &tmp, src,
+        \\0
+        \\true
+        \\false
+        \\2
+        \\false
+        \\1
+        \\true
+        \\0
+        \\true
+        \\
+    );
+}
+
 test "e2e: get adds cached dependencies with alias" {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();

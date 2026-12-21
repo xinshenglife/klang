@@ -2622,6 +2622,54 @@ const Gen = struct {
                 try self.emit("  {s} = load {s}, ptr {s}\n", .{ out, opt_lt, res_ptr });
                 return .{ .repr = out, .ty = opt_ty };
             },
+            .channel_len => {
+                const inner = try self.genChannelInner(receiver);
+                const mptr = try self.newTemp();
+                try self.emit("  {s} = getelementptr i8, ptr {s}, i64 0\n", .{ mptr, inner });
+                const lrc = try self.newTemp();
+                try self.emit("  {s} = call i32 @pthread_mutex_lock(ptr {s})\n", .{ lrc, mptr });
+                const countp = try self.newTemp();
+                try self.emit("  {s} = getelementptr i8, ptr {s}, i64 148\n", .{ countp, inner });
+                const cnt = try self.newTemp();
+                try self.emit("  {s} = load i32, ptr {s}\n", .{ cnt, countp });
+                const cnt64 = try self.newTemp();
+                try self.emit("  {s} = sext i32 {s} to i64\n", .{ cnt64, cnt });
+                const urc = try self.newTemp();
+                try self.emit("  {s} = call i32 @pthread_mutex_unlock(ptr {s})\n", .{ urc, mptr });
+                return .{ .repr = cnt64, .ty = Type{ .int = .{ .signed = false, .bits = 64 } } };
+            },
+            .channel_is_empty => {
+                const inner = try self.genChannelInner(receiver);
+                const mptr = try self.newTemp();
+                try self.emit("  {s} = getelementptr i8, ptr {s}, i64 0\n", .{ mptr, inner });
+                const lrc = try self.newTemp();
+                try self.emit("  {s} = call i32 @pthread_mutex_lock(ptr {s})\n", .{ lrc, mptr });
+                const countp = try self.newTemp();
+                try self.emit("  {s} = getelementptr i8, ptr {s}, i64 148\n", .{ countp, inner });
+                const cnt = try self.newTemp();
+                try self.emit("  {s} = load i32, ptr {s}\n", .{ cnt, countp });
+                const is_zero = try self.newTemp();
+                try self.emit("  {s} = icmp eq i32 {s}, 0\n", .{ is_zero, cnt });
+                const urc = try self.newTemp();
+                try self.emit("  {s} = call i32 @pthread_mutex_unlock(ptr {s})\n", .{ urc, mptr });
+                return .{ .repr = is_zero, .ty = .bool_t };
+            },
+            .channel_is_closed => {
+                const inner = try self.genChannelInner(receiver);
+                const mptr = try self.newTemp();
+                try self.emit("  {s} = getelementptr i8, ptr {s}, i64 0\n", .{ mptr, inner });
+                const lrc = try self.newTemp();
+                try self.emit("  {s} = call i32 @pthread_mutex_lock(ptr {s})\n", .{ lrc, mptr });
+                const closedp = try self.newTemp();
+                try self.emit("  {s} = getelementptr i8, ptr {s}, i64 144\n", .{ closedp, inner });
+                const closed = try self.newTemp();
+                try self.emit("  {s} = load i32, ptr {s}\n", .{ closed, closedp });
+                const is_nz = try self.newTemp();
+                try self.emit("  {s} = icmp ne i32 {s}, 0\n", .{ is_nz, closed });
+                const urc = try self.newTemp();
+                try self.emit("  {s} = call i32 @pthread_mutex_unlock(ptr {s})\n", .{ urc, mptr });
+                return .{ .repr = is_nz, .ty = .bool_t };
+            },
             .async_start => |elem| {
                 const result_ty = self.checked.exprType(expr);
                 const future_lt = try self.llvmTypeAlloc(result_ty);
