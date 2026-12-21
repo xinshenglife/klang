@@ -3974,6 +3974,91 @@ test "e2e: run std.iter zip enumerate and filter" {
     );
 }
 
+test "e2e: run std.iter with range and custom iterator sources" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\const Countdown = struct {
+        \\    n: i32,
+        \\}
+        \\const CountIter = struct {
+        \\    cur: i32,
+        \\}
+        \\fn (self: Countdown) iterate() CountIter {
+        \\    return .{ .cur = self.n }
+        \\}
+        \\fn (self: *CountIter) next() Optional(i32) {
+        \\    if (self.cur <= 0) {
+        \\        return .{ .none }
+        \\    }
+        \\    const v = self.cur
+        \\    self.cur -= 1
+        \\    return .{ .some = v }
+        \\}
+        \\fn isEven(v: i64) bool {
+        \\    return v % 2 == 0
+        \\}
+        \\fn isOdd(v: i32) bool {
+        \\    return v % 2 != 0
+        \\}
+        \\fn main() void {
+        \\    const lo: i32 = 1
+        \\    const hi: i32 = 5
+        \\    for std.iter.enumerate(lo..hi) as pair: (usize, i32) {
+        \\        std.io.println(pair)
+        \\    }
+        \\    for std.iter.zip(0..3, 10..20) as pair: (i64, i64) {
+        \\        std.io.println(pair)
+        \\    }
+        \\    for std.iter.filter(0..6, isEven) as v: i64 {
+        \\        std.io.println(v)
+        \\    }
+        \\    const c: Countdown = .{ .n = 4 }
+        \\    for std.iter.enumerate(c) as pair: (usize, i32) {
+        \\        std.io.println(pair)
+        \\    }
+        \\    for std.iter.filter(c, isOdd) as v: i32 {
+        \\        std.io.println(v)
+        \\    }
+        \\    for std.iter.zip(c, 10..13) as pair: (i32, i64) {
+        \\        std.io.println(pair)
+        \\    }
+        \\    for std.iter.enumerate(std.iter.filter(c, isOdd)) as pair: (usize, i32) {
+        \\        std.io.println(pair)
+        \\    }
+        \\}
+        \\
+    ;
+    try expectRunOutput(arena, &tmp, src,
+        \\(0, 1)
+        \\(1, 2)
+        \\(2, 3)
+        \\(3, 4)
+        \\(0, 10)
+        \\(1, 11)
+        \\(2, 12)
+        \\0
+        \\2
+        \\4
+        \\(0, 4)
+        \\(1, 3)
+        \\(2, 2)
+        \\(3, 1)
+        \\3
+        \\1
+        \\(4, 10)
+        \\(3, 11)
+        \\(2, 12)
+        \\(0, 3)
+        \\(1, 1)
+        \\
+    );
+}
+
 test "e2e: run tuple literals" {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
