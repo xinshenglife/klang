@@ -1974,7 +1974,7 @@ const Gen = struct {
                 try self.emit("  {s} = load {s}, ptr {s}\n", .{ out, rlt, res_ptr });
                 return .{ .repr = out, .ty = result_ty };
             },
-            .thread_spawn => {
+            .thread_spawn, .task_spawn => {
                 const result_ty = self.checked.exprType(expr);
                 const thread_ty = result_ty.result_t.ok.*;
                 const thread_si = thread_ty.struct_t;
@@ -2077,7 +2077,7 @@ const Gen = struct {
                 try self.emit("  {s} = load {s}, ptr {s}\n", .{ out, rlt, res_ptr });
                 return .{ .repr = out, .ty = result_ty };
             },
-            .thread_join => {
+            .thread_join, .task_join => {
                 const recv_val = try self.genExpr(receiver);
                 const thread_ty = self.checked.exprType(receiver);
                 const thread_lt = try self.llvmTypeAlloc(thread_ty);

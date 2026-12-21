@@ -4,9 +4,9 @@
 
 ## 目标
 
-按 `docs/spec-v1.1.md` 实现 klang 语言编译器与工具链。当前处于里程碑 34：Zig 0.17.1 实现，进程内 LLVM-C API 完成 IR 解析/验证/优化/目标文件生成，`zig cc` 负责链接；在里程碑 33 基础上支持位置元组字面量 `. { e1, e2, ... }`、函数名作为函数值以及 `std.thread.spawn`/`Thread.join`。
+按 `docs/spec-v1.1.md` 实现 klang 语言编译器与工具链。当前处于里程碑 35：Zig 0.17.1 实现，进程内 LLVM-C API 完成 IR 解析/验证/优化/目标文件生成，`zig cc` 负责链接；在里程碑 34 基础上支持 `std.task.spawn`/`Task.join` 任务 API。
 
-## 边界（里程碑 34 已实现）
+## 边界（里程碑 35 已实现）
 
 - 类型：`void`、`bool`、`i8/i16/i32/i64/i128`、`u8/u16/u32/u64/u128`、`usize`(=u64)、`isize`(=i64)、`f16/f32/f64/f128`、`[]const u8`（字符串/字节切片）、`[N]T`、`[]T`/`[]const T`、`*T`/`*const T`、函数类型 `fn(T1, T2) R`、元组类型 `(T1, T2)`、命名结构体、错误集 `error{...}` 与并集 `A | B`、`Result(T, E)`、`Optional(T)`、`interface` 类型。
 - 顶层声明：`const Name = struct { field: Type, ... }`、`const Name = error{Tag, ...}`、`interface Name { fn method(self: *Self, ...) Ret ... }`、函数；接收者方法语法 `fn (self: T) name(...) Ret { ... }` 等价于首参 `self: T` 的普通函数；同名方法可按接收者类型区分。
@@ -27,6 +27,7 @@
 - 函数类型与函数值：类型语法 `fn(T1, T2) R`；非捕获函数字面量 `fn(x: T) R { ... }` 与具名非方法函数名均可作为函数值（LLVM 函数指针 `ptr`），可赋给变量、作为参数/返回值、通过变量或参数调用；函数字面量体不可引用外层局部变量；泛型函数体内函数字面量随单态化克隆。
 - 元组与 `std.iter`：元组类型 `(T1, T2, ...)` 与元组字面量 `(e1, e2, ...)` / 位置复合字面量 `. { e1, e2, ... }`（期望元组类型上下文逐元素按字段类型检查，元素不得为 `void`），用 `.0`/`.1` 等数字字段访问；`std.iter.zip(a, b)` 返回 `(A, B)` 元组迭代器（长度取两者较短者），`std.iter.enumerate(src)` 返回 `(usize, T)` 元组迭代器，`std.iter.filter(src, pred)` 返回满足 `fn(T) bool` 谓词的元素迭代器；源支持数组（自动退化为切片）、切片与字符串，结果可直接用于 `for` 或存入变量后迭代。
 - 线程 `std.thread`：内置 `ThreadError = error{SpawnFailed}`；`std.thread.spawn(worker, args)` 要求 `worker` 为函数值且返回 `Result(void, E)`、`args` 为与 `worker` 参数逐项匹配的元组（常写作 `. { ... }`），返回 `Result(Thread, ThreadError)`；`Thread.join()` 等待线程结束并返回 `Result(void, ThreadError)`；通过 `pthread_create`/`pthread_join` 启动与回收 OS 线程，worker 返回值不向 `join` 传播。
+- 任务 `std.task`：内置 `TaskError = error{SpawnFailed}`；`std.task.spawn(worker, args)` 与 `Task.join()` 的参数/返回类型和约束与 `std.thread` 相同（返回 `Result(Task, TaskError)` 与 `Result(void, TaskError)`）；当前以 OS 线程实现任务执行，未提供栈式协程调度器。
 - `for`：数组、切片、字符串、整数范围 `a..b`、自定义迭代器；绑定 `for iterable as item: T`，可带 `, idx: usize`；类型可写 `_` 推断；`break`/`continue` 支持嵌套循环与 `defer` 清理。
 - 自定义迭代器协议：非内建可迭代类型须有 `iterate(self) I` 方法，`I` 须有 `next(self) Optional(T)` 方法；`for` 展开为一次 `iterate()` 与循环 `next()`，`.some` 绑定元素、`.none` 结束，索引从 0 递增；`iterate`/`next` 的接收者支持值/指针/`*const` 与接口动态分发。
 - 语句**无分号**（§20 优先，全篇带分号的示例视为待修正）；解析器遇 `;` 报错，`klang fmt` 删除分号；语句按换行分隔，表达式内二元/后缀运算符须与左侧同行（括号/方括号/复合字面量内除外）。
@@ -43,7 +44,7 @@
 
 ## 非目标（当前里程碑不做）
 
-通用 comptime 解释器、comptime 值参数/编译期函数、泛型结构体与泛型接口（如 `Iterator(Item)`）及关联类型 `type Item`、联网下载/注册表与 `klang get` 网络拉取、语义化版本范围求解（仅精确版本）、Git 依赖、签名校验、并发下载、子包导入根包、跨包静态结构体方法、`build.klang`、库产物的跨模块链接消费、字段级 `pub`、线程/协程、`f128` 打印的 double 精度限制、`ArrayList` 的 `swapRemove` 之外更完整的标准库容器方法与 `ArrayListUnmanaged`、`Allocator` 自定义分配器、结构体与带 payload 错误结构打印、跨模块 ABI、`klang mod tidy` 联网补齐缺失依赖；泛型类型实参仅支持具名类型标识符且需显式写出；使用 `Self` 非接收者位置的接口仅支持静态分发，`Interface.from` 第二参数仅支持指向具体值的指针；捕获型闭包、匿名函数递归、泛型函数值、`Result.or_else`/`context`；元组解构语法、`std.iter` 接受自定义迭代器/范围源与流式缓冲；`std.sync`（Mutex/Atomic/Channel）、`std.task`/`std.async`、线程池、worker 返回值向 `join` 传播、跨目标线程运行。
+通用 comptime 解释器、comptime 值参数/编译期函数、泛型结构体与泛型接口（如 `Iterator(Item)`）及关联类型 `type Item`、联网下载/注册表与 `klang get` 网络拉取、语义化版本范围求解（仅精确版本）、Git 依赖、签名校验、并发下载、子包导入根包、跨包静态结构体方法、`build.klang`、库产物的跨模块链接消费、字段级 `pub`、线程/协程、`f128` 打印的 double 精度限制、`ArrayList` 的 `swapRemove` 之外更完整的标准库容器方法与 `ArrayListUnmanaged`、`Allocator` 自定义分配器、结构体与带 payload 错误结构打印、跨模块 ABI、`klang mod tidy` 联网补齐缺失依赖；泛型类型实参仅支持具名类型标识符且需显式写出；使用 `Self` 非接收者位置的接口仅支持静态分发，`Interface.from` 第二参数仅支持指向具体值的指针；捕获型闭包、匿名函数递归、泛型函数值、`Result.or_else`/`context`；元组解构语法、`std.iter` 接受自定义迭代器/范围源与流式缓冲；`std.sync`（Mutex/Atomic/Channel）、`std.async`（Future/`start`/`map`/`run`）、栈式协程调度器、线程池、worker 返回值向 `join` 传播、跨目标线程/任务运行。
 
 ## 命令
 
