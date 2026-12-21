@@ -74,6 +74,7 @@ const Gen = struct {
     uses_fmt_float_nonl: bool = false,
     uses_fmt_s: bool = false,
     uses_async: bool = false,
+    uses_task_pool: bool = false,
     lit_counter: usize = 0,
     uses_print_u128: bool = false,
     uses_print_i128: bool = false,
@@ -2690,9 +2691,9 @@ const Gen = struct {
                 var tr: std.ArrayList(u8) = .empty;
                 try tr.print(self.allocator, "define ptr @{s}(ptr %ctx) {{\nentry:\n", .{tramp_name});
                 if (is_task) {
-                    try tr.appendSlice(self.allocator, "  %fnp = getelementptr { ptr, ptr, ptr }, ptr %ctx, i32 0, i32 0\n");
+                    try tr.appendSlice(self.allocator, "  %fnp = getelementptr { ptr, ptr, ptr, ptr }, ptr %ctx, i32 0, i32 1\n");
                     try tr.appendSlice(self.allocator, "  %fn = load ptr, ptr %fnp\n");
-                    try tr.appendSlice(self.allocator, "  %app = getelementptr { ptr, ptr, ptr }, ptr %ctx, i32 0, i32 1\n");
+                    try tr.appendSlice(self.allocator, "  %app = getelementptr { ptr, ptr, ptr, ptr }, ptr %ctx, i32 0, i32 2\n");
                     try tr.appendSlice(self.allocator, "  %aptr = load ptr, ptr %app\n");
                     try tr.print(self.allocator, "  %args = load {s}, ptr %aptr\n", .{tuple_lt});
                     try tr.appendSlice(self.allocator, "  call void @free(ptr %aptr)\n");
@@ -2727,14 +2728,24 @@ const Gen = struct {
                         try tr.appendSlice(self.allocator, "  store i8 %rtag, ptr %c0\n");
                         try tr.print(self.allocator, "  %c1 = getelementptr {s}, ptr %cell, i32 0, i32 1\n", .{cell_lt});
                         try tr.print(self.allocator, "  store {s} %rpay, ptr %c1\n", .{elem_lt});
-                        try tr.appendSlice(self.allocator, "  %hp = getelementptr { ptr, ptr, ptr }, ptr %ctx, i32 0, i32 2\n");
-                        try tr.appendSlice(self.allocator, "  store ptr %cell, ptr %hp\n");
+                        try tr.appendSlice(self.allocator, "  %stp = getelementptr { ptr, ptr, ptr, ptr }, ptr %ctx, i32 0, i32 3\n");
+                        try tr.appendSlice(self.allocator, "  %state = load ptr, ptr %stp\n");
+                        try tr.appendSlice(self.allocator, "  %mptr = getelementptr i8, ptr %state, i64 0\n");
+                        try tr.appendSlice(self.allocator, "  %lrc = call i32 @pthread_mutex_lock(ptr %mptr)\n");
+                        try tr.appendSlice(self.allocator, "  %cellp = getelementptr i8, ptr %state, i64 160\n");
+                        try tr.appendSlice(self.allocator, "  store ptr %cell, ptr %cellp\n");
+                        try tr.appendSlice(self.allocator, "  %donep = getelementptr i8, ptr %state, i64 144\n");
+                        try tr.appendSlice(self.allocator, "  store i32 1, ptr %donep\n");
+                        try tr.appendSlice(self.allocator, "  %condp = getelementptr i8, ptr %state, i64 64\n");
+                        try tr.appendSlice(self.allocator, "  %csig = call i32 @pthread_cond_signal(ptr %condp)\n");
+                        try tr.appendSlice(self.allocator, "  %urc = call i32 @pthread_mutex_unlock(ptr %mptr)\n");
                     }
                 }
                 try tr.appendSlice(self.allocator, "  ret ptr null\n}\n\n");
                 try self.trampolines.append(self.allocator, try tr.toOwnedSlice(self.allocator));
 
-                const ctx_lt = if (is_task) "{ ptr, ptr, ptr }" else try std.fmt.allocPrint(self.allocator, "{{ ptr, {s} }}", .{tuple_lt});
+                if (is_task) self.uses_task_pool = true;
+                const ctx_lt = if (is_task) "{ ptr, ptr, ptr, ptr }" else try std.fmt.allocPrint(self.allocator, "{{ ptr, {s} }}", .{tuple_lt});
                 const size_ptr = try self.newTemp();
                 try self.emit("  {s} = getelementptr {s}, ptr null, i64 1\n", .{ size_ptr, ctx_lt });
                 const bytes = try self.newTemp();
@@ -2752,10 +2763,14 @@ const Gen = struct {
                 const merge_lbl = try self.newLabel();
                 try self.emit("  br i1 {s}, label %{s}, label %{s}\n", .{ alloc_ok, alloc_lbl, alloc_err_lbl });
                 self.startBlock(alloc_lbl);
-                const fnp = try self.newTemp();
-                try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i32 0\n", .{ fnp, ctx_lt, ctx });
-                try self.emit("  store ptr {s}, ptr {s}\n", .{ fv.repr, fnp });
+                var tid_slot: []const u8 = "";
                 if (is_task) {
+                    const tp = try self.newTemp();
+                    try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i32 0\n", .{ tp, ctx_lt, ctx });
+                    try self.emit("  store ptr @{s}, ptr {s}\n", .{ tramp_name, tp });
+                    const fnp = try self.newTemp();
+                    try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i32 1\n", .{ fnp, ctx_lt, ctx });
+                    try self.emit("  store ptr {s}, ptr {s}\n", .{ fv.repr, fnp });
                     const asize = try self.newTemp();
                     try self.emit("  {s} = getelementptr {s}, ptr null, i64 1\n", .{ asize, tuple_lt });
                     const abytes = try self.newTemp();
@@ -2764,27 +2779,40 @@ const Gen = struct {
                     try self.emit("  {s} = call ptr @malloc(i64 {s})\n", .{ aptr, abytes });
                     try self.emit("  store {s} {s}, ptr {s}\n", .{ tuple_lt, args_val.repr, aptr });
                     const argp = try self.newTemp();
-                    try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i32 1\n", .{ argp, ctx_lt, ctx });
+                    try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i32 2\n", .{ argp, ctx_lt, ctx });
                     try self.emit("  store ptr {s}, ptr {s}\n", .{ aptr, argp });
+                    const state = try self.emitAsyncStateInit();
                     const hp = try self.newTemp();
-                    try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i32 2\n", .{ hp, ctx_lt, ctx });
-                    try self.emit("  store ptr null, ptr {s}\n", .{hp});
+                    try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i32 3\n", .{ hp, ctx_lt, ctx });
+                    try self.emit("  store ptr {s}, ptr {s}\n", .{ state, hp });
+                    const sub_rc = try self.newTemp();
+                    try self.emit("  {s} = call i32 @klang.task.submit(ptr {s})\n", .{ sub_rc, ctx });
+                    const spawned = try self.newTemp();
+                    try self.emit("  {s} = icmp eq i32 {s}, 0\n", .{ spawned, sub_rc });
+                    try self.emit("  br i1 {s}, label %{s}, label %{s}\n", .{ spawned, ok_lbl, err_lbl });
                 } else {
+                    const fnp = try self.newTemp();
+                    try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i32 0\n", .{ fnp, ctx_lt, ctx });
+                    try self.emit("  store ptr {s}, ptr {s}\n", .{ fv.repr, fnp });
                     const argp = try self.newTemp();
                     try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i32 1\n", .{ argp, ctx_lt, ctx });
                     try self.emit("  store {s} {s}, ptr {s}\n", .{ tuple_lt, args_val.repr, argp });
+                    tid_slot = try self.newAlloca("i64");
+                    const rc = try self.newTemp();
+                    try self.emit("  {s} = call i32 @pthread_create(ptr {s}, ptr null, ptr @{s}, ptr {s})\n", .{ rc, tid_slot, tramp_name, ctx });
+                    const spawned = try self.newTemp();
+                    try self.emit("  {s} = icmp eq i32 {s}, 0\n", .{ spawned, rc });
+                    try self.emit("  br i1 {s}, label %{s}, label %{s}\n", .{ spawned, ok_lbl, err_lbl });
                 }
-                const tid_slot = try self.newAlloca("i64");
-                const rc = try self.newTemp();
-                try self.emit("  {s} = call i32 @pthread_create(ptr {s}, ptr null, ptr @{s}, ptr {s})\n", .{ rc, tid_slot, tramp_name, ctx });
-                const spawned = try self.newTemp();
-                try self.emit("  {s} = icmp eq i32 {s}, 0\n", .{ spawned, rc });
-                try self.emit("  br i1 {s}, label %{s}, label %{s}\n", .{ spawned, ok_lbl, err_lbl });
                 self.startBlock(alloc_err_lbl);
                 try self.emit("  br label %{s}\n", .{err_lbl});
                 self.startBlock(ok_lbl);
-                const tid = try self.newTemp();
-                try self.emit("  {s} = load i64, ptr {s}\n", .{ tid, tid_slot });
+                var tid: []const u8 = "0";
+                if (!is_task) {
+                    const t = try self.newTemp();
+                    try self.emit("  {s} = load i64, ptr {s}\n", .{ t, tid_slot });
+                    tid = t;
+                }
                 const thread_ptr = try self.newAlloca(thread_lt);
                 const tf0 = try self.newTemp();
                 try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i32 0\n", .{ tf0, thread_struct_lt, thread_ptr });
@@ -4176,20 +4204,45 @@ const Gen = struct {
                 const tid_lt = try self.llvmTypeAlloc(thread_ty.struct_t.fields[1].ty.*);
                 const ctx = try self.newTemp();
                 try self.emit("  {s} = extractvalue {s} {s}, 0\n", .{ ctx, thread_lt, recv_val.repr });
-                const tid = try self.newTemp();
-                try self.emit("  {s} = extractvalue {s} {s}, 1\n", .{ tid, thread_lt, recv_val.repr });
-                const rc = try self.newTemp();
-                try self.emit("  {s} = call i32 @pthread_join({s} {s}, ptr null)\n", .{ rc, tid_lt, tid });
                 const result_ty = self.checked.exprType(expr);
                 const rlt = try self.llvmTypeAlloc(result_ty);
                 if (is_task) {
+                    const sp = try self.newTemp();
+                    try self.emit("  {s} = getelementptr {{ ptr, ptr, ptr, ptr }}, ptr {s}, i32 0, i32 3\n", .{ sp, ctx });
+                    const state = try self.newTemp();
+                    try self.emit("  {s} = load ptr, ptr {s}\n", .{ state, sp });
+                    const mptr = try self.newTemp();
+                    try self.emit("  {s} = getelementptr i8, ptr {s}, i64 0\n", .{ mptr, state });
+                    const lrc = try self.newTemp();
+                    try self.emit("  {s} = call i32 @pthread_mutex_lock(ptr {s})\n", .{ lrc, mptr });
+                    const loop_lbl = try self.newLabel();
+                    const wait_lbl = try self.newLabel();
+                    const ready_lbl = try self.newLabel();
+                    try self.emit("  br label %{s}\n", .{loop_lbl});
+                    self.startBlock(loop_lbl);
+                    const donep = try self.newTemp();
+                    try self.emit("  {s} = getelementptr i8, ptr {s}, i64 144\n", .{ donep, state });
+                    const done = try self.newTemp();
+                    try self.emit("  {s} = load i32, ptr {s}\n", .{ done, donep });
+                    const isdone = try self.newTemp();
+                    try self.emit("  {s} = icmp ne i32 {s}, 0\n", .{ isdone, done });
+                    try self.emit("  br i1 {s}, label %{s}, label %{s}\n", .{ isdone, ready_lbl, wait_lbl });
+                    self.startBlock(wait_lbl);
+                    const condp = try self.newTemp();
+                    try self.emit("  {s} = getelementptr i8, ptr {s}, i64 64\n", .{ condp, state });
+                    const wrc = try self.newTemp();
+                    try self.emit("  {s} = call i32 @pthread_cond_wait(ptr {s}, ptr {s})\n", .{ wrc, condp, mptr });
+                    try self.emit("  br label %{s}\n", .{loop_lbl});
+                    self.startBlock(ready_lbl);
+                    const urc = try self.newTemp();
+                    try self.emit("  {s} = call i32 @pthread_mutex_unlock(ptr {s})\n", .{ urc, mptr });
+                    const cellp = try self.newTemp();
+                    try self.emit("  {s} = getelementptr i8, ptr {s}, i64 160\n", .{ cellp, state });
+                    const cell = try self.newTemp();
+                    try self.emit("  {s} = load ptr, ptr {s}\n", .{ cell, cellp });
                     const elem_ty = self.checked.task_elems.get(thread_ty.struct_t).?;
                     const elem_lt = try self.payloadType(elem_ty);
                     const cell_lt = try std.fmt.allocPrint(self.allocator, "{{ i8, {s} }}", .{elem_lt});
-                    const hp = try self.newTemp();
-                    try self.emit("  {s} = getelementptr {{ ptr, ptr, ptr }}, ptr {s}, i32 0, i32 2\n", .{ hp, ctx });
-                    const cell = try self.newTemp();
-                    try self.emit("  {s} = load ptr, ptr {s}\n", .{ cell, hp });
                     const c0 = try self.newTemp();
                     try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i32 0\n", .{ c0, cell_lt, cell });
                     const ctag = try self.newTemp();
@@ -4199,14 +4252,12 @@ const Gen = struct {
                     const cpay = try self.newTemp();
                     try self.emit("  {s} = load {s}, ptr {s}\n", .{ cpay, elem_lt, c1 });
                     try self.emit("  call void @free(ptr {s})\n", .{cell});
+                    try self.emit("  call void @free(ptr {s})\n", .{state});
                     try self.emit("  call void @free(ptr {s})\n", .{ctx});
                     const res_ptr = try self.newAlloca(rlt);
-                    const ok = try self.newTemp();
-                    try self.emit("  {s} = icmp eq i32 {s}, 0\n", .{ ok, rc });
                     const wok = try self.newTemp();
                     try self.emit("  {s} = icmp eq i8 {s}, 0\n", .{ wok, ctag });
-                    const good = try self.newTemp();
-                    try self.emit("  {s} = and i1 {s}, {s}\n", .{ good, ok, wok });
+                    const good = wok;
                     const ok_lbl = try self.newLabel();
                     const err_lbl = try self.newLabel();
                     const merge_lbl = try self.newLabel();
@@ -4233,6 +4284,10 @@ const Gen = struct {
                     try self.emit("  {s} = load {s}, ptr {s}\n", .{ out, rlt, res_ptr });
                     return .{ .repr = out, .ty = result_ty };
                 }
+                const tid = try self.newTemp();
+                try self.emit("  {s} = extractvalue {s} {s}, 1\n", .{ tid, thread_lt, recv_val.repr });
+                const rc = try self.newTemp();
+                try self.emit("  {s} = call i32 @pthread_join({s} {s}, ptr null)\n", .{ rc, tid_lt, tid });
                 try self.emit("  call void @free(ptr {s})\n", .{ctx});
                 const ok = try self.newTemp();
                 try self.emit("  {s} = icmp eq i32 {s}, 0\n", .{ ok, rc });
@@ -5758,6 +5813,98 @@ pub fn emit(allocator: std.mem.Allocator, checked: *const sema.Checked, program:
             \\unlock_done:
             \\  %urc1 = call i32 @pthread_mutex_unlock(ptr %mptr)
             \\  ret ptr %res
+            \\}
+            \\
+            \\
+        );
+    }
+
+    if (gen.uses_task_pool) {
+        try gen.globals.appendSlice(allocator,
+            \\@klang.task.mutex = global [64 x i8] zeroinitializer, align 8
+            \\@klang.task.cond = global [80 x i8] zeroinitializer, align 8
+            \\@klang.task.init = global i32 0, align 4
+            \\@klang.task.count = global i32 0, align 4
+            \\@klang.task.head = global i32 0, align 4
+            \\@klang.task.tail = global i32 0, align 4
+            \\@klang.task.queue = global [1024 x ptr] zeroinitializer, align 8
+            \\
+            \\
+        );
+        try gen.funcs.appendSlice(allocator,
+            \\define i32 @klang.task.submit(ptr %ctx) {
+            \\entry:
+            \\  %cur0 = load i32, ptr @klang.task.init
+            \\  %already = icmp eq i32 %cur0, 2
+            \\  br i1 %already, label %enqueue, label %try_init
+            \\try_init:
+            \\  %old = atomicrmw xchg ptr @klang.task.init, i32 1 seq_cst
+            \\  %isinit = icmp eq i32 %old, 0
+            \\  br i1 %isinit, label %init, label %wait_init
+            \\init:
+            \\  %mr = call i32 @pthread_mutex_init(ptr @klang.task.mutex, ptr null)
+            \\  %cr = call i32 @pthread_cond_init(ptr @klang.task.cond, ptr null)
+            \\  %ts = alloca i64
+            \\  %w0 = call i32 @pthread_create(ptr %ts, ptr null, ptr @klang.task.worker, ptr null)
+            \\  %w1 = call i32 @pthread_create(ptr %ts, ptr null, ptr @klang.task.worker, ptr null)
+            \\  %w2 = call i32 @pthread_create(ptr %ts, ptr null, ptr @klang.task.worker, ptr null)
+            \\  %w3 = call i32 @pthread_create(ptr %ts, ptr null, ptr @klang.task.worker, ptr null)
+            \\  store i32 2, ptr @klang.task.init
+            \\  br label %enqueue
+            \\wait_init:
+            \\  %cur = load i32, ptr @klang.task.init
+            \\  %ready = icmp eq i32 %cur, 2
+            \\  br i1 %ready, label %enqueue, label %wait_init
+            \\enqueue:
+            \\  %lk = call i32 @pthread_mutex_lock(ptr @klang.task.mutex)
+            \\  %cnt = load i32, ptr @klang.task.count
+            \\  %full = icmp sge i32 %cnt, 1024
+            \\  br i1 %full, label %full_lbl, label %do_enq
+            \\full_lbl:
+            \\  %ul0 = call i32 @pthread_mutex_unlock(ptr @klang.task.mutex)
+            \\  ret i32 1
+            \\do_enq:
+            \\  %tail = load i32, ptr @klang.task.tail
+            \\  %slotp = getelementptr [1024 x ptr], ptr @klang.task.queue, i32 0, i32 %tail
+            \\  store ptr %ctx, ptr %slotp
+            \\  %ntail = add i32 %tail, 1
+            \\  %wrap = icmp eq i32 %ntail, 1024
+            \\  %tail2 = select i1 %wrap, i32 0, i32 %ntail
+            \\  store i32 %tail2, ptr @klang.task.tail
+            \\  %ncnt = add i32 %cnt, 1
+            \\  store i32 %ncnt, ptr @klang.task.count
+            \\  %sig = call i32 @pthread_cond_signal(ptr @klang.task.cond)
+            \\  %ul1 = call i32 @pthread_mutex_unlock(ptr @klang.task.mutex)
+            \\  ret i32 0
+            \\}
+            \\
+            \\define ptr @klang.task.worker(ptr %arg) {
+            \\entry:
+            \\  br label %loop
+            \\loop:
+            \\  %lk = call i32 @pthread_mutex_lock(ptr @klang.task.mutex)
+            \\  br label %check
+            \\check:
+            \\  %cnt = load i32, ptr @klang.task.count
+            \\  %empty = icmp eq i32 %cnt, 0
+            \\  br i1 %empty, label %wait, label %pop
+            \\wait:
+            \\  %w = call i32 @pthread_cond_wait(ptr @klang.task.cond, ptr @klang.task.mutex)
+            \\  br label %check
+            \\pop:
+            \\  %head = load i32, ptr @klang.task.head
+            \\  %slotp = getelementptr [1024 x ptr], ptr @klang.task.queue, i32 0, i32 %head
+            \\  %ctx = load ptr, ptr %slotp
+            \\  %nhead = add i32 %head, 1
+            \\  %wrap = icmp eq i32 %nhead, 1024
+            \\  %head2 = select i1 %wrap, i32 0, i32 %nhead
+            \\  store i32 %head2, ptr @klang.task.head
+            \\  %ncnt = add i32 %cnt, -1
+            \\  store i32 %ncnt, ptr @klang.task.count
+            \\  %ul = call i32 @pthread_mutex_unlock(ptr @klang.task.mutex)
+            \\  %tramp = load ptr, ptr %ctx
+            \\  %rr = call ptr %tramp(ptr %ctx)
+            \\  br label %loop
             \\}
             \\
             \\

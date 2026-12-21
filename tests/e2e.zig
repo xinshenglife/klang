@@ -4227,6 +4227,90 @@ test "e2e: task join propagates worker result" {
     );
 }
 
+test "e2e: task thread pool runs queued tasks" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\const WorkerError = error{Failed}
+        \\fn compute(x: i32) Result(i32, WorkerError) {
+        \\    return .{ .ok = x * 2 }
+        \\}
+        \\fn main() void {
+        \\    const t1 = std.task.spawn(compute, .{ 1 })
+        \\    const t2 = std.task.spawn(compute, .{ 2 })
+        \\    const t3 = std.task.spawn(compute, .{ 3 })
+        \\    const t4 = std.task.spawn(compute, .{ 4 })
+        \\    const t5 = std.task.spawn(compute, .{ 5 })
+        \\    const t6 = std.task.spawn(compute, .{ 6 })
+        \\    const h1 = switch (t1) { .ok => |h| h, .err => |e| return }
+        \\    const h2 = switch (t2) { .ok => |h| h, .err => |e| return }
+        \\    const h3 = switch (t3) { .ok => |h| h, .err => |e| return }
+        \\    const h4 = switch (t4) { .ok => |h| h, .err => |e| return }
+        \\    const h5 = switch (t5) { .ok => |h| h, .err => |e| return }
+        \\    const h6 = switch (t6) { .ok => |h| h, .err => |e| return }
+        \\    var sum: i32 = 0
+        \\    switch (h1.join()) {
+        \\        .ok => |v| {
+        \\        sum += v
+        \\    },
+        \\        .err => |e| {
+        \\        std.io.println("err1")
+        \\    },
+        \\    }
+        \\    switch (h2.join()) {
+        \\        .ok => |v| {
+        \\        sum += v
+        \\    },
+        \\        .err => |e| {
+        \\        std.io.println("err2")
+        \\    },
+        \\    }
+        \\    switch (h3.join()) {
+        \\        .ok => |v| {
+        \\        sum += v
+        \\    },
+        \\        .err => |e| {
+        \\        std.io.println("err3")
+        \\    },
+        \\    }
+        \\    switch (h4.join()) {
+        \\        .ok => |v| {
+        \\        sum += v
+        \\    },
+        \\        .err => |e| {
+        \\        std.io.println("err4")
+        \\    },
+        \\    }
+        \\    switch (h5.join()) {
+        \\        .ok => |v| {
+        \\        sum += v
+        \\    },
+        \\        .err => |e| {
+        \\        std.io.println("err5")
+        \\    },
+        \\    }
+        \\    switch (h6.join()) {
+        \\        .ok => |v| {
+        \\        sum += v
+        \\    },
+        \\        .err => |e| {
+        \\        std.io.println("err6")
+        \\    },
+        \\    }
+        \\    std.io.println(sum)
+        \\}
+        \\
+    ;
+    try expectRunOutput(arena, &tmp, src,
+        \\42
+        \\
+    );
+}
+
 test "e2e: run std.sync Mutex with threads" {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();

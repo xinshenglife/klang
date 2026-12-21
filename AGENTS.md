@@ -4,9 +4,9 @@
 
 ## 目标
 
-按 `docs/spec-v1.1.md` 实现 klang 语言编译器与工具链。当前处于里程碑 54a：Zig 0.17.1 实现，进程内 LLVM-C API 完成 IR 解析/验证/优化/目标文件生成，`zig cc` 负责链接；在里程碑 53 基础上 `std.task` 支持 worker 返回值向 `Task.join()` 传播。
+按 `docs/spec-v1.1.md` 实现 klang 语言编译器与工具链。当前处于里程碑 54b：Zig 0.17.1 实现，进程内 LLVM-C API 完成 IR 解析/验证/优化/目标文件生成，`zig cc` 负责链接；在里程碑 54a 基础上 `std.task` 改为固定工作线程池调度，任务在池线程栈上执行。
 
-## 边界（里程碑 54a 已实现）
+## 边界（里程碑 54b 已实现）
 
 - 类型：`void`、`bool`、`i8/i16/i32/i64/i128`、`u8/u16/u32/u64/u128`、`usize`(=u64)、`isize`(=i64)、`f16/f32/f64/f128`、`[]const u8`（字符串/字节切片）、`[N]T`、`[]T`/`[]const T`、`*T`/`*const T`、函数类型 `fn(T1, T2) R`、元组类型 `(T1, T2)`、命名结构体、错误集 `error{...}` 与并集 `A | B`、`Result(T, E)`、`Optional(T)`、`interface` 类型。
 - 顶层声明：`const Name = struct { field: Type, ... }`、`const Name = error{Tag, ...}`、`interface Name { fn method(self: *Self, ...) Ret ... }`、函数；接收者方法语法 `fn (self: T) name(...) Ret { ... }` 等价于首参 `self: T` 的普通函数；同名方法可按接收者类型区分。
@@ -27,7 +27,7 @@
 - 函数类型与函数值：类型语法 `fn(T1, T2) R`；非捕获函数字面量 `fn(x: T) R { ... }` 与具名非方法函数名均可作为函数值（LLVM 函数指针 `ptr`），可赋给变量、作为参数/返回值、通过变量或参数调用；函数字面量体不可引用外层局部变量；泛型函数体内函数字面量随单态化克隆。
 - 元组与 `std.iter`：元组类型 `(T1, T2, ...)` 与元组字面量 `(e1, e2, ...)` / 位置复合字面量 `. { e1, e2, ... }`（期望元组类型上下文逐元素按字段类型检查，元素不得为 `void`），用 `.0`/`.1` 等数字字段访问；`std.iter.zip(a, b)` 返回 `(A, B)` 元组迭代器（长度取两者较短者），`std.iter.enumerate(src)` 返回 `(usize, T)` 元组迭代器，`std.iter.filter(src, pred)` 返回满足 `fn(T) bool` 谓词的元素迭代器；源支持数组（自动退化为切片）、切片、字符串、整数范围 `a..b`、带 `iterate`/`next` 协议的自定义可迭代类型（或直接带 `next` 的迭代器类型）以及 `std.iter` 组合子结果，结果可直接用于 `for` 或存入变量后迭代，迭代器内部惰性保存源状态实现流式缓冲。
 - 线程 `std.thread`：内置 `ThreadError = error{SpawnFailed}`；`std.thread.spawn(worker, args)` 要求 `worker` 为函数值且返回 `Result(void, E)`、`args` 为与 `worker` 参数逐项匹配的元组（常写作 `. { ... }`），返回 `Result(Thread, ThreadError)`；`Thread.join()` 等待线程结束并返回 `Result(void, ThreadError)`；通过 `pthread_create`/`pthread_join` 启动与回收 OS 线程，worker 返回值不向 `join` 传播。
-- 任务 `std.task`：内置 `TaskError = error{SpawnFailed}`；`std.task.spawn(worker, args)` 要求 `worker` 返回任意 `Result(T, E)`、`args` 为逐项匹配元组，返回 `Result(Task, TaskError)`；`Task.join()` 等待线程结束并返回 `Result(T, TaskError)`，成功时传播 worker 的 ok 载荷，worker 失败或线程 join 失败时返回 `.SpawnFailed`；当前以 OS 线程实现任务执行，未提供栈式协程调度器与线程池。
+- 任务 `std.task`：内置 `TaskError = error{SpawnFailed}`；`std.task.spawn(worker, args)` 要求 `worker` 返回任意 `Result(T, E)`、`args` 为逐项匹配元组，返回 `Result(Task, TaskError)`；`Task.join()` 等待任务完成并返回 `Result(T, TaskError)`，成功时传播 worker 的 ok 载荷，worker 失败或调度失败时返回 `.SpawnFailed`；运行时维护固定 4 个 OS 工作线程与 1024 槽环形任务队列（惰性初始化），任务在池线程栈上按提交顺序执行，`join` 通过每任务互斥锁/条件变量等待完成；未提供用户态栈切换协程。
 - 互斥锁 `std.sync.Mutex`：类型名可用于 `std.sync.Mutex`/`*std.sync.Mutex` 标注；`std.sync.Mutex.init()` 在堆上初始化 `pthread_mutex_t` 并返回 Mutex 值；实例方法 `lock()`、`unlock()`、`tryLock()`（非阻塞加锁，成功返回 `true`，已被占用返回 `false`）、`deinit()`（`deinit` 销毁并释放内部内存）；方法接收者支持值与指针。
 - 读写锁 `std.sync.RwLock`：类型名可用于 `std.sync.RwLock`/`*std.sync.RwLock` 标注；`std.sync.RwLock.init()` 初始化堆上互斥锁与条件变量并返回 RwLock 值；实例方法 `lockRead()`、`unlockRead()`、`lockWrite()`、`unlockWrite()`、`deinit()`；多读者并发、单写者互斥（写者优先，避免写者饥饿）；方法接收者支持值与指针。
 - 条件变量 `std.sync.Condvar`：类型名可用于 `std.sync.Condvar`/`*std.sync.Condvar` 标注；`std.sync.Condvar.init()` 初始化堆上 `pthread_cond_t` 并返回 Condvar 值；实例方法 `wait(mutex)`（接受 `std.sync.Mutex` 或 `*std.sync.Mutex`，底层 `pthread_cond_wait`）、`signal()`、`broadcast()`、`deinit()`；方法接收者支持值与指针。
@@ -50,7 +50,7 @@
 
 ## 非目标（当前里程碑不做）
 
-通用 comptime 解释器、comptime 值参数/编译期函数、泛型结构体与泛型接口（如 `Iterator(Item)`）及关联类型 `type Item`、联网下载/注册表与 `klang get` 网络拉取、语义化版本范围求解（仅精确版本）、Git 依赖、签名校验、并发下载、子包导入根包、跨包静态结构体方法、`build.klang`、库产物的跨模块链接消费、字段级 `pub`、线程/协程、`f128` 打印的 double 精度限制、`ArrayList` 的 `swapRemove` 之外更完整的标准库容器方法与 `ArrayListUnmanaged`、`Allocator` 自定义分配器、带 payload 错误结构打印、跨模块 ABI、`klang mod tidy` 联网补齐缺失依赖；泛型类型实参仅支持具名类型标识符且需显式写出；使用 `Self` 非接收者位置的接口仅支持静态分发，`Interface.from` 第二参数仅支持指向具体值的指针；捕获型闭包、匿名函数递归、泛型函数值、`Result.context` 的字符串/动态载荷上下文；元组解构语法；`Atomic` 的非整数/128 位原子、栈式协程调度器、线程池、worker 返回值向 `join` 传播、跨目标线程/任务运行。
+通用 comptime 解释器、comptime 值参数/编译期函数、泛型结构体与泛型接口（如 `Iterator(Item)`）及关联类型 `type Item`、联网下载/注册表与 `klang get` 网络拉取、语义化版本范围求解（仅精确版本）、Git 依赖、签名校验、并发下载、子包导入根包、跨包静态结构体方法、`build.klang`、库产物的跨模块链接消费、字段级 `pub`、线程/协程、`f128` 打印的 double 精度限制、`ArrayList` 的 `swapRemove` 之外更完整的标准库容器方法与 `ArrayListUnmanaged`、`Allocator` 自定义分配器、带 payload 错误结构打印、跨模块 ABI、`klang mod tidy` 联网补齐缺失依赖；泛型类型实参仅支持具名类型标识符且需显式写出；使用 `Self` 非接收者位置的接口仅支持静态分发，`Interface.from` 第二参数仅支持指向具体值的指针；捕获型闭包、匿名函数递归、泛型函数值、`Result.context` 的字符串/动态载荷上下文；元组解构语法；`Atomic` 的非整数/128 位原子、用户态栈切换协程、跨目标线程/任务运行。
 
 ## 命令
 
