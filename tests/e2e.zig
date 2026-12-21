@@ -2275,3 +2275,329 @@ test "e2e: build errors for custom iterator protocol" {
         \\
     , "for binding type 'u8' does not match element type 'i32'");
 }
+
+test "e2e: run subpackage imports and pub declarations" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "net");
+    try tmp.dir.createDirPath(io, "tcp");
+
+    const mod_src = "module github.com/user1/pkgrun\nversion v1.0.0\n";
+    const util_src =
+        \\pub fn double(x: i32) i32 {
+        \\    return x * 2
+        \\}
+        \\
+    ;
+    const http_src =
+        \\import (
+        \\    github.com/user1/pkgrun/tcp
+        \\)
+        \\pub fn helper(x: i32) i32 {
+        \\    return double(x)
+        \\}
+        \\pub fn combined(x: i32) i32 {
+        \\    return double(x) + tcp.calc.triple(x)
+        \\}
+        \\pub const Point = struct {
+        \\    x: i32,
+        \\}
+        \\pub fn (self: *Point) bump(dx: i32) void {
+        \\    self.x += dx
+        \\}
+        \\pub interface Adder {
+        \\    fn add(self: *Self, v: i32) i32
+        \\}
+        \\pub fn (self: *Point) add(v: i32) i32 {
+        \\    self.x += v
+        \\    return self.x
+        \\}
+        \\pub interface Ordered {
+        \\    fn gt(self: Self, other: Self) bool
+        \\}
+        \\pub fn (self: i32) gt(other: i32) bool {
+        \\    return self > other
+        \\}
+        \\pub fn max(comptime T: type where T: Ordered, a: T, b: T) T {
+        \\    return if (a.gt(b)) a else b
+        \\}
+        \\
+    ;
+    const calc_src =
+        \\pub fn triple(x: i32) i32 {
+        \\    return x * 3
+        \\}
+        \\
+    ;
+    const main_src =
+        \\import github.com/user1/pkgrun/net
+        \\import github.com/user1/pkgrun/tcp
+        \\fn main() void {
+        \\    std.io.println(net.http.helper(21))
+        \\    std.io.println(net.http.combined(4))
+        \\    std.io.println(tcp.calc.triple(3))
+        \\    var p: net.http.Point = net.http.Point{ .x = 1 }
+        \\    p.bump(4)
+        \\    std.io.println(p.x)
+        \\    const g: net.http.Adder = net.http.Adder.from(net.http.Point, &p)
+        \\    std.io.println(g.add(5))
+        \\    std.io.println(net.http.max(i32, 3, 7))
+        \\}
+        \\
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "klang.mod", .data = mod_src });
+    try tmp.dir.writeFile(io, .{ .sub_path = "net/util.klang", .data = util_src });
+    try tmp.dir.writeFile(io, .{ .sub_path = "net/http.klang", .data = http_src });
+    try tmp.dir.writeFile(io, .{ .sub_path = "tcp/calc.klang", .data = calc_src });
+    try tmp.dir.writeFile(io, .{ .sub_path = "main.klang", .data = main_src });
+
+    const res = try runKlang(arena, tmp.dir, &.{"run"});
+    defer gpa.free(res.stdout);
+    defer gpa.free(res.stderr);
+    try expectExit(res, 0);
+    try std.testing.expectEqualStrings("", res.stderr);
+    try std.testing.expectEqualStrings("42\n20\n9\n5\n10\n7\n", try normalizeNewlines(arena, res.stdout));
+}
+
+test "e2e: build errors for subpackage private declarations" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "net");
+
+    const mod_src = hello_mod;
+    const http_src =
+        \\fn secret() i32 {
+        \\    return 1
+        \\}
+        \\const Hidden = struct {
+        \\    x: i32,
+        \\}
+        \\pub const Box = struct {
+        \\    x: i32,
+        \\}
+        \\fn (self: *Box) hidden() i32 {
+        \\    return self.x
+        \\}
+        \\
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "klang.mod", .data = mod_src });
+    try tmp.dir.writeFile(io, .{ .sub_path = "net/http.klang", .data = http_src });
+
+    try expectBuildError(arena, &tmp,
+        \\import github.com/klang-lang/examples/myapp/net
+        \\fn main() void {
+        \\    std.io.println(net.http.secret())
+        \\}
+        \\
+    , "function 'secret' is private to its file");
+
+    try expectBuildError(arena, &tmp,
+        \\import github.com/klang-lang/examples/myapp/net
+        \\fn main() void {
+        \\    const h: net.http.Hidden = .{ .x = 1 }
+        \\}
+        \\
+    , "type 'Hidden' is private to its file");
+
+    try expectBuildError(arena, &tmp,
+        \\import github.com/klang-lang/examples/myapp/net
+        \\fn main() void {
+        \\    var b: net.http.Box = .{ .x = 1 }
+        \\    std.io.println(b.hidden())
+        \\}
+        \\
+    , "function 'hidden' is private to its file");
+
+    try expectBuildError(arena, &tmp,
+        \\import github.com/klang-lang/examples/myapp/net
+        \\fn main() void {
+        \\    const x: i32 = net.http.missing
+        \\}
+        \\
+    , "unknown declaration 'net.http.missing'");
+}
+
+test "e2e: build errors for subpackage import resolution" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try writeProject(&tmp,
+            \\import github.com/klang-lang/examples/myapp/missing
+            \\fn main() void {
+            \\}
+            \\
+        );
+        const res = try runKlang(arena, tmp.dir, &.{"build"});
+        defer gpa.free(res.stdout);
+        defer gpa.free(res.stderr);
+        try expectExit(res, 1);
+        try expectContains(res.stderr, "unknown package 'github.com/klang-lang/examples/myapp/missing'");
+    }
+
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.createDirPath(io, "net");
+        try tmp.dir.writeFile(io, .{ .sub_path = "net/http.klang", .data = "pub fn a() i32 {\n    return 1\n}\n" });
+        try writeProject(&tmp,
+            \\import github.com/klang-lang/examples/myapp/net
+            \\import github.com/klang-lang/examples/myapp/net
+            \\fn main() void {
+            \\}
+            \\
+        );
+        const res = try runKlang(arena, tmp.dir, &.{"build"});
+        defer gpa.free(res.stdout);
+        defer gpa.free(res.stderr);
+        try expectExit(res, 1);
+        try expectContains(res.stderr, "duplicate import alias 'net'");
+    }
+
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try writeProject(&tmp,
+            \\import github.com/klang-lang/examples/myapp
+            \\fn main() void {
+            \\}
+            \\
+        );
+        const res = try runKlang(arena, tmp.dir, &.{"build"});
+        defer gpa.free(res.stdout);
+        defer gpa.free(res.stderr);
+        try expectExit(res, 1);
+        try expectContains(res.stderr, "cannot import module root package 'github.com/klang-lang/examples/myapp'");
+    }
+
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.createDirPath(io, "net");
+        try tmp.dir.createDirPath(io, "tcp");
+        try tmp.dir.writeFile(io, .{ .sub_path = "klang.mod", .data = "module github.com/user1/cyclepkg\nversion v1.0.0\n" });
+        try tmp.dir.writeFile(io, .{ .sub_path = "net/http.klang", .data = "import github.com/user1/cyclepkg/tcp\npub fn a() i32 {\n    return 1\n}\n" });
+        try tmp.dir.writeFile(io, .{ .sub_path = "tcp/tcp.klang", .data = "import github.com/user1/cyclepkg/net\npub fn b() i32 {\n    return 2\n}\n" });
+        try tmp.dir.writeFile(io, .{ .sub_path = "main.klang", .data = "fn main() void {\n}\n" });
+        const res = try runKlang(arena, tmp.dir, &.{"build"});
+        defer gpa.free(res.stdout);
+        defer gpa.free(res.stderr);
+        try expectExit(res, 1);
+        try expectContains(res.stderr, "circular module dependency: net -> tcp -> net");
+    }
+}
+
+test "e2e: test command includes subpackage pub declarations" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "net");
+
+    const mod_src = "module github.com/user1/testpkg\nversion v1.0.0\n";
+    const http_src =
+        \\pub fn twice(x: i32) i32 {
+        \\    return x * 2
+        \\}
+        \\
+    ;
+    const main_src =
+        \\import github.com/user1/testpkg/net
+        \\fn main() void {
+        \\    std.io.println(net.http.twice(21))
+        \\}
+        \\
+    ;
+    const test_src =
+        \\import github.com/user1/testpkg/net
+        \\fn main() void {
+        \\    const v: i32 = net.http.twice(21)
+        \\    if (v != 42) {
+        \\        std.io.println("bad")
+        \\    }
+        \\}
+        \\
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "klang.mod", .data = mod_src });
+    try tmp.dir.writeFile(io, .{ .sub_path = "net/http.klang", .data = http_src });
+    try tmp.dir.writeFile(io, .{ .sub_path = "main.klang", .data = main_src });
+    try tmp.dir.writeFile(io, .{ .sub_path = "util_test.klang", .data = test_src });
+
+    const res = try runKlang(arena, tmp.dir, &.{"test"});
+    defer gpa.free(res.stdout);
+    defer gpa.free(res.stderr);
+    try expectExit(res, 0);
+    try std.testing.expectEqualStrings("", res.stderr);
+    try std.testing.expectEqualStrings("ok util_test.klang\n", try normalizeNewlines(arena, res.stdout));
+}
+
+test "e2e: fmt subpackage imports idempotent and runnable" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "net");
+    try tmp.dir.createDirPath(io, "tcp");
+
+    const mod_src = "module github.com/user1/fmtpkg\nversion v1.0.0\n";
+    const http_src =
+        \\pub fn answer() i32 {
+        \\    return 42
+        \\}
+        \\
+    ;
+    const tcp_src =
+        \\pub fn two() i32 {
+        \\    return 2
+        \\}
+        \\
+    ;
+    const main_src =
+        \\import github.com/user1/fmtpkg/tcp
+        \\import (
+        \\    github.com/user1/fmtpkg/net
+        \\)
+        \\fn main()void{
+        \\std.io.println(net.http.answer()+tcp.t.two())
+        \\}
+        \\
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "klang.mod", .data = mod_src });
+    try tmp.dir.writeFile(io, .{ .sub_path = "net/http.klang", .data = http_src });
+    try tmp.dir.writeFile(io, .{ .sub_path = "tcp/t.klang", .data = tcp_src });
+    try tmp.dir.writeFile(io, .{ .sub_path = "main.klang", .data = main_src });
+
+    const w = try runKlang(arena, tmp.dir, &.{ "fmt", "-w", "main.klang" });
+    defer gpa.free(w.stdout);
+    defer gpa.free(w.stderr);
+    try expectExit(w, 0);
+    try std.testing.expectEqualStrings("", w.stderr);
+
+    const formatted = try tmp.dir.readFileAlloc(io, "main.klang", arena, .limited(1 << 20));
+    try expectContains(formatted, "import github.com/user1/fmtpkg/tcp\nimport (\n    github.com/user1/fmtpkg/net\n)\n");
+
+    const d = try runKlang(arena, tmp.dir, &.{ "fmt", "-d", "main.klang" });
+    defer gpa.free(d.stdout);
+    defer gpa.free(d.stderr);
+    try expectExit(d, 0);
+    try std.testing.expectEqualStrings("", d.stdout);
+    try std.testing.expectEqualStrings("", d.stderr);
+
+    const res = try runKlang(arena, tmp.dir, &.{"run"});
+    defer gpa.free(res.stdout);
+    defer gpa.free(res.stderr);
+    try expectExit(res, 0);
+    try std.testing.expectEqualStrings("", res.stderr);
+    try std.testing.expectEqualStrings("44\n", try normalizeNewlines(arena, res.stdout));
+}

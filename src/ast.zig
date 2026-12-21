@@ -177,11 +177,18 @@ pub const InterfaceDecl = struct {
     file_id: u32 = 0,
 };
 
+pub const ImportDecl = struct {
+    path: []const u8,
+    loc: Loc,
+    file_id: u32 = 0,
+};
+
 pub const Program = struct {
     structs: []const StructDecl = &.{},
     error_sets: []const ErrorSetDecl = &.{},
     interfaces: []const InterfaceDecl = &.{},
     funcs: []const Func = &.{},
+    imports: []const ImportDecl = &.{},
 };
 
 pub const TypeSubst = std.StringHashMapUnmanaged([]const u8);

@@ -70,10 +70,78 @@ pub fn format(allocator: std.mem.Allocator, source: []const u8) error{OutOfMemor
     var prev_line: u32 = 0;
     var fn_header = false;
     var capture_open = false;
+    const ImportMode = enum { none, pending, single_path, group };
+    var import_mode: ImportMode = .none;
 
     var i: usize = 0;
     while (i < tokens.items.len) : (i += 1) {
         const tok = tokens.items[i];
+        if (tok.kind == .keyword_import) {
+            if (!at_line_start and tok.line > prev_line) {
+                try buf.append(allocator, '\n');
+                at_line_start = true;
+            }
+            if (at_line_start) {
+                if (prev_line != 0 and tok.line > prev_line + 1) try buf.append(allocator, '\n');
+                try appendIndent(allocator, &buf, depth);
+                at_line_start = false;
+            } else if (needsSpace(prev, tok.kind, prev_unary)) {
+                try buf.append(allocator, ' ');
+            }
+            try buf.appendSlice(allocator, tok.lexeme);
+            prev = tok.kind;
+            prev_unary = false;
+            prev_line = tok.line;
+            import_mode = .pending;
+            continue;
+        }
+        if (import_mode == .pending) {
+            if (tok.kind == .l_paren) {
+                try buf.appendSlice(allocator, " (\n");
+                depth += 1;
+                at_line_start = true;
+                prev = null;
+                prev_unary = false;
+                prev_line = tok.line;
+                import_mode = .group;
+                continue;
+            }
+            import_mode = .single_path;
+        }
+        if (import_mode == .single_path or import_mode == .group) {
+            if (import_mode == .group and tok.kind == .r_paren) {
+                if (!at_line_start) try buf.append(allocator, '\n');
+                if (depth > 0) depth -= 1;
+                try appendIndent(allocator, &buf, depth);
+                try buf.appendSlice(allocator, ")\n");
+                at_line_start = true;
+                prev = null;
+                prev_unary = false;
+                prev_line = tok.line;
+                import_mode = .none;
+                continue;
+            }
+            if (import_mode == .single_path and tok.line != prev_line) {
+                import_mode = .none;
+            } else {
+                if (import_mode == .group and tok.line > prev_line) {
+                    if (!at_line_start) try buf.append(allocator, '\n');
+                    at_line_start = true;
+                }
+                if (import_mode == .single_path and prev != null and prev.? == .keyword_import) {
+                    try buf.append(allocator, ' ');
+                }
+                if (at_line_start) {
+                    try appendIndent(allocator, &buf, depth);
+                    at_line_start = false;
+                }
+                try buf.appendSlice(allocator, tok.lexeme);
+                prev = tok.kind;
+                prev_unary = false;
+                prev_line = tok.line;
+                continue;
+            }
+        }
         if (tok.kind == .pipe) {
             if (!capture_open and prev != null and prev.? == .fat_arrow) {
                 if (!at_line_start and needsSpace(prev, tok.kind, prev_unary)) {

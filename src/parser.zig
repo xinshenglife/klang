@@ -106,17 +106,52 @@ pub const Parser = struct {
         var error_sets: std.ArrayList(ast.ErrorSetDecl) = .empty;
         var interfaces: std.ArrayList(ast.InterfaceDecl) = .empty;
         var funcs: std.ArrayList(ast.Func) = .empty;
+        var imports: std.ArrayList(ast.ImportDecl) = .empty;
         errdefer {
             structs.deinit(self.allocator);
             error_sets.deinit(self.allocator);
             interfaces.deinit(self.allocator);
             funcs.deinit(self.allocator);
+            imports.deinit(self.allocator);
         }
         while (true) {
             const tok = self.peek();
             if (tok.kind == .eof) break;
             if (tok.kind == .semicolon) {
                 return self.fail(locOf(tok), "semicolons are not allowed in klang");
+            }
+            if (tok.kind == .keyword_import) {
+                _ = self.nextToken();
+                if (self.peek().kind == .l_paren) {
+                    _ = self.nextToken();
+                    while (self.peek().kind != .r_paren) {
+                        if (self.peek().kind == .eof) {
+                            return self.fail(locOf(tok), "unterminated import group: expected ')'");
+                        }
+                        if (self.peek().kind == .semicolon) {
+                            return self.fail(locOf(self.peek()), "semicolons are not allowed in klang");
+                        }
+                        const path_tok = self.peek();
+                        const path = try self.parseImportPath();
+                        try imports.append(self.allocator, .{
+                            .path = path,
+                            .loc = locOf(path_tok),
+                            .file_id = self.file_id,
+                        });
+                    }
+                    _ = self.nextToken();
+                    try self.checkNoSemicolon();
+                } else {
+                    const path_tok = self.peek();
+                    const path = try self.parseImportPath();
+                    try imports.append(self.allocator, .{
+                        .path = path,
+                        .loc = locOf(path_tok),
+                        .file_id = self.file_id,
+                    });
+                    try self.checkNoSemicolon();
+                }
+                continue;
             }
             var is_pub = false;
             if (tok.kind == .keyword_pub) {
@@ -158,7 +193,41 @@ pub const Parser = struct {
             .error_sets = try error_sets.toOwnedSlice(self.allocator),
             .interfaces = try interfaces.toOwnedSlice(self.allocator),
             .funcs = try funcs.toOwnedSlice(self.allocator),
+            .imports = try imports.toOwnedSlice(self.allocator),
         };
+    }
+
+    fn parseImportPath(self: *Parser) error{ Syntax, OutOfMemory }![]const u8 {
+        const first = try self.expect(.identifier, "expected import path");
+        var buf: std.ArrayList(u8) = .empty;
+        errdefer buf.deinit(self.allocator);
+        try buf.appendSlice(self.allocator, first.lexeme);
+        while (true) {
+            const sep = self.peek();
+            if (sep.kind != .dot and sep.kind != .slash and sep.kind != .minus) break;
+            if (sep.line != first.line) break;
+            const next = self.peekAt(1);
+            if (next.line != first.line) break;
+            if (next.kind != .identifier and next.kind != .int_literal) break;
+            _ = self.nextToken();
+            _ = self.nextToken();
+            try buf.append(self.allocator, if (sep.kind == .dot) '.' else if (sep.kind == .slash) '/' else '-');
+            try buf.appendSlice(self.allocator, next.lexeme);
+        }
+        return buf.toOwnedSlice(self.allocator);
+    }
+
+    fn parseDottedName(self: *Parser, first: lexer.Token) error{ Syntax, OutOfMemory }![]const u8 {
+        var buf: std.ArrayList(u8) = .empty;
+        errdefer buf.deinit(self.allocator);
+        try buf.appendSlice(self.allocator, first.lexeme);
+        while (self.peek().kind == .dot and self.peekAt(1).kind == .identifier) {
+            _ = self.nextToken();
+            const seg = self.nextToken();
+            try buf.append(self.allocator, '.');
+            try buf.appendSlice(self.allocator, seg.lexeme);
+        }
+        return buf.toOwnedSlice(self.allocator);
     }
 
     fn parseInterfaceDecl(self: *Parser, is_pub: bool) error{ Syntax, OutOfMemory }!ast.InterfaceDecl {
@@ -315,7 +384,7 @@ pub const Parser = struct {
                     }
                     _ = try self.expect(.colon, "expected ':' after 'where' parameter name");
                     const iface_tok = try self.expect(.identifier, "expected interface name in 'where' constraint");
-                    constraint = iface_tok.lexeme;
+                    constraint = try self.parseDottedName(iface_tok);
                 }
                 try params.append(self.allocator, .{
                     .name = p_name.lexeme,
@@ -431,6 +500,7 @@ pub const Parser = struct {
                 if (std.mem.eql(u8, tok.lexeme, "type") and self.peek().kind != .l_paren) {
                     return .{ .type_kw = .{ .loc = loc } };
                 }
+                const full_name = try self.parseDottedName(tok);
                 if (self.peek().kind == .l_paren) {
                     _ = self.nextToken();
                     var args: std.ArrayList(*ast.TypeExpr) = .empty;
@@ -448,9 +518,9 @@ pub const Parser = struct {
                         }
                     }
                     _ = try self.expect(.r_paren, "expected ')' after type arguments");
-                    return .{ .generic = .{ .name = tok.lexeme, .args = try args.toOwnedSlice(self.allocator), .loc = loc } };
+                    return .{ .generic = .{ .name = full_name, .args = try args.toOwnedSlice(self.allocator), .loc = loc } };
                 }
-                return .{ .named = .{ .name = tok.lexeme, .loc = loc } };
+                return .{ .named = .{ .name = full_name, .loc = loc } };
             },
             else => return self.fail(loc, "expected type"),
         }
@@ -941,15 +1011,27 @@ pub const Parser = struct {
                         .name = name_tok.lexeme,
                     } });
                 }
-            } else if (tok.kind == .l_brace and expr.kind == .ident) {
+            } else if (tok.kind == .l_brace) {
+                const path = try self.exprAsPath(expr) orelse break;
                 const entries = try self.parseCompositeEntries();
                 expr = try self.makeExpr(expr.loc, .{ .composite = .{
-                    .type_name = expr.kind.ident,
+                    .type_name = path,
                     .entries = entries,
                 } });
             } else break;
         }
         return expr;
+    }
+
+    fn exprAsPath(self: *Parser, expr: *const ast.Expr) error{OutOfMemory}!?[]const u8 {
+        switch (expr.kind) {
+            .ident => |name| return name,
+            .field => |f| {
+                const base = try self.exprAsPath(f.base) orelse return null;
+                return try std.fmt.allocPrint(self.allocator, "{s}.{s}", .{ base, f.name });
+            },
+            else => return null,
+        }
     }
 
     fn parsePrimary(self: *Parser) error{ Syntax, OutOfMemory }!*ast.Expr {
@@ -1179,6 +1261,35 @@ test "parse generic function where constraint and if expression" {
     try std.testing.expectEqualStrings("a", ie.then_expr.kind.ident);
     try std.testing.expectEqualStrings("b", ie.else_expr.kind.ident);
     try std.testing.expectEqualStrings("gt", ie.cond.kind.method_call.name);
+}
+
+test "parse import statements and dotted types" {
+    const allocator = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const src =
+        \\import github.com/user1/app/net
+        \\import (
+        \\    github.com/user1/app/tcp
+        \\)
+        \\fn main() void {
+        \\    var p: net.http.Point = net.http.Point{ .x = 1 }
+        \\}
+        \\
+    ;
+    var p = Parser.init(a, src);
+    p.file_id = 2;
+    const program = try p.parse();
+    try std.testing.expectEqual(@as(usize, 2), program.imports.len);
+    try std.testing.expectEqualStrings("github.com/user1/app/net", program.imports[0].path);
+    try std.testing.expectEqualStrings("github.com/user1/app/tcp", program.imports[1].path);
+    try std.testing.expectEqual(@as(u32, 2), program.imports[0].file_id);
+    const main_fn = program.funcs[0];
+    const var_decl = main_fn.body.stmts[0].kind.var_decl;
+    try std.testing.expectEqualStrings("net.http.Point", var_decl.ty.?.named.name);
+    try std.testing.expectEqualStrings("net.http.Point", var_decl.init.kind.composite.type_name.?);
 }
 
 test "parse pub declarations and file id" {
