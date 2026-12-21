@@ -713,6 +713,202 @@ pub fn modDownload(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, stderr:
     return get(arena, io, stdout, stderr, klang_path);
 }
 
+fn appendDocType(out: *std.ArrayList(u8), arena: std.mem.Allocator, te: ast.TypeExpr) !void {
+    switch (te) {
+        .named => |n| try out.appendSlice(arena, n.name),
+        .type_kw => try out.appendSlice(arena, "type"),
+        .slice => |s| {
+            try out.appendSlice(arena, "[]");
+            if (s.is_const) try out.appendSlice(arena, "const ");
+            try appendDocType(out, arena, s.elem.*);
+        },
+        .array => |a| {
+            try out.print(arena, "[{s}]", .{a.len});
+            try appendDocType(out, arena, a.elem.*);
+        },
+        .pointer => |p| {
+            try out.appendSlice(arena, "*");
+            if (p.is_const) try out.appendSlice(arena, "const ");
+            try appendDocType(out, arena, p.elem.*);
+        },
+        .error_set => |es| {
+            try out.appendSlice(arena, "error{");
+            for (es.tags, 0..) |tag, i| {
+                if (i > 0) try out.appendSlice(arena, ", ");
+                try out.appendSlice(arena, tag);
+            }
+            try out.appendSlice(arena, "}");
+        },
+        .error_union => |u| {
+            try appendDocType(out, arena, u.lhs.*);
+            try out.appendSlice(arena, " | ");
+            try appendDocType(out, arena, u.rhs.*);
+        },
+        .generic => |g| {
+            try out.appendSlice(arena, g.name);
+            try out.appendSlice(arena, "(");
+            for (g.args, 0..) |arg, i| {
+                if (i > 0) try out.appendSlice(arena, ", ");
+                try appendDocType(out, arena, arg.*);
+            }
+            try out.appendSlice(arena, ")");
+        },
+    }
+}
+
+fn docTypeString(arena: std.mem.Allocator, te: ast.TypeExpr) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    try appendDocType(&out, arena, te);
+    return out.toOwnedSlice(arena);
+}
+
+fn writeDocProgram(arena: std.mem.Allocator, stdout: *Io.Writer, program: ast.Program) !void {
+    for (program.funcs) |f| {
+        if (f.is_pub) try stdout.writeAll("pub ");
+        try stdout.print("fn {s}(", .{f.name});
+        for (f.params, 0..) |p, i| {
+            if (i > 0) try stdout.writeAll(", ");
+            if (p.is_comptime) try stdout.writeAll("comptime ");
+            try stdout.print("{s}: {s}", .{ p.name, try docTypeString(arena, p.ty) });
+            if (p.constraint) |c| try stdout.print(" where {s}: {s}", .{ p.name, c });
+        }
+        try stdout.print(") {s}\n", .{try docTypeString(arena, f.return_type)});
+    }
+    for (program.structs) |s| {
+        if (s.is_pub) try stdout.writeAll("pub ");
+        try stdout.print("const {s} = struct {{\n", .{s.name});
+        for (s.fields) |field| {
+            try stdout.print("    {s}: {s}\n", .{ field.name, try docTypeString(arena, field.ty) });
+        }
+        try stdout.writeAll("}\n");
+    }
+    for (program.error_sets) |es| {
+        if (es.is_pub) try stdout.writeAll("pub ");
+        try stdout.print("const {s} = error{{", .{es.name});
+        for (es.tags, 0..) |tag, i| {
+            if (i > 0) try stdout.writeAll(", ");
+            try stdout.writeAll(tag);
+        }
+        try stdout.writeAll("}\n");
+    }
+    for (program.interfaces) |iface| {
+        if (iface.is_pub) try stdout.writeAll("pub ");
+        try stdout.print("interface {s} {{\n", .{iface.name});
+        for (iface.methods) |m| {
+            try stdout.print("    fn {s}(", .{m.name});
+            for (m.params, 0..) |p, i| {
+                if (i > 0) try stdout.writeAll(", ");
+                try stdout.print("{s}: {s}", .{ p.name, try docTypeString(arena, p.ty) });
+            }
+            try stdout.print(") {s}\n", .{try docTypeString(arena, m.return_type)});
+        }
+        try stdout.writeAll("}\n");
+    }
+}
+
+fn parseDocSource(arena: std.mem.Allocator, display: []const u8, source: []const u8, stderr: *Io.Writer) !?ast.Program {
+    var p = parser.Parser.init(arena, source);
+    return p.parse() catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Syntax => {
+            const d = p.diagnostic.?;
+            try stderr.print("{s}:{d}:{d}: error: {s}\n", .{ display, d.line, d.col, d.message });
+            return null;
+        },
+    };
+}
+
+pub fn doc(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, stderr: *Io.Writer, klang_path: []const u8, pkg: ?[]const u8) !u8 {
+    const cwd_dir = Io.Dir.cwd();
+    const manifest = loadManifest(arena, io, cwd_dir, stderr) catch |err| switch (err) {
+        error.Reported => return 1,
+        else => return err,
+    };
+    if (pkg) |name| {
+        var matched_req: ?mod.Require = null;
+        for (manifest.requires) |req| {
+            if (req.alias) |a| {
+                if (std.mem.eql(u8, a, name)) {
+                    matched_req = req;
+                    break;
+                }
+            }
+            if (std.mem.eql(u8, req.module, name) or std.mem.eql(u8, mod.artifactName(req.module), name)) {
+                matched_req = req;
+                break;
+            }
+        }
+        if (matched_req) |req| {
+            const version_dir = try std.fs.path.join(arena, &.{ klang_path, "pkg", "mod", req.module, req.version });
+            var dir = cwd_dir.openDir(io, version_dir, .{ .iterate = true }) catch {
+                try stderr.print("error: missing package '{s}@{s}' in klang_path\n", .{ req.module, req.version });
+                return 1;
+            };
+            defer dir.close(io);
+            var files: std.ArrayList([]const u8) = .empty;
+            var src_dir_opt = dir.openDir(io, "src", .{ .iterate = true }) catch null;
+            const walk_root = if (src_dir_opt) |*sd| sd else &dir;
+            defer if (src_dir_opt) |*sd| sd.close(io);
+            var walker = walk_root.walk(arena) catch |err| {
+                try stderr.print("error: cannot walk package '{s}@{s}': {s}\n", .{ req.module, req.version, @errorName(err) });
+                return 1;
+            };
+            defer walker.deinit();
+            while (true) {
+                const maybe_entry = walker.next(io) catch |err| {
+                    try stderr.print("error: cannot walk package '{s}@{s}': {s}\n", .{ req.module, req.version, @errorName(err) });
+                    return 1;
+                };
+                const entry = maybe_entry orelse break;
+                if (entry.kind != .file or !std.mem.endsWith(u8, entry.path, ".klang")) continue;
+                try files.append(arena, try arena.dupe(u8, entry.path));
+            }
+            sortStrings(files.items);
+            try stdout.print("package {s}\n\n", .{name});
+            for (files.items) |rel| {
+                const source = walk_root.readFileAlloc(io, rel, arena, .limited(max_file_bytes)) catch |err| {
+                    try stderr.print("error: cannot read package '{s}@{s}' file '{s}': {s}\n", .{ req.module, req.version, rel, @errorName(err) });
+                    return 1;
+                };
+                const program = (try parseDocSource(arena, rel, source, stderr)) orelse return 1;
+                try writeDocProgram(arena, stdout, program);
+            }
+            return 0;
+        }
+        const all_paths = (try collectRootModuleFiles(arena, io, cwd_dir, stderr)) orelse return 1;
+        var filtered: std.ArrayList([]const u8) = .empty;
+        const prefix = try std.fmt.allocPrint(arena, "{s}/", .{name});
+        for (all_paths.items) |path| {
+            if (std.mem.startsWith(u8, path, prefix)) try filtered.append(arena, path);
+        }
+        if (filtered.items.len == 0) {
+            try stderr.print("error: package '{s}' not found\n", .{name});
+            return 1;
+        }
+        try stdout.print("package {s}\n\n", .{name});
+        for (filtered.items) |path| {
+            const source = (try readFile(io, cwd_dir, path, arena)) orelse {
+                try stderr.print("error: cannot read '{s}': file not found\n", .{path});
+                return 1;
+            };
+            const program = (try parseDocSource(arena, path, source, stderr)) orelse return 1;
+            try writeDocProgram(arena, stdout, program);
+        }
+        return 0;
+    }
+    const paths = (try collectRootModuleFiles(arena, io, cwd_dir, stderr)) orelse return 1;
+    try stdout.print("package {s}\n\n", .{mod.artifactName(manifest.module_path)});
+    for (paths.items) |path| {
+        const source = (try readFile(io, cwd_dir, path, arena)) orelse {
+            try stderr.print("error: cannot read '{s}': file not found\n", .{path});
+            return 1;
+        };
+        const program = (try parseDocSource(arena, path, source, stderr)) orelse return 1;
+        try writeDocProgram(arena, stdout, program);
+    }
+    return 0;
+}
+
 fn collectTidySourceFiles(arena: std.mem.Allocator, io: Io, cwd_dir: Io.Dir, stderr: *Io.Writer) !?std.ArrayList([]const u8) {
     var list: std.ArrayList([]const u8) = .empty;
     var dir = cwd_dir.openDir(io, ".", .{ .iterate = true }) catch |err| {

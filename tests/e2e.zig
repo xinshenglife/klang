@@ -3597,3 +3597,65 @@ test "e2e: run allocator dupe and realloc" {
         \\
     );
 }
+
+test "e2e: doc command prints declarations" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeNested(tmp.dir, "klang.mod", hello_mod);
+    try writeNested(tmp.dir, "main.klang",
+        \\pub const Point = struct {
+        \\    x: i32,
+        \\    y: i32,
+        \\}
+        \\pub const MyError = error{A, B}
+        \\pub interface Shape {
+        \\    fn area(self: *Self) i32
+        \\}
+        \\pub fn add(a: i32, b: i32) i32 {
+        \\    return a + b
+        \\}
+        \\fn main() void {
+        \\    std.io.println(add(1, 2))
+        \\}
+        \\
+    );
+    try writeNested(tmp.dir, "lib/math.klang",
+        \\pub fn twice(x: i32) i32 {
+        \\    return x * 2
+        \\}
+        \\
+    );
+    const res = try runKlang(arena, tmp.dir, &.{"doc"});
+    defer gpa.free(res.stdout);
+    defer gpa.free(res.stderr);
+    try expectExit(res, 0);
+    try expectContains(res.stdout, "package myapp");
+    try expectContains(res.stdout, "pub fn add(a: i32, b: i32) i32");
+    try expectContains(res.stdout, "pub const Point = struct {");
+    try expectContains(res.stdout, "    x: i32");
+    try expectContains(res.stdout, "pub const MyError = error{A, B}");
+    try expectContains(res.stdout, "pub interface Shape {");
+    try expectContains(res.stdout, "    fn area(self: *Self) i32");
+
+    const sub = try runKlang(arena, tmp.dir, &.{ "doc", "lib" });
+    defer gpa.free(sub.stdout);
+    defer gpa.free(sub.stderr);
+    try expectExit(sub, 0);
+    try expectContains(sub.stdout, "package lib");
+    try expectContains(sub.stdout, "pub fn twice(x: i32) i32");
+    try std.testing.expect(std.mem.indexOf(u8, sub.stdout, "fn add") == null);
+
+    const missing = try runKlang(arena, tmp.dir, &.{ "doc", "nope" });
+    defer gpa.free(missing.stdout);
+    defer gpa.free(missing.stderr);
+    try expectExit(missing, 1);
+    try expectContains(missing.stderr, "package 'nope' not found");
+
+    const extra = try runKlang(arena, tmp.dir, &.{ "doc", "a", "b" });
+    defer gpa.free(extra.stdout);
+    defer gpa.free(extra.stderr);
+    try expectExit(extra, 2);
+}

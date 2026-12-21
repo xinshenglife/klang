@@ -26,6 +26,7 @@ const usage =
     \\  test [-Dtarget=...] [-Doptimize=...]
     \\                          discover and run test files
     \\  get                     validate local cache and update klang.lock
+    \\  doc [package]           show declarations of the project or package
     \\  vet                     type-check current project without emitting artifacts
     \\  list                    list module dependencies and alias mappings
     \\  mod download            validate local dependency cache and update klang.lock
@@ -136,6 +137,13 @@ fn dispatch(
             return 2;
         }
         return driver.get(arena, io, stdout, stderr, klang_path);
+    }
+    if (std.mem.eql(u8, cmd, "doc")) {
+        if (args.len > 3) {
+            try stderr.writeAll("error: 'klang doc' accepts at most one package\n");
+            return 2;
+        }
+        return driver.doc(arena, io, stdout, stderr, klang_path, if (args.len == 3) args[2] else null);
     }
     if (std.mem.eql(u8, cmd, "vet")) {
         if (args.len > 2) {

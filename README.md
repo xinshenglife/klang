@@ -2,7 +2,7 @@
 
 klang 是一门底层系统语言：显式优先，隐式付费。完整语言规范见 [docs/spec-v1.1.md](docs/spec-v1.1.md)。
 
-当前仓库是 klang 工具链的里程碑 23：用 Zig 0.17.1 实现的 `klang` 命令行工具，进程内调用 LLVM-C API 完成后端优化与目标文件生成；在核心语法之上支持结构体、数组/切片、指针、`switch`、错误集/`Result`/`Optional`、`for`、结构体方法、`interface`/vtable 动态分发、整数与浮点类型转换、`comptime` 泛型函数与 `where` 静态分发、`if` 表达式、同模块多文件与 `pub` 可见性、自定义迭代器协议、同模块子包与 `import` 命名空间、`klang.mod` 依赖声明、`klang.lock` 与本地缓存外部模块导入、浮点类型 `f16/f32/f64/f128` 与浮点字面量/算术/比较/打印、`-Dtarget`/`-Doptimize` 构建参数、`lib.klang` 静态库构建、128 位整数与错误集标签打印、数组/切片运行时越界检查、`std.mem.Allocator`/`std.heap.page_allocator` 显式分配（`alloc`/`dupe`/`realloc`/`free`）、`undefined` 初始化、`vet`/`list`/`mod download`/`mod tidy` 命令与分组导入格式化排序。
+当前仓库是 klang 工具链的里程碑 24：用 Zig 0.17.1 实现的 `klang` 命令行工具，进程内调用 LLVM-C API 完成后端优化与目标文件生成；在核心语法之上支持结构体、数组/切片、指针、`switch`、错误集/`Result`/`Optional`、`for`、结构体方法、`interface`/vtable 动态分发、整数与浮点类型转换、`comptime` 泛型函数与 `where` 静态分发、`if` 表达式、同模块多文件与 `pub` 可见性、自定义迭代器协议、同模块子包与 `import` 命名空间、`klang.mod` 依赖声明、`klang.lock` 与本地缓存外部模块导入、浮点类型 `f16/f32/f64/f128` 与浮点字面量/算术/比较/打印、`-Dtarget`/`-Doptimize` 构建参数、`lib.klang` 静态库构建、128 位整数与错误集标签打印、数组/切片运行时越界检查、`std.mem.Allocator`/`std.heap.page_allocator` 显式分配（`alloc`/`dupe`/`realloc`/`free`）、`undefined` 初始化、`doc`/`vet`/`list`/`mod download`/`mod tidy` 命令与分组导入格式化排序。
 
 ## 怎么跑
 
@@ -30,6 +30,7 @@ cd examples/hello
 | `klang run [-Dtarget=...] [-Doptimize=...]` | 构建并运行产物，透传退出码 |
 | `klang test [-Dtarget=...] [-Doptimize=...]` | 发现 `*_test.klang` 与 `test/` 下 `.klang` 文件，逐个与同模块库文件、子包及外部依赖合并编译运行；退出码 0 记 `ok`，否则 `FAIL` |
 | `klang get` | 校验本地缓存中的依赖并生成/更新 `klang.lock`（不联网） |
+| `klang doc [pkg]` | 输出当前项目、子包或依赖包的声明签名 |
 | `klang vet` | 对当前项目与依赖执行解析与类型检查，不写产物 |
 | `klang list` | 输出模块版本、`require` 与 `alias` 映射 |
 | `klang mod download` | 校验本地依赖缓存并更新 `klang.lock`（不联网） |
