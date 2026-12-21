@@ -4234,6 +4234,67 @@ test "e2e: run std.async start map run" {
     );
 }
 
+test "e2e: std.async.start runs worker concurrently" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\const WorkerError = error{Failed}
+        \\fn waiter(flag: *std.sync.Atomic(i32)) Result(i32, WorkerError) {
+        \\    var i: i64 = 0
+        \\    while (i < 200000000) {
+        \\        if (flag.load() != 0) {
+        \\            return .{ .ok = 7 }
+        \\        }
+        \\        i += 1
+        \\    }
+        \\    return .{ .ok = 99 }
+        \\}
+        \\fn failer(x: i32) Result(i32, WorkerError) {
+        \\    return .{ .err = .Failed }
+        \\}
+        \\fn main() void {
+        \\    var flag = std.sync.Atomic(i32).init(0)
+        \\    const fut = std.async.start(waiter, .{ &flag })
+        \\    flag.store(1)
+        \\    const r = std.async.run(fut)
+        \\    switch (r) {
+        \\        .ok => |v| std.io.println(v),
+        \\        .err => |e| switch (e) {
+        \\            .AsyncFailed => std.io.println("failed"),
+        \\        },
+        \\    }
+        \\    const bad = std.async.start(failer, .{ 1 })
+        \\    const rb = std.async.run(bad)
+        \\    switch (rb) {
+        \\        .ok => |v| std.io.println(v),
+        \\        .err => |e| switch (e) {
+        \\            .AsyncFailed => std.io.println("worker-failed"),
+        \\        },
+        \\    }
+        \\    const fut2 = std.async.start(waiter, .{ &flag })
+        \\    const mapped = std.async.map(fut2, fn(v: i32) i32 { return v + 1 })
+        \\    const rm = std.async.run(mapped)
+        \\    switch (rm) {
+        \\        .ok => |v| std.io.println(v),
+        \\        .err => |e| switch (e) {
+        \\            .AsyncFailed => std.io.println("map-failed"),
+        \\        },
+        \\    }
+        \\}
+        \\
+    ;
+    try expectRunOutput(arena, &tmp, src,
+        \\7
+        \\worker-failed
+        \\8
+        \\
+    );
+}
+
 test "e2e: run std.sync Channel with threads" {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();

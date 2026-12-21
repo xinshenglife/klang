@@ -3262,9 +3262,10 @@ pub const Sema = struct {
         const key = try self.typeDesc(elem);
         if (self.future_cache.get(key)) |t| return t;
         const u8_ty = Type{ .int = .{ .signed = false, .bits = 8 } };
-        const fields = try self.allocator.alloc(StructField, 2);
+        const fields = try self.allocator.alloc(StructField, 3);
         fields[0] = .{ .name = "cell", .ty = try self.allocType(Type{ .pointer = .{ .elem = try self.allocType(u8_ty), .is_const = false } }) };
         fields[1] = .{ .name = "elem", .ty = try self.allocType(elem) };
+        fields[2] = .{ .name = "state", .ty = try self.allocType(Type{ .pointer = .{ .elem = try self.allocType(u8_ty), .is_const = false } }) };
         const info = try self.allocator.create(StructInfo);
         info.* = .{ .name = try std.fmt.allocPrint(self.allocator, "__klang.future.{d}", .{self.next_future_id}), .fields = fields, .loc = loc, .file_id = 0, .is_pub = true };
         self.next_future_id += 1;
