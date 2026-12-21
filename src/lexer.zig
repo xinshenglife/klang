@@ -25,6 +25,7 @@ pub const TokenKind = enum {
     keyword_import,
     identifier,
     int_literal,
+    float_literal,
     string_literal,
     line_comment,
     l_paren,
@@ -216,6 +217,7 @@ pub const Lexer = struct {
 
     fn scanNumber(self: *Lexer, start_pos: usize, start_line: u32, start_col: u32) NextResult {
         var valid_digits: ?*const fn (u8) bool = isDigit;
+        var is_float = false;
         if (self.source[self.pos] == '0' and self.pos + 1 < self.source.len) {
             const next_ch = self.source[self.pos + 1];
             if (next_ch == 'x' or next_ch == 'X') {
@@ -240,11 +242,66 @@ pub const Lexer = struct {
                 self.advance();
                 continue;
             }
+            if (valid_digits == isDigit and c == '.' and self.pos + 1 < self.source.len and isDigit(self.source[self.pos + 1])) {
+                is_float = true;
+                self.advance();
+                var frac_digits: usize = 0;
+                while (self.pos < self.source.len) {
+                    const fc = self.source[self.pos];
+                    if (fc == '_') {
+                        self.advance();
+                        continue;
+                    }
+                    if (isDigit(fc)) {
+                        frac_digits += 1;
+                        self.advance();
+                        continue;
+                    }
+                    break;
+                }
+                if (frac_digits == 0) {
+                    return .{ .diagnostic = .{
+                        .line = start_line,
+                        .col = start_col,
+                        .message = "invalid float literal",
+                    } };
+                }
+                continue;
+            }
+            if (valid_digits == isDigit and (c == 'e' or c == 'E')) {
+                is_float = true;
+                self.advance();
+                if (self.pos < self.source.len and (self.source[self.pos] == '+' or self.source[self.pos] == '-')) {
+                    self.advance();
+                }
+                var exp_digits: usize = 0;
+                while (self.pos < self.source.len) {
+                    const ec = self.source[self.pos];
+                    if (ec == '_') {
+                        self.advance();
+                        continue;
+                    }
+                    if (isDigit(ec)) {
+                        exp_digits += 1;
+                        self.advance();
+                        continue;
+                    }
+                    break;
+                }
+                if (exp_digits == 0) {
+                    return .{ .diagnostic = .{
+                        .line = start_line,
+                        .col = start_col,
+                        .message = "invalid float literal",
+                    } };
+                }
+                continue;
+            }
             if (isIdentStart(c) or isDigit(c)) {
                 return .{ .diagnostic = .{
                     .line = start_line,
                     .col = start_col,
-                    .message = "invalid integer literal",
+                    .message = if (is_float) "invalid float literal" else "invalid integer literal",
                 } };
             }
             break;
@@ -253,10 +310,10 @@ pub const Lexer = struct {
             return .{ .diagnostic = .{
                 .line = start_line,
                 .col = start_col,
-                .message = "invalid integer literal",
+                .message = if (is_float) "invalid float literal" else "invalid integer literal",
             } };
         }
-        return self.single(.int_literal, start_pos, start_line, start_col);
+        return self.single(if (is_float) .float_literal else .int_literal, start_pos, start_line, start_col);
     }
 
     fn isBinaryDigit(c: u8) bool {
@@ -584,6 +641,41 @@ test "lex invalid integer literal" {
     switch (lex.next()) {
         .token => return error.TestUnexpectedResult,
         .diagnostic => |d| try std.testing.expectEqualStrings("invalid integer literal", d.message),
+    }
+}
+
+test "lex float literals and range dots" {
+    var lex = Lexer.init("1.5 1_000.25 1e3 2.5e-2 1..2");
+    const expected = [_]struct { kind: TokenKind, lexeme: []const u8 }{
+        .{ .kind = .float_literal, .lexeme = "1.5" },
+        .{ .kind = .float_literal, .lexeme = "1_000.25" },
+        .{ .kind = .float_literal, .lexeme = "1e3" },
+        .{ .kind = .float_literal, .lexeme = "2.5e-2" },
+        .{ .kind = .int_literal, .lexeme = "1" },
+        .{ .kind = .dot_dot, .lexeme = ".." },
+        .{ .kind = .int_literal, .lexeme = "2" },
+    };
+    for (expected) |exp| {
+        switch (lex.next()) {
+            .token => |tok| {
+                try std.testing.expectEqual(exp.kind, tok.kind);
+                try std.testing.expectEqualStrings(exp.lexeme, tok.lexeme);
+            },
+            .diagnostic => return error.TestUnexpectedResult,
+        }
+    }
+}
+
+test "lex invalid float literals" {
+    var lex = Lexer.init("1e");
+    switch (lex.next()) {
+        .token => return error.TestUnexpectedResult,
+        .diagnostic => |d| try std.testing.expectEqualStrings("invalid float literal", d.message),
+    }
+    var bad = Lexer.init("1.5abc");
+    switch (bad.next()) {
+        .token => return error.TestUnexpectedResult,
+        .diagnostic => |d| try std.testing.expectEqualStrings("invalid float literal", d.message),
     }
 }
 

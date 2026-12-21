@@ -64,6 +64,7 @@ const Gen = struct {
     uses_fmt_i64: bool = false,
     uses_fmt_u64: bool = false,
     uses_fmt_str: bool = false,
+    uses_fmt_float: bool = false,
     uses_bool_puts: bool = false,
     last_switch_diverged: bool = false,
 
@@ -102,6 +103,13 @@ const Gen = struct {
             .void => "void",
             .bool_t => "i1",
             .int => |it| try std.fmt.allocPrint(self.allocator, "i{d}", .{it.bits}),
+            .float => |ft| switch (ft.bits) {
+                16 => "half",
+                32 => "float",
+                64 => "double",
+                128 => "fp128",
+                else => unreachable,
+            },
             .str => "%klang.str",
             .array => |a| try std.fmt.allocPrint(self.allocator, "[{d} x {s}]", .{ a.len, try self.llvmTypeAlloc(a.elem.*) }),
             .slice => "%klang.slice",
@@ -791,6 +799,11 @@ const Gen = struct {
                 const repr = try std.fmt.allocPrint(self.allocator, "{d}", .{value});
                 return .{ .repr = repr, .ty = ty };
             },
+            .float_lit => |raw| {
+                const ty = self.checked.exprType(expr);
+                const repr = try self.floatConstRepr(raw);
+                return .{ .repr = repr, .ty = ty };
+            },
             .bool_lit => |v| {
                 return .{ .repr = if (v) "1" else "0", .ty = .bool_t };
             },
@@ -862,6 +875,23 @@ const Gen = struct {
             .switch_expr => return self.genSwitch(expr),
             .if_expr => return self.genIfExpr(expr),
         }
+    }
+
+    fn floatConstRepr(self: *Gen, raw: []const u8) ![]const u8 {
+        var buf: std.ArrayList(u8) = .empty;
+        for (raw) |c| {
+            if (c != '_') try buf.append(self.allocator, c);
+        }
+        const stripped = try buf.toOwnedSlice(self.allocator);
+        if (std.mem.indexOfScalar(u8, stripped, '.') != null) return stripped;
+        if (std.mem.indexOfAny(u8, stripped, "eE")) |ei| {
+            var out: std.ArrayList(u8) = .empty;
+            try out.appendSlice(self.allocator, stripped[0..ei]);
+            try out.appendSlice(self.allocator, ".0");
+            try out.appendSlice(self.allocator, stripped[ei..]);
+            return out.toOwnedSlice(self.allocator);
+        }
+        return std.fmt.allocPrint(self.allocator, "{s}.0", .{stripped});
     }
 
     fn genIfExpr(self: *Gen, expr: *const ast.Expr) anyerror!Val {
@@ -1241,6 +1271,13 @@ const Gen = struct {
         switch (op) {
             .neg => {
                 const ty = self.checked.exprType(expr);
+                if (ty == .float) {
+                    const val = try self.genExpr(operand);
+                    const lt = try self.llvmTypeAlloc(ty);
+                    const t = try self.newTemp();
+                    try self.emit("  {s} = fneg {s} {s}\n", .{ t, lt, val.repr });
+                    return .{ .repr = t, .ty = ty };
+                }
                 if (operand.kind == .int_lit) {
                     const value = try lexer.parseIntLiteral(operand.kind.int_lit);
                     const repr = try std.fmt.allocPrint(self.allocator, "-{d}", .{value});
@@ -1291,7 +1328,14 @@ const Gen = struct {
                 const l = try self.genExpr(lhs);
                 const r = try self.genExpr(rhs);
                 const lt = try self.llvmTypeAlloc(ty);
-                const opcode: []const u8 = switch (op) {
+                const opcode: []const u8 = if (ty == .float) switch (op) {
+                    .add => "fadd",
+                    .sub => "fsub",
+                    .mul => "fmul",
+                    .div => "fdiv",
+                    .mod => "frem",
+                    else => unreachable,
+                } else switch (op) {
                     .add => "add",
                     .sub => "sub",
                     .mul => "mul",
@@ -1308,17 +1352,30 @@ const Gen = struct {
                 const l = try self.genExpr(lhs);
                 const r = try self.genExpr(rhs);
                 const lt = try self.llvmTypeAlloc(ty);
-                const pred: []const u8 = switch (op) {
-                    .eq => "eq",
-                    .ne => "ne",
-                    .lt => if (ty.int.signed) "slt" else "ult",
-                    .le => if (ty.int.signed) "sle" else "ule",
-                    .gt => if (ty.int.signed) "sgt" else "ugt",
-                    .ge => if (ty.int.signed) "sge" else "uge",
-                    else => unreachable,
-                };
                 const t = try self.newTemp();
-                try self.emit("  {s} = icmp {s} {s} {s}, {s}\n", .{ t, pred, lt, l.repr, r.repr });
+                if (ty == .float) {
+                    const pred: []const u8 = switch (op) {
+                        .eq => "oeq",
+                        .ne => "une",
+                        .lt => "olt",
+                        .le => "ole",
+                        .gt => "ogt",
+                        .ge => "oge",
+                        else => unreachable,
+                    };
+                    try self.emit("  {s} = fcmp {s} {s} {s}, {s}\n", .{ t, pred, lt, l.repr, r.repr });
+                } else {
+                    const pred: []const u8 = switch (op) {
+                        .eq => "eq",
+                        .ne => "ne",
+                        .lt => if (ty.int.signed) "slt" else "ult",
+                        .le => if (ty.int.signed) "sle" else "ule",
+                        .gt => if (ty.int.signed) "sgt" else "ugt",
+                        .ge => if (ty.int.signed) "sge" else "uge",
+                        else => unreachable,
+                    };
+                    try self.emit("  {s} = icmp {s} {s} {s}, {s}\n", .{ t, pred, lt, l.repr, r.repr });
+                }
                 return .{ .repr = t, .ty = .bool_t };
             },
         }
@@ -1522,7 +1579,7 @@ const Gen = struct {
         }
     }
 
-    fn ensurePrintfGlobal(self: *Gen, kind: enum { i32, u32, i64, u64, str }) ![]const u8 {
+    fn ensurePrintfGlobal(self: *Gen, kind: enum { i32, u32, i64, u64, str, float }) ![]const u8 {
         switch (kind) {
             .i32 => {
                 if (!self.uses_fmt_i32) {
@@ -1559,6 +1616,13 @@ const Gen = struct {
                 }
                 return "@.fmt.str";
             },
+            .float => {
+                if (!self.uses_fmt_float) {
+                    self.uses_fmt_float = true;
+                    try self.emitGlobal("@.fmt.float = private unnamed_addr constant [6 x i8] c\"%.6f\\0A\\00\", align 1\n", .{});
+                }
+                return "@.fmt.float";
+            },
         }
     }
 
@@ -1584,6 +1648,20 @@ const Gen = struct {
                 const p = try self.newTemp();
                 try self.emit("  {s} = select i1 {s}, ptr @.bool.true, ptr @.bool.false\n", .{ p, val.repr });
                 try self.emit("  call i32 @puts(ptr {s})\n", .{p});
+            },
+            .float => |ft| {
+                const fmt_name = try self.ensurePrintfGlobal(.float);
+                var dbl = val.repr;
+                if (ft.bits == 16) {
+                    const t = try self.newTemp();
+                    try self.emit("  {s} = fpext half {s} to double\n", .{ t, val.repr });
+                    dbl = t;
+                } else if (ft.bits == 32) {
+                    const t = try self.newTemp();
+                    try self.emit("  {s} = fpext float {s} to double\n", .{ t, val.repr });
+                    dbl = t;
+                }
+                try self.emit("  call i32 (ptr, ...) @printf(ptr {s}, double {s})\n", .{ fmt_name, dbl });
             },
             .int => |it| {
                 if (it.bits == 64) {

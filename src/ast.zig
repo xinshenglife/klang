@@ -76,6 +76,7 @@ pub const Expr = struct {
 
     pub const Kind = union(enum) {
         int_lit: []const u8,
+        float_lit: []const u8,
         bool_lit: bool,
         string_lit: []const u8,
         ident: []const u8,
@@ -240,6 +241,7 @@ pub fn cloneExpr(a: std.mem.Allocator, expr: *const Expr, subst: *const TypeSubs
     out.* = .{ .loc = expr.loc, .kind = undefined };
     out.kind = switch (expr.kind) {
         .int_lit => |v| .{ .int_lit = v },
+        .float_lit => |v| .{ .float_lit = v },
         .bool_lit => |v| .{ .bool_lit = v },
         .string_lit => |v| .{ .string_lit = v },
         .ident => |name| .{ .ident = subst.get(name) orelse name },

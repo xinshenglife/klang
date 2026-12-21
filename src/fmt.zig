@@ -549,3 +549,39 @@ test "format milestone 3 syntax and idempotence" {
         .diagnostic => return error.TestUnexpectedResult,
     }
 }
+
+test "format float literals idempotent" {
+    const allocator = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const source =
+        \\fn main()void{
+        \\const x:f64=1_000.25
+        \\const y:f32=-2.5e-2
+        \\std.io.println(x+y)
+        \\}
+        \\
+    ;
+    const expected =
+        \\fn main() void {
+        \\    const x: f64 = 1_000.25
+        \\    const y: f32 = -2.5e-2
+        \\    std.io.println(x + y)
+        \\}
+        \\
+    ;
+    const res = try format(a, source);
+    switch (res) {
+        .formatted => |out| {
+            try std.testing.expectEqualStrings(expected, out);
+            const again = try format(a, out);
+            switch (again) {
+                .formatted => |out2| try std.testing.expectEqualStrings(expected, out2),
+                .diagnostic => return error.TestUnexpectedResult,
+            }
+        },
+        .diagnostic => return error.TestUnexpectedResult,
+    }
+}

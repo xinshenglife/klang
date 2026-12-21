@@ -2929,3 +2929,60 @@ test "e2e: external dependency errors and test command" {
         try expectContains(stale.stderr, "klang.lock does not match klang.mod; run 'klang get'");
     }
 }
+
+test "e2e: run float arithmetic comparisons and println" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\const Vec = struct {
+        \\    x: f64,
+        \\    y: f64,
+        \\}
+        \\fn add(a: f64, b: f64) f64 {
+        \\    return a + b
+        \\}
+        \\fn dot(a: Vec, b: Vec) f64 {
+        \\    return a.x * b.x + a.y * b.y
+        \\}
+        \\fn main() void {
+        \\    const a: f64 = 1.5
+        \\    const b: f64 = -2.25
+        \\    const c: f32 = 3.5
+        \\    const d = a + b
+        \\    std.io.println(d)
+        \\    std.io.println(a * 2.0)
+        \\    std.io.println(c)
+        \\    std.io.println(-0.5)
+        \\    std.io.println(add(1.25, 2.5))
+        \\    std.io.println(1e2)
+        \\    std.io.println(7.5 % 2.0)
+        \\    std.io.println(dot(.{ .x = 1.5, .y = 2.0 }, .{ .x = 2.0, .y = -1.0 }))
+        \\    std.io.println(a > b)
+        \\    std.io.println(a == 1.5)
+        \\    std.io.println(a != b)
+        \\    if (b < 0.0) {
+        \\        std.io.println(true)
+        \\    }
+        \\}
+        \\
+    ;
+    try expectRunOutput(arena, &tmp, src,
+        \\-0.750000
+        \\3.000000
+        \\3.500000
+        \\-0.500000
+        \\3.750000
+        \\100.000000
+        \\1.500000
+        \\1.000000
+        \\true
+        \\true
+        \\true
+        \\true
+        \\
+    );
+}

@@ -7,6 +7,10 @@ pub const IntType = struct {
     bits: u16,
 };
 
+pub const FloatType = struct {
+    bits: u16,
+};
+
 pub const StructField = struct {
     name: []const u8,
     ty: *const Type,
@@ -101,6 +105,7 @@ pub const Type = union(enum) {
     void,
     bool_t,
     int: IntType,
+    float: FloatType,
     str,
     array: ArrayType,
     slice: SliceType,
@@ -119,6 +124,10 @@ pub const Type = union(enum) {
             .str => b == .str,
             .int => |ai| switch (b) {
                 .int => |bi| ai.signed == bi.signed and ai.bits == bi.bits,
+                else => false,
+            },
+            .float => |af| switch (b) {
+                .float => |bf| af.bits == bf.bits,
                 else => false,
             },
             .array => |aa| switch (b) {
@@ -334,6 +343,7 @@ pub const Sema = struct {
             .bool_t => "bool",
             .str => "[]const u8",
             .int => |it| try std.fmt.allocPrint(self.allocator, "{s}{d}", .{ if (it.signed) "i" else "u", it.bits }),
+            .float => |ft| try std.fmt.allocPrint(self.allocator, "f{d}", .{ft.bits}),
             .array => |a| try std.fmt.allocPrint(self.allocator, "[{d}]{s}", .{ a.len, try self.typeDesc(a.elem.*) }),
             .slice => |s| try std.fmt.allocPrint(self.allocator, "[]{s}{s}", .{ if (s.is_const) "const " else "", try self.typeDesc(s.elem.*) }),
             .pointer => |p| try std.fmt.allocPrint(self.allocator, "*{s}{s}", .{ if (p.is_const) "const " else "", try self.typeDesc(p.elem.*) }),
@@ -421,10 +431,8 @@ pub const Sema = struct {
                 if (std.mem.eql(u8, name, "bool")) return .bool_t;
                 if (std.mem.eql(u8, name, "usize")) return .{ .int = .{ .signed = false, .bits = 64 } };
                 if (std.mem.eql(u8, name, "isize")) return .{ .int = .{ .signed = true, .bits = 64 } };
-                if (std.mem.eql(u8, name, "f16") or std.mem.eql(u8, name, "f32") or
-                    std.mem.eql(u8, name, "f64") or std.mem.eql(u8, name, "f128"))
-                {
-                    return self.fail(n.loc, "float types are not supported in milestone 2", .{});
+                if (parseBuiltinFloatTypeName(name)) |ft| {
+                    return .{ .float = ft };
                 }
                 if (name.len >= 2 and (name[0] == 'i' or name[0] == 'u')) {
                     const bits = std.fmt.parseInt(u16, name[1..], 10) catch {
@@ -980,7 +988,7 @@ pub const Sema = struct {
                 const bt = try self.resolveType(te);
                 if (bt == .int) range_expected = bt;
             }
-            const rt = try self.checkIntPair(start, end, range_expected);
+            const rt = try self.checkNumPair(start, end, range_expected);
             if (rt != .int) {
                 const d = try self.typeDesc(rt);
                 return self.fail(f.iterable.loc, "for range requires integer bounds, found '{s}'", .{d});
@@ -1179,6 +1187,14 @@ pub const Sema = struct {
                 const it = IntType{ .signed = true, .bits = 64 };
                 try self.checkIntRange(expr.loc, value, it);
                 break :blk .{ .int = it };
+            },
+            .float_lit => blk: {
+                if (expected) |exp| {
+                    if (exp == .float) break :blk exp;
+                    const d = try self.typeDesc(exp);
+                    return self.fail(expr.loc, "float literal cannot be used as type '{s}'", .{d});
+                }
+                break :blk .{ .float = .{ .bits = 64 } };
             },
             .bool_lit => .bool_t,
             .string_lit => |raw| blk: {
@@ -1621,11 +1637,17 @@ pub const Sema = struct {
                     try self.checked.expr_types.put(self.allocator, operand, target);
                     return target;
                 }
-                const exp = if (expected) |e| (if (e == .int) e else null) else null;
+                if (operand.kind == .float_lit) {
+                    const exp = if (expected) |e| (if (e == .float) e else null) else null;
+                    const target = exp orelse Type{ .float = .{ .bits = 64 } };
+                    try self.checked.expr_types.put(self.allocator, operand, target);
+                    return target;
+                }
+                const exp = if (expected) |e| (if (e == .int or e == .float) e else null) else null;
                 const t = try self.checkExpr(operand, exp);
-                if (t != .int) {
+                if (t != .int and t != .float) {
                     const d = try self.typeDesc(t);
-                    return self.fail(loc, "unary '-' requires an integer operand, found '{s}'", .{d});
+                    return self.fail(loc, "unary '-' requires an integer or float operand, found '{s}'", .{d});
                 }
                 return t;
             },
@@ -1652,36 +1674,52 @@ pub const Sema = struct {
         }
     }
 
-    fn checkIntPair(self: *Sema, lhs: *const ast.Expr, rhs: *const ast.Expr, expected: ?Type) error{ Semantic, OutOfMemory }!Type {
-        const lhs_is_lit = lhs.kind == .int_lit;
-        const rhs_is_lit = rhs.kind == .int_lit;
-        if (lhs_is_lit and rhs_is_lit) {
-            const t = expected orelse Type{ .int = .{ .signed = true, .bits = 64 } };
+    fn checkNumPair(self: *Sema, lhs: *const ast.Expr, rhs: *const ast.Expr, expected: ?Type) error{ Semantic, OutOfMemory }!Type {
+        const lhs_is_int_lit = lhs.kind == .int_lit;
+        const rhs_is_int_lit = rhs.kind == .int_lit;
+        const lhs_is_float_lit = lhs.kind == .float_lit;
+        const rhs_is_float_lit = rhs.kind == .float_lit;
+        if (lhs_is_int_lit and rhs_is_int_lit) {
+            const t = if (expected) |e| (if (e == .int) e else Type{ .int = .{ .signed = true, .bits = 64 } }) else Type{ .int = .{ .signed = true, .bits = 64 } };
             _ = try self.checkExprWith(lhs, t);
             _ = try self.checkExprWith(rhs, t);
             return t;
         }
-        if (lhs_is_lit) {
+        if (lhs_is_float_lit and rhs_is_float_lit) {
+            const t = if (expected) |e| (if (e == .float) e else Type{ .float = .{ .bits = 64 } }) else Type{ .float = .{ .bits = 64 } };
+            _ = try self.checkExprWith(lhs, t);
+            _ = try self.checkExprWith(rhs, t);
+            return t;
+        }
+        if (lhs_is_int_lit or lhs_is_float_lit) {
             const rt = try self.checkExpr(rhs, expected);
-            if (rt != .int) {
+            const compatible = (lhs_is_int_lit and rt == .int) or (lhs_is_float_lit and rt == .float);
+            if (!compatible) {
                 _ = try self.checkExprWith(lhs, null);
-                return rt;
+                const lt = try self.checkExpr(lhs, null);
+                const d1 = try self.typeDesc(lt);
+                const d2 = try self.typeDesc(rt);
+                return self.fail(lhs.loc, "mismatched operand types '{s}' and '{s}'", .{ d1, d2 });
             }
             _ = try self.checkExprWith(lhs, rt);
             return rt;
         }
-        if (rhs_is_lit) {
+        if (rhs_is_int_lit or rhs_is_float_lit) {
             const lt = try self.checkExpr(lhs, expected);
-            if (lt != .int) {
+            const compatible = (rhs_is_int_lit and lt == .int) or (rhs_is_float_lit and lt == .float);
+            if (!compatible) {
                 _ = try self.checkExprWith(rhs, null);
-                return lt;
+                const rt = try self.checkExpr(rhs, null);
+                const d1 = try self.typeDesc(lt);
+                const d2 = try self.typeDesc(rt);
+                return self.fail(lhs.loc, "mismatched operand types '{s}' and '{s}'", .{ d1, d2 });
             }
             _ = try self.checkExprWith(rhs, lt);
             return lt;
         }
         const lt = try self.checkExpr(lhs, expected);
         const rt = try self.checkExpr(rhs, expected);
-        if (lt == .int and rt == .int and !lt.eql(rt)) {
+        if ((lt == .int or lt == .float) and (rt == .int or rt == .float) and !lt.eql(rt)) {
             const d1 = try self.typeDesc(lt);
             const d2 = try self.typeDesc(rt);
             return self.fail(lhs.loc, "mismatched operand types '{s}' and '{s}'", .{ d1, d2 });
@@ -1697,19 +1735,19 @@ pub const Sema = struct {
                 return .bool_t;
             },
             .eq, .ne, .lt, .le, .gt, .ge => {
-                const t = try self.checkIntPair(lhs, rhs, null);
-                if (t != .int) {
+                const t = try self.checkNumPair(lhs, rhs, null);
+                if (t != .int and t != .float) {
                     const d = try self.typeDesc(t);
-                    return self.fail(loc, "comparison requires integer operands, found '{s}'", .{d});
+                    return self.fail(loc, "comparison requires integer or float operands, found '{s}'", .{d});
                 }
                 return .bool_t;
             },
             .add, .sub, .mul, .div, .mod => {
-                const exp: ?Type = if (expected) |e| (if (e == .int) e else null) else null;
-                const t = try self.checkIntPair(lhs, rhs, exp);
-                if (t != .int) {
+                const exp: ?Type = if (expected) |e| (if (e == .int or e == .float) e else null) else null;
+                const t = try self.checkNumPair(lhs, rhs, exp);
+                if (t != .int and t != .float) {
                     const d = try self.typeDesc(t);
-                    return self.fail(loc, "operator requires integer operands, found '{s}'", .{d});
+                    return self.fail(loc, "operator requires numeric operands, found '{s}'", .{d});
                 }
                 return t;
             },
@@ -1924,6 +1962,12 @@ pub const Sema = struct {
                                 return self.fail(args[0].loc, "'std.io.println' does not support type '{s}' in milestone 2", .{d});
                             }
                         },
+                        .float => |ft| {
+                            if (ft.bits > 64) {
+                                const d = try self.typeDesc(t);
+                                return self.fail(args[0].loc, "'std.io.println' does not support type '{s}' in milestone 2", .{d});
+                            }
+                        },
                         .void => return self.fail(args[0].loc, "'std.io.println' cannot print a void value", .{}),
                         else => {
                             const d = try self.typeDesc(t);
@@ -2060,6 +2104,7 @@ pub const Sema = struct {
         if (self.types.get(name)) |t| return t;
         if (std.mem.eql(u8, name, "bool")) return .bool_t;
         if (parseBuiltinIntTypeName(name)) |it| return .{ .int = it };
+        if (parseBuiltinFloatTypeName(name)) |ft| return .{ .float = ft };
         return null;
     }
 
@@ -2170,6 +2215,14 @@ pub const Sema = struct {
         return target;
     }
 };
+
+fn parseBuiltinFloatTypeName(name: []const u8) ?FloatType {
+    if (std.mem.eql(u8, name, "f16")) return .{ .bits = 16 };
+    if (std.mem.eql(u8, name, "f32")) return .{ .bits = 32 };
+    if (std.mem.eql(u8, name, "f64")) return .{ .bits = 64 };
+    if (std.mem.eql(u8, name, "f128")) return .{ .bits = 128 };
+    return null;
+}
 
 fn parseBuiltinIntTypeName(name: []const u8) ?IntType {
     if (std.mem.eql(u8, name, "usize")) return .{ .signed = false, .bits = 64 };
@@ -2412,13 +2465,57 @@ test "sema accepts -128 for i8" {
     try std.testing.expect(ts.sema.diagnostic == null);
 }
 
-test "sema rejects float types" {
+test "sema supports float types" {
+    var ts = try TestSema.run(std.testing.allocator,
+        \\fn main() void {
+        \\    const x: f64 = 1.5
+        \\    const y: f32 = -2.25
+        \\    const z = x + 0.5
+        \\    std.io.println(z)
+        \\}
+        \\
+    );
+    defer ts.deinit();
+    try std.testing.expect(ts.sema.diagnostic == null);
+}
+
+test "sema rejects integer literal as float" {
     try expectSemaError(
         \\fn main() void {
         \\    const x: f64 = 1
         \\}
         \\
-    , "float types are not supported in milestone 2");
+    , "integer literal cannot be used as type 'f64'");
+}
+
+test "sema rejects mixed float and integer operands" {
+    try expectSemaError(
+        \\fn main() void {
+        \\    const x: i64 = 1
+        \\    const y: f64 = 1.0
+        \\    const z = x + y
+        \\}
+        \\
+    , "mismatched operand types 'i64' and 'f64'");
+}
+
+test "sema rejects float literal as integer" {
+    try expectSemaError(
+        \\fn main() void {
+        \\    const x: i64 = 1.5
+        \\}
+        \\
+    , "float literal cannot be used as type 'i64'");
+}
+
+test "sema rejects println for f128" {
+    try expectSemaError(
+        \\fn main() void {
+        \\    const x: f128 = 1.5
+        \\    std.io.println(x)
+        \\}
+        \\
+    , "'std.io.println' does not support type 'f128' in milestone 2");
 }
 
 test "sema rejects unsupported call" {
