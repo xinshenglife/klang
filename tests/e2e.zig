@@ -3544,3 +3544,56 @@ test "e2e: run f128 println" {
         \\
     );
 }
+
+test "e2e: run allocator dupe and realloc" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\fn main() void {
+        \\    const a = std.heap.page_allocator
+        \\    const r = a.alloc(u8, 3)
+        \\    switch (r) {
+        \\        .ok => |b| {
+        \\            b[0] = 65
+        \\            b[1] = 66
+        \\            b[2] = 67
+        \\            const d = a.dupe(u8, b)
+        \\            switch (d) {
+        \\                .ok => |c| {
+        \\                    c[1] = 90
+        \\                    std.io.println(b[0..3])
+        \\                    std.io.println(c[0..3])
+        \\                    a.free(c)
+        \\                },
+        \\                .err => |e| std.io.println(e),
+        \\            }
+        \\            const rr = a.realloc(b, 5)
+        \\            switch (rr) {
+        \\                .ok => |nb| {
+        \\                    nb[3] = 68
+        \\                    nb[4] = 69
+        \\                    std.io.println(nb[0..5])
+        \\                    a.free(nb)
+        \\                },
+        \\                .err => |e| {
+        \\                    a.free(b)
+        \\                    std.io.println(e)
+        \\                },
+        \\            }
+        \\        },
+        \\        .err => |e| std.io.println(e),
+        \\    }
+        \\}
+        \\
+    ;
+    try expectRunOutput(arena, &tmp, src,
+        \\ABC
+        \\AZC
+        \\ABCDE
+        \\
+    );
+}

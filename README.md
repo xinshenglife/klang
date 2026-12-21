@@ -2,7 +2,7 @@
 
 klang 是一门底层系统语言：显式优先，隐式付费。完整语言规范见 [docs/spec-v1.1.md](docs/spec-v1.1.md)。
 
-当前仓库是 klang 工具链的里程碑 22：用 Zig 0.17.1 实现的 `klang` 命令行工具，进程内调用 LLVM-C API 完成后端优化与目标文件生成；在核心语法之上支持结构体、数组/切片、指针、`switch`、错误集/`Result`/`Optional`、`for`、结构体方法、`interface`/vtable 动态分发、整数与浮点类型转换、`comptime` 泛型函数与 `where` 静态分发、`if` 表达式、同模块多文件与 `pub` 可见性、自定义迭代器协议、同模块子包与 `import` 命名空间、`klang.mod` 依赖声明、`klang.lock` 与本地缓存外部模块导入、浮点类型 `f16/f32/f64/f128` 与浮点字面量/算术/比较/打印、`-Dtarget`/`-Doptimize` 构建参数、`lib.klang` 静态库构建、128 位整数与错误集标签打印、数组/切片运行时越界检查、`std.mem.Allocator`/`std.heap.page_allocator` 显式分配、`undefined` 初始化、`vet`/`list`/`mod download`/`mod tidy` 命令与分组导入格式化排序。
+当前仓库是 klang 工具链的里程碑 23：用 Zig 0.17.1 实现的 `klang` 命令行工具，进程内调用 LLVM-C API 完成后端优化与目标文件生成；在核心语法之上支持结构体、数组/切片、指针、`switch`、错误集/`Result`/`Optional`、`for`、结构体方法、`interface`/vtable 动态分发、整数与浮点类型转换、`comptime` 泛型函数与 `where` 静态分发、`if` 表达式、同模块多文件与 `pub` 可见性、自定义迭代器协议、同模块子包与 `import` 命名空间、`klang.mod` 依赖声明、`klang.lock` 与本地缓存外部模块导入、浮点类型 `f16/f32/f64/f128` 与浮点字面量/算术/比较/打印、`-Dtarget`/`-Doptimize` 构建参数、`lib.klang` 静态库构建、128 位整数与错误集标签打印、数组/切片运行时越界检查、`std.mem.Allocator`/`std.heap.page_allocator` 显式分配（`alloc`/`dupe`/`realloc`/`free`）、`undefined` 初始化、`vet`/`list`/`mod download`/`mod tidy` 命令与分组导入格式化排序。
 
 ## 怎么跑
 
@@ -132,7 +132,7 @@ fn main() void {
 ## 已知限制
 
 - 尚未支持通用 comptime 解释器、comptime 值参数/编译期函数、泛型结构体与泛型接口（如 `Iterator(Item)`）、联网下载/注册表与 `klang get` 网络拉取、语义化版本范围求解（仅精确版本）、Git 依赖、签名校验、并发下载、子包导入模块根包、跨包静态结构体方法、`build.klang`、库产物的跨模块链接消费、字段级 `pub`、线程/协程、`klang mod tidy` 联网补齐缺失依赖。
-- 自定义迭代器协议为结构性检查，不支持泛型接口 `Iterator(Item)`、关联类型 `type Item` 与 `std.iter.zip`/`enumerate`/`filter`；显式分配器支持 `std.mem.Allocator`/`std.heap.page_allocator` 的 `alloc`/`free`，标准库容器（如 `ArrayList`）尚未实现。
+- 自定义迭代器协议为结构性检查，不支持泛型接口 `Iterator(Item)`、关联类型 `type Item` 与 `std.iter.zip`/`enumerate`/`filter`；显式分配器支持 `std.mem.Allocator`/`std.heap.page_allocator` 的 `alloc`/`dupe`/`realloc`/`free`，标准库容器（如 `ArrayList`）尚未实现。
 - 泛型类型实参仅支持具名类型标识符且需显式写出；使用 `Self` 非接收者位置的接口仅支持静态分发；`Interface.from` 第二参数仅支持指向具体值的指针；`T.from` 等转换覆盖整数与浮点。
 - 无隐式数组退化；`std.io.println` 不能打印结构体/`Result`/`Optional`，`f128` 打印存在转 `double` 的精度与范围限制。
 - 链接阶段依赖 `zig cc` 提供的 C 运行时；LLVM 后端已初始化 X86/AArch64/ARM/RISCV/WebAssembly 目标，跨目标运行未支持。

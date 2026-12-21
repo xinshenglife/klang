@@ -219,6 +219,8 @@ pub const CallTarget = union(enum) {
     interface_method: struct { iface: *const InterfaceInfo, method_index: usize },
     int_conv: struct { op: IntConvOp, target: Type, source: Type },
     allocator_alloc: Type,
+    allocator_dupe: Type,
+    allocator_realloc: Type,
     allocator_free,
 };
 
@@ -2025,6 +2027,8 @@ pub const Sema = struct {
         const recv_ty = try self.checkExpr(receiver, null);
         if (recv_ty == .allocator) {
             if (std.mem.eql(u8, name, "alloc")) return self.checkAllocatorAlloc(expr, args);
+            if (std.mem.eql(u8, name, "dupe")) return self.checkAllocatorDupe(expr, args);
+            if (std.mem.eql(u8, name, "realloc")) return self.checkAllocatorRealloc(expr, args);
             if (std.mem.eql(u8, name, "free")) return self.checkAllocatorFree(expr, args);
             return self.fail(expr.loc, "std.mem.Allocator has no method '{s}'", .{name});
         }
@@ -2160,6 +2164,61 @@ pub const Sema = struct {
         info.* = .{ .ok = try self.allocType(slice_ty), .err = try self.allocType(err_ty) };
         try self.checked.call_targets.put(self.allocator, expr, .{ .allocator_alloc = elem });
         return .{ .result_t = info };
+    }
+
+    fn resolveAllocElemArg(self: *Sema, args: []const *ast.Expr) error{ Semantic, OutOfMemory }!Type {
+        const tname = switch (args[0].kind) {
+            .ident => |n| n,
+            else => return self.fail(args[0].loc, "'Allocator' method expects a type name as first argument", .{}),
+        };
+        const elem = self.lookupTypeByName(tname) orelse return self.fail(args[0].loc, "unknown type '{s}'", .{tname});
+        if (self.types.contains(tname) and !self.typeVisible(tname)) {
+            return self.fail(args[0].loc, "type '{s}' is private to its file", .{tname});
+        }
+        if (elem == .void) return self.fail(args[0].loc, "'Allocator' cannot allocate 'void'", .{});
+        return elem;
+    }
+
+    fn makeAllocResult(self: *Sema, elem: Type) error{OutOfMemory}!Type {
+        const slice_ty = Type{ .slice = .{ .elem = try self.allocType(elem), .is_const = false } };
+        const err_ty = self.types.get("AllocError").?;
+        const info = try self.allocator.create(ResultInfo);
+        info.* = .{ .ok = try self.allocType(slice_ty), .err = try self.allocType(err_ty) };
+        return .{ .result_t = info };
+    }
+
+    fn checkAllocatorDupe(self: *Sema, expr: *const ast.Expr, args: []const *ast.Expr) error{ Semantic, OutOfMemory }!Type {
+        if (args.len != 2) {
+            return self.fail(expr.loc, "'Allocator.dupe' expects 2 arguments, found {d}", .{args.len});
+        }
+        const elem = try self.resolveAllocElemArg(args);
+        const arg_ty = try self.checkExpr(args[1], null);
+        const ok = switch (arg_ty) {
+            .slice => |s| s.elem.*.eql(elem),
+            .str => isU8(elem),
+            else => false,
+        };
+        if (!ok) {
+            const d = try self.typeDesc(arg_ty);
+            const e = try self.typeDesc(elem);
+            return self.fail(args[1].loc, "'Allocator.dupe' expects a slice of '{s}', found '{s}'", .{ e, d });
+        }
+        try self.checked.call_targets.put(self.allocator, expr, .{ .allocator_dupe = elem });
+        return self.makeAllocResult(elem);
+    }
+
+    fn checkAllocatorRealloc(self: *Sema, expr: *const ast.Expr, args: []const *ast.Expr) error{ Semantic, OutOfMemory }!Type {
+        if (args.len != 2) {
+            return self.fail(expr.loc, "'Allocator.realloc' expects 2 arguments, found {d}", .{args.len});
+        }
+        const arg_ty = try self.checkExpr(args[0], null);
+        if (arg_ty != .slice or arg_ty.slice.is_const) {
+            const d = try self.typeDesc(arg_ty);
+            return self.fail(args[0].loc, "'Allocator.realloc' expects a mutable slice, found '{s}'", .{d});
+        }
+        _ = try self.checkExprWith(args[1], .{ .int = .{ .signed = false, .bits = 64 } });
+        try self.checked.call_targets.put(self.allocator, expr, .{ .allocator_realloc = arg_ty.slice.elem.* });
+        return self.makeAllocResult(arg_ty.slice.elem.*);
     }
 
     fn checkAllocatorFree(self: *Sema, expr: *const ast.Expr, args: []const *ast.Expr) error{ Semantic, OutOfMemory }!Type {
@@ -2601,7 +2660,18 @@ test "sema accepts allocator alloc and free" {
         \\fn fill(allocator: std.mem.Allocator) void {
         \\    const r = allocator.alloc(u8, 4)
         \\    switch (r) {
-        \\        .ok => |buf| allocator.free(buf),
+        \\        .ok => |buf| {
+        \\            const d = allocator.dupe(u8, buf)
+        \\            switch (d) {
+        \\                .ok => |c| allocator.free(c),
+        \\                .err => |e| std.io.println(e),
+        \\            }
+        \\            const rr = allocator.realloc(buf, 8)
+        \\            switch (rr) {
+        \\                .ok => |nb| allocator.free(nb),
+        \\                .err => |e| allocator.free(buf),
+        \\            }
+        \\        },
         \\        .err => |e| std.io.println(e),
         \\    }
         \\}
