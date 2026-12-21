@@ -15,6 +15,7 @@ pub const TypeExpr = union(enum) {
     error_union: struct { lhs: *TypeExpr, rhs: *TypeExpr, loc: Loc },
     generic: struct { name: []const u8, args: []const *TypeExpr, loc: Loc },
     fn_type: struct { params: []const *TypeExpr, ret: *TypeExpr, loc: Loc },
+    tuple: struct { elems: []const *TypeExpr, loc: Loc },
 };
 
 pub const Param = struct {
@@ -247,6 +248,15 @@ pub fn cloneTypeExpr(a: std.mem.Allocator, te: TypeExpr, subst: *const TypeSubst
             const ret = try a.create(TypeExpr);
             ret.* = try cloneTypeExpr(a, ft.ret.*, subst);
             break :blk .{ .fn_type = .{ .params = params, .ret = ret, .loc = ft.loc } };
+        },
+        .tuple => |tp| blk: {
+            const elems = try a.alloc(*TypeExpr, tp.elems.len);
+            for (tp.elems, 0..) |elem, i| {
+                const ne = try a.create(TypeExpr);
+                ne.* = try cloneTypeExpr(a, elem.*, subst);
+                elems[i] = ne;
+            }
+            break :blk .{ .tuple = .{ .elems = elems, .loc = tp.loc } };
         },
     };
 }

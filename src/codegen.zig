@@ -1735,6 +1735,216 @@ const Gen = struct {
                 try self.emit("  {s} = load {s}, ptr {s}\n", .{ out, rlt, res_ptr });
                 return .{ .repr = out, .ty = result_ty };
             },
+            .iter_zip => {
+                const result_ty = self.checked.exprType(expr);
+                const si = result_ty.struct_t;
+                const lt = try self.llvmTypeAlloc(result_ty);
+                const struct_lt = try std.fmt.allocPrint(self.allocator, "%struct.{s}", .{si.name});
+                const ptr = try self.newAlloca(lt);
+                const a_ty = si.fields[0].ty.*;
+                const a_lt = try self.llvmTypeAlloc(a_ty);
+                const av = try self.genArgVal(args[0], a_ty);
+                const a_ptr = try self.newTemp();
+                try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i32 0\n", .{ a_ptr, struct_lt, ptr });
+                try self.emit("  store {s} {s}, ptr {s}\n", .{ a_lt, av.repr, a_ptr });
+                const b_ty = si.fields[1].ty.*;
+                const b_lt = try self.llvmTypeAlloc(b_ty);
+                const bv = try self.genArgVal(args[1], b_ty);
+                const b_ptr = try self.newTemp();
+                try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i32 1\n", .{ b_ptr, struct_lt, ptr });
+                try self.emit("  store {s} {s}, ptr {s}\n", .{ b_lt, bv.repr, b_ptr });
+                const pos_ptr = try self.newTemp();
+                try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i32 2\n", .{ pos_ptr, struct_lt, ptr });
+                try self.emit("  store i64 0, ptr {s}\n", .{pos_ptr});
+                const out = try self.newTemp();
+                try self.emit("  {s} = load {s}, ptr {s}\n", .{ out, lt, ptr });
+                return .{ .repr = out, .ty = result_ty };
+            },
+            .iter_enumerate => {
+                const result_ty = self.checked.exprType(expr);
+                const si = result_ty.struct_t;
+                const lt = try self.llvmTypeAlloc(result_ty);
+                const struct_lt = try std.fmt.allocPrint(self.allocator, "%struct.{s}", .{si.name});
+                const ptr = try self.newAlloca(lt);
+                const a_ty = si.fields[0].ty.*;
+                const a_lt = try self.llvmTypeAlloc(a_ty);
+                const av = try self.genArgVal(args[0], a_ty);
+                const a_ptr = try self.newTemp();
+                try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i32 0\n", .{ a_ptr, struct_lt, ptr });
+                try self.emit("  store {s} {s}, ptr {s}\n", .{ a_lt, av.repr, a_ptr });
+                const pos_ptr = try self.newTemp();
+                try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i32 1\n", .{ pos_ptr, struct_lt, ptr });
+                try self.emit("  store i64 0, ptr {s}\n", .{pos_ptr});
+                const out = try self.newTemp();
+                try self.emit("  {s} = load {s}, ptr {s}\n", .{ out, lt, ptr });
+                return .{ .repr = out, .ty = result_ty };
+            },
+            .iter_filter => {
+                const result_ty = self.checked.exprType(expr);
+                const si = result_ty.struct_t;
+                const lt = try self.llvmTypeAlloc(result_ty);
+                const struct_lt = try std.fmt.allocPrint(self.allocator, "%struct.{s}", .{si.name});
+                const ptr = try self.newAlloca(lt);
+                const a_ty = si.fields[0].ty.*;
+                const a_lt = try self.llvmTypeAlloc(a_ty);
+                const av = try self.genArgVal(args[0], a_ty);
+                const a_ptr = try self.newTemp();
+                try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i32 0\n", .{ a_ptr, struct_lt, ptr });
+                try self.emit("  store {s} {s}, ptr {s}\n", .{ a_lt, av.repr, a_ptr });
+                const pos_ptr = try self.newTemp();
+                try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i32 1\n", .{ pos_ptr, struct_lt, ptr });
+                try self.emit("  store i64 0, ptr {s}\n", .{pos_ptr});
+                const pred_val = try self.genExpr(args[1]);
+                const pred_ptr = try self.newTemp();
+                try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i32 2\n", .{ pred_ptr, struct_lt, ptr });
+                try self.emit("  store ptr {s}, ptr {s}\n", .{ pred_val.repr, pred_ptr });
+                const out = try self.newTemp();
+                try self.emit("  {s} = load {s}, ptr {s}\n", .{ out, lt, ptr });
+                return .{ .repr = out, .ty = result_ty };
+            },
+            .iter_self => {
+                return try self.genExpr(receiver);
+            },
+            .iter_next => |ii| {
+                const lv = try self.genLVal(receiver);
+                const base = lv.ptr;
+                const si = lv.ty.struct_t;
+                const struct_lt = try std.fmt.allocPrint(self.allocator, "%struct.{s}", .{si.name});
+                const pos_idx: usize = if (ii.kind == .zip) 2 else 1;
+                const a_field_ptr = try self.newTemp();
+                try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i32 0\n", .{ a_field_ptr, struct_lt, base });
+                const a_slice_ty = si.fields[0].ty.*;
+                const a_slice_lt = try self.llvmTypeAlloc(a_slice_ty);
+                const a_slice = try self.newTemp();
+                try self.emit("  {s} = load {s}, ptr {s}\n", .{ a_slice, a_slice_lt, a_field_ptr });
+                const a_data = try self.newTemp();
+                try self.emit("  {s} = extractvalue {s} {s}, 0\n", .{ a_data, a_slice_lt, a_slice });
+                const a_len = try self.newTemp();
+                try self.emit("  {s} = extractvalue {s} {s}, 1\n", .{ a_len, a_slice_lt, a_slice });
+                var b_data: []const u8 = "";
+                var b_len: []const u8 = "";
+                if (ii.kind == .zip) {
+                    const b_field_ptr = try self.newTemp();
+                    try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i32 1\n", .{ b_field_ptr, struct_lt, base });
+                    const b_slice_ty = si.fields[1].ty.*;
+                    const b_slice_lt = try self.llvmTypeAlloc(b_slice_ty);
+                    const b_slice = try self.newTemp();
+                    try self.emit("  {s} = load {s}, ptr {s}\n", .{ b_slice, b_slice_lt, b_field_ptr });
+                    b_data = try self.newTemp();
+                    try self.emit("  {s} = extractvalue {s} {s}, 0\n", .{ b_data, b_slice_lt, b_slice });
+                    b_len = try self.newTemp();
+                    try self.emit("  {s} = extractvalue {s} {s}, 1\n", .{ b_len, b_slice_lt, b_slice });
+                }
+                const pos_ptr = try self.newTemp();
+                try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i32 {d}\n", .{ pos_ptr, struct_lt, base, pos_idx });
+                const result_ty = self.checked.exprType(expr);
+                const rlt = try self.llvmTypeAlloc(result_ty);
+                const res_ptr = try self.newAlloca(rlt);
+                const payload_lt = try self.payloadType(ii.elem.*);
+                const cond_lbl = try self.newLabel();
+                const some_lbl = try self.newLabel();
+                const none_lbl = try self.newLabel();
+                const merge_lbl = try self.newLabel();
+                var body_lbl: ?[]const u8 = null;
+                if (ii.kind == .filter) body_lbl = try self.newLabel();
+                try self.emit("  br label %{s}\n", .{cond_lbl});
+                self.startBlock(cond_lbl);
+                const pos = try self.newTemp();
+                try self.emit("  {s} = load i64, ptr {s}\n", .{ pos, pos_ptr });
+                const cmp_a = try self.newTemp();
+                try self.emit("  {s} = icmp slt i64 {s}, {s}\n", .{ cmp_a, pos, a_len });
+                var cond = cmp_a;
+                if (ii.kind == .zip) {
+                    const cmp_b = try self.newTemp();
+                    try self.emit("  {s} = icmp slt i64 {s}, {s}\n", .{ cmp_b, pos, b_len });
+                    const both = try self.newTemp();
+                    try self.emit("  {s} = and i1 {s}, {s}\n", .{ both, cmp_a, cmp_b });
+                    cond = both;
+                }
+                const target_body = if (body_lbl) |bl| bl else some_lbl;
+                try self.emit("  br i1 {s}, label %{s}, label %{s}\n", .{ cond, target_body, none_lbl });
+                if (ii.kind == .filter) {
+                    const bl = body_lbl.?;
+                    self.startBlock(bl);
+                    const elem_lt = try self.llvmTypeAlloc(ii.a_elem.*);
+                    const elem_ptr = try self.newTemp();
+                    try self.emit("  {s} = getelementptr {s}, ptr {s}, i64 {s}\n", .{ elem_ptr, elem_lt, a_data, pos });
+                    const elem_val = try self.newTemp();
+                    try self.emit("  {s} = load {s}, ptr {s}\n", .{ elem_val, elem_lt, elem_ptr });
+                    const next_pos = try self.newTemp();
+                    try self.emit("  {s} = add i64 {s}, 1\n", .{ next_pos, pos });
+                    try self.emit("  store i64 {s}, ptr {s}\n", .{ next_pos, pos_ptr });
+                    const pred_field_ptr = try self.newTemp();
+                    try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i32 2\n", .{ pred_field_ptr, struct_lt, base });
+                    const pred = try self.newTemp();
+                    try self.emit("  {s} = load ptr, ptr {s}\n", .{ pred, pred_field_ptr });
+                    const keep = try self.newTemp();
+                    try self.emit("  {s} = call i1 {s}({s} {s})\n", .{ keep, pred, elem_lt, elem_val });
+                    try self.emit("  br i1 {s}, label %{s}, label %{s}\n", .{ keep, some_lbl, cond_lbl });
+                    self.startBlock(some_lbl);
+                    const r0 = try self.newTemp();
+                    try self.emit("  {s} = insertvalue {s} zeroinitializer, i8 1, 0\n", .{ r0, rlt });
+                    const r1 = try self.newTemp();
+                    try self.emit("  {s} = insertvalue {s} {s}, {s} {s}, 1\n", .{ r1, rlt, r0, payload_lt, elem_val });
+                    try self.emit("  store {s} {s}, ptr {s}\n", .{ rlt, r1, res_ptr });
+                    try self.emit("  br label %{s}\n", .{merge_lbl});
+                } else {
+                    self.startBlock(some_lbl);
+                    const next_pos = try self.newTemp();
+                    try self.emit("  {s} = add i64 {s}, 1\n", .{ next_pos, pos });
+                    try self.emit("  store i64 {s}, ptr {s}\n", .{ next_pos, pos_ptr });
+                    const tuple_ty = ii.elem.*;
+                    const tuple_si = tuple_ty.struct_t;
+                    const tuple_lt = try self.llvmTypeAlloc(tuple_ty);
+                    const tuple_struct_lt = try std.fmt.allocPrint(self.allocator, "%struct.{s}", .{tuple_si.name});
+                    const tuple_ptr = try self.newAlloca(tuple_lt);
+                    if (ii.kind == .zip) {
+                        const a_elem_lt = try self.llvmTypeAlloc(ii.a_elem.*);
+                        const a_ptr = try self.newTemp();
+                        try self.emit("  {s} = getelementptr {s}, ptr {s}, i64 {s}\n", .{ a_ptr, a_elem_lt, a_data, pos });
+                        const av = try self.newTemp();
+                        try self.emit("  {s} = load {s}, ptr {s}\n", .{ av, a_elem_lt, a_ptr });
+                        const b_elem_lt = try self.llvmTypeAlloc(ii.b_elem.?.*);
+                        const b_ptr = try self.newTemp();
+                        try self.emit("  {s} = getelementptr {s}, ptr {s}, i64 {s}\n", .{ b_ptr, b_elem_lt, b_data, pos });
+                        const bv = try self.newTemp();
+                        try self.emit("  {s} = load {s}, ptr {s}\n", .{ bv, b_elem_lt, b_ptr });
+                        const f0 = try self.newTemp();
+                        try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i32 0\n", .{ f0, tuple_struct_lt, tuple_ptr });
+                        try self.emit("  store {s} {s}, ptr {s}\n", .{ a_elem_lt, av, f0 });
+                        const f1 = try self.newTemp();
+                        try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i32 1\n", .{ f1, tuple_struct_lt, tuple_ptr });
+                        try self.emit("  store {s} {s}, ptr {s}\n", .{ b_elem_lt, bv, f1 });
+                    } else {
+                        const a_elem_lt = try self.llvmTypeAlloc(ii.a_elem.*);
+                        const a_ptr = try self.newTemp();
+                        try self.emit("  {s} = getelementptr {s}, ptr {s}, i64 {s}\n", .{ a_ptr, a_elem_lt, a_data, pos });
+                        const av = try self.newTemp();
+                        try self.emit("  {s} = load {s}, ptr {s}\n", .{ av, a_elem_lt, a_ptr });
+                        const f0 = try self.newTemp();
+                        try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i32 0\n", .{ f0, tuple_struct_lt, tuple_ptr });
+                        try self.emit("  store i64 {s}, ptr {s}\n", .{ pos, f0 });
+                        const f1 = try self.newTemp();
+                        try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i32 1\n", .{ f1, tuple_struct_lt, tuple_ptr });
+                        try self.emit("  store {s} {s}, ptr {s}\n", .{ a_elem_lt, av, f1 });
+                    }
+                    const tuple_val = try self.newTemp();
+                    try self.emit("  {s} = load {s}, ptr {s}\n", .{ tuple_val, tuple_lt, tuple_ptr });
+                    const r0 = try self.newTemp();
+                    try self.emit("  {s} = insertvalue {s} zeroinitializer, i8 1, 0\n", .{ r0, rlt });
+                    const r1 = try self.newTemp();
+                    try self.emit("  {s} = insertvalue {s} {s}, {s} {s}, 1\n", .{ r1, rlt, r0, payload_lt, tuple_val });
+                    try self.emit("  store {s} {s}, ptr {s}\n", .{ rlt, r1, res_ptr });
+                    try self.emit("  br label %{s}\n", .{merge_lbl});
+                }
+                self.startBlock(none_lbl);
+                try self.emit("  store {s} zeroinitializer, ptr {s}\n", .{ rlt, res_ptr });
+                try self.emit("  br label %{s}\n", .{merge_lbl});
+                self.startBlock(merge_lbl);
+                const out = try self.newTemp();
+                try self.emit("  {s} = load {s}, ptr {s}\n", .{ out, rlt, res_ptr });
+                return .{ .repr = out, .ty = result_ty };
+            },
             .func_value => unreachable,
             .builtin_println => {
                 const arg = args[0];

@@ -762,6 +762,14 @@ fn appendDocType(out: *std.ArrayList(u8), arena: std.mem.Allocator, te: ast.Type
             try out.appendSlice(arena, ") ");
             try appendDocType(out, arena, ft.ret.*);
         },
+        .tuple => |tp| {
+            try out.appendSlice(arena, "(");
+            for (tp.elems, 0..) |elem, i| {
+                if (i > 0) try out.appendSlice(arena, ", ");
+                try appendDocType(out, arena, elem.*);
+            }
+            try out.appendSlice(arena, ")");
+        },
     }
 }
 

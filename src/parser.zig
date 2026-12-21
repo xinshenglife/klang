@@ -520,6 +520,25 @@ pub const Parser = struct {
                     .loc = loc,
                 } };
             },
+            .l_paren => {
+                _ = self.nextToken();
+                var elems: std.ArrayList(*ast.TypeExpr) = .empty;
+                errdefer elems.deinit(self.allocator);
+                while (true) {
+                    const et = try self.parseType();
+                    try elems.append(self.allocator, try self.allocType(et));
+                    if (self.peek().kind == .comma) {
+                        _ = self.nextToken();
+                        if (self.peek().kind == .r_paren) break;
+                        continue;
+                    }
+                    break;
+                }
+                _ = try self.expect(.r_paren, "expected ')' after tuple type");
+                if (elems.items.len == 1) return elems.items[0].*;
+                if (elems.items.len == 0) return self.fail(loc, "empty tuple type is not allowed");
+                return .{ .tuple = .{ .elems = try elems.toOwnedSlice(self.allocator), .loc = loc } };
+            },
             .identifier => {
                 _ = self.nextToken();
                 if (std.mem.eql(u8, tok.lexeme, "type") and self.peek().kind != .l_paren) {
@@ -1047,7 +1066,10 @@ pub const Parser = struct {
                 expr = try self.makeExpr(expr.loc, .{ .index = .{ .base = expr, .index = index } });
             } else if (tok.kind == .dot) {
                 _ = self.nextToken();
-                const name_tok = try self.expect(.identifier, "expected identifier after '.'");
+                const name_tok = if (self.peek().kind == .int_literal)
+                    self.nextToken()
+                else
+                    try self.expect(.identifier, "expected identifier after '.'");
                 if (self.peek().kind == .l_paren) {
                     const base_path = try self.exprAsPath(expr);
                     if (base_path != null and std.mem.eql(u8, base_path.?, "std") and std.mem.eql(u8, name_tok.lexeme, "ArrayList")) {
@@ -1487,4 +1509,27 @@ test "parse function type and function literal" {
     try std.testing.expectEqual(@as(usize, 1), decl.init.kind.func_lit.params.len);
     try std.testing.expectEqualStrings("v", decl.init.kind.func_lit.params[0].name);
     try std.testing.expectEqual(@as(usize, 1), decl.init.kind.func_lit.body.stmts.len);
+}
+
+test "parse tuple type and numeric field access" {
+    const allocator = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const src =
+        \\fn first(p: (i32, []const u8)) i32 {
+        \\    return p.0
+        \\}
+        \\fn main() void {
+        \\}
+        \\
+    ;
+    var p = Parser.init(a, src);
+    const program = try p.parse();
+    const pty = program.funcs[0].params[0].ty;
+    try std.testing.expect(pty == .tuple);
+    try std.testing.expectEqual(@as(usize, 2), pty.tuple.elems.len);
+    const ret = program.funcs[0].body.stmts[0].kind.return_stmt.?;
+    try std.testing.expectEqualStrings("0", ret.kind.field.name);
 }

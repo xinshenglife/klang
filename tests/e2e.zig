@@ -3928,6 +3928,52 @@ test "e2e: run function values and Optional Result combinators" {
     );
 }
 
+test "e2e: run std.iter zip enumerate and filter" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\fn main() void {
+        \\    const a: [3]i32 = .{ 1, 2, 3 }
+        \\    const b: [2]i32 = .{ 10, 20 }
+        \\    const zipped = std.iter.zip(a, b)
+        \\    for zipped as pair: (i32, i32) {
+        \\        std.io.println(pair.0 + pair.1)
+        \\    }
+        \\    const names: [2][]const u8 = .{ "alpha", "beta" }
+        \\    for std.iter.enumerate(names) as pair: (usize, []const u8) {
+        \\        std.io.println(pair.0)
+        \\        std.io.println(pair.1)
+        \\    }
+        \\    const nums: [4]i32 = .{ 1, 2, 3, 4 }
+        \\    const evens = std.iter.filter(nums, fn(x: i32) bool { return x % 2 == 0 })
+        \\    for evens as v: i32 {
+        \\        std.io.println(v)
+        \\    }
+        \\    for std.iter.filter(nums, fn(x: i32) bool { return x > 2 }) as v: i32 {
+        \\        std.io.println(v)
+        \\    }
+        \\}
+        \\
+    ;
+    try expectRunOutput(arena, &tmp, src,
+        \\11
+        \\22
+        \\0
+        \\alpha
+        \\1
+        \\beta
+        \\2
+        \\4
+        \\3
+        \\4
+        \\
+    );
+}
+
 test "e2e: get adds cached dependencies with alias" {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();

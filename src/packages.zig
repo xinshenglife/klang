@@ -654,6 +654,9 @@ const Rewriter = struct {
                 for (ft.params) |param| try self.rewriteType(@constCast(param));
                 try self.rewriteType(@constCast(ft.ret));
             },
+            .tuple => |*tp| {
+                for (tp.elems) |elem| try self.rewriteType(@constCast(elem));
+            },
         }
     }
 

@@ -45,6 +45,15 @@ pub const FuncType = struct {
     ret: Type,
 };
 
+pub const IterKind = enum { zip, enumerate, filter };
+
+pub const IterInfo = struct {
+    kind: IterKind,
+    elem: *const Type,
+    a_elem: *const Type,
+    b_elem: ?*const Type,
+};
+
 pub const ArrayType = struct {
     len: u64,
     elem: *const Type,
@@ -263,6 +272,11 @@ pub const CallTarget = union(enum) {
     optional_map,
     result_map,
     result_map_err,
+    iter_zip,
+    iter_enumerate,
+    iter_filter,
+    iter_self,
+    iter_next: *const IterInfo,
 };
 
 pub const FuncInfo = struct {
@@ -367,6 +381,10 @@ pub const Sema = struct {
     array_list_cache: std.StringHashMapUnmanaged(Type) = .empty,
     next_list_id: usize = 0,
     next_fnlit_id: usize = 0,
+    tuple_cache: std.StringHashMapUnmanaged(Type) = .empty,
+    next_tuple_id: usize = 0,
+    next_iter_id: usize = 0,
+    iter_types: std.AutoHashMapUnmanaged(*const StructInfo, *const IterInfo) = .empty,
 
     fn fail(self: *Sema, loc: ast.Loc, comptime fmt: []const u8, args: anytype) error{ Semantic, OutOfMemory } {
         const msg = try std.fmt.allocPrint(self.allocator, fmt, args);
@@ -399,7 +417,22 @@ pub const Sema = struct {
             .array => |a| try std.fmt.allocPrint(self.allocator, "[{d}]{s}", .{ a.len, try self.typeDesc(a.elem.*) }),
             .slice => |s| try std.fmt.allocPrint(self.allocator, "[]{s}{s}", .{ if (s.is_const) "const " else "", try self.typeDesc(s.elem.*) }),
             .pointer => |p| try std.fmt.allocPrint(self.allocator, "*{s}{s}", .{ if (p.is_const) "const " else "", try self.typeDesc(p.elem.*) }),
-            .struct_t => |s| s.name,
+            .struct_t => |s| blk: {
+                if (std.mem.startsWith(u8, s.name, "__klang.tuple.")) {
+                    var out: std.ArrayList(u8) = .empty;
+                    try out.appendSlice(self.allocator, "(");
+                    for (s.fields, 0..) |f, i| {
+                        if (i > 0) try out.appendSlice(self.allocator, ", ");
+                        try out.appendSlice(self.allocator, try self.typeDesc(f.ty.*));
+                    }
+                    try out.appendSlice(self.allocator, ")");
+                    break :blk try out.toOwnedSlice(self.allocator);
+                }
+                if (std.mem.startsWith(u8, s.name, "__klang.iter.")) {
+                    break :blk "std.iter.iterator";
+                }
+                break :blk s.name;
+            },
             .error_set => |es| blk: {
                 if (es.name) |n| break :blk n;
                 var out: std.ArrayList(u8) = .empty;
@@ -560,6 +593,17 @@ pub const Sema = struct {
                 const info = try self.allocator.create(FuncType);
                 info.* = .{ .params = params, .ret = ret };
                 return .{ .func_t = info };
+            },
+            .tuple => |tp| {
+                var elems = try self.allocator.alloc(Type, tp.elems.len);
+                for (tp.elems, 0..) |elem, i| {
+                    const ety = try self.resolveType(elem.*);
+                    if (ety == .void) {
+                        return self.fail(tp.loc, "tuple element type cannot be 'void'", .{});
+                    }
+                    elems[i] = ety;
+                }
+                return self.makeTupleType(elems);
             },
             .generic => |g| {
                 if (std.mem.eql(u8, g.name, "Result")) {
@@ -2149,6 +2193,12 @@ pub const Sema = struct {
         }
         if (receiver.kind == .field) {
             const rf = receiver.kind.field;
+            if (rf.base.kind == .ident and std.mem.eql(u8, rf.base.kind.ident, "std") and std.mem.eql(u8, rf.name, "iter")) {
+                if (std.mem.eql(u8, name, "zip")) return self.checkIterZip(expr, args);
+                if (std.mem.eql(u8, name, "enumerate")) return self.checkIterEnumerate(expr, args);
+                if (std.mem.eql(u8, name, "filter")) return self.checkIterFilter(expr, args);
+                return self.fail(expr.loc, "std.iter has no method '{s}' (supported: zip, enumerate, filter)", .{name});
+            }
             if (rf.base.kind == .ident and std.mem.eql(u8, rf.base.kind.ident, "std") and std.mem.eql(u8, rf.name, "io")) {
                 if (std.mem.eql(u8, name, "println")) {
                     if (args.len != 1) {
@@ -2216,6 +2266,24 @@ pub const Sema = struct {
         }
 
         const recv_ty = try self.checkExpr(receiver, null);
+        if (recv_ty == .struct_t) {
+            if (self.iter_types.get(recv_ty.struct_t)) |ii| {
+                if (std.mem.eql(u8, name, "iterate")) {
+                    if (args.len != 0) return self.fail(expr.loc, "'iterate' expects 0 arguments, found {d}", .{args.len});
+                    try self.checked.call_targets.put(self.allocator, expr, .iter_self);
+                    return recv_ty;
+                }
+                if (std.mem.eql(u8, name, "next")) {
+                    if (args.len != 0) return self.fail(expr.loc, "'next' expects 0 arguments, found {d}", .{args.len});
+                    if (!isLValueExpr(receiver)) return self.fail(expr.loc, "'next' requires an assignable receiver", .{});
+                    try self.checked.call_targets.put(self.allocator, expr, .{ .iter_next = ii });
+                    const oi = try self.allocator.create(OptionalInfo);
+                    oi.* = .{ .payload = ii.elem };
+                    return .{ .optional_t = oi };
+                }
+                return self.fail(expr.loc, "iterator type has no method '{s}'", .{name});
+            }
+        }
         if (self.arrayListElem(recv_ty)) |elem| {
             if (std.mem.eql(u8, name, "append")) {
                 if (args.len != 1) return self.fail(expr.loc, "'ArrayList.append' expects 1 argument, found {d}", .{args.len});
@@ -2608,6 +2676,145 @@ pub const Sema = struct {
         const info = try self.allocator.create(ResultInfo);
         info.* = .{ .ok = try self.allocType(slice_ty), .err = try self.allocType(err_ty) };
         return .{ .result_t = info };
+    }
+
+    fn makeTupleType(self: *Sema, elems: []const Type) error{OutOfMemory}!Type {
+        var key_buf: std.ArrayList(u8) = .empty;
+        for (elems, 0..) |elem, i| {
+            if (i > 0) try key_buf.append(self.allocator, ',');
+            try key_buf.appendSlice(self.allocator, try self.typeDesc(elem));
+        }
+        const key = try key_buf.toOwnedSlice(self.allocator);
+        if (self.tuple_cache.get(key)) |t| return t;
+        const name = try std.fmt.allocPrint(self.allocator, "__klang.tuple.{d}", .{self.next_tuple_id});
+        self.next_tuple_id += 1;
+        const fields = try self.allocator.alloc(StructField, elems.len);
+        for (elems, 0..) |elem, i| {
+            const fname = try std.fmt.allocPrint(self.allocator, "{d}", .{i});
+            fields[i] = .{ .name = fname, .ty = try self.allocType(elem) };
+        }
+        const info = try self.allocator.create(StructInfo);
+        info.* = .{ .name = name, .fields = fields, .loc = .{ .line = 1, .col = 1 }, .file_id = 0, .is_pub = true };
+        try self.struct_infos.append(self.allocator, info);
+        self.checked.structs = self.struct_infos.items;
+        const t = Type{ .struct_t = info };
+        try self.tuple_cache.put(self.allocator, key, t);
+        return t;
+    }
+
+    const IterSource = struct { elem: Type, slice_ty: Type };
+
+    fn iterSourceType(self: *Sema, t: Type) error{OutOfMemory}!?IterSource {
+        _ = self;
+        return switch (t) {
+            .array => |a| IterSource{
+                .elem = a.elem.*,
+                .slice_ty = if (isU8(a.elem.*)) .str else Type{ .slice = .{ .elem = a.elem, .is_const = true } },
+            },
+            .slice => |s| IterSource{ .elem = s.elem.*, .slice_ty = t },
+            .str => IterSource{ .elem = Type{ .int = .{ .signed = false, .bits = 8 } }, .slice_ty = .str },
+            else => null,
+        };
+    }
+
+    fn makeIterType(
+        self: *Sema,
+        kind: IterKind,
+        a_slice: Type,
+        b_slice: ?Type,
+        pred_ty: ?Type,
+        out_elem: Type,
+        a_elem: Type,
+        b_elem: ?Type,
+    ) error{OutOfMemory}!Type {
+        const usize_ty = Type{ .int = .{ .signed = false, .bits = 64 } };
+        const name = try std.fmt.allocPrint(self.allocator, "__klang.iter.{s}.{d}", .{ @tagName(kind), self.next_iter_id });
+        self.next_iter_id += 1;
+        var field_count: usize = 2;
+        if (kind == .zip or kind == .filter) field_count = 3;
+        const fields = try self.allocator.alloc(StructField, field_count);
+        fields[0] = .{ .name = "a", .ty = try self.allocType(a_slice) };
+        if (kind == .zip) {
+            fields[1] = .{ .name = "b", .ty = try self.allocType(b_slice.?) };
+            fields[2] = .{ .name = "pos", .ty = try self.allocType(usize_ty) };
+        } else if (kind == .filter) {
+            fields[1] = .{ .name = "pos", .ty = try self.allocType(usize_ty) };
+            fields[2] = .{ .name = "pred", .ty = try self.allocType(pred_ty.?) };
+        } else {
+            fields[1] = .{ .name = "pos", .ty = try self.allocType(usize_ty) };
+        }
+        const info = try self.allocator.create(StructInfo);
+        info.* = .{ .name = name, .fields = fields, .loc = .{ .line = 1, .col = 1 }, .file_id = 0, .is_pub = true };
+        try self.struct_infos.append(self.allocator, info);
+        self.checked.structs = self.struct_infos.items;
+        const ii = try self.allocator.create(IterInfo);
+        ii.* = .{
+            .kind = kind,
+            .elem = try self.allocType(out_elem),
+            .a_elem = try self.allocType(a_elem),
+            .b_elem = if (b_elem) |be| try self.allocType(be) else null,
+        };
+        try self.iter_types.put(self.allocator, info, ii);
+        return .{ .struct_t = info };
+    }
+
+    fn checkIterZip(self: *Sema, expr: *const ast.Expr, args: []const *ast.Expr) error{ Semantic, OutOfMemory }!Type {
+        if (args.len != 2) return self.fail(expr.loc, "'std.iter.zip' expects 2 arguments, found {d}", .{args.len});
+        const ta = try self.checkExpr(args[0], null);
+        const sa = (try self.iterSourceType(ta)) orelse {
+            const d = try self.typeDesc(ta);
+            return self.fail(args[0].loc, "'std.iter.zip' expects array, slice, or string arguments, found '{s}'", .{d});
+        };
+        const tb = try self.checkExpr(args[1], null);
+        const sb = (try self.iterSourceType(tb)) orelse {
+            const d = try self.typeDesc(tb);
+            return self.fail(args[1].loc, "'std.iter.zip' expects array, slice, or string arguments, found '{s}'", .{d});
+        };
+        const elems = [2]Type{ sa.elem, sb.elem };
+        const tuple_ty = try self.makeTupleType(&elems);
+        const iter_ty = try self.makeIterType(.zip, sa.slice_ty, sb.slice_ty, null, tuple_ty, sa.elem, sb.elem);
+        try self.checked.call_targets.put(self.allocator, expr, .iter_zip);
+        return iter_ty;
+    }
+
+    fn checkIterEnumerate(self: *Sema, expr: *const ast.Expr, args: []const *ast.Expr) error{ Semantic, OutOfMemory }!Type {
+        if (args.len != 1) return self.fail(expr.loc, "'std.iter.enumerate' expects 1 argument, found {d}", .{args.len});
+        const ta = try self.checkExpr(args[0], null);
+        const sa = (try self.iterSourceType(ta)) orelse {
+            const d = try self.typeDesc(ta);
+            return self.fail(args[0].loc, "'std.iter.enumerate' expects an array, slice, or string argument, found '{s}'", .{d});
+        };
+        const usize_ty = Type{ .int = .{ .signed = false, .bits = 64 } };
+        const elems = [2]Type{ usize_ty, sa.elem };
+        const tuple_ty = try self.makeTupleType(&elems);
+        const iter_ty = try self.makeIterType(.enumerate, sa.slice_ty, null, null, tuple_ty, sa.elem, null);
+        try self.checked.call_targets.put(self.allocator, expr, .iter_enumerate);
+        return iter_ty;
+    }
+
+    fn checkIterFilter(self: *Sema, expr: *const ast.Expr, args: []const *ast.Expr) error{ Semantic, OutOfMemory }!Type {
+        if (args.len != 2) return self.fail(expr.loc, "'std.iter.filter' expects 2 arguments, found {d}", .{args.len});
+        const ta = try self.checkExpr(args[0], null);
+        const sa = (try self.iterSourceType(ta)) orelse {
+            const d = try self.typeDesc(ta);
+            return self.fail(args[0].loc, "'std.iter.filter' expects an array, slice, or string argument, found '{s}'", .{d});
+        };
+        const ft_val = try self.checkExpr(args[1], null);
+        if (ft_val != .func_t) {
+            const d = try self.typeDesc(ft_val);
+            return self.fail(args[1].loc, "'std.iter.filter' requires a function value as second argument, found '{s}'", .{d});
+        }
+        const ft = ft_val.func_t;
+        if (ft.params.len != 1 or !ft.params[0].eql(sa.elem)) {
+            const d1 = try self.typeDesc(sa.elem);
+            return self.fail(args[1].loc, "'std.iter.filter' function must take exactly one argument of type '{s}'", .{d1});
+        }
+        if (ft.ret != .bool_t) {
+            return self.fail(args[1].loc, "'std.iter.filter' function must return 'bool'", .{});
+        }
+        const iter_ty = try self.makeIterType(.filter, sa.slice_ty, null, ft_val, sa.elem, sa.elem, null);
+        try self.checked.call_targets.put(self.allocator, expr, .iter_filter);
+        return iter_ty;
     }
 
     fn checkAllocatorDupe(self: *Sema, expr: *const ast.Expr, args: []const *ast.Expr) error{ Semantic, OutOfMemory }!Type {
@@ -3749,4 +3956,82 @@ test "sema rejects calling function value with wrong arity" {
         \\}
         \\
     , "function value 'f' expects 1 argument(s), found 2");
+}
+
+test "sema accepts tuple types and std.iter combinators" {
+    var ts = try TestSema.run(std.testing.allocator,
+        \\fn main() void {
+        \\    const a: [2]i32 = .{ 1, 2 }
+        \\    const b: [2]i32 = .{ 3, 4 }
+        \\    const z = std.iter.zip(a, b)
+        \\    for z as p: (i32, i32) {
+        \\        std.io.println(p.0 + p.1)
+        \\    }
+        \\    const s: []const u8 = "hi"
+        \\    for std.iter.enumerate(s) as p: (usize, u8) {
+        \\        std.io.println(p.0)
+        \\    }
+        \\    const f = std.iter.filter(a, fn(x: i32) bool { return x > 1 })
+        \\    for f as v: i32 {
+        \\        std.io.println(v)
+        \\    }
+        \\}
+        \\
+    );
+    defer ts.deinit();
+    try std.testing.expect(ts.sema.diagnostic == null);
+}
+
+test "sema rejects std.iter.zip with non-iterable source" {
+    try expectSemaError(
+        \\fn main() void {
+        \\    const n: i32 = 1
+        \\    const z = std.iter.zip(n, n)
+        \\}
+        \\
+    , "'std.iter.zip' expects array, slice, or string arguments, found 'i32'");
+}
+
+test "sema rejects std.iter.filter predicate with wrong return type" {
+    try expectSemaError(
+        \\fn main() void {
+        \\    const a: [2]i32 = .{ 1, 2 }
+        \\    const f = std.iter.filter(a, fn(x: i32) i32 { return x })
+        \\}
+        \\
+    , "'std.iter.filter' function must return 'bool'");
+}
+
+test "sema rejects std.iter.filter predicate with wrong parameter type" {
+    try expectSemaError(
+        \\fn main() void {
+        \\    const a: [2]i32 = .{ 1, 2 }
+        \\    const f = std.iter.filter(a, fn(x: i64) bool { return x > 0 })
+        \\}
+        \\
+    , "'std.iter.filter' function must take exactly one argument of type 'i32'");
+}
+
+test "sema rejects unknown method on iterator type" {
+    try expectSemaError(
+        \\fn main() void {
+        \\    const a: [2]i32 = .{ 1, 2 }
+        \\    const z = std.iter.enumerate(a)
+        \\    z.count()
+        \\}
+        \\
+    , "iterator type has no method 'count'");
+}
+
+test "sema rejects out-of-range tuple field" {
+    try expectSemaError(
+        \\fn main() void {
+        \\    const a: [2]i32 = .{ 1, 2 }
+        \\    const b: [2]i32 = .{ 3, 4 }
+        \\    for std.iter.zip(a, b) as p: (i32, i32) {
+        \\        std.io.println(p.2)
+        \\    }
+        \\}
+        \\
+    , "type '(i32, i32)' has no field '2'");
 }
