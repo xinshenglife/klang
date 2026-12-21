@@ -4474,6 +4474,65 @@ test "e2e: run Atomic cmpxchg" {
     );
 }
 
+test "e2e: run std.sync Channel bounded" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\const WorkerError = error{Failed}
+        \\fn producer(ch: *std.sync.Channel(i32)) Result(void, WorkerError) {
+        \\    ch.send(1)
+        \\    ch.send(2)
+        \\    ch.send(3)
+        \\    return .{ .ok = void }
+        \\}
+        \\fn main() void {
+        \\    var ch = std.sync.Channel(i32).init(2)
+        \\    const t = std.thread.spawn(producer, .{ &ch })
+        \\    const h = switch (t) {
+        \\        .ok => |x| x,
+        \\        .err => |e| return,
+        \\    }
+        \\    const r1 = ch.receive()
+        \\    const a = switch (r1) {
+        \\        .some => |v| v,
+        \\        .none => 0,
+        \\    }
+        \\    std.io.println(a)
+        \\    const r2 = ch.receive()
+        \\    const b = switch (r2) {
+        \\        .some => |v| v,
+        \\        .none => 0,
+        \\    }
+        \\    std.io.println(b)
+        \\    const r3 = ch.receive()
+        \\    const c = switch (r3) {
+        \\        .some => |v| v,
+        \\        .none => 0,
+        \\    }
+        \\    std.io.println(c)
+        \\    const jr = h.join()
+        \\    ch.close()
+        \\    const r4 = ch.receive()
+        \\    switch (r4) {
+        \\        .some => |v| std.io.println(v),
+        \\        .none => std.io.println("none"),
+        \\    }
+        \\}
+        \\
+    ;
+    try expectRunOutput(arena, &tmp, src,
+        \\1
+        \\2
+        \\3
+        \\none
+        \\
+    );
+}
+
 test "e2e: get adds cached dependencies with alias" {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();

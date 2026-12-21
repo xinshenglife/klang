@@ -2312,8 +2312,12 @@ pub const Sema = struct {
             if (std.mem.eql(u8, g.name, "std.sync.Channel")) {
                 const chan_ty = try self.makeChannelType(elem, receiver.loc);
                 if (std.mem.eql(u8, name, "init")) {
-                    if (args.len != 0) {
-                        return self.fail(expr.loc, "'std.sync.Channel.init' expects 0 arguments, found {d}", .{args.len});
+                    if (args.len > 1) {
+                        return self.fail(expr.loc, "'std.sync.Channel.init' expects 0 or 1 arguments, found {d}", .{args.len});
+                    }
+                    if (args.len == 1) {
+                        const usize_ty = Type{ .int = .{ .signed = false, .bits = 64 } };
+                        _ = try self.checkExprWith(args[0], usize_ty);
                     }
                     try self.checked.call_targets.put(self.allocator, expr, .{ .channel_init = elem });
                     return chan_ty;
@@ -5133,13 +5137,35 @@ test "sema rejects Channel.send with wrong argument type" {
     , "expected type 'i32', found '[]const u8'");
 }
 
-test "sema rejects std.sync.Channel.init with arguments" {
-    try expectSemaError(
+test "sema accepts std.sync.Channel.init with capacity" {
+    var ts = try TestSema.run(std.testing.allocator,
         \\fn main() void {
-        \\    var ch = std.sync.Channel(i32).init(4)
+        \\    var ch: std.sync.Channel(i32) = std.sync.Channel(i32).init(4)
+        \\    ch.send(1)
+        \\    ch.close()
         \\}
         \\
-    , "'std.sync.Channel.init' expects 0 arguments, found 1");
+    );
+    defer ts.deinit();
+    try std.testing.expect(ts.sema.diagnostic == null);
+}
+
+test "sema rejects std.sync.Channel.init with wrong argument type" {
+    try expectSemaError(
+        \\fn main() void {
+        \\    var ch = std.sync.Channel(i32).init("x")
+        \\}
+        \\
+    , "expected type 'u64', found '[]const u8'");
+}
+
+test "sema rejects std.sync.Channel.init with too many arguments" {
+    try expectSemaError(
+        \\fn main() void {
+        \\    var ch = std.sync.Channel(i32).init(4, 5)
+        \\}
+        \\
+    , "'std.sync.Channel.init' expects 0 or 1 arguments, found 2");
 }
 
 test "sema accepts std.async andThen join race" {
