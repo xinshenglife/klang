@@ -713,6 +713,118 @@ pub fn modDownload(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, stderr:
     return get(arena, io, stdout, stderr, klang_path);
 }
 
+fn collectTidySourceFiles(arena: std.mem.Allocator, io: Io, cwd_dir: Io.Dir, stderr: *Io.Writer) !?std.ArrayList([]const u8) {
+    var list: std.ArrayList([]const u8) = .empty;
+    var dir = cwd_dir.openDir(io, ".", .{ .iterate = true }) catch |err| {
+        try stderr.print("error: cannot open current directory: {s}\n", .{@errorName(err)});
+        return null;
+    };
+    defer dir.close(io);
+    var walker = dir.walk(arena) catch |err| {
+        try stderr.print("error: cannot walk project directory: {s}\n", .{@errorName(err)});
+        return null;
+    };
+    defer walker.deinit();
+    while (true) {
+        const maybe_entry = walker.next(io) catch |err| {
+            try stderr.print("error: cannot walk project directory: {s}\n", .{@errorName(err)});
+            return null;
+        };
+        const entry = maybe_entry orelse break;
+        if (entry.kind != .file) continue;
+        if (isBuildOutputDir(entry.path)) continue;
+        if (!std.mem.endsWith(u8, entry.path, ".klang")) continue;
+        try list.append(arena, try normalizeSlashes(arena, entry.path));
+    }
+    sortStrings(list.items);
+    return list;
+}
+
+fn importFirstSegment(path: []const u8) []const u8 {
+    if (std.mem.indexOfScalar(u8, path, '/')) |idx| return path[0..idx];
+    return path;
+}
+
+fn importUsesRequire(path: []const u8, req: mod.Require) bool {
+    if (req.alias) |a| {
+        if (std.mem.eql(u8, importFirstSegment(path), a)) return true;
+    }
+    if (std.mem.eql(u8, path, req.module)) return true;
+    if (std.mem.startsWith(u8, path, req.module) and path.len > req.module.len and path[req.module.len] == '/') return true;
+    return false;
+}
+
+pub fn modTidy(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, stderr: *Io.Writer, klang_path: []const u8) !u8 {
+    _ = stdout;
+    const cwd_dir = Io.Dir.cwd();
+    const manifest = loadManifest(arena, io, cwd_dir, stderr) catch |err| switch (err) {
+        error.Reported => return 1,
+        else => return err,
+    };
+    const paths = (try collectTidySourceFiles(arena, io, cwd_dir, stderr)) orelse return 1;
+    const used_reqs = try arena.alloc(bool, manifest.requires.len);
+    @memset(used_reqs, false);
+    const used_aliases = try arena.alloc(bool, manifest.aliases.len);
+    @memset(used_aliases, false);
+    for (paths.items) |path| {
+        const source = (try readFile(io, cwd_dir, path, arena)) orelse {
+            try stderr.print("error: cannot read '{s}': file not found\n", .{path});
+            return 1;
+        };
+        var p = parser.Parser.init(arena, source);
+        const program = p.parse() catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Syntax => {
+                const d = p.diagnostic.?;
+                try stderr.print("{s}:{d}:{d}: error: {s}\n", .{ path, d.line, d.col, d.message });
+                return 1;
+            },
+        };
+        for (program.imports) |imp| {
+            for (manifest.requires, 0..) |req, ri| {
+                if (importUsesRequire(imp.path, req)) used_reqs[ri] = true;
+            }
+            const first = importFirstSegment(imp.path);
+            for (manifest.aliases, 0..) |al, ai| {
+                if (std.mem.eql(u8, first, al.name)) used_aliases[ai] = true;
+            }
+        }
+    }
+    var kept_requires: std.ArrayList(mod.Require) = .empty;
+    for (manifest.requires, 0..) |req, ri| {
+        if (used_reqs[ri]) try kept_requires.append(arena, req);
+    }
+    var kept_aliases: std.ArrayList(mod.Alias) = .empty;
+    for (manifest.aliases, 0..) |al, ai| {
+        if (!used_aliases[ai]) continue;
+        var target_kept = false;
+        for (kept_requires.items) |req| {
+            if (std.mem.eql(u8, req.module, al.module) and std.mem.eql(u8, req.version, al.version)) {
+                target_kept = true;
+                break;
+            }
+        }
+        if (target_kept) try kept_aliases.append(arena, al);
+    }
+    const new_manifest = mod.Manifest{
+        .module_path = manifest.module_path,
+        .version = manifest.version,
+        .requires = kept_requires.items,
+        .aliases = kept_aliases.items,
+    };
+    const rendered = try mod.render(arena, new_manifest);
+    const old_source = (try readFile(io, cwd_dir, "klang.mod", arena)) orelse "";
+    if (!std.mem.eql(u8, old_source, rendered)) {
+        cwd_dir.writeFile(io, .{ .sub_path = "klang.mod", .data = rendered }) catch |err| {
+            try stderr.print("error: cannot write 'klang.mod': {s}\n", .{@errorName(err)});
+            return 1;
+        };
+    }
+    const deps = (try prepareDependencies(arena, io, cwd_dir, stderr, new_manifest, klang_path, true)) orelse return 1;
+    _ = deps;
+    return 0;
+}
+
 pub fn get(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, stderr: *Io.Writer, klang_path: []const u8) !u8 {
     _ = stdout;
     const cwd_dir = Io.Dir.cwd();

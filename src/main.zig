@@ -29,6 +29,7 @@ const usage =
     \\  vet                     type-check current project without emitting artifacts
     \\  list                    list module dependencies and alias mappings
     \\  mod download            validate local dependency cache and update klang.lock
+    \\  mod tidy                remove unused requires/aliases and refresh klang.lock
     \\  fmt [-d|-w] <path>...   format klang source files
     \\
 ;
@@ -159,8 +160,7 @@ fn dispatch(
             return driver.modDownload(arena, io, stdout, stderr, klang_path);
         }
         if (std.mem.eql(u8, args[2], "tidy")) {
-            try stderr.writeAll("error: 'klang mod tidy' is not supported in this milestone\n");
-            return 2;
+            return driver.modTidy(arena, io, stdout, stderr, klang_path);
         }
         try stderr.print("error: unknown mod subcommand '{s}'\n", .{args[2]});
         return 2;

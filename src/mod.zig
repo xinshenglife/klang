@@ -222,12 +222,83 @@ pub const Parser = struct {
     }
 };
 
+pub fn render(allocator: std.mem.Allocator, manifest: Manifest) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    try out.print(allocator, "module {s}\nversion {s}\n", .{ manifest.module_path, manifest.version });
+    if (manifest.requires.len > 0) {
+        try out.appendSlice(allocator, "require (\n");
+        for (manifest.requires) |req| {
+            if (req.alias) |a| {
+                try out.print(allocator, "    {s} {s} as {s}\n", .{ req.module, req.version, a });
+            } else {
+                try out.print(allocator, "    {s} {s}\n", .{ req.module, req.version });
+            }
+        }
+        try out.appendSlice(allocator, ")\n");
+    }
+    var explicit_count: usize = 0;
+    for (manifest.aliases) |al| {
+        var is_req_alias = false;
+        for (manifest.requires) |req| {
+            if (req.alias) |ra| {
+                if (std.mem.eql(u8, ra, al.name)) {
+                    is_req_alias = true;
+                    break;
+                }
+            }
+        }
+        if (!is_req_alias) explicit_count += 1;
+    }
+    if (explicit_count > 0) {
+        try out.appendSlice(allocator, "alias (\n");
+        for (manifest.aliases) |al| {
+            var is_req_alias = false;
+            for (manifest.requires) |req| {
+                if (req.alias) |ra| {
+                    if (std.mem.eql(u8, ra, al.name)) {
+                        is_req_alias = true;
+                        break;
+                    }
+                }
+            }
+            if (!is_req_alias) {
+                try out.print(allocator, "    {s} = {s} {s}\n", .{ al.name, al.module, al.version });
+            }
+        }
+        try out.appendSlice(allocator, ")\n");
+    }
+    return out.toOwnedSlice(allocator);
+}
+
 test "parse klang.mod" {
     var p = Parser{};
     const manifest = try p.parse("// manifest\nmodule github.com/user1/myapp\nversion v1.0.0 // current\n");
     try std.testing.expectEqualStrings("github.com/user1/myapp", manifest.module_path);
     try std.testing.expectEqualStrings("v1.0.0", manifest.version);
     try std.testing.expectEqualStrings("myapp", artifactName(manifest.module_path));
+}
+
+test "render klang.mod roundtrip" {
+    var p = Parser{};
+    const manifest = try p.parse(
+        \\module github.com/user1/myapp
+        \\version v1.0.0
+        \\require (
+        \\    github.com/user1/http v1.2.3
+        \\    github.com/user1/http v2.0.0 as http2
+        \\)
+        \\alias (
+        \\    net = github.com/user1/http v1.2.3
+        \\)
+        \\
+    );
+    const rendered = try render(std.testing.allocator, manifest);
+    defer std.testing.allocator.free(rendered);
+    var p2 = Parser{};
+    const reparsed = try p2.parse(rendered);
+    try std.testing.expectEqual(@as(usize, 2), reparsed.requires.len);
+    try std.testing.expectEqual(@as(usize, 2), reparsed.aliases.len);
+    try std.testing.expectEqualStrings("net", reparsed.aliases[1].name);
 }
 
 test "parse klang.mod require and alias" {

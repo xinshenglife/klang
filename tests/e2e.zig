@@ -3448,3 +3448,73 @@ test "e2e: run undefined initializer" {
         \\
     );
 }
+
+test "e2e: mod tidy removes unused dependencies" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var cache = std.testing.tmpDir(.{});
+    defer cache.cleanup();
+    var path_buf: [4096]u8 = undefined;
+    const cache_len = try cache.dir.realPath(io, &path_buf);
+    const cache_path = try arena.dupe(u8, path_buf[0..cache_len]);
+
+    try writeNested(cache.dir, "pkg/mod/github.com/user1/http/v1.2.3/klang.mod",
+        \\module github.com/user1/http
+        \\version v1.2.3
+        \\
+    );
+    try writeNested(cache.dir, "pkg/mod/github.com/user1/http/v1.2.3/src/client.klang",
+        \\pub fn twice(x: i32) i32 {
+        \\    return x * 2
+        \\}
+        \\
+    );
+    try writeNested(tmp.dir, "klang.mod",
+        \\module github.com/user1/app
+        \\version v1.0.0
+        \\require (
+        \\    github.com/user1/http v1.2.3
+        \\    github.com/user1/unused v0.1.0
+        \\)
+        \\alias (
+        \\    dead = github.com/user1/unused v0.1.0
+        \\)
+        \\
+    );
+    try writeNested(tmp.dir, "main.klang",
+        \\import github.com/user1/http
+        \\fn main() void {
+        \\    std.io.println(http.twice(21))
+        \\}
+        \\
+    );
+
+    const res = try runKlangEnv(arena, tmp.dir, &.{ "mod", "tidy" }, cache_path);
+    defer gpa.free(res.stdout);
+    defer gpa.free(res.stderr);
+    try expectExit(res, 0);
+    try std.testing.expectEqualStrings("", res.stderr);
+    const expected_manifest =
+        \\module github.com/user1/app
+        \\version v1.0.0
+        \\require (
+        \\    github.com/user1/http v1.2.3
+        \\)
+        \\
+    ;
+    const manifest_text = try tmp.dir.readFileAlloc(io, "klang.mod", arena, .limited(1 << 20));
+    try std.testing.expectEqualStrings(expected_manifest, try normalizeNewlines(arena, manifest_text));
+    const lock_text = try tmp.dir.readFileAlloc(io, "klang.lock", arena, .limited(1 << 20));
+    try expectContains(lock_text, "github.com/user1/http v1.2.3 h1:");
+    try std.testing.expect(std.mem.indexOf(u8, lock_text, "unused") == null);
+
+    const res2 = try runKlangEnv(arena, tmp.dir, &.{ "mod", "tidy" }, cache_path);
+    defer gpa.free(res2.stdout);
+    defer gpa.free(res2.stderr);
+    try expectExit(res2, 0);
+    const manifest_text2 = try tmp.dir.readFileAlloc(io, "klang.mod", arena, .limited(1 << 20));
+    try std.testing.expectEqualStrings(expected_manifest, try normalizeNewlines(arena, manifest_text2));
+}
