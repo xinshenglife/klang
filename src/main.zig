@@ -26,6 +26,9 @@ const usage =
     \\  test [-Dtarget=...] [-Doptimize=...]
     \\                          discover and run test files
     \\  get                     validate local cache and update klang.lock
+    \\  vet                     type-check current project without emitting artifacts
+    \\  list                    list module dependencies and alias mappings
+    \\  mod download            validate local dependency cache and update klang.lock
     \\  fmt [-d|-w] <path>...   format klang source files
     \\
 ;
@@ -132,6 +135,35 @@ fn dispatch(
             return 2;
         }
         return driver.get(arena, io, stdout, stderr, klang_path);
+    }
+    if (std.mem.eql(u8, cmd, "vet")) {
+        if (args.len > 2) {
+            try stderr.writeAll("error: 'klang vet' takes no arguments\n");
+            return 2;
+        }
+        return driver.vet(arena, io, stdout, stderr, klang_path);
+    }
+    if (std.mem.eql(u8, cmd, "list")) {
+        if (args.len > 2) {
+            try stderr.writeAll("error: 'klang list' takes no arguments\n");
+            return 2;
+        }
+        return driver.listDependencies(arena, io, stdout, stderr, klang_path);
+    }
+    if (std.mem.eql(u8, cmd, "mod")) {
+        if (args.len != 3) {
+            try stderr.writeAll("error: 'klang mod' requires a subcommand\n");
+            return 2;
+        }
+        if (std.mem.eql(u8, args[2], "download")) {
+            return driver.modDownload(arena, io, stdout, stderr, klang_path);
+        }
+        if (std.mem.eql(u8, args[2], "tidy")) {
+            try stderr.writeAll("error: 'klang mod tidy' is not supported in this milestone\n");
+            return 2;
+        }
+        try stderr.print("error: unknown mod subcommand '{s}'\n", .{args[2]});
+        return 2;
     }
     if (std.mem.eql(u8, cmd, "fmt")) {
         var mode: driver.FmtMode = .print;

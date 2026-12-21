@@ -673,6 +673,46 @@ pub fn run(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, stderr: *Io.Wri
     return code;
 }
 
+pub fn vet(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, stderr: *Io.Writer, klang_path: []const u8) !u8 {
+    _ = stdout;
+    const cwd_dir = Io.Dir.cwd();
+    const manifest = loadManifest(arena, io, cwd_dir, stderr) catch |err| switch (err) {
+        error.Reported => return 1,
+        else => return err,
+    };
+    const deps = (try prepareDependencies(arena, io, cwd_dir, stderr, manifest, klang_path, false)) orelse return 1;
+    const sources = (try loadBuildSources(arena, io, cwd_dir, stderr)) orelse return 1;
+    const files = try appendExternalFiles(arena, sources.files, deps.files);
+    const parsed = (try parseModule(arena, stderr, files, deps.modules)) orelse return 1;
+    _ = (try compileParsed(arena, stderr, &parsed, !sources.is_library)) orelse return 1;
+    return 0;
+}
+
+pub fn listDependencies(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, stderr: *Io.Writer, klang_path: []const u8) !u8 {
+    _ = klang_path;
+    const cwd_dir = Io.Dir.cwd();
+    const manifest = loadManifest(arena, io, cwd_dir, stderr) catch |err| switch (err) {
+        error.Reported => return 1,
+        else => return err,
+    };
+    try stdout.print("module {s} {s}\n", .{ manifest.module_path, manifest.version });
+    for (manifest.requires) |req| {
+        if (req.alias) |a| {
+            try stdout.print("require {s} {s} as {s}\n", .{ req.module, req.version, a });
+        } else {
+            try stdout.print("require {s} {s}\n", .{ req.module, req.version });
+        }
+    }
+    for (manifest.aliases) |a| {
+        try stdout.print("alias {s} = {s} {s}\n", .{ a.name, a.module, a.version });
+    }
+    return 0;
+}
+
+pub fn modDownload(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, stderr: *Io.Writer, klang_path: []const u8) !u8 {
+    return get(arena, io, stdout, stderr, klang_path);
+}
+
 pub fn get(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, stderr: *Io.Writer, klang_path: []const u8) !u8 {
     _ = stdout;
     const cwd_dir = Io.Dir.cwd();

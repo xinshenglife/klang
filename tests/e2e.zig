@@ -3205,3 +3205,87 @@ test "e2e: run 128-bit integer println" {
         \\
     );
 }
+
+test "e2e: list vet and mod download commands" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var cache = std.testing.tmpDir(.{});
+    defer cache.cleanup();
+    var path_buf: [4096]u8 = undefined;
+    const cache_len = try cache.dir.realPath(io, &path_buf);
+    const cache_path = try arena.dupe(u8, path_buf[0..cache_len]);
+
+    try writeNested(cache.dir, "pkg/mod/github.com/user1/http/v1.2.3/klang.mod",
+        \\module github.com/user1/http
+        \\version v1.2.3
+        \\
+    );
+    try writeNested(cache.dir, "pkg/mod/github.com/user1/http/v1.2.3/src/client.klang",
+        \\pub fn twice(x: i32) i32 {
+        \\    return x * 2
+        \\}
+        \\
+    );
+    try writeNested(tmp.dir, "klang.mod",
+        \\module github.com/user1/app
+        \\version v1.0.0
+        \\require (
+        \\    github.com/user1/http v1.2.3
+        \\)
+        \\
+    );
+    try writeNested(tmp.dir, "main.klang",
+        \\import github.com/user1/http
+        \\fn main() void {
+        \\    std.io.println(http.twice(21))
+        \\}
+        \\
+    );
+
+    const listed = try runKlang(arena, tmp.dir, &.{"list"});
+    defer gpa.free(listed.stdout);
+    defer gpa.free(listed.stderr);
+    try expectExit(listed, 0);
+    try std.testing.expectEqualStrings("", listed.stderr);
+    try std.testing.expectEqualStrings(
+        "module github.com/user1/app v1.0.0\nrequire github.com/user1/http v1.2.3\n",
+        try normalizeNewlines(arena, listed.stdout),
+    );
+
+    const vetted = try runKlangEnv(arena, tmp.dir, &.{"vet"}, cache_path);
+    defer gpa.free(vetted.stdout);
+    defer gpa.free(vetted.stderr);
+    try expectExit(vetted, 0);
+    try std.testing.expectEqualStrings("", vetted.stdout);
+    try std.testing.expectEqualStrings("", vetted.stderr);
+
+    const downloaded = try runKlangEnv(arena, tmp.dir, &.{ "mod", "download" }, cache_path);
+    defer gpa.free(downloaded.stdout);
+    defer gpa.free(downloaded.stderr);
+    try expectExit(downloaded, 0);
+    try std.testing.expectEqualStrings("", downloaded.stderr);
+    const lock = try tmp.dir.readFileAlloc(io, "klang.lock", arena, .limited(1 << 20));
+    try expectContains(lock, "github.com/user1/http v1.2.3 h1:");
+
+    try writeNested(tmp.dir, "main.klang", "fn main() void {\n    const x: i32 = true\n}\n");
+    const bad_vet = try runKlangEnv(arena, tmp.dir, &.{"vet"}, cache_path);
+    defer gpa.free(bad_vet.stdout);
+    defer gpa.free(bad_vet.stderr);
+    try expectExit(bad_vet, 1);
+    try expectContains(bad_vet.stderr, "expected type 'i32', found 'bool'");
+
+    const bad_mod = try runKlang(arena, tmp.dir, &.{ "mod", "bogus" });
+    defer gpa.free(bad_mod.stdout);
+    defer gpa.free(bad_mod.stderr);
+    try expectExit(bad_mod, 2);
+    try expectContains(bad_mod.stderr, "unknown mod subcommand 'bogus'");
+
+    const bad_vet_args = try runKlang(arena, tmp.dir, &.{ "vet", "extra" });
+    defer gpa.free(bad_vet_args.stdout);
+    defer gpa.free(bad_vet_args.stderr);
+    try expectExit(bad_vet_args, 2);
+    try expectContains(bad_vet_args.stderr, "'klang vet' takes no arguments");
+}
