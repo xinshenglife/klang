@@ -3817,6 +3817,45 @@ test "e2e: run ArrayList swapRemove and ensureTotalCapacity" {
     );
 }
 
+test "e2e: run ArrayList resize and capacity helpers" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\fn main() void {
+        \\    const a = std.heap.page_allocator
+        \\    var list = std.ArrayList(u8).init(a)
+        \\    defer list.deinit()
+        \\    list.append(65)
+        \\    const r = list.resize(4, 66)
+        \\    switch (r) {
+        \\        .ok => std.io.println(list.items),
+        \\        .err => |e| std.io.println(e),
+        \\    }
+        \\    const u = list.ensureUnusedCapacity(8)
+        \\    switch (u) {
+        \\        .ok => std.io.println("cap-ok"),
+        \\        .err => |e| std.io.println(e),
+        \\    }
+        \\    list.shrinkRetainingCapacity(2)
+        \\    std.io.println(list.items)
+        \\    list.append(67)
+        \\    std.io.println(list.items)
+        \\}
+        \\
+    ;
+    try expectRunOutput(arena, &tmp, src,
+        \\ABBB
+        \\cap-ok
+        \\AB
+        \\ABC
+        \\
+    );
+}
+
 test "e2e: get adds cached dependencies with alias" {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();

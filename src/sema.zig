@@ -239,6 +239,9 @@ pub const CallTarget = union(enum) {
     array_list_ordered_remove: Type,
     array_list_swap_remove: Type,
     array_list_ensure_total_capacity: Type,
+    array_list_ensure_unused_capacity: Type,
+    array_list_resize: Type,
+    array_list_shrink: Type,
 };
 
 pub const FuncInfo = struct {
@@ -2156,6 +2159,28 @@ pub const Sema = struct {
                 try self.checked.call_targets.put(self.allocator, expr, .{ .array_list_ensure_total_capacity = elem });
                 return self.makeAllocVoidResult();
             }
+            if (std.mem.eql(u8, name, "ensureUnusedCapacity")) {
+                if (args.len != 1) return self.fail(expr.loc, "'ArrayList.ensureUnusedCapacity' expects 1 argument, found {d}", .{args.len});
+                if (!isLValueExpr(receiver)) return self.fail(expr.loc, "'ArrayList.ensureUnusedCapacity' requires an assignable receiver", .{});
+                _ = try self.checkExprWith(args[0], .{ .int = .{ .signed = false, .bits = 64 } });
+                try self.checked.call_targets.put(self.allocator, expr, .{ .array_list_ensure_unused_capacity = elem });
+                return self.makeAllocVoidResult();
+            }
+            if (std.mem.eql(u8, name, "resize")) {
+                if (args.len != 2) return self.fail(expr.loc, "'ArrayList.resize' expects 2 arguments, found {d}", .{args.len});
+                if (!isLValueExpr(receiver)) return self.fail(expr.loc, "'ArrayList.resize' requires an assignable receiver", .{});
+                _ = try self.checkExprWith(args[0], .{ .int = .{ .signed = false, .bits = 64 } });
+                _ = try self.checkExprWith(args[1], elem);
+                try self.checked.call_targets.put(self.allocator, expr, .{ .array_list_resize = elem });
+                return self.makeAllocVoidResult();
+            }
+            if (std.mem.eql(u8, name, "shrinkRetainingCapacity")) {
+                if (args.len != 1) return self.fail(expr.loc, "'ArrayList.shrinkRetainingCapacity' expects 1 argument, found {d}", .{args.len});
+                if (!isLValueExpr(receiver)) return self.fail(expr.loc, "'ArrayList.shrinkRetainingCapacity' requires an assignable receiver", .{});
+                _ = try self.checkExprWith(args[0], .{ .int = .{ .signed = false, .bits = 64 } });
+                try self.checked.call_targets.put(self.allocator, expr, .{ .array_list_shrink = elem });
+                return .void;
+            }
             return self.fail(expr.loc, "'ArrayList' has no method '{s}'", .{name});
         }
         if (recv_ty == .allocator) {
@@ -2870,6 +2895,9 @@ test "sema accepts ArrayList methods and rejects invalid usage" {
         \\    list.ensureTotalCapacity(8)
         \\    const swapped = list.swapRemove(0)
         \\    std.io.println(swapped)
+        \\    list.resize(4, 66)
+        \\    list.ensureUnusedCapacity(4)
+        \\    list.shrinkRetainingCapacity(2)
         \\    const last = list.pop()
         \\    switch (last) {
         \\        .some => |v| std.io.println(v),
