@@ -4,9 +4,9 @@
 
 ## 目标
 
-按 `docs/spec-v1.1.md` 实现 klang 语言编译器与工具链。当前处于里程碑 44：Zig 0.17.1 实现，进程内 LLVM-C API 完成 IR 解析/验证/优化/目标文件生成，`zig cc` 负责链接；在里程碑 43 基础上支持 `std.sync.Channel(T)` 的非阻塞 `trySend`/`tryReceive`。
+按 `docs/spec-v1.1.md` 实现 klang 语言编译器与工具链。当前处于里程碑 45：Zig 0.17.1 实现，进程内 LLVM-C API 完成 IR 解析/验证/优化/目标文件生成，`zig cc` 负责链接；在里程碑 44 基础上支持 `std.sync.Atomic(T)` 的位运算原子读改写 `fetchAnd`/`fetchOr`/`fetchXor`。
 
-## 边界（里程碑 44 已实现）
+## 边界（里程碑 45 已实现）
 
 - 类型：`void`、`bool`、`i8/i16/i32/i64/i128`、`u8/u16/u32/u64/u128`、`usize`(=u64)、`isize`(=i64)、`f16/f32/f64/f128`、`[]const u8`（字符串/字节切片）、`[N]T`、`[]T`/`[]const T`、`*T`/`*const T`、函数类型 `fn(T1, T2) R`、元组类型 `(T1, T2)`、命名结构体、错误集 `error{...}` 与并集 `A | B`、`Result(T, E)`、`Optional(T)`、`interface` 类型。
 - 顶层声明：`const Name = struct { field: Type, ... }`、`const Name = error{Tag, ...}`、`interface Name { fn method(self: *Self, ...) Ret ... }`、函数；接收者方法语法 `fn (self: T) name(...) Ret { ... }` 等价于首参 `self: T` 的普通函数；同名方法可按接收者类型区分。
@@ -29,7 +29,7 @@
 - 线程 `std.thread`：内置 `ThreadError = error{SpawnFailed}`；`std.thread.spawn(worker, args)` 要求 `worker` 为函数值且返回 `Result(void, E)`、`args` 为与 `worker` 参数逐项匹配的元组（常写作 `. { ... }`），返回 `Result(Thread, ThreadError)`；`Thread.join()` 等待线程结束并返回 `Result(void, ThreadError)`；通过 `pthread_create`/`pthread_join` 启动与回收 OS 线程，worker 返回值不向 `join` 传播。
 - 任务 `std.task`：内置 `TaskError = error{SpawnFailed}`；`std.task.spawn(worker, args)` 与 `Task.join()` 的参数/返回类型和约束与 `std.thread` 相同（返回 `Result(Task, TaskError)` 与 `Result(void, TaskError)`）；当前以 OS 线程实现任务执行，未提供栈式协程调度器。
 - 互斥锁 `std.sync.Mutex`：类型名可用于 `std.sync.Mutex`/`*std.sync.Mutex` 标注；`std.sync.Mutex.init()` 在堆上初始化 `pthread_mutex_t` 并返回 Mutex 值；实例方法 `lock()`、`unlock()`、`deinit()`（`deinit` 销毁并释放内部内存）；方法接收者支持值与指针。
-- 原子 `std.sync.Atomic(T)`：`T` 为位宽 ≤64 的整数类型；`std.sync.Atomic(T).init(v)` 返回值类型原子变量，实例方法 `load()`、`store(v)`、`fetchAdd(v)`、`fetchSub(v)`、`swap(v)`、`cmpxchg(expected, desired)`（`load`/`fetchAdd`/`fetchSub`/`swap` 返回操作前旧值，`store` 返回 `void`，`cmpxchg` 返回 `(bool, T)` 成功标志与操作前旧值）；支持值与指针接收者（值接收者须为可赋值左值），代码生成使用 LLVM 原子 `load`/`store`/`atomicrmw`/`cmpxchg`（`seq_cst`）。
+- 原子 `std.sync.Atomic(T)`：`T` 为位宽 ≤64 的整数类型；`std.sync.Atomic(T).init(v)` 返回值类型原子变量，实例方法 `load()`、`store(v)`、`fetchAdd(v)`、`fetchSub(v)`、`swap(v)`、`fetchAnd(v)`、`fetchOr(v)`、`fetchXor(v)`、`cmpxchg(expected, desired)`（`load`/`fetchAdd`/`fetchSub`/`swap`/`fetchAnd`/`fetchOr`/`fetchXor` 返回操作前旧值，`store` 返回 `void`，`cmpxchg` 返回 `(bool, T)` 成功标志与操作前旧值）；支持值与指针接收者（值接收者须为可赋值左值），代码生成使用 LLVM 原子 `load`/`store`/`atomicrmw`/`cmpxchg`（`seq_cst`）。
 - 异步 `std.async`：内置 `AsyncError = error{AsyncFailed}`；`std.async.Future(T)` 为泛型类型（`T` 不得为 `void`）；`std.async.start(worker, args)` 要求 `worker` 为函数值且返回 `Result(T, E)`、`args` 为逐项匹配的元组，返回 `Future(T)`；`std.async.map(fut, f)` 要求 `f: fn(T) U` 且 `U` 非 `void`，失败状态向结果 Future 传播；`std.async.andThen(fut, f)` 要求 `f: fn(T) Future(U)`，失败时传播失败且不调用 `f`；`std.async.join(f1, f2)` 返回 `Future((T1, T2))`（任一失败则失败）；`std.async.race(f1, f2)` 要求两 Future 元素类型相同，返回首个成功 Future（均失败则失败）；`std.async.run(fut)` 返回 `Result(T, AsyncError)`；当前 `start` 同步执行 worker，未提供并发/非阻塞调度。
 - 通道 `std.sync.Channel(T)`：`T` 不得为 `void`；`std.sync.Channel(T).init()` 创建无界 FIFO 通道，`init(capacity)` 创建容量为 `capacity` 的有界通道（堆上互斥锁、接收/发送条件变量与链表队列）；实例方法 `send(v)`（加锁追加节点并唤醒接收者；有界且队列满时阻塞等待，关闭后丢弃并返回）、`trySend(v)`（非阻塞：已关闭或队列已满返回 `false`，否则入队返回 `true`）、`receive()`（为空时阻塞等待，关闭且为空返回 `Optional(T)` 的 `.none`，否则 `.some` 返回队首元素并唤醒等待发送者）、`tryReceive()`（非阻塞：为空立即返回 `.none`，否则弹出队首返回 `.some`）、`close()`（标记关闭并广播唤醒接收与发送等待者）；支持值与指针接收者（值接收者须为可赋值左值）；类型名可用于 `std.sync.Channel(T)`/`*std.sync.Channel(T)` 标注。
 - `for`：数组、切片、字符串、整数范围 `a..b`、自定义迭代器；绑定 `for iterable as item: T`，可带 `, idx: usize`；类型可写 `_` 推断；`break`/`continue` 支持嵌套循环与 `defer` 清理。

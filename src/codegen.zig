@@ -3010,13 +3010,16 @@ const Gen = struct {
                 try self.emit("  {s} = insertvalue {s} {s}, {s} {s}, 1\n", .{ t1, rlt, t0, elem_lt, old });
                 return .{ .repr = t1, .ty = result_ty };
             },
-            .atomic_load, .atomic_store, .atomic_fetch_add, .atomic_fetch_sub, .atomic_swap => {
+            .atomic_load, .atomic_store, .atomic_fetch_add, .atomic_fetch_sub, .atomic_swap, .atomic_fetch_and, .atomic_fetch_or, .atomic_fetch_xor => {
                 const elem: Type = switch (target) {
                     .atomic_load => |t| t,
                     .atomic_store => |t| t,
                     .atomic_fetch_add => |t| t,
                     .atomic_fetch_sub => |t| t,
                     .atomic_swap => |t| t,
+                    .atomic_fetch_and => |t| t,
+                    .atomic_fetch_or => |t| t,
+                    .atomic_fetch_xor => |t| t,
                     else => unreachable,
                 };
                 const rty = self.checked.exprType(receiver);
@@ -3045,11 +3048,14 @@ const Gen = struct {
                         try self.emit("  store atomic {s} {s}, ptr {s} seq_cst, align {d}\n", .{ elt, val.repr, p, align_bytes });
                         return .{ .repr = "", .ty = .void };
                     },
-                    .atomic_fetch_add, .atomic_fetch_sub, .atomic_swap => {
+                    .atomic_fetch_add, .atomic_fetch_sub, .atomic_swap, .atomic_fetch_and, .atomic_fetch_or, .atomic_fetch_xor => {
                         const val = try self.genArgVal(args[0], elem);
                         const op = switch (target) {
                             .atomic_fetch_add => "add",
                             .atomic_fetch_sub => "sub",
+                            .atomic_fetch_and => "and",
+                            .atomic_fetch_or => "or",
+                            .atomic_fetch_xor => "xor",
                             else => "xchg",
                         };
                         const old = try self.newTemp();

@@ -4590,6 +4590,36 @@ test "e2e: run Channel trySend and tryReceive" {
     );
 }
 
+test "e2e: run Atomic bitwise fetch ops" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\fn main() void {
+        \\    var a = std.sync.Atomic(i32).init(12)
+        \\    std.io.println(a.fetchOr(1))
+        \\    std.io.println(a.load())
+        \\    std.io.println(a.fetchAnd(7))
+        \\    std.io.println(a.load())
+        \\    std.io.println(a.fetchXor(3))
+        \\    std.io.println(a.load())
+        \\}
+        \\
+    ;
+    try expectRunOutput(arena, &tmp, src,
+        \\12
+        \\13
+        \\13
+        \\5
+        \\5
+        \\6
+        \\
+    );
+}
+
 test "e2e: get adds cached dependencies with alias" {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();

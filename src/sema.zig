@@ -294,6 +294,9 @@ pub const CallTarget = union(enum) {
     atomic_fetch_sub: Type,
     atomic_swap: Type,
     atomic_cmpxchg: Type,
+    atomic_fetch_and: Type,
+    atomic_fetch_or: Type,
+    atomic_fetch_xor: Type,
     async_start: Type,
     async_map: Type,
     async_run: Type,
@@ -2517,13 +2520,21 @@ pub const Sema = struct {
                 try self.checked.call_targets.put(self.allocator, expr, .{ .atomic_store = elem });
                 return .void;
             }
-            if (std.mem.eql(u8, name, "fetchAdd") or std.mem.eql(u8, name, "fetchSub") or std.mem.eql(u8, name, "swap")) {
+            if (std.mem.eql(u8, name, "fetchAdd") or std.mem.eql(u8, name, "fetchSub") or std.mem.eql(u8, name, "swap") or
+                std.mem.eql(u8, name, "fetchAnd") or std.mem.eql(u8, name, "fetchOr") or std.mem.eql(u8, name, "fetchXor"))
+            {
                 if (args.len != 1) return self.fail(expr.loc, "'Atomic.{s}' expects 1 argument, found {d}", .{ name, args.len });
                 _ = try self.checkExprWith(args[0], elem);
                 const target: CallTarget = if (std.mem.eql(u8, name, "fetchAdd"))
                     .{ .atomic_fetch_add = elem }
                 else if (std.mem.eql(u8, name, "fetchSub"))
                     .{ .atomic_fetch_sub = elem }
+                else if (std.mem.eql(u8, name, "fetchAnd"))
+                    .{ .atomic_fetch_and = elem }
+                else if (std.mem.eql(u8, name, "fetchOr"))
+                    .{ .atomic_fetch_or = elem }
+                else if (std.mem.eql(u8, name, "fetchXor"))
+                    .{ .atomic_fetch_xor = elem }
                 else
                     .{ .atomic_swap = elem };
                 try self.checked.call_targets.put(self.allocator, expr, target);
@@ -2538,7 +2549,7 @@ pub const Sema = struct {
                 try self.checked.call_targets.put(self.allocator, expr, .{ .atomic_cmpxchg = elem });
                 return tuple_ty;
             }
-            return self.fail(expr.loc, "Atomic has no method '{s}' (supported: load, store, fetchAdd, fetchSub, swap, cmpxchg)", .{name});
+            return self.fail(expr.loc, "Atomic has no method '{s}' (supported: load, store, fetchAdd, fetchSub, swap, fetchAnd, fetchOr, fetchXor, cmpxchg)", .{name});
         }
         if (mutex_recv) {
             if (args.len != 0) return self.fail(expr.loc, "'{s}' expects 0 arguments, found {d}", .{ name, args.len });
@@ -4974,7 +4985,7 @@ test "sema rejects unknown method on Atomic" {
         \\    a.compareAndSwap(1, 2)
         \\}
         \\
-    , "Atomic has no method 'compareAndSwap' (supported: load, store, fetchAdd, fetchSub, swap, cmpxchg)");
+    , "Atomic has no method 'compareAndSwap' (supported: load, store, fetchAdd, fetchSub, swap, fetchAnd, fetchOr, fetchXor, cmpxchg)");
 }
 
 test "sema rejects non-integer Atomic element type" {
@@ -5468,6 +5479,36 @@ test "sema rejects Atomic.cmpxchg with wrong argument type" {
         \\fn main() void {
         \\    var a = std.sync.Atomic(i32).init(1)
         \\    const r = a.cmpxchg(1, "x")
+        \\}
+        \\
+    , "expected type 'i32', found '[]const u8'");
+}
+
+test "sema accepts Atomic bitwise fetch operations" {
+    var ts = try TestSema.run(std.testing.allocator,
+        \\fn probe(a: *std.sync.Atomic(i32)) void {
+        \\    std.io.println(a.fetchAnd(7))
+        \\    std.io.println(a.fetchOr(8))
+        \\    std.io.println(a.fetchXor(3))
+        \\}
+        \\fn main() void {
+        \\    var a = std.sync.Atomic(i32).init(12)
+        \\    std.io.println(a.fetchAnd(7))
+        \\    std.io.println(a.fetchOr(8))
+        \\    std.io.println(a.fetchXor(3))
+        \\    probe(&a)
+        \\}
+        \\
+    );
+    defer ts.deinit();
+    try std.testing.expect(ts.sema.diagnostic == null);
+}
+
+test "sema rejects Atomic.fetchAnd with wrong argument type" {
+    try expectSemaError(
+        \\fn main() void {
+        \\    var a = std.sync.Atomic(i32).init(12)
+        \\    const r = a.fetchAnd("x")
         \\}
         \\
     , "expected type 'i32', found '[]const u8'");
