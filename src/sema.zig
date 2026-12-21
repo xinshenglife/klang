@@ -272,6 +272,8 @@ pub const CallTarget = union(enum) {
     optional_map,
     result_map,
     result_map_err,
+    result_or_else,
+    result_context,
     iter_zip,
     iter_enumerate,
     iter_filter,
@@ -2862,7 +2864,57 @@ pub const Sema = struct {
             try self.checked.call_targets.put(self.allocator, expr, .result_map_err);
             return .{ .result_t = info };
         }
-        return self.fail(expr.loc, "'Result' has no static method '{s}' (supported: map, map_err)", .{name});
+        if (std.mem.eql(u8, name, "or_else")) {
+            if (args.len != 2) return self.fail(expr.loc, "'Result.or_else' expects 2 arguments, found {d}", .{args.len});
+            const rt = try self.checkExpr(args[0], null);
+            if (rt != .result_t) {
+                const d = try self.typeDesc(rt);
+                return self.fail(args[0].loc, "'Result.or_else' requires a Result value, found '{s}'", .{d});
+            }
+            const ok_ty = rt.result_t.ok.*;
+            const err_ty = rt.result_t.err.*;
+            if (ok_ty == .void) {
+                return self.fail(args[0].loc, "'Result.or_else' requires a non-void ok type", .{});
+            }
+            const ft_val = try self.checkExpr(args[1], null);
+            if (ft_val != .func_t) {
+                const d = try self.typeDesc(ft_val);
+                return self.fail(args[1].loc, "'Result.or_else' requires a function value, found '{s}'", .{d});
+            }
+            const ft = ft_val.func_t;
+            if (ft.params.len != 1 or !ft.params[0].eql(err_ty)) {
+                const d1 = try self.typeDesc(err_ty);
+                return self.fail(args[1].loc, "'Result.or_else' function must take exactly one argument of type '{s}'", .{d1});
+            }
+            if (ft.ret != .result_t or !ft.ret.result_t.ok.*.eql(ok_ty)) {
+                const d1 = try self.typeDesc(ok_ty);
+                const d2 = try self.typeDesc(ft.ret);
+                return self.fail(args[1].loc, "'Result.or_else' function must return 'Result({s}, F)', found '{s}'", .{ d1, d2 });
+            }
+            const info = try self.allocator.create(ResultInfo);
+            info.* = .{ .ok = try self.allocType(ok_ty), .err = try self.allocType(ft.ret.result_t.err.*) };
+            try self.checked.call_targets.put(self.allocator, expr, .result_or_else);
+            return .{ .result_t = info };
+        }
+        if (std.mem.eql(u8, name, "context")) {
+            if (args.len != 2) return self.fail(expr.loc, "'Result.context' expects 2 arguments, found {d}", .{args.len});
+            const rt = try self.checkExpr(args[0], null);
+            if (rt != .result_t) {
+                const d = try self.typeDesc(rt);
+                return self.fail(args[0].loc, "'Result.context' requires a Result value, found '{s}'", .{d});
+            }
+            const ok_ty = rt.result_t.ok.*;
+            const ctx_ty = try self.checkExpr(args[1], null);
+            if (ctx_ty != .error_set) {
+                const d = try self.typeDesc(ctx_ty);
+                return self.fail(args[1].loc, "'Result.context' requires an error value, found '{s}'", .{d});
+            }
+            const info = try self.allocator.create(ResultInfo);
+            info.* = .{ .ok = try self.allocType(ok_ty), .err = try self.allocType(ctx_ty) };
+            try self.checked.call_targets.put(self.allocator, expr, .result_context);
+            return .{ .result_t = info };
+        }
+        return self.fail(expr.loc, "'Result' has no static method '{s}' (supported: map, map_err, or_else, context)", .{name});
     }
 
     fn checkAllocatorAlloc(self: *Sema, expr: *const ast.Expr, args: []const *ast.Expr) error{ Semantic, OutOfMemory }!Type {
@@ -5175,4 +5227,116 @@ test "sema rejects std.async.race with mismatched element types" {
         \\}
         \\
     , "'std.async.race' requires Futures with the same element type, found 'i32' and 'i64'");
+}
+
+test "sema accepts Result or_else and context" {
+    var ts = try TestSema.run(std.testing.allocator,
+        \\const MyError = error{Bad}
+        \\const OtherError = error{Recovered, ContextFailed}
+        \\fn recover(e: MyError) Result(i32, OtherError) {
+        \\    return .{ .ok = 99 }
+        \\}
+        \\fn makeOk() Result(i32, MyError) {
+        \\    return .{ .ok = 7 }
+        \\}
+        \\fn main() void {
+        \\    const a = makeOk()
+        \\    const r1 = Result.or_else(a, recover)
+        \\    switch (r1) {
+        \\        .ok => |v| std.io.println(v),
+        \\        .err => |e| switch (e) {
+        \\            .Recovered => std.io.println("recovered"),
+        \\            .ContextFailed => std.io.println("ctx"),
+        \\        },
+        \\    }
+        \\    const ctx: OtherError = .ContextFailed
+        \\    const r2 = Result.context(a, ctx)
+        \\    switch (r2) {
+        \\        .ok => |v| std.io.println(v),
+        \\        .err => |e| switch (e) {
+        \\            .Recovered => std.io.println("recovered"),
+        \\            .ContextFailed => std.io.println("ctx"),
+        \\        },
+        \\    }
+        \\}
+        \\
+    );
+    defer ts.deinit();
+    try std.testing.expect(ts.sema.diagnostic == null);
+}
+
+test "sema rejects Result.or_else with non-function argument" {
+    try expectSemaError(
+        \\const MyError = error{Bad}
+        \\fn makeOk() Result(i32, MyError) {
+        \\    return .{ .ok = 7 }
+        \\}
+        \\fn main() void {
+        \\    const r = Result.or_else(makeOk(), 1)
+        \\}
+        \\
+    , "'Result.or_else' requires a function value, found 'i64'");
+}
+
+test "sema rejects Result.or_else function returning non-Result" {
+    try expectSemaError(
+        \\const MyError = error{Bad}
+        \\fn recover(e: MyError) i32 {
+        \\    return 1
+        \\}
+        \\fn makeOk() Result(i32, MyError) {
+        \\    return .{ .ok = 7 }
+        \\}
+        \\fn main() void {
+        \\    const r = Result.or_else(makeOk(), recover)
+        \\}
+        \\
+    , "'Result.or_else' function must return 'Result(i32, F)', found 'i32'");
+}
+
+test "sema rejects Result.or_else function with wrong parameter type" {
+    try expectSemaError(
+        \\const MyError = error{Bad}
+        \\const OtherError = error{Recovered}
+        \\fn recover(e: i32) Result(i32, OtherError) {
+        \\    return .{ .ok = 1 }
+        \\}
+        \\fn makeOk() Result(i32, MyError) {
+        \\    return .{ .ok = 7 }
+        \\}
+        \\fn main() void {
+        \\    const r = Result.or_else(makeOk(), recover)
+        \\}
+        \\
+    , "'Result.or_else' function must take exactly one argument of type 'MyError'");
+}
+
+test "sema rejects Result.or_else with void ok type" {
+    try expectSemaError(
+        \\const MyError = error{Bad}
+        \\const OtherError = error{Recovered}
+        \\fn recover(e: MyError) Result(void, OtherError) {
+        \\    return .{ .ok = void }
+        \\}
+        \\fn makeVoid() Result(void, MyError) {
+        \\    return .{ .ok = void }
+        \\}
+        \\fn main() void {
+        \\    const r = Result.or_else(makeVoid(), recover)
+        \\}
+        \\
+    , "'Result.or_else' requires a non-void ok type");
+}
+
+test "sema rejects Result.context with non-error argument" {
+    try expectSemaError(
+        \\const MyError = error{Bad}
+        \\fn makeOk() Result(i32, MyError) {
+        \\    return .{ .ok = 7 }
+        \\}
+        \\fn main() void {
+        \\    const r = Result.context(makeOk(), 1)
+        \\}
+        \\
+    , "'Result.context' requires an error value, found 'i64'");
 }

@@ -4375,6 +4375,73 @@ test "e2e: run std.async andThen join race" {
     );
 }
 
+test "e2e: run Result or_else and context" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\const MyError = error{Bad, Missing}
+        \\const OtherError = error{Recovered, ContextFailed}
+        \\fn recover(e: MyError) Result(i32, OtherError) {
+        \\    return .{ .ok = 99 }
+        \\}
+        \\fn makeOk() Result(i32, MyError) {
+        \\    return .{ .ok = 7 }
+        \\}
+        \\fn makeErr() Result(i32, MyError) {
+        \\    return .{ .err = .Bad }
+        \\}
+        \\fn main() void {
+        \\    const a = makeOk()
+        \\    const r1 = Result.or_else(a, recover)
+        \\    switch (r1) {
+        \\        .ok => |v| std.io.println(v),
+        \\        .err => |e| switch (e) {
+        \\            .Recovered => std.io.println("recovered"),
+        \\            .ContextFailed => std.io.println("ctx"),
+        \\        },
+        \\    }
+        \\    const b = makeErr()
+        \\    const r2 = Result.or_else(b, recover)
+        \\    switch (r2) {
+        \\        .ok => |v| std.io.println(v),
+        \\        .err => |e| switch (e) {
+        \\            .Recovered => std.io.println("recovered"),
+        \\            .ContextFailed => std.io.println("ctx"),
+        \\        },
+        \\    }
+        \\    const ctx: OtherError = .ContextFailed
+        \\    const r3 = Result.context(a, ctx)
+        \\    switch (r3) {
+        \\        .ok => |v| std.io.println(v),
+        \\        .err => |e| switch (e) {
+        \\            .Recovered => std.io.println("recovered"),
+        \\            .ContextFailed => std.io.println("ctx"),
+        \\        },
+        \\    }
+        \\    const r4 = Result.context(b, ctx)
+        \\    switch (r4) {
+        \\        .ok => |v| std.io.println(v),
+        \\        .err => |e| switch (e) {
+        \\            .Recovered => std.io.println("recovered"),
+        \\            .ContextFailed => std.io.println("ctx"),
+        \\        },
+        \\    }
+        \\}
+        \\
+    ;
+    try expectRunOutput(arena, &tmp, src,
+        \\7
+        \\99
+        \\7
+        \\ctx
+        \\
+    );
+}
+
 test "e2e: get adds cached dependencies with alias" {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
