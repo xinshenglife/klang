@@ -4177,6 +4177,56 @@ test "e2e: run std.task spawn and join" {
     );
 }
 
+test "e2e: task join propagates worker result" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\const WorkerError = error{Failed}
+        \\fn compute(x: i32) Result(i32, WorkerError) {
+        \\    return .{ .ok = x * 2 }
+        \\}
+        \\fn fail(x: i32) Result(i32, WorkerError) {
+        \\    return .{ .err = .Failed }
+        \\}
+        \\fn main() void {
+        \\    const t = std.task.spawn(compute, .{ 21 })
+        \\    const h = switch (t) {
+        \\        .ok => |h| h,
+        \\        .err => |e| return,
+        \\    }
+        \\    const r = h.join()
+        \\    switch (r) {
+        \\        .ok => |v| std.io.println(v),
+        \\        .err => |e| switch (e) {
+        \\            .SpawnFailed => std.io.println("spawn failed"),
+        \\        },
+        \\    }
+        \\    const t2 = std.task.spawn(fail, .{ 1 })
+        \\    const h2 = switch (t2) {
+        \\        .ok => |h| h,
+        \\        .err => |e| return,
+        \\    }
+        \\    const r2 = h2.join()
+        \\    switch (r2) {
+        \\        .ok => |v| std.io.println(v),
+        \\        .err => |e| switch (e) {
+        \\            .SpawnFailed => std.io.println("worker failed"),
+        \\        },
+        \\    }
+        \\}
+        \\
+    ;
+    try expectRunOutput(arena, &tmp, src,
+        \\42
+        \\worker failed
+        \\
+    );
+}
+
 test "e2e: run std.sync Mutex with threads" {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();

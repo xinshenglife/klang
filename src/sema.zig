@@ -392,6 +392,7 @@ pub const Checked = struct {
     interfaces: []const *InterfaceInfo = &.{},
     iface_vtables: []const IfaceVtable = &.{},
     iter_infos: std.AutoHashMapUnmanaged(*const StructInfo, *const IterInfo) = .empty,
+    task_elems: std.AutoHashMapUnmanaged(*const StructInfo, Type) = .empty,
 
     pub fn lookupFunc(self: *const Checked, name: []const u8) ?*const FuncInfo {
         for (self.funcs) |*f| {
@@ -471,6 +472,7 @@ pub const Sema = struct {
     tuple_cache: std.StringHashMapUnmanaged(Type) = .empty,
     next_tuple_id: usize = 0,
     next_iter_id: usize = 0,
+    next_task_id: usize = 0,
     iter_types: std.AutoHashMapUnmanaged(*const StructInfo, *const IterInfo) = .empty,
     thread_type: ?Type = null,
     task_type: ?Type = null,
@@ -531,7 +533,7 @@ pub const Sema = struct {
                 if (std.mem.eql(u8, s.name, "__klang.thread")) {
                     break :blk "std.thread.Thread";
                 }
-                if (std.mem.eql(u8, s.name, "__klang.task")) {
+                if (std.mem.startsWith(u8, s.name, "__klang.task")) {
                     break :blk "std.task.Task";
                 }
                 if (std.mem.eql(u8, s.name, "__klang.mutex")) {
@@ -2729,14 +2731,15 @@ pub const Sema = struct {
             }
             return self.fail(expr.loc, "Mutex has no method '{s}' (supported: lock, unlock, tryLock, deinit)", .{name});
         }
-        if (recv_ty == .struct_t and (std.mem.eql(u8, recv_ty.struct_t.name, "__klang.thread") or std.mem.eql(u8, recv_ty.struct_t.name, "__klang.task"))) {
-            const is_task = std.mem.eql(u8, recv_ty.struct_t.name, "__klang.task");
+        if (recv_ty == .struct_t and (std.mem.eql(u8, recv_ty.struct_t.name, "__klang.thread") or std.mem.startsWith(u8, recv_ty.struct_t.name, "__klang.task"))) {
+            const is_task = std.mem.startsWith(u8, recv_ty.struct_t.name, "__klang.task");
             if (std.mem.eql(u8, name, "join")) {
                 if (args.len != 0) return self.fail(expr.loc, "'join' expects 0 arguments, found {d}", .{args.len});
                 try self.checked.call_targets.put(self.allocator, expr, if (is_task) .task_join else .thread_join);
                 const err_ty = self.types.get(if (is_task) "TaskError" else "ThreadError").?;
+                const ok_ty = if (is_task) self.checked.task_elems.get(recv_ty.struct_t).? else Type.void;
                 const info = try self.allocator.create(ResultInfo);
-                info.* = .{ .ok = try self.allocType(.void), .err = try self.allocType(err_ty) };
+                info.* = .{ .ok = try self.allocType(ok_ty), .err = try self.allocType(err_ty) };
                 return .{ .result_t = info };
             }
             return self.fail(expr.loc, "{s} has no method '{s}'", .{ if (is_task) "Task" else "Thread", name });
@@ -3414,6 +3417,24 @@ pub const Sema = struct {
         return t;
     }
 
+    fn makeTaskType(self: *Sema, elem: Type, loc: ast.Loc) error{OutOfMemory}!Type {
+        _ = loc;
+        const name = try std.fmt.allocPrint(self.allocator, "__klang.task.{d}", .{self.next_task_id});
+        self.next_task_id += 1;
+        const u8_ty = Type{ .int = .{ .signed = false, .bits = 8 } };
+        const fields = try self.allocator.alloc(StructField, 3);
+        fields[0] = .{ .name = "ctx", .ty = try self.allocType(Type{ .pointer = .{ .elem = try self.allocType(u8_ty), .is_const = false } }) };
+        fields[1] = .{ .name = "tid", .ty = try self.allocType(Type{ .int = .{ .signed = false, .bits = 64 } }) };
+        const stored_elem = if (elem == .void) u8_ty else elem;
+        fields[2] = .{ .name = "elem", .ty = try self.allocType(stored_elem) };
+        const info = try self.allocator.create(StructInfo);
+        info.* = .{ .name = name, .fields = fields, .loc = .{ .line = 1, .col = 1 }, .file_id = 0, .is_pub = true };
+        try self.struct_infos.append(self.allocator, info);
+        self.checked.structs = self.struct_infos.items;
+        try self.checked.task_elems.put(self.allocator, info, elem);
+        return .{ .struct_t = info };
+    }
+
     fn makeChannelType(self: *Sema, elem: Type, loc: ast.Loc) error{ Semantic, OutOfMemory }!Type {
         if (elem == .void) return self.fail(loc, "'std.sync.Channel' element type cannot be 'void'", .{});
         const key = try self.typeDesc(elem);
@@ -3695,11 +3716,14 @@ pub const Sema = struct {
                 return self.fail(args[1].loc, "'{s}' argument type mismatch: expected '{s}', found '{s}'", .{ api, d1, d2 });
             }
         }
-        if (ft.ret != .result_t or ft.ret.result_t.ok.* != .void) {
+        if (ft.ret != .result_t or (!is_task and ft.ret.result_t.ok.* != .void)) {
             const d = try self.typeDesc(ft.ret);
+            if (is_task) {
+                return self.fail(args[0].loc, "'{s}' worker must return 'Result(T, E)', found '{s}'", .{ api, d });
+            }
             return self.fail(args[0].loc, "'{s}' worker must return 'Result(void, E)', found '{s}'", .{ api, d });
         }
-        const handle_ty = if (is_task) try self.getTaskType() else try self.getThreadType();
+        const handle_ty = if (is_task) try self.makeTaskType(ft.ret.result_t.ok.*, expr.loc) else try self.getThreadType();
         const err_ty = self.types.get(if (is_task) "TaskError" else "ThreadError").?;
         const info = try self.allocator.create(ResultInfo);
         info.* = .{ .ok = try self.allocType(handle_ty), .err = try self.allocType(err_ty) };
@@ -5184,7 +5208,7 @@ test "sema rejects std.task.spawn worker with invalid return type" {
         \\    const t = std.task.spawn(worker, .{ 1 })
         \\}
         \\
-    , "'std.task.spawn' worker must return 'Result(void, E)', found 'i32'");
+    , "'std.task.spawn' worker must return 'Result(T, E)', found 'i32'");
 }
 
 test "sema rejects unknown method on Task" {
