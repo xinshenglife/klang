@@ -291,6 +291,9 @@ pub const CallTarget = union(enum) {
     atomic_fetch_add: Type,
     atomic_fetch_sub: Type,
     atomic_swap: Type,
+    async_start: Type,
+    async_map: Type,
+    async_run: Type,
 };
 
 pub const FuncInfo = struct {
@@ -403,6 +406,7 @@ pub const Sema = struct {
     task_type: ?Type = null,
     mutex_type: ?Type = null,
     atomic_cache: std.StringHashMapUnmanaged(Type) = .empty,
+    future_cache: std.StringHashMapUnmanaged(Type) = .empty,
 
     fn fail(self: *Sema, loc: ast.Loc, comptime fmt: []const u8, args: anytype) error{ Semantic, OutOfMemory } {
         const msg = try std.fmt.allocPrint(self.allocator, fmt, args);
@@ -461,6 +465,10 @@ pub const Sema = struct {
                 if (std.mem.startsWith(u8, s.name, "__klang.atomic.")) {
                     const ed = try self.typeDesc(s.fields[0].ty.*);
                     break :blk try std.fmt.allocPrint(self.allocator, "std.sync.Atomic({s})", .{ed});
+                }
+                if (std.mem.startsWith(u8, s.name, "__klang.future.")) {
+                    const ed = try self.typeDesc(s.fields[1].ty.*);
+                    break :blk try std.fmt.allocPrint(self.allocator, "std.async.Future({s})", .{ed});
                 }
                 break :blk s.name;
             },
@@ -674,6 +682,13 @@ pub const Sema = struct {
                     const elem = try self.resolveType(g.args[0].*);
                     return self.makeAtomicType(elem, g.loc);
                 }
+                if (std.mem.eql(u8, g.name, "std.async.Future")) {
+                    if (g.args.len != 1) {
+                        return self.fail(g.loc, "'std.async.Future' expects 1 type argument, found {d}", .{g.args.len});
+                    }
+                    const elem = try self.resolveType(g.args[0].*);
+                    return self.makeFutureType(elem, g.loc);
+                }
                 return self.fail(g.loc, "unknown generic type '{s}'", .{g.name});
             },
         }
@@ -721,6 +736,9 @@ pub const Sema = struct {
         const task_err = try self.makeErrorSet("TaskError", &.{"SpawnFailed"}, .{ .line = 1, .col = 1 });
         try self.types.put(self.allocator, "TaskError", task_err);
         try self.type_vis.put(self.allocator, "TaskError", .{ .file_id = 0, .is_pub = true });
+        const async_err = try self.makeErrorSet("AsyncError", &.{"AsyncFailed"}, .{ .line = 1, .col = 1 });
+        try self.types.put(self.allocator, "AsyncError", async_err);
+        try self.type_vis.put(self.allocator, "AsyncError", .{ .file_id = 0, .is_pub = true });
 
         // Pass 1: register named error sets.
         for (program.error_sets) |*es| {
@@ -2308,6 +2326,12 @@ pub const Sema = struct {
                 }
                 return self.fail(expr.loc, "std.sync.Mutex has no static method '{s}' (supported: init)", .{name});
             }
+            if (rf.base.kind == .ident and std.mem.eql(u8, rf.base.kind.ident, "std") and std.mem.eql(u8, rf.name, "async")) {
+                if (std.mem.eql(u8, name, "start")) return self.checkAsyncStart(expr, args);
+                if (std.mem.eql(u8, name, "map")) return self.checkAsyncMap(expr, args);
+                if (std.mem.eql(u8, name, "run")) return self.checkAsyncRun(expr, args);
+                return self.fail(expr.loc, "std.async has no method '{s}' (supported: start, map, run)", .{name});
+            }
             if (rf.base.kind == .ident and std.mem.eql(u8, rf.base.kind.ident, "std") and std.mem.eql(u8, rf.name, "iter")) {
                 if (std.mem.eql(u8, name, "zip")) return self.checkIterZip(expr, args);
                 if (std.mem.eql(u8, name, "enumerate")) return self.checkIterEnumerate(expr, args);
@@ -2966,6 +2990,23 @@ pub const Sema = struct {
         return t;
     }
 
+    fn makeFutureType(self: *Sema, elem: Type, loc: ast.Loc) error{ Semantic, OutOfMemory }!Type {
+        if (elem == .void) return self.fail(loc, "'std.async.Future' element type cannot be 'void'", .{});
+        const key = try self.typeDesc(elem);
+        if (self.future_cache.get(key)) |t| return t;
+        const u8_ty = Type{ .int = .{ .signed = false, .bits = 8 } };
+        const fields = try self.allocator.alloc(StructField, 2);
+        fields[0] = .{ .name = "cell", .ty = try self.allocType(Type{ .pointer = .{ .elem = try self.allocType(u8_ty), .is_const = false } }) };
+        fields[1] = .{ .name = "elem", .ty = try self.allocType(elem) };
+        const info = try self.allocator.create(StructInfo);
+        info.* = .{ .name = try std.fmt.allocPrint(self.allocator, "__klang.future.{s}", .{key}), .fields = fields, .loc = loc, .file_id = 0, .is_pub = true };
+        try self.struct_infos.append(self.allocator, info);
+        self.checked.structs = self.struct_infos.items;
+        const t = Type{ .struct_t = info };
+        try self.future_cache.put(self.allocator, key, t);
+        return t;
+    }
+
     fn makeAtomicType(self: *Sema, elem: Type, loc: ast.Loc) error{ Semantic, OutOfMemory }!Type {
         if (elem != .int or elem.int.bits > 64) {
             const d = try self.typeDesc(elem);
@@ -3004,6 +3045,84 @@ pub const Sema = struct {
 
     fn checkTaskSpawn(self: *Sema, expr: *const ast.Expr, args: []const *ast.Expr) error{ Semantic, OutOfMemory }!Type {
         return self.checkSpawn(expr, args, true);
+    }
+
+    fn checkAsyncStart(self: *Sema, expr: *const ast.Expr, args: []const *ast.Expr) error{ Semantic, OutOfMemory }!Type {
+        if (args.len != 2) return self.fail(expr.loc, "'std.async.start' expects 2 arguments, found {d}", .{args.len});
+        const fv = try self.checkExpr(args[0], null);
+        if (fv != .func_t) {
+            const d = try self.typeDesc(fv);
+            return self.fail(args[0].loc, "'std.async.start' requires a function value as first argument, found '{s}'", .{d});
+        }
+        const ft = fv.func_t;
+        if (ft.ret != .result_t) {
+            const d = try self.typeDesc(ft.ret);
+            return self.fail(args[0].loc, "'std.async.start' worker must return 'Result(T, E)', found '{s}'", .{d});
+        }
+        const ok_ty = ft.ret.result_t.ok.*;
+        if (ok_ty == .void) {
+            return self.fail(args[0].loc, "'std.async.start' worker must return 'Result(T, E)' with non-void T", .{});
+        }
+        const expected_args = try self.makeTupleType(ft.params);
+        const av = try self.checkExprWith(args[1], expected_args);
+        const tsi = av.struct_t;
+        if (ft.params.len != tsi.fields.len) {
+            return self.fail(args[1].loc, "'std.async.start' function expects {d} argument(s), found {d}", .{ ft.params.len, tsi.fields.len });
+        }
+        for (ft.params, tsi.fields) |p, f| {
+            if (!p.eql(f.ty.*)) {
+                const d1 = try self.typeDesc(p);
+                const d2 = try self.typeDesc(f.ty.*);
+                return self.fail(args[1].loc, "'std.async.start' argument type mismatch: expected '{s}', found '{s}'", .{ d1, d2 });
+            }
+        }
+        try self.checked.call_targets.put(self.allocator, expr, .{ .async_start = ok_ty });
+        return self.makeFutureType(ok_ty, expr.loc);
+    }
+
+    fn checkAsyncMap(self: *Sema, expr: *const ast.Expr, args: []const *ast.Expr) error{ Semantic, OutOfMemory }!Type {
+        if (args.len != 2) return self.fail(expr.loc, "'std.async.map' expects 2 arguments, found {d}", .{args.len});
+        const recv_ty = try self.checkExpr(args[0], null);
+        if (recv_ty != .struct_t or !std.mem.startsWith(u8, recv_ty.struct_t.name, "__klang.future.")) {
+            const d = try self.typeDesc(recv_ty);
+            return self.fail(args[0].loc, "'std.async.map' expects a Future as first argument, found '{s}'", .{d});
+        }
+        const in_ty = recv_ty.struct_t.fields[1].ty.*;
+        const fv = try self.checkExpr(args[1], null);
+        if (fv != .func_t) {
+            const d = try self.typeDesc(fv);
+            return self.fail(args[1].loc, "'std.async.map' requires a function value as second argument, found '{s}'", .{d});
+        }
+        const ft = fv.func_t;
+        if (ft.params.len != 1) {
+            return self.fail(args[1].loc, "'std.async.map' function expects 1 argument, found {d}", .{ft.params.len});
+        }
+        if (!ft.params[0].eql(in_ty)) {
+            const d1 = try self.typeDesc(in_ty);
+            const d2 = try self.typeDesc(ft.params[0]);
+            return self.fail(args[1].loc, "'std.async.map' function parameter type mismatch: expected '{s}', found '{s}'", .{ d1, d2 });
+        }
+        const out_ty = ft.ret;
+        if (out_ty == .void) {
+            return self.fail(args[1].loc, "'std.async.map' function must return a non-void type", .{});
+        }
+        try self.checked.call_targets.put(self.allocator, expr, .{ .async_map = out_ty });
+        return self.makeFutureType(out_ty, expr.loc);
+    }
+
+    fn checkAsyncRun(self: *Sema, expr: *const ast.Expr, args: []const *ast.Expr) error{ Semantic, OutOfMemory }!Type {
+        if (args.len != 1) return self.fail(expr.loc, "'std.async.run' expects 1 argument, found {d}", .{args.len});
+        const recv_ty = try self.checkExpr(args[0], null);
+        if (recv_ty != .struct_t or !std.mem.startsWith(u8, recv_ty.struct_t.name, "__klang.future.")) {
+            const d = try self.typeDesc(recv_ty);
+            return self.fail(args[0].loc, "'std.async.run' expects a Future as first argument, found '{s}'", .{d});
+        }
+        const ok_ty = recv_ty.struct_t.fields[1].ty.*;
+        const err_ty = self.types.get("AsyncError").?;
+        const info = try self.allocator.create(ResultInfo);
+        info.* = .{ .ok = try self.allocType(ok_ty), .err = try self.allocType(err_ty) };
+        try self.checked.call_targets.put(self.allocator, expr, .{ .async_run = ok_ty });
+        return .{ .result_t = info };
     }
 
     fn checkSpawn(self: *Sema, expr: *const ast.Expr, args: []const *ast.Expr, is_task: bool) error{ Semantic, OutOfMemory }!Type {
@@ -4632,4 +4751,108 @@ test "sema rejects Atomic.init with wrong argument type" {
         \\}
         \\
     , "expected type 'i32', found '[]const u8'");
+}
+
+test "sema accepts std.async start map run" {
+    var ts = try TestSema.run(std.testing.allocator,
+        \\const ComputeError = error{Invalid}
+        \\fn compute(x: i32) Result(i32, ComputeError) {
+        \\    return .{ .ok = x * 2 }
+        \\}
+        \\fn main() void {
+        \\    const fut: std.async.Future(i32) = std.async.start(compute, .{ 21 })
+        \\    const doubled = std.async.map(fut, fn(v: i32) i32 { return v + 1 })
+        \\    const result = std.async.run(doubled)
+        \\    switch (result) {
+        \\        .ok => |val| std.io.println(val),
+        \\        .err => |e| switch (e) {
+        \\            .AsyncFailed => std.io.println("failed"),
+        \\        },
+        \\    }
+        \\}
+        \\
+    );
+    defer ts.deinit();
+    try std.testing.expect(ts.sema.diagnostic == null);
+}
+
+test "sema rejects std.async.start with non-function worker" {
+    try expectSemaError(
+        \\fn main() void {
+        \\    const fut = std.async.start(1, .{ 1 })
+        \\}
+        \\
+    , "'std.async.start' requires a function value as first argument, found 'i64'");
+}
+
+test "sema rejects std.async.start worker returning non-Result" {
+    try expectSemaError(
+        \\fn worker(x: i32) i32 {
+        \\    return x
+        \\}
+        \\fn main() void {
+        \\    const fut = std.async.start(worker, .{ 1 })
+        \\}
+        \\
+    , "'std.async.start' worker must return 'Result(T, E)', found 'i32'");
+}
+
+test "sema rejects std.async.map function with wrong parameter type" {
+    try expectSemaError(
+        \\const ComputeError = error{Invalid}
+        \\fn compute(x: i32) Result(i32, ComputeError) {
+        \\    return .{ .ok = x }
+        \\}
+        \\fn main() void {
+        \\    const fut = std.async.start(compute, .{ 1 })
+        \\    const m = std.async.map(fut, fn(v: i64) i32 { return 1 })
+        \\}
+        \\
+    , "'std.async.map' function parameter type mismatch: expected 'i32', found 'i64'");
+}
+
+test "sema rejects std.async.map function returning void" {
+    try expectSemaError(
+        \\const ComputeError = error{Invalid}
+        \\fn compute(x: i32) Result(i32, ComputeError) {
+        \\    return .{ .ok = x }
+        \\}
+        \\fn main() void {
+        \\    const fut = std.async.start(compute, .{ 1 })
+        \\    const m = std.async.map(fut, fn(v: i32) void { return })
+        \\}
+        \\
+    , "'std.async.map' function must return a non-void type");
+}
+
+test "sema rejects std.async.run with non-Future argument" {
+    try expectSemaError(
+        \\fn main() void {
+        \\    const r = std.async.run(1)
+        \\}
+        \\
+    , "'std.async.run' expects a Future as first argument, found 'i64'");
+}
+
+test "sema rejects unknown std.async method" {
+    try expectSemaError(
+        \\const ComputeError = error{Invalid}
+        \\fn compute(x: i32) Result(i32, ComputeError) {
+        \\    return .{ .ok = x }
+        \\}
+        \\fn main() void {
+        \\    const fut = std.async.start(compute, .{ 1 })
+        \\    const j = std.async.join(fut, fut)
+        \\}
+        \\
+    , "std.async has no method 'join' (supported: start, map, run)");
+}
+
+test "sema rejects Future with void element type" {
+    try expectSemaError(
+        \\fn main() void {
+        \\    const f: std.async.Future(void) = undefined
+        \\}
+        \\
+    , "'std.async.Future' element type cannot be 'void'");
 }

@@ -4180,6 +4180,60 @@ test "e2e: run std.sync Atomic with threads" {
     );
 }
 
+test "e2e: run std.async start map run" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\const ComputeError = error{Invalid}
+        \\fn compute(x: i32) Result(i32, ComputeError) {
+        \\    return .{ .ok = x * 2 }
+        \\}
+        \\fn failer(x: i32) Result(i32, ComputeError) {
+        \\    return .{ .err = .Invalid }
+        \\}
+        \\fn main() void {
+        \\    const fut: std.async.Future(i32) = std.async.start(compute, .{ 21 })
+        \\    const doubled = std.async.map(fut, fn(v: i32) i32 { return v + 1 })
+        \\    const result = std.async.run(doubled)
+        \\    const v = switch (result) {
+        \\        .ok => |val| val,
+        \\        .err => |e| switch (e) {
+        \\            .AsyncFailed => 0,
+        \\        },
+        \\    }
+        \\    std.io.println(v)
+        \\    const bad = std.async.start(failer, .{ 0 })
+        \\    const r2 = std.async.run(bad)
+        \\    switch (r2) {
+        \\        .ok => std.io.println("ok"),
+        \\        .err => |e| switch (e) {
+        \\            .AsyncFailed => std.io.println("failed"),
+        \\        },
+        \\    }
+        \\    const fut2 = std.async.start(compute, .{ 5 })
+        \\    const mapped2 = std.async.map(fut2, fn(v: i32) i32 { return v * 10 })
+        \\    const r3 = std.async.run(mapped2)
+        \\    switch (r3) {
+        \\        .ok => |x| std.io.println(x),
+        \\        .err => |e| switch (e) {
+        \\            .AsyncFailed => std.io.println("failed"),
+        \\        },
+        \\    }
+        \\}
+        \\
+    ;
+    try expectRunOutput(arena, &tmp, src,
+        \\43
+        \\failed
+        \\100
+        \\
+    );
+}
+
 test "e2e: get adds cached dependencies with alias" {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
