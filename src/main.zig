@@ -25,7 +25,8 @@ const usage =
     \\                          build and run current project
     \\  test [-Dtarget=...] [-Doptimize=...]
     \\                          discover and run test files
-    \\  get                     validate local cache and update klang.lock
+    \\  get [<module>@<version> [as <alias>]]
+    \\                          validate local cache and update klang.lock or add dependency
     \\  doc [package]           show declarations of the project or package
     \\  vet                     type-check current project without emitting artifacts
     \\  list                    list module dependencies and alias mappings
@@ -132,11 +133,17 @@ fn dispatch(
         return driver.runTests(arena, io, stdout, stderr, klang_path, opts);
     }
     if (std.mem.eql(u8, cmd, "get")) {
-        if (args.len > 2) {
-            try stderr.writeAll("error: 'klang get' takes no arguments\n");
-            return 2;
+        if (args.len == 2) {
+            return driver.get(arena, io, stdout, stderr, klang_path);
         }
-        return driver.get(arena, io, stdout, stderr, klang_path);
+        if (args.len == 3) {
+            return driver.getPackage(arena, io, stdout, stderr, klang_path, args[2], null);
+        }
+        if (args.len == 5 and std.mem.eql(u8, args[3], "as")) {
+            return driver.getPackage(arena, io, stdout, stderr, klang_path, args[2], args[4]);
+        }
+        try stderr.writeAll("error: usage: klang get [<module>@<version> [as <alias>]]\n");
+        return 2;
     }
     if (std.mem.eql(u8, cmd, "doc")) {
         if (args.len > 3) {

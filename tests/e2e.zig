@@ -3816,3 +3816,81 @@ test "e2e: run ArrayList swapRemove and ensureTotalCapacity" {
         \\
     );
 }
+
+test "e2e: get adds cached dependencies with alias" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var cache = std.testing.tmpDir(.{});
+    defer cache.cleanup();
+    var path_buf: [4096]u8 = undefined;
+    const cache_len = try cache.dir.realPath(io, &path_buf);
+    const cache_path = try arena.dupe(u8, path_buf[0..cache_len]);
+
+    try writeNested(cache.dir, "pkg/mod/github.com/user1/http/v1.2.3/klang.mod",
+        \\module github.com/user1/http
+        \\version v1.2.3
+        \\
+    );
+    try writeNested(cache.dir, "pkg/mod/github.com/user1/http/v1.2.3/src/client.klang",
+        \\pub fn twice(x: i32) i32 {
+        \\    return x * 2
+        \\}
+        \\
+    );
+    try writeNested(cache.dir, "pkg/mod/github.com/user1/net/v1.0.0/klang.mod",
+        \\module github.com/user1/net
+        \\version v1.0.0
+        \\
+    );
+    try writeNested(cache.dir, "pkg/mod/github.com/user1/net/v1.0.0/src/net.klang",
+        \\pub fn port() i32 {
+        \\    return 80
+        \\}
+        \\
+    );
+    try writeNested(tmp.dir, "klang.mod", hello_mod);
+    try writeNested(tmp.dir, "main.klang",
+        \\import github.com/user1/http
+        \\import net2
+        \\fn main() void {
+        \\    std.io.println(http.twice(21))
+        \\    std.io.println(net2.port())
+        \\}
+        \\
+    );
+
+    const res1 = try runKlangEnv(arena, tmp.dir, &.{ "get", "github.com/user1/http@v1.2.3" }, cache_path);
+    defer gpa.free(res1.stdout);
+    defer gpa.free(res1.stderr);
+    try expectExit(res1, 0);
+    const res2 = try runKlangEnv(arena, tmp.dir, &.{ "get", "github.com/user1/net@v1.0.0", "as", "net2" }, cache_path);
+    defer gpa.free(res2.stdout);
+    defer gpa.free(res2.stderr);
+    try expectExit(res2, 0);
+    const manifest_text = try tmp.dir.readFileAlloc(io, "klang.mod", arena, .limited(1 << 20));
+    try expectContains(manifest_text, "github.com/user1/http v1.2.3");
+    try expectContains(manifest_text, "github.com/user1/net v1.0.0 as net2");
+    const lock_text = try tmp.dir.readFileAlloc(io, "klang.lock", arena, .limited(1 << 20));
+    try expectContains(lock_text, "github.com/user1/http v1.2.3 h1:");
+    try expectContains(lock_text, "github.com/user1/net v1.0.0 h1:");
+
+    const run_res = try runKlangEnv(arena, tmp.dir, &.{"run"}, cache_path);
+    defer gpa.free(run_res.stdout);
+    defer gpa.free(run_res.stderr);
+    try expectExit(run_res, 0);
+    try std.testing.expectEqualStrings("42\n80\n", try normalizeNewlines(arena, run_res.stdout));
+
+    const missing = try runKlangEnv(arena, tmp.dir, &.{ "get", "github.com/user1/nope@v1.0.0" }, cache_path);
+    defer gpa.free(missing.stdout);
+    defer gpa.free(missing.stderr);
+    try expectExit(missing, 1);
+    try expectContains(missing.stderr, "missing package 'github.com/user1/nope@v1.0.0' in klang_path");
+
+    const bad = try runKlangEnv(arena, tmp.dir, &.{ "get", "bad-spec" }, cache_path);
+    defer gpa.free(bad.stdout);
+    defer gpa.free(bad.stderr);
+    try expectExit(bad, 2);
+}

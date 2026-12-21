@@ -1032,6 +1032,130 @@ pub fn get(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, stderr: *Io.Wri
     return 0;
 }
 
+pub fn getPackage(
+    arena: std.mem.Allocator,
+    io: Io,
+    stdout: *Io.Writer,
+    stderr: *Io.Writer,
+    klang_path: []const u8,
+    spec: []const u8,
+    alias: ?[]const u8,
+) !u8 {
+    _ = stdout;
+    const at = std.mem.lastIndexOfScalar(u8, spec, '@') orelse {
+        try stderr.print("error: invalid package spec '{s}' (expected <module>@<version>)\n", .{spec});
+        return 2;
+    };
+    const module = spec[0..at];
+    const pkg_version = spec[at + 1 ..];
+    if (module.len == 0 or pkg_version.len == 0) {
+        try stderr.print("error: invalid package spec '{s}' (expected <module>@<version>)\n", .{spec});
+        return 2;
+    }
+    const cwd_dir = Io.Dir.cwd();
+    const version_dir = try std.fs.path.join(arena, &.{ klang_path, "pkg", "mod", module, pkg_version });
+    var pkg_dir = cwd_dir.openDir(io, version_dir, .{ .iterate = true }) catch {
+        try stderr.print("error: missing package '{s}@{s}' in klang_path\n", .{ module, pkg_version });
+        return 1;
+    };
+    pkg_dir.close(io);
+    const pkg_manifest_source = cwd_dir.readFileAlloc(io, try std.fs.path.join(arena, &.{ version_dir, "klang.mod" }), arena, .limited(max_file_bytes)) catch {
+        try stderr.print("error: missing klang.mod in package '{s}@{s}'\n", .{ module, pkg_version });
+        return 1;
+    };
+    var pkg_mp = mod.Parser{ .allocator = arena };
+    const pkg_manifest = pkg_mp.parse(pkg_manifest_source) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Invalid => {
+            const d = pkg_mp.diagnostic.?;
+            try stderr.print("package '{s}@{s}' klang.mod:{d}:{d}: error: {s}\n", .{ module, pkg_version, d.line, d.col, d.message });
+            return 1;
+        },
+    };
+    if (!std.mem.eql(u8, pkg_manifest.module_path, module) or !std.mem.eql(u8, pkg_manifest.version, pkg_version)) {
+        try stderr.print("error: package manifest mismatch for '{s}@{s}'\n", .{ module, pkg_version });
+        return 1;
+    }
+    const manifest = loadManifest(arena, io, cwd_dir, stderr) catch |err| switch (err) {
+        error.Reported => return 1,
+        else => return err,
+    };
+    if (alias) |a| {
+        if (std.mem.eql(u8, a, mod.artifactName(module))) {
+            try stderr.print("error: alias '{s}' must differ from module path last segment\n", .{a});
+            return 1;
+        }
+    }
+    var requires: std.ArrayList(mod.Require) = .empty;
+    try requires.appendSlice(arena, manifest.requires);
+    var aliases: std.ArrayList(mod.Alias) = .empty;
+    try aliases.appendSlice(arena, manifest.aliases);
+    var found_same = false;
+    for (manifest.requires) |req| {
+        if (std.mem.eql(u8, req.module, module) and std.mem.eql(u8, req.version, pkg_version)) {
+            found_same = true;
+            const existing_alias: ?[]const u8 = req.alias;
+            if (alias) |a| {
+                if (existing_alias == null or !std.mem.eql(u8, existing_alias.?, a)) {
+                    try stderr.print("error: module '{s}@{s}' is already required with a different alias\n", .{ module, pkg_version });
+                    return 1;
+                }
+            } else if (existing_alias != null) {
+                try stderr.print("error: module '{s}@{s}' is already required with alias '{s}'\n", .{ module, pkg_version, existing_alias.? });
+                return 1;
+            }
+            break;
+        }
+    }
+    if (!found_same) {
+        if (alias) |a| {
+            for (aliases.items) |al| {
+                if (std.mem.eql(u8, al.name, a)) {
+                    try stderr.print("error: duplicate alias name '{s}'\n", .{a});
+                    return 1;
+                }
+            }
+            try requires.append(arena, .{ .module = module, .version = pkg_version, .alias = a });
+            try aliases.append(arena, .{ .name = a, .module = module, .version = pkg_version });
+        } else {
+            var module_seen = false;
+            for (manifest.requires) |req| {
+                if (std.mem.eql(u8, req.module, module)) module_seen = true;
+            }
+            if (module_seen) {
+                try stderr.print("error: second require for module '{s}' must use 'as alias'\n", .{module});
+                return 1;
+            }
+            try requires.append(arena, .{ .module = module, .version = pkg_version, .alias = null });
+        }
+    }
+    const new_manifest = mod.Manifest{
+        .module_path = manifest.module_path,
+        .version = manifest.version,
+        .requires = requires.items,
+        .aliases = aliases.items,
+    };
+    const rendered = try mod.render(arena, new_manifest);
+    var check_mp = mod.Parser{ .allocator = arena };
+    const reparsed = check_mp.parse(rendered) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Invalid => {
+            const d = check_mp.diagnostic.?;
+            try stderr.print("error: invalid klang.mod after get: {s}\n", .{d.message});
+            return 1;
+        },
+    };
+    const old_source = (try readFile(io, cwd_dir, "klang.mod", arena)) orelse "";
+    if (!std.mem.eql(u8, old_source, rendered)) {
+        cwd_dir.writeFile(io, .{ .sub_path = "klang.mod", .data = rendered }) catch |err| {
+            try stderr.print("error: cannot write 'klang.mod': {s}\n", .{@errorName(err)});
+            return 1;
+        };
+    }
+    _ = (try prepareDependencies(arena, io, cwd_dir, stderr, reparsed, klang_path, true)) orelse return 1;
+    return 0;
+}
+
 fn pathStartsWithDir(path: []const u8, dir_name: []const u8) bool {
     if (!std.mem.startsWith(u8, path, dir_name)) return false;
     if (path.len <= dir_name.len) return false;
