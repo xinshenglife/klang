@@ -19,13 +19,48 @@ const usage =
     \\usage: klang <command> [args]
     \\commands:
     \\  version                 print klang version
-    \\  build                   build current project
-    \\  run                     build and run current project
-    \\  test                    discover and run test files
+    \\  build [-Dtarget=...] [-Doptimize=...]
+    \\                          build current project
+    \\  run [-Dtarget=...] [-Doptimize=...]
+    \\                          build and run current project
+    \\  test [-Dtarget=...] [-Doptimize=...]
+    \\                          discover and run test files
     \\  get                     validate local cache and update klang.lock
     \\  fmt [-d|-w] <path>...   format klang source files
     \\
 ;
+
+fn parseBuildOptions(args: []const []const u8, stderr: *Io.Writer) !?driver.BuildOptions {
+    var opts = driver.BuildOptions{};
+    for (args) |arg| {
+        if (std.mem.startsWith(u8, arg, "-Dtarget=")) {
+            const val = arg["-Dtarget=".len..];
+            if (val.len == 0) {
+                try stderr.writeAll("error: -Dtarget requires a value\n");
+                return null;
+            }
+            opts.target = val;
+        } else if (std.mem.startsWith(u8, arg, "-Doptimize=")) {
+            const val = arg["-Doptimize=".len..];
+            if (std.mem.eql(u8, val, "Debug")) {
+                opts.optimize = .debug;
+            } else if (std.mem.eql(u8, val, "ReleaseSafe")) {
+                opts.optimize = .release_safe;
+            } else if (std.mem.eql(u8, val, "ReleaseFast")) {
+                opts.optimize = .release_fast;
+            } else if (std.mem.eql(u8, val, "ReleaseSmall")) {
+                opts.optimize = .release_small;
+            } else {
+                try stderr.print("error: invalid optimize mode '{s}' (expected Debug, ReleaseSafe, ReleaseFast, ReleaseSmall)\n", .{val});
+                return null;
+            }
+        } else {
+            try stderr.print("error: unknown build flag '{s}'\n", .{arg});
+            return null;
+        }
+    }
+    return opts;
+}
 
 pub fn main(init: std.process.Init) !void {
     const io = init.io;
@@ -80,25 +115,16 @@ fn dispatch(
         return 0;
     }
     if (std.mem.eql(u8, cmd, "build")) {
-        if (args.len > 2) {
-            try stderr.writeAll("error: 'klang build' takes no arguments in milestone 1\n");
-            return 2;
-        }
-        return driver.build(arena, io, stdout, stderr, klang_path);
+        const opts = (try parseBuildOptions(args[2..], stderr)) orelse return 2;
+        return driver.build(arena, io, stdout, stderr, klang_path, opts);
     }
     if (std.mem.eql(u8, cmd, "run")) {
-        if (args.len > 2) {
-            try stderr.writeAll("error: 'klang run' takes no arguments in milestone 1\n");
-            return 2;
-        }
-        return driver.run(arena, io, stdout, stderr, klang_path);
+        const opts = (try parseBuildOptions(args[2..], stderr)) orelse return 2;
+        return driver.run(arena, io, stdout, stderr, klang_path, opts);
     }
     if (std.mem.eql(u8, cmd, "test")) {
-        if (args.len > 2) {
-            try stderr.writeAll("error: 'klang test' takes no arguments in milestone 1\n");
-            return 2;
-        }
-        return driver.runTests(arena, io, stdout, stderr, klang_path);
+        const opts = (try parseBuildOptions(args[2..], stderr)) orelse return 2;
+        return driver.runTests(arena, io, stdout, stderr, klang_path, opts);
     }
     if (std.mem.eql(u8, cmd, "get")) {
         if (args.len > 2) {

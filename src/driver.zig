@@ -18,6 +18,92 @@ const max_file_bytes: usize = 64 * 1024 * 1024;
 
 pub const FmtMode = enum { print, diff, write };
 
+pub const OptimizeMode = enum { debug, release_safe, release_fast, release_small };
+
+pub const BuildOptions = struct {
+    target: ?[]const u8 = null,
+    optimize: OptimizeMode = .debug,
+};
+
+const ResolvedTarget = struct {
+    zig_target: []const u8,
+    llvm_triple: []const u8,
+};
+
+const OptimizeConfig = struct {
+    level: c_int,
+    passes: []const u8,
+};
+
+fn optimizeConfig(mode: OptimizeMode) OptimizeConfig {
+    return switch (mode) {
+        .debug => .{ .level = 0, .passes = "mem2reg,instcombine<no-verify-fixpoint>,simplifycfg" },
+        .release_safe => .{ .level = 2, .passes = "default<O2>" },
+        .release_fast => .{ .level = 3, .passes = "default<O3>" },
+        .release_small => .{ .level = 2, .passes = "default<O2>" },
+    };
+}
+
+fn resolveTarget(arena: std.mem.Allocator, stderr: *Io.Writer, target: []const u8) !?ResolvedTarget {
+    var parts: [4][]const u8 = undefined;
+    var count: usize = 0;
+    var it = std.mem.splitScalar(u8, target, '-');
+    while (it.next()) |part| {
+        if (part.len == 0 or count >= parts.len) {
+            try stderr.print("error: unsupported target '{s}'\n", .{target});
+            return null;
+        }
+        parts[count] = part;
+        count += 1;
+    }
+    if (count < 2) {
+        try stderr.print("error: unsupported target '{s}'\n", .{target});
+        return null;
+    }
+    const arch = parts[0];
+    const os_name = parts[1];
+    const abi = if (count >= 3) parts[2] else null;
+    const llvm_arch: []const u8 = if (std.mem.eql(u8, arch, "x86_64"))
+        "x86_64"
+    else if (std.mem.eql(u8, arch, "x86"))
+        "i386"
+    else if (std.mem.eql(u8, arch, "aarch64"))
+        "aarch64"
+    else if (std.mem.eql(u8, arch, "arm"))
+        "arm"
+    else if (std.mem.eql(u8, arch, "riscv64"))
+        "riscv64"
+    else if (std.mem.eql(u8, arch, "wasm32"))
+        "wasm32"
+    else {
+        try stderr.print("error: unsupported target '{s}'\n", .{target});
+        return null;
+    };
+    const llvm_triple = if (std.mem.eql(u8, os_name, "linux")) blk: {
+        const env = abi orelse "gnu";
+        if (!std.mem.eql(u8, env, "gnu") and !std.mem.eql(u8, env, "musl") and !std.mem.eql(u8, env, "none")) {
+            try stderr.print("error: unsupported target '{s}'\n", .{target});
+            return null;
+        }
+        break :blk try std.fmt.allocPrint(arena, "{s}-unknown-linux-{s}", .{ llvm_arch, if (std.mem.eql(u8, env, "none")) "gnu" else env });
+    } else if (std.mem.eql(u8, os_name, "windows")) blk: {
+        const env = abi orelse "gnu";
+        if (!std.mem.eql(u8, env, "gnu") and !std.mem.eql(u8, env, "msvc")) {
+            try stderr.print("error: unsupported target '{s}'\n", .{target});
+            return null;
+        }
+        break :blk try std.fmt.allocPrint(arena, "{s}-pc-windows-{s}", .{ llvm_arch, env });
+    } else if (std.mem.eql(u8, os_name, "macos")) blk: {
+        break :blk try std.fmt.allocPrint(arena, "{s}-apple-macosx", .{llvm_arch});
+    } else if (std.mem.eql(u8, os_name, "freestanding")) blk: {
+        break :blk try std.fmt.allocPrint(arena, "{s}-unknown-unknown", .{llvm_arch});
+    } else {
+        try stderr.print("error: unsupported target '{s}'\n", .{target});
+        return null;
+    };
+    return .{ .zig_target = target, .llvm_triple = llvm_triple };
+}
+
 const Artifacts = struct {
     exe_abs: []const u8,
 };
@@ -174,7 +260,10 @@ fn compileAndLink(
     files: []const SourceFile,
     modules: []const packages.ModuleSpec,
     base_name: []const u8,
+    options: BuildOptions,
 ) !Artifacts {
+    const resolved_target: ?ResolvedTarget = if (options.target) |t| ((try resolveTarget(arena, stderr, t)) orelse return error.Reported) else null;
+    const opt_cfg = optimizeConfig(options.optimize);
     const parsed = (try parseModule(arena, stderr, files, modules)) orelse return error.Reported;
     const ir = (try compileParsed(arena, stderr, &parsed)) orelse return error.Reported;
 
@@ -194,13 +283,21 @@ fn compileAndLink(
     };
 
     var llvm_err: []const u8 = "";
-    if (!llvm_c.emitObject(arena, ir, obj_rel, &llvm_err)) {
+    const llvm_triple: ?[]const u8 = if (resolved_target) |rt| rt.llvm_triple else null;
+    if (!llvm_c.emitObject(arena, ir, obj_rel, llvm_triple, opt_cfg.level, opt_cfg.passes, &llvm_err)) {
         try stderr.print("error: {s}\n", .{llvm_err});
         return error.Reported;
     }
 
+    var cc_argv: std.ArrayList([]const u8) = .empty;
+    try cc_argv.appendSlice(arena, &.{ "zig", "cc" });
+    if (resolved_target) |rt| {
+        try cc_argv.appendSlice(arena, &.{ "-target", rt.zig_target });
+    }
+    try cc_argv.appendSlice(arena, &.{ obj_rel, "-o", exe_rel });
+
     const result = std.process.run(arena, io, .{
-        .argv = &.{ "zig", "cc", obj_rel, "-o", exe_rel },
+        .argv = cc_argv.items,
         .cwd = .{ .dir = cwd_dir },
         .stdout_limit = .limited(1 << 20),
         .stderr_limit = .limited(1 << 20),
@@ -460,7 +557,7 @@ fn appendExternalFiles(
     return list.toOwnedSlice(arena);
 }
 
-pub fn build(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, stderr: *Io.Writer, klang_path: []const u8) !u8 {
+pub fn build(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, stderr: *Io.Writer, klang_path: []const u8, options: BuildOptions) !u8 {
     _ = stdout;
     const cwd_dir = Io.Dir.cwd();
     const manifest = loadManifest(arena, io, cwd_dir, stderr) catch |err| switch (err) {
@@ -470,14 +567,14 @@ pub fn build(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, stderr: *Io.W
     const deps = (try prepareDependencies(arena, io, cwd_dir, stderr, manifest, klang_path, false)) orelse return 1;
     const root_files = (try loadModuleSources(arena, io, cwd_dir, stderr, true)) orelse return 1;
     const files = try appendExternalFiles(arena, root_files, deps.files);
-    _ = compileAndLink(arena, io, cwd_dir, stderr, files, deps.modules, mod.artifactName(manifest.module_path)) catch |err| switch (err) {
+    _ = compileAndLink(arena, io, cwd_dir, stderr, files, deps.modules, mod.artifactName(manifest.module_path), options) catch |err| switch (err) {
         error.Reported => return 1,
         else => return err,
     };
     return 0;
 }
 
-pub fn run(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, stderr: *Io.Writer, klang_path: []const u8) !u8 {
+pub fn run(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, stderr: *Io.Writer, klang_path: []const u8, options: BuildOptions) !u8 {
     _ = stdout;
     const cwd_dir = Io.Dir.cwd();
     const manifest = loadManifest(arena, io, cwd_dir, stderr) catch |err| switch (err) {
@@ -487,7 +584,7 @@ pub fn run(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, stderr: *Io.Wri
     const deps = (try prepareDependencies(arena, io, cwd_dir, stderr, manifest, klang_path, false)) orelse return 1;
     const root_files = (try loadModuleSources(arena, io, cwd_dir, stderr, true)) orelse return 1;
     const files = try appendExternalFiles(arena, root_files, deps.files);
-    const artifacts = compileAndLink(arena, io, cwd_dir, stderr, files, deps.modules, mod.artifactName(manifest.module_path)) catch |err| switch (err) {
+    const artifacts = compileAndLink(arena, io, cwd_dir, stderr, files, deps.modules, mod.artifactName(manifest.module_path), options) catch |err| switch (err) {
         error.Reported => return 1,
         else => return err,
     };
@@ -550,7 +647,7 @@ fn sourceHasMain(arena: std.mem.Allocator, source: []const u8) bool {
     return false;
 }
 
-pub fn runTests(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, stderr: *Io.Writer, klang_path: []const u8) !u8 {
+pub fn runTests(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, stderr: *Io.Writer, klang_path: []const u8, options: BuildOptions) !u8 {
     const cwd_dir = Io.Dir.cwd();
     const manifest = loadManifest(arena, io, cwd_dir, stderr) catch |err| switch (err) {
         error.Reported => return 1,
@@ -612,7 +709,7 @@ pub fn runTests(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, stderr: *I
         };
         const files = try appendExternalFiles(arena, root_files, deps.files);
         const base_name = try std.fmt.allocPrint(arena, "test_{d}", .{idx});
-        const artifacts = compileAndLink(arena, io, cwd_dir, stderr, files, deps.modules, base_name) catch |err| switch (err) {
+        const artifacts = compileAndLink(arena, io, cwd_dir, stderr, files, deps.modules, base_name, options) catch |err| switch (err) {
             error.Reported => {
                 try stdout.print("FAIL {s}\n", .{display});
                 failed = true;

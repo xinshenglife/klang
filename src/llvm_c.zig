@@ -37,27 +37,88 @@ extern fn LLVMInitializeX86TargetInfo() void;
 extern fn LLVMInitializeX86TargetMC() void;
 extern fn LLVMInitializeX86AsmPrinter() void;
 extern fn LLVMInitializeX86AsmParser() void;
+extern fn LLVMInitializeAArch64Target() void;
+extern fn LLVMInitializeAArch64TargetInfo() void;
+extern fn LLVMInitializeAArch64TargetMC() void;
+extern fn LLVMInitializeAArch64AsmPrinter() void;
+extern fn LLVMInitializeAArch64AsmParser() void;
+extern fn LLVMInitializeARMTarget() void;
+extern fn LLVMInitializeARMTargetInfo() void;
+extern fn LLVMInitializeARMTargetMC() void;
+extern fn LLVMInitializeARMAsmPrinter() void;
+extern fn LLVMInitializeARMAsmParser() void;
+extern fn LLVMInitializeRISCVTarget() void;
+extern fn LLVMInitializeRISCVTargetInfo() void;
+extern fn LLVMInitializeRISCVTargetMC() void;
+extern fn LLVMInitializeRISCVAsmPrinter() void;
+extern fn LLVMInitializeRISCVAsmParser() void;
+extern fn LLVMInitializeWebAssemblyTarget() void;
+extern fn LLVMInitializeWebAssemblyTargetInfo() void;
+extern fn LLVMInitializeWebAssemblyTargetMC() void;
+extern fn LLVMInitializeWebAssemblyAsmPrinter() void;
+extern fn LLVMInitializeWebAssemblyAsmParser() void;
 
 fn setErr(allocator: std.mem.Allocator, err_out: *[]const u8, comptime fmt: []const u8, args: anytype) bool {
     err_out.* = std.fmt.allocPrint(allocator, fmt, args) catch "out of memory while formatting LLVM error";
     return false;
 }
 
-pub fn emitObject(allocator: std.mem.Allocator, ir: []const u8, obj_path: []const u8, err_out: *[]const u8) bool {
-    if (builtin.cpu.arch != .x86_64 and builtin.cpu.arch != .x86) {
-        return setErr(allocator, err_out, "LLVM backend only supports x86_64 on this build", .{});
-    }
-    const triple: [*:0]const u8 = switch (builtin.os.tag) {
+pub fn emitObject(
+    allocator: std.mem.Allocator,
+    ir: []const u8,
+    obj_path: []const u8,
+    target_triple: ?[]const u8,
+    opt_level: c_int,
+    passes: []const u8,
+    err_out: *[]const u8,
+) bool {
+    const default_triple: [*:0]const u8 = switch (builtin.os.tag) {
         .windows => "x86_64-pc-windows-gnu",
         .linux => "x86_64-unknown-linux-gnu",
         else => "x86_64-pc-windows-gnu",
     };
+    var triple_owned: ?[:0]u8 = null;
+    defer if (triple_owned) |t| allocator.free(t);
+    const triple: [*:0]const u8 = if (target_triple) |tt| blk: {
+        triple_owned = allocator.allocSentinel(u8, tt.len, 0) catch {
+            err_out.* = "out of memory";
+            return false;
+        };
+        @memcpy(triple_owned.?[0..tt.len], tt);
+        break :blk triple_owned.?.ptr;
+    } else default_triple;
+    const passes_owned = allocator.allocSentinel(u8, passes.len, 0) catch {
+        err_out.* = "out of memory";
+        return false;
+    };
+    defer allocator.free(passes_owned);
+    @memcpy(passes_owned[0..passes.len], passes);
 
     LLVMInitializeX86Target();
     LLVMInitializeX86TargetInfo();
     LLVMInitializeX86TargetMC();
     LLVMInitializeX86AsmPrinter();
     LLVMInitializeX86AsmParser();
+    LLVMInitializeAArch64Target();
+    LLVMInitializeAArch64TargetInfo();
+    LLVMInitializeAArch64TargetMC();
+    LLVMInitializeAArch64AsmPrinter();
+    LLVMInitializeAArch64AsmParser();
+    LLVMInitializeARMTarget();
+    LLVMInitializeARMTargetInfo();
+    LLVMInitializeARMTargetMC();
+    LLVMInitializeARMAsmPrinter();
+    LLVMInitializeARMAsmParser();
+    LLVMInitializeRISCVTarget();
+    LLVMInitializeRISCVTargetInfo();
+    LLVMInitializeRISCVTargetMC();
+    LLVMInitializeRISCVAsmPrinter();
+    LLVMInitializeRISCVAsmParser();
+    LLVMInitializeWebAssemblyTarget();
+    LLVMInitializeWebAssemblyTargetInfo();
+    LLVMInitializeWebAssemblyTargetMC();
+    LLVMInitializeWebAssemblyAsmPrinter();
+    LLVMInitializeWebAssemblyAsmParser();
 
     const ctx = LLVMContextCreate();
     defer LLVMContextDispose(ctx);
@@ -71,7 +132,7 @@ pub fn emitObject(allocator: std.mem.Allocator, ir: []const u8, obj_path: []cons
         return ok;
     }
 
-    const tm = LLVMCreateTargetMachine(target, triple, "generic", "", 2, 0, 0) orelse {
+    const tm = LLVMCreateTargetMachine(target, triple, "", "", opt_level, 0, 0) orelse {
         return setErr(allocator, err_out, "failed to create LLVM target machine", .{});
     };
     defer LLVMDisposeTargetMachine(tm);
@@ -106,7 +167,7 @@ pub fn emitObject(allocator: std.mem.Allocator, ir: []const u8, obj_path: []cons
 
     const opts = LLVMCreatePassBuilderOptions();
     defer LLVMDisposePassBuilderOptions(opts);
-    if (LLVMRunPasses(mod, "mem2reg,instcombine<no-verify-fixpoint>,simplifycfg", tm, opts)) |pass_err| {
+    if (LLVMRunPasses(mod, passes_owned.ptr, tm, opts)) |pass_err| {
         const em = LLVMGetErrorMessage(pass_err);
         const text = std.mem.span(em);
         const ok = setErr(allocator, err_out, "LLVM optimization failed: {s}", .{text});

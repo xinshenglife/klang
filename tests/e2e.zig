@@ -3075,3 +3075,68 @@ test "e2e: run float conversions" {
         \\
     );
 }
+
+test "e2e: build optimize modes and cross target" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const modes = [_][]const u8{ "Debug", "ReleaseSafe", "ReleaseFast", "ReleaseSmall" };
+    for (modes) |mode| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try writeProject(&tmp, "fn main() void {\n    std.io.println(42)\n}\n");
+        const flag = try std.fmt.allocPrint(arena, "-Doptimize={s}", .{mode});
+        const res = try runKlang(arena, tmp.dir, &.{ "run", flag });
+        defer gpa.free(res.stdout);
+        defer gpa.free(res.stderr);
+        try expectExit(res, 0);
+        try std.testing.expectEqualStrings("", res.stderr);
+        try std.testing.expectEqualStrings("42\n", try normalizeNewlines(arena, res.stdout));
+    }
+
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try writeProject(&tmp, "fn main() void {\n    std.io.println(42)\n}\n");
+        const res = try runKlang(arena, tmp.dir, &.{ "build", "-Dtarget=aarch64-linux" });
+        defer gpa.free(res.stdout);
+        defer gpa.free(res.stderr);
+        try expectExit(res, 0);
+        try std.testing.expectEqualStrings("", res.stderr);
+        const suffix = if (builtin.os.tag == .windows) ".exe" else "";
+        const exe_path = try std.fmt.allocPrint(arena, ".klang/out/myapp{s}", .{suffix});
+        const bytes = try tmp.dir.readFileAlloc(io, exe_path, arena, .limited(1 << 24));
+        try std.testing.expect(bytes.len >= 4);
+        try std.testing.expectEqualSlices(u8, &.{ 0x7f, 'E', 'L', 'F' }, bytes[0..4]);
+    }
+
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try writeProject(&tmp, "fn main() void {\n    std.io.println(42)\n}\n");
+        const bad_opt = try runKlang(arena, tmp.dir, &.{ "build", "-Doptimize=Nope" });
+        defer gpa.free(bad_opt.stdout);
+        defer gpa.free(bad_opt.stderr);
+        try expectExit(bad_opt, 2);
+        try expectContains(bad_opt.stderr, "invalid optimize mode 'Nope'");
+
+        const bad_target = try runKlang(arena, tmp.dir, &.{ "build", "-Dtarget=sparc-linux" });
+        defer gpa.free(bad_target.stdout);
+        defer gpa.free(bad_target.stderr);
+        try expectExit(bad_target, 1);
+        try expectContains(bad_target.stderr, "unsupported target 'sparc-linux'");
+
+        const bad_flag = try runKlang(arena, tmp.dir, &.{ "build", "-Dfoo=bar" });
+        defer gpa.free(bad_flag.stdout);
+        defer gpa.free(bad_flag.stderr);
+        try expectExit(bad_flag, 2);
+        try expectContains(bad_flag.stderr, "unknown build flag '-Dfoo=bar'");
+
+        const empty_target = try runKlang(arena, tmp.dir, &.{ "build", "-Dtarget=" });
+        defer gpa.free(empty_target.stdout);
+        defer gpa.free(empty_target.stderr);
+        try expectExit(empty_target, 2);
+        try expectContains(empty_target.stderr, "-Dtarget requires a value");
+    }
+}
