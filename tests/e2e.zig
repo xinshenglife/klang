@@ -2986,3 +2986,92 @@ test "e2e: run float arithmetic comparisons and println" {
         \\
     );
 }
+
+test "e2e: run float conversions" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\fn main() void {
+        \\    const a: Result(f64, CastError) = f64.from(42)
+        \\    std.io.println(switch (a) {
+        \\        .ok => |v| v,
+        \\        .err => |e| 0.0,
+        \\    })
+        \\    const b: Result(i32, CastError) = i32.from(3.9)
+        \\    std.io.println(switch (b) {
+        \\        .ok => |v| v,
+        \\        .err => |e| -1,
+        \\    })
+        \\    const b2: Result(i32, CastError) = i32.from(-3.9)
+        \\    std.io.println(switch (b2) {
+        \\        .ok => |v| v,
+        \\        .err => |e| -1,
+        \\    })
+        \\    const c: Result(u8, CastError) = u8.from(300.0)
+        \\    std.io.println(switch (c) {
+        \\        .ok => |v| v,
+        \\        .err => |e| 99,
+        \\    })
+        \\    const d: Result(i8, CastError) = i8.from(-129.0)
+        \\    std.io.println(switch (d) {
+        \\        .ok => |v| v,
+        \\        .err => |e| -99,
+        \\    })
+        \\    const e: Result(u8, CastError) = u8.from(-1.0)
+        \\    std.io.println(switch (e) {
+        \\        .ok => |v| v,
+        \\        .err => |e2| 77,
+        \\    })
+        \\    const wide: f64 = 1.5
+        \\    const tr: f32 = f32.truncate(wide)
+        \\    std.io.println(tr)
+        \\    const f: f32 = 1.0
+        \\    const bc: u32 = u32.bitCast(f)
+        \\    std.io.println(bc)
+        \\    const back: f32 = f32.bitCast(bc)
+        \\    std.io.println(back)
+        \\    const big: f64 = 1e300
+        \\    const narrow: Result(f32, CastError) = f32.from(big)
+        \\    std.io.println(switch (narrow) {
+        \\        .ok => |v| v,
+        \\        .err => |e3| 0.0,
+        \\    })
+        \\    const h: Result(f16, CastError) = f16.from(100)
+        \\    std.io.println(switch (h) {
+        \\        .ok => |v| v,
+        \\        .err => |e4| 0.0,
+        \\    })
+        \\    const hbad: Result(f16, CastError) = f16.from(70000)
+        \\    std.io.println(switch (hbad) {
+        \\        .ok => |v| 0,
+        \\        .err => |e5| 1,
+        \\    })
+        \\    const bigi: Result(i64, CastError) = i64.from(big)
+        \\    std.io.println(switch (bigi) {
+        \\        .ok => |v| v,
+        \\        .err => |e6| -1,
+        \\    })
+        \\}
+        \\
+    ;
+    try expectRunOutput(arena, &tmp, src,
+        \\42.000000
+        \\3
+        \\-3
+        \\99
+        \\-99
+        \\77
+        \\1.500000
+        \\1065353216
+        \\1.000000
+        \\0.000000
+        \\100.000000
+        \\1
+        \\-1
+        \\
+    );
+}

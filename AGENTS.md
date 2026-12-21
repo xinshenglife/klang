@@ -4,14 +4,14 @@
 
 ## 目标
 
-按 `docs/spec-v1.1.md` 实现 klang 语言编译器与工具链。当前处于里程碑 10：Zig 0.17.1 实现，进程内 LLVM-C API 完成 IR 解析/验证/优化/目标文件生成，`zig cc` 负责链接；在里程碑 9 基础上支持浮点类型 `f16/f32/f64/f128`、浮点字面量、算术/比较与 `std.io.println` 打印。
+按 `docs/spec-v1.1.md` 实现 klang 语言编译器与工具链。当前处于里程碑 11：Zig 0.17.1 实现，进程内 LLVM-C API 完成 IR 解析/验证/优化/目标文件生成，`zig cc` 负责链接；在里程碑 10 基础上支持浮点相关类型转换（`from`/`truncate`/`bitCast`/`wrap` 覆盖整数与浮点）。
 
-## 边界（里程碑 10 已实现）
+## 边界（里程碑 11 已实现）
 
 - 类型：`void`、`bool`、`i8/i16/i32/i64/i128`、`u8/u16/u32/u64/u128`、`usize`(=u64)、`isize`(=i64)、`f16/f32/f64/f128`、`[]const u8`（字符串/字节切片）、`[N]T`、`[]T`/`[]const T`、`*T`/`*const T`、命名结构体、错误集 `error{...}` 与并集 `A | B`、`Result(T, E)`、`Optional(T)`、`interface` 类型。
 - 顶层声明：`const Name = struct { field: Type, ... }`、`const Name = error{Tag, ...}`、`interface Name { fn method(self: *Self, ...) Ret ... }`、函数；接收者方法语法 `fn (self: T) name(...) Ret { ... }` 等价于首参 `self: T` 的普通函数；同名方法可按接收者类型区分。
 - 接口：`Interface.from(T, &value)` 在构造点检查 `T` 的方法集并生成 vtable，接口值布局 `{ptr, ptr}`；`r.method(...)` 通过 vtable 动态分发；支持 `self: *Self`、`self: *const Self`、`self: Self` 接收者；接口方法签名允许在其他参数/返回值使用 `Self`，但此类接口仅支持 `where` 静态分发，动态 `Interface.from` 构造报错。
-- 类型转换：整数类型支持 `T.from(x)`（返回 `Result(T, CastError)`，`CastError = error{Overflow}`）、`T.truncate(x)`、`T.bitCast(x)`（同宽）、`T.wrap(x)`；`truncate`/`wrap` 目标不得宽于源类型。
+- 类型转换：整数与浮点类型支持 `T.from(x)`（返回 `Result(T, CastError)`，`CastError = error{Overflow}`；整数↔整数、整数→浮点、浮点→整数、浮点↔浮点均做范围检查，浮点→整数按截断取整，浮点窄化允许 NaN）、`T.truncate(x)`（同类整数或同类浮点窄化）、`T.bitCast(x)`（同宽整数/浮点位重解释）、`T.wrap(x)`（整数）；`truncate`/`wrap` 目标不得宽于源类型。
 - 泛型：支持 `fn f(comptime T: type where T: Interface, ...) Ret` 显式类型实参调用 `f(i32, ...)`；在调用点检查 `where` 约束、按具体类型单态化函数体并静态分发方法；`if (cond) a else b` 可作表达式（分支类型必须一致）。
 - 模块：项目根目录全部非测试 `.klang` 文件合并为同一模块；顶层 `pub fn` / `pub const`（struct/error）/ `pub interface` 在模块内自动可见，非 `pub` 声明仅定义文件内可见；跨文件访问私有函数/类型/方法报错；同模块顶层声明共享命名空间且重名报错；`klang test` 测试文件链接同模块非 `main` 库文件中的 `pub` 声明。
 - 子包：项目根目录下的子目录（排除 `test/`、构建目录与 `*_test.klang`）各自为独立子包；支持 `import <module_path>/<rel_dir>` 与分组 `import (...)`；导入别名为相对目录最后一段，用 `别名.<文件stem>.<声明>` 或 `别名.<声明>` 访问子包 `pub` 声明（函数、类型、接口、错误集、泛型、复合字面量、接口 `from`）；子包内同包 `pub` 跨文件可见、非 `pub` 仅文件内可见；子包间支持相互导入，未知包、重复别名、导入根包、循环依赖与跨包私有访问报错。
@@ -36,7 +36,7 @@
 
 ## 非目标（当前里程碑不做）
 
-通用 comptime 解释器、comptime 值参数/编译期函数、泛型结构体与泛型接口（如 `Iterator(Item)`）及关联类型 `type Item`、`std.iter.zip`/`enumerate`/`filter`、联网下载/注册表与 `klang get` 网络拉取、语义化版本范围求解（仅精确版本）、Git 依赖、签名校验、并发下载、子包导入根包、跨包静态结构体方法、`build.klang`、`lib.klang` 独立库产物、字段级 `pub`、线程/协程、涉及浮点的类型转换（`from`/`truncate`/`wrap`/`bitCast` 对浮点源或目标）、`f128` 的 `std.io.println`、128 位整数的 `std.io.println`、标准库容器与 allocator、运行时数组越界检查、隐式数组退化、错误 payload 打印、跨模块 ABI；泛型类型实参仅支持具名类型标识符且需显式写出；使用 `Self` 非接收者位置的接口仅支持静态分发，`Interface.from` 第二参数仅支持指向具体值的指针。
+通用 comptime 解释器、comptime 值参数/编译期函数、泛型结构体与泛型接口（如 `Iterator(Item)`）及关联类型 `type Item`、`std.iter.zip`/`enumerate`/`filter`、联网下载/注册表与 `klang get` 网络拉取、语义化版本范围求解（仅精确版本）、Git 依赖、签名校验、并发下载、子包导入根包、跨包静态结构体方法、`build.klang`、`lib.klang` 独立库产物、字段级 `pub`、线程/协程、`f128` 的 `std.io.println`、128 位整数的 `std.io.println`、标准库容器与 allocator、运行时数组越界检查、隐式数组退化、错误 payload 打印、跨模块 ABI；泛型类型实参仅支持具名类型标识符且需显式写出；使用 `Self` 非接收者位置的接口仅支持静态分发，`Interface.from` 第二参数仅支持指向具体值的指针。
 
 ## 命令
 

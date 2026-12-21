@@ -1497,84 +1497,231 @@ const Gen = struct {
         }
     }
 
+    fn doubleConst(self: *Gen, v: f64) ![]const u8 {
+        if (v == 0) return "0.0";
+        const raw = try std.fmt.allocPrint(self.allocator, "{e}", .{v});
+        if (std.mem.indexOfScalar(u8, raw, '.') != null) return raw;
+        if (std.mem.indexOfAny(u8, raw, "eE")) |ei| {
+            var out: std.ArrayList(u8) = .empty;
+            try out.appendSlice(self.allocator, raw[0..ei]);
+            try out.appendSlice(self.allocator, ".0");
+            try out.appendSlice(self.allocator, raw[ei..]);
+            return out.toOwnedSlice(self.allocator);
+        }
+        return std.fmt.allocPrint(self.allocator, "{s}.0", .{raw});
+    }
+
+    fn pow2Double(exp: i32) f64 {
+        const e: u64 = @intCast(exp + 1023);
+        return @bitCast(e << 52);
+    }
+
+    fn genFromResult(self: *Gen, expr: *const ast.Expr, dst_ty: Type, cond: ?[]const u8, payload: []const u8) !Val {
+        const res_ty = self.checked.exprType(expr);
+        const res_lt = try self.llvmTypeAlloc(res_ty);
+        const dst_lt = try self.llvmTypeAlloc(dst_ty);
+        const tag = try self.newTemp();
+        if (cond) |c| {
+            try self.emit("  {s} = select i1 {s}, i8 0, i8 1\n", .{ tag, c });
+        } else {
+            try self.emit("  {s} = add i8 0, 0\n", .{tag});
+        }
+        const overflow_id = self.checked.errorTagId("Overflow") orelse 0;
+        const r0 = try self.newTemp();
+        try self.emit("  {s} = insertvalue {s} zeroinitializer, i8 {s}, 0\n", .{ r0, res_lt, tag });
+        const r1 = try self.newTemp();
+        try self.emit("  {s} = insertvalue {s} {s}, {s} {s}, 1\n", .{ r1, res_lt, r0, dst_lt, payload });
+        const r2 = try self.newTemp();
+        try self.emit("  {s} = insertvalue {s} {s}, i32 {d}, 2\n", .{ r2, res_lt, r1, overflow_id });
+        return .{ .repr = r2, .ty = res_ty };
+    }
+
     fn genIntConv(self: *Gen, expr: *const ast.Expr, conv: anytype, arg: *const ast.Expr) anyerror!Val {
         const val = try self.genExpr(arg);
-        const src = conv.source.int;
-        const dst = conv.target.int;
-        const src_lt = try self.llvmTypeAlloc(conv.source);
-        const dst_lt = try self.llvmTypeAlloc(conv.target);
+        const src_ty = conv.source;
+        const dst_ty = conv.target;
+        const src_lt = try self.llvmTypeAlloc(src_ty);
+        const dst_lt = try self.llvmTypeAlloc(dst_ty);
         switch (conv.op) {
-            .bitcast => return .{ .repr = val.repr, .ty = conv.target },
+            .bitcast => {
+                if ((src_ty == .int and dst_ty == .int) or (src_ty == .float and dst_ty == .float)) {
+                    return .{ .repr = val.repr, .ty = dst_ty };
+                }
+                const t = try self.newTemp();
+                try self.emit("  {s} = bitcast {s} {s} to {s}\n", .{ t, src_lt, val.repr, dst_lt });
+                return .{ .repr = t, .ty = dst_ty };
+            },
             .truncate, .wrap => {
+                if (src_ty == .float) {
+                    if (dst_ty.float.bits < src_ty.float.bits) {
+                        const t = try self.newTemp();
+                        try self.emit("  {s} = fptrunc {s} {s} to {s}\n", .{ t, src_lt, val.repr, dst_lt });
+                        return .{ .repr = t, .ty = dst_ty };
+                    }
+                    return .{ .repr = val.repr, .ty = dst_ty };
+                }
+                const src = src_ty.int;
+                const dst = dst_ty.int;
                 if (dst.bits < src.bits) {
                     const t = try self.newTemp();
                     try self.emit("  {s} = trunc {s} {s} to {s}\n", .{ t, src_lt, val.repr, dst_lt });
-                    return .{ .repr = t, .ty = conv.target };
+                    return .{ .repr = t, .ty = dst_ty };
                 }
-                return .{ .repr = val.repr, .ty = conv.target };
+                return .{ .repr = val.repr, .ty = dst_ty };
             },
             .from => {
-                var cond: ?[]const u8 = null;
-                if (src.signed) {
-                    const lower_needed = !(dst.signed and dst.bits >= src.bits);
-                    if (lower_needed) {
-                        const lower_val: i128 = if (dst.signed) -(@as(i128, 1) << @intCast(dst.bits - 1)) else 0;
-                        const c = try self.newTemp();
-                        try self.emit("  {s} = icmp sge {s} {s}, {d}\n", .{ c, src_lt, val.repr, lower_val });
-                        cond = c;
+                if (src_ty == .int and dst_ty == .int) {
+                    const src = src_ty.int;
+                    const dst = dst_ty.int;
+                    var cond: ?[]const u8 = null;
+                    if (src.signed) {
+                        const lower_needed = !(dst.signed and dst.bits >= src.bits);
+                        if (lower_needed) {
+                            const lower_val: i128 = if (dst.signed) -(@as(i128, 1) << @intCast(dst.bits - 1)) else 0;
+                            const c = try self.newTemp();
+                            try self.emit("  {s} = icmp sge {s} {s}, {d}\n", .{ c, src_lt, val.repr, lower_val });
+                            cond = c;
+                        }
+                        if (dst.bits < src.bits) {
+                            const upper_val: i128 = if (dst.signed)
+                                (@as(i128, 1) << @intCast(dst.bits - 1)) - 1
+                            else
+                                (@as(i128, 1) << @intCast(dst.bits)) - 1;
+                            const c = try self.newTemp();
+                            try self.emit("  {s} = icmp sle {s} {s}, {d}\n", .{ c, src_lt, val.repr, upper_val });
+                            if (cond) |prev| {
+                                const both = try self.newTemp();
+                                try self.emit("  {s} = and i1 {s}, {s}\n", .{ both, prev, c });
+                                cond = both;
+                            } else cond = c;
+                        }
+                    } else {
+                        const upper_needed = dst.bits < src.bits or (dst.signed and dst.bits == src.bits);
+                        if (upper_needed) {
+                            const upper_val: i128 = if (dst.signed)
+                                (@as(i128, 1) << @intCast(dst.bits - 1)) - 1
+                            else
+                                (@as(i128, 1) << @intCast(dst.bits)) - 1;
+                            const c = try self.newTemp();
+                            try self.emit("  {s} = icmp ule {s} {s}, {d}\n", .{ c, src_lt, val.repr, upper_val });
+                            cond = c;
+                        }
                     }
+                    var conv_repr: []const u8 = val.repr;
                     if (dst.bits < src.bits) {
-                        const upper_val: i128 = if (dst.signed)
-                            (@as(i128, 1) << @intCast(dst.bits - 1)) - 1
-                        else
-                            (@as(i128, 1) << @intCast(dst.bits)) - 1;
-                        const c = try self.newTemp();
-                        try self.emit("  {s} = icmp sle {s} {s}, {d}\n", .{ c, src_lt, val.repr, upper_val });
-                        if (cond) |prev| {
-                            const both = try self.newTemp();
-                            try self.emit("  {s} = and i1 {s}, {s}\n", .{ both, prev, c });
-                            cond = both;
-                        } else cond = c;
+                        const t = try self.newTemp();
+                        try self.emit("  {s} = trunc {s} {s} to {s}\n", .{ t, src_lt, val.repr, dst_lt });
+                        conv_repr = t;
+                    } else if (dst.bits > src.bits) {
+                        const t = try self.newTemp();
+                        const op = if (src.signed) "sext" else "zext";
+                        try self.emit("  {s} = {s} {s} {s} to {s}\n", .{ t, op, src_lt, val.repr, dst_lt });
+                        conv_repr = t;
                     }
-                } else {
-                    const upper_needed = dst.bits < src.bits or (dst.signed and dst.bits == src.bits);
-                    if (upper_needed) {
-                        const upper_val: i128 = if (dst.signed)
-                            (@as(i128, 1) << @intCast(dst.bits - 1)) - 1
-                        else
-                            (@as(i128, 1) << @intCast(dst.bits)) - 1;
-                        const c = try self.newTemp();
-                        try self.emit("  {s} = icmp ule {s} {s}, {d}\n", .{ c, src_lt, val.repr, upper_val });
-                        cond = c;
-                    }
+                    return self.genFromResult(expr, dst_ty, cond, conv_repr);
                 }
-                var conv_repr: []const u8 = val.repr;
-                if (dst.bits < src.bits) {
+                if (src_ty == .int and dst_ty == .float) {
+                    const src = src_ty.int;
+                    const dst = dst_ty.float;
+                    var cond: ?[]const u8 = null;
+                    if (dst.bits == 16) {
+                        if (src.signed) {
+                            if (src.bits > 16) {
+                                const c1 = try self.newTemp();
+                                try self.emit("  {s} = icmp sge {s} {s}, -65504\n", .{ c1, src_lt, val.repr });
+                                const c2 = try self.newTemp();
+                                try self.emit("  {s} = icmp sle {s} {s}, 65504\n", .{ c2, src_lt, val.repr });
+                                const both = try self.newTemp();
+                                try self.emit("  {s} = and i1 {s}, {s}\n", .{ both, c1, c2 });
+                                cond = both;
+                            }
+                        } else if (src.bits >= 16) {
+                            const c = try self.newTemp();
+                            try self.emit("  {s} = icmp ule {s} {s}, 65504\n", .{ c, src_lt, val.repr });
+                            cond = c;
+                        }
+                    }
                     const t = try self.newTemp();
-                    try self.emit("  {s} = trunc {s} {s} to {s}\n", .{ t, src_lt, val.repr, dst_lt });
-                    conv_repr = t;
-                } else if (dst.bits > src.bits) {
-                    const t = try self.newTemp();
-                    const op = if (src.signed) "sext" else "zext";
+                    const op = if (src.signed) "sitofp" else "uitofp";
                     try self.emit("  {s} = {s} {s} {s} to {s}\n", .{ t, op, src_lt, val.repr, dst_lt });
-                    conv_repr = t;
+                    return self.genFromResult(expr, dst_ty, cond, t);
                 }
-                const res_ty = self.checked.exprType(expr);
-                const res_lt = try self.llvmTypeAlloc(res_ty);
-                const tag = try self.newTemp();
-                if (cond) |c| {
-                    try self.emit("  {s} = select i1 {s}, i8 0, i8 1\n", .{ tag, c });
-                } else {
-                    try self.emit("  {s} = add i8 0, 0\n", .{tag});
+                if (src_ty == .float and dst_ty == .int) {
+                    const src = src_ty.float;
+                    const dst = dst_ty.int;
+                    var d: []const u8 = val.repr;
+                    if (src.bits < 64) {
+                        const t = try self.newTemp();
+                        try self.emit("  {s} = fpext {s} {s} to double\n", .{ t, src_lt, val.repr });
+                        d = t;
+                    } else if (src.bits > 64) {
+                        const t = try self.newTemp();
+                        try self.emit("  {s} = fptrunc {s} {s} to double\n", .{ t, src_lt, val.repr });
+                        d = t;
+                    }
+                    var lower_str: []const u8 = "0.0";
+                    var upper_str: []const u8 = undefined;
+                    if (dst.signed) {
+                        const exp: i32 = @as(i32, dst.bits) - 1;
+                        lower_str = try self.doubleConst(-pow2Double(exp));
+                        upper_str = try self.doubleConst(pow2Double(exp));
+                    } else {
+                        upper_str = try self.doubleConst(pow2Double(@as(i32, dst.bits)));
+                    }
+                    const c1 = try self.newTemp();
+                    try self.emit("  {s} = fcmp oge double {s}, {s}\n", .{ c1, d, lower_str });
+                    const c2 = try self.newTemp();
+                    try self.emit("  {s} = fcmp olt double {s}, {s}\n", .{ c2, d, upper_str });
+                    const cond = try self.newTemp();
+                    try self.emit("  {s} = and i1 {s}, {s}\n", .{ cond, c1, c2 });
+                    const safe = try self.newTemp();
+                    try self.emit("  {s} = select i1 {s}, double {s}, double 0.0\n", .{ safe, cond, d });
+                    const t = try self.newTemp();
+                    const op = if (dst.signed) "fptosi" else "fptoui";
+                    try self.emit("  {s} = {s} double {s} to {s}\n", .{ t, op, safe, dst_lt });
+                    return self.genFromResult(expr, dst_ty, cond, t);
                 }
-                const overflow_id = self.checked.errorTagId("Overflow") orelse 0;
-                const r0 = try self.newTemp();
-                try self.emit("  {s} = insertvalue {s} zeroinitializer, i8 {s}, 0\n", .{ r0, res_lt, tag });
-                const r1 = try self.newTemp();
-                try self.emit("  {s} = insertvalue {s} {s}, {s} {s}, 1\n", .{ r1, res_lt, r0, dst_lt, conv_repr });
-                const r2 = try self.newTemp();
-                try self.emit("  {s} = insertvalue {s} {s}, i32 {d}, 2\n", .{ r2, res_lt, r1, overflow_id });
-                return .{ .repr = r2, .ty = res_ty };
+                const src = src_ty.float;
+                const dst = dst_ty.float;
+                if (dst.bits == src.bits) {
+                    return self.genFromResult(expr, dst_ty, null, val.repr);
+                }
+                if (dst.bits > src.bits) {
+                    const t = try self.newTemp();
+                    try self.emit("  {s} = fpext {s} {s} to {s}\n", .{ t, src_lt, val.repr, dst_lt });
+                    return self.genFromResult(expr, dst_ty, null, t);
+                }
+                var d: []const u8 = val.repr;
+                if (src.bits < 64) {
+                    const t = try self.newTemp();
+                    try self.emit("  {s} = fpext {s} {s} to double\n", .{ t, src_lt, val.repr });
+                    d = t;
+                } else if (src.bits > 64) {
+                    const t = try self.newTemp();
+                    try self.emit("  {s} = fptrunc {s} {s} to double\n", .{ t, src_lt, val.repr });
+                    d = t;
+                }
+                const max_val: f64 = switch (dst.bits) {
+                    16 => 65504.0,
+                    32 => 3.4028234663852886e38,
+                    64 => 1.7976931348623157e308,
+                    else => unreachable,
+                };
+                const max_str = try self.doubleConst(max_val);
+                const neg_max_str = try self.doubleConst(-max_val);
+                const c1 = try self.newTemp();
+                try self.emit("  {s} = fcmp ogt double {s}, {s}\n", .{ c1, d, max_str });
+                const c2 = try self.newTemp();
+                try self.emit("  {s} = fcmp olt double {s}, {s}\n", .{ c2, d, neg_max_str });
+                const bad = try self.newTemp();
+                try self.emit("  {s} = or i1 {s}, {s}\n", .{ bad, c1, c2 });
+                const cond = try self.newTemp();
+                try self.emit("  {s} = xor i1 {s}, true\n", .{ cond, bad });
+                const safe = try self.newTemp();
+                try self.emit("  {s} = select i1 {s}, double {s}, double 0.0\n", .{ safe, cond, d });
+                const t = try self.newTemp();
+                try self.emit("  {s} = fptrunc double {s} to {s}\n", .{ t, safe, dst_lt });
+                return self.genFromResult(expr, dst_ty, cond, t);
             },
         }
     }

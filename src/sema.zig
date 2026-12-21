@@ -2000,6 +2000,14 @@ pub const Sema = struct {
                 }
                 return self.fail(expr.loc, "type '{s}' has no static method '{s}' in milestone 4", .{ rname, name });
             }
+            if (parseBuiltinFloatTypeName(rname)) |ft| {
+                if (std.mem.eql(u8, name, "from") or std.mem.eql(u8, name, "truncate") or
+                    std.mem.eql(u8, name, "bitCast") or std.mem.eql(u8, name, "wrap"))
+                {
+                    return self.checkIntConv(expr, .{ .float = ft }, name, args);
+                }
+                return self.fail(expr.loc, "type '{s}' has no static method '{s}' in milestone 4", .{ rname, name });
+            }
         }
 
         const recv_ty = try self.checkExpr(receiver, null);
@@ -2178,27 +2186,36 @@ pub const Sema = struct {
             return self.fail(expr.loc, "type conversion expects 1 argument, found {d}", .{args.len});
         }
         const src = try self.checkExpr(args[0], null);
-        if (src != .int) {
+        const src_is_int = src == .int;
+        const src_is_float = src == .float;
+        if (!src_is_int and !src_is_float) {
             const d = try self.typeDesc(src);
             return self.fail(args[0].loc, "type conversion requires an integer argument, found '{s}'", .{d});
         }
-        const dst = target.int;
-        const si = src.int;
+        const dst_is_int = target == .int;
+        const src_bits: u16 = if (src_is_int) src.int.bits else src.float.bits;
+        const dst_bits: u16 = if (dst_is_int) target.int.bits else target.float.bits;
         var op: IntConvOp = .from;
         if (std.mem.eql(u8, name, "from")) {
             op = .from;
         } else if (std.mem.eql(u8, name, "truncate")) {
-            if (dst.bits > si.bits) {
+            if (src_is_int != dst_is_int) {
+                return self.fail(expr.loc, "'truncate' requires source and target of the same kind", .{});
+            }
+            if (dst_bits > src_bits) {
                 return self.fail(expr.loc, "'truncate' target type is wider than source type", .{});
             }
             op = .truncate;
         } else if (std.mem.eql(u8, name, "bitCast")) {
-            if (dst.bits != si.bits) {
+            if (dst_bits != src_bits) {
                 return self.fail(expr.loc, "'bitCast' requires source and target to have the same bit width", .{});
             }
             op = .bitcast;
         } else if (std.mem.eql(u8, name, "wrap")) {
-            if (dst.bits > si.bits) {
+            if (!src_is_int or !dst_is_int) {
+                return self.fail(expr.loc, "'wrap' requires integer source and target", .{});
+            }
+            if (dst_bits > src_bits) {
                 return self.fail(expr.loc, "'wrap' target type is wider than source type", .{});
             }
             op = .wrap;
@@ -2516,6 +2533,63 @@ test "sema rejects println for f128" {
         \\}
         \\
     , "'std.io.println' does not support type 'f128' in milestone 2");
+}
+
+test "sema accepts float conversions" {
+    var ts = try TestSema.run(std.testing.allocator,
+        \\fn main() void {
+        \\    const a: Result(f64, CastError) = f64.from(42)
+        \\    const b: Result(i32, CastError) = i32.from(3.5)
+        \\    const c: f32 = f32.truncate(1.5)
+        \\    const d: Result(f32, CastError) = f32.from(1.5)
+        \\    const src_f32: f32 = 1.0
+        \\    const e: u32 = u32.bitCast(src_f32)
+        \\    const f: f32 = f32.bitCast(e)
+        \\}
+        \\
+    );
+    defer ts.deinit();
+    try std.testing.expect(ts.sema.diagnostic == null);
+}
+
+test "sema rejects float truncate to wider type" {
+    try expectSemaError(
+        \\fn main() void {
+        \\    const x: f32 = 1.5
+        \\    const y: f64 = f64.truncate(x)
+        \\}
+        \\
+    , "'truncate' target type is wider than source type");
+}
+
+test "sema rejects float truncate mixed kind" {
+    try expectSemaError(
+        \\fn main() void {
+        \\    const x: i32 = 1
+        \\    const y: f32 = f32.truncate(x)
+        \\}
+        \\
+    , "'truncate' requires source and target of the same kind");
+}
+
+test "sema rejects float bitCast width mismatch" {
+    try expectSemaError(
+        \\fn main() void {
+        \\    const x: i64 = 1
+        \\    const y: f32 = f32.bitCast(x)
+        \\}
+        \\
+    , "'bitCast' requires source and target to have the same bit width");
+}
+
+test "sema rejects float wrap" {
+    try expectSemaError(
+        \\fn main() void {
+        \\    const x: f64 = 1.5
+        \\    const y: f32 = f32.wrap(x)
+        \\}
+        \\
+    , "'wrap' requires integer source and target");
 }
 
 test "sema rejects unsupported call" {

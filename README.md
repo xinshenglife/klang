@@ -2,7 +2,7 @@
 
 klang 是一门底层系统语言：显式优先，隐式付费。完整语言规范见 [docs/spec-v1.1.md](docs/spec-v1.1.md)。
 
-当前仓库是 klang 工具链的里程碑 10：用 Zig 0.17.1 实现的 `klang` 命令行工具，进程内调用 LLVM-C API 完成后端优化与目标文件生成；在核心语法之上支持结构体、数组/切片、指针、`switch`、错误集/`Result`/`Optional`、`for`、结构体方法、`interface`/vtable 动态分发、整数类型转换、`comptime` 泛型函数与 `where` 静态分发、`if` 表达式、同模块多文件与 `pub` 可见性、自定义迭代器协议、同模块子包与 `import` 命名空间、`klang.mod` 依赖声明、`klang.lock` 与本地缓存外部模块导入、浮点类型 `f16/f32/f64/f128` 与浮点字面量/算术/比较/打印。
+当前仓库是 klang 工具链的里程碑 11：用 Zig 0.17.1 实现的 `klang` 命令行工具，进程内调用 LLVM-C API 完成后端优化与目标文件生成；在核心语法之上支持结构体、数组/切片、指针、`switch`、错误集/`Result`/`Optional`、`for`、结构体方法、`interface`/vtable 动态分发、整数与浮点类型转换、`comptime` 泛型函数与 `where` 静态分发、`if` 表达式、同模块多文件与 `pub` 可见性、自定义迭代器协议、同模块子包与 `import` 命名空间、`klang.mod` 依赖声明、`klang.lock` 与本地缓存外部模块导入、浮点类型 `f16/f32/f64/f128` 与浮点字面量/算术/比较/打印。
 
 ## 怎么跑
 
@@ -105,7 +105,7 @@ fn main() void {
 - 类型：`void`、`bool`、`i8..i128`、`u8..u128`、`usize`、`isize`、`f16/f32/f64/f128`、`[]const u8`、`[N]T`、`[]T`/`[]const T`、`*T`/`*const T`、命名结构体、错误集 `error{...}` / `A | B`、`Result(T, E)`、`Optional(T)`、`interface` 类型。
 - 顶层声明：`const Name = struct { ... }`、`const Name = error{...}`、`interface Name { fn method(self: *Self, ...) Ret ... }`、函数与接收者方法 `fn (self: T) name(...) Ret`；同名方法可按接收者类型区分。
 - 接口：`Interface.from(T, &value)` 构造接口值并检查 `T` 方法集，`r.method(...)` 经 vtable 动态分发；支持 `*Self`、`*const Self`、`Self` 接收者；接口方法签名可在其他参数/返回值使用 `Self`，此类接口仅支持 `where` 静态分发。
-- 类型转换：整数支持 `T.from(x)`（返回 `Result(T, CastError)`，`CastError = error{Overflow}`）、`T.truncate(x)`、`T.bitCast(x)`（同宽）、`T.wrap(x)`。
+- 类型转换：整数与浮点支持 `T.from(x)`（返回 `Result(T, CastError)`，`CastError = error{Overflow}`，范围检查，浮点→整数截断取整）、`T.truncate(x)`（同类整数/浮点窄化）、`T.bitCast(x)`（同宽位重解释）、`T.wrap(x)`（整数）。
 - 泛型：`fn f(comptime T: type where T: Interface, ...) Ret` 以 `f(i32, ...)` 显式类型实参调用；在调用点检查约束、按具体类型单态化并静态分发方法；`if (cond) a else b` 可作表达式（分支类型必须一致）。
 - 语句无分号；`//` 行注释；字符串支持 `\n \r \t \\ \" \0`；语句按换行分隔。
 - 支持 `const`/`var`、算术/比较/逻辑（短路）表达式、多函数与递归、`if/else if/else`、`while`、`for`（数组/切片/字符串/范围/自定义迭代器，支持 `break`/`continue`）、`return`、`defer`（块级逆序执行，覆盖 return/break/continue）、方法调用糖 `x.f(y)` → `f(x, y)`（自动取址/解引用接收者）、结构体字段读写、数组/切片索引与切片、`&`/`*` 指针、复合字面量 `.{ ... }` / `Name{ ... }`、`switch`（整数/区间/错误标签/`Result`/`Optional`，穷尽检查与 payload 捕获）。
