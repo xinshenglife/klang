@@ -4,9 +4,9 @@
 
 ## 目标
 
-按 `docs/spec-v1.1.md` 实现 klang 语言编译器与工具链。当前处于里程碑 6：Zig 0.17.1 实现，进程内 LLVM-C API 完成 IR 解析/验证/优化/目标文件生成，`zig cc` 负责链接；在里程碑 5 基础上支持同模块多文件与 `pub` 可见性。
+按 `docs/spec-v1.1.md` 实现 klang 语言编译器与工具链。当前处于里程碑 7：Zig 0.17.1 实现，进程内 LLVM-C API 完成 IR 解析/验证/优化/目标文件生成，`zig cc` 负责链接；在里程碑 6 基础上支持自定义迭代器协议。
 
-## 边界（里程碑 6 已实现）
+## 边界（里程碑 7 已实现）
 
 - 类型：`void`、`bool`、`i8/i16/i32/i64/i128`、`u8/u16/u32/u64/u128`、`usize`(=u64)、`isize`(=i64)、`[]const u8`（字符串/字节切片）、`[N]T`、`[]T`/`[]const T`、`*T`/`*const T`、命名结构体、错误集 `error{...}` 与并集 `A | B`、`Result(T, E)`、`Optional(T)`、`interface` 类型。
 - 顶层声明：`const Name = struct { field: Type, ... }`、`const Name = error{Tag, ...}`、`interface Name { fn method(self: *Self, ...) Ret ... }`、函数；接收者方法语法 `fn (self: T) name(...) Ret { ... }` 等价于首参 `self: T` 的普通函数；同名方法可按接收者类型区分。
@@ -22,7 +22,8 @@
 - 指针：`&lvalue` 生成 `*T`（不可变左值为 `*const T`），`*p` 解引用读写；指针到结构体字段访问自动解引用；指针到数组/切片/字符串支持索引/切片/`.len`/`for`；`*const` 禁止写。
 - `switch`：整数分支（字面量、`a...b` 闭区间、必须有 `else`）、错误集/`Result`/`Optional` 标签分支（必须穷尽或 `else`）、`=> |name|` 捕获 payload、分支体可为表达式/块/`return`；重复/重叠分支、缺失穷尽分支报错；可作表达式与语句。
 - 错误集/`Result`/`Optional`：错误集声明与 `A | B` 并集（标签全局唯一 id）；`Result(T, E)` 用 `.{ .ok = v }` / `.{ .err = e }`（`T=void` 用 `.{ .ok = void }`）；`Optional(T)` 用 `.{ .some = v }` / `.{ .none }`；`switch` 穷尽解包；窄错误集可赋给宽错误集。
-- `for`：数组、切片、字符串、整数范围 `a..b`；绑定 `for iterable as item: T`，可带 `, idx: usize`；类型可写 `_` 推断；`break`/`continue` 支持嵌套循环与 `defer` 清理。
+- `for`：数组、切片、字符串、整数范围 `a..b`、自定义迭代器；绑定 `for iterable as item: T`，可带 `, idx: usize`；类型可写 `_` 推断；`break`/`continue` 支持嵌套循环与 `defer` 清理。
+- 自定义迭代器协议：非内建可迭代类型须有 `iterate(self) I` 方法，`I` 须有 `next(self) Optional(T)` 方法；`for` 展开为一次 `iterate()` 与循环 `next()`，`.some` 绑定元素、`.none` 结束，索引从 0 递增；`iterate`/`next` 的接收者支持值/指针/`*const` 与接口动态分发。
 - 语句**无分号**（§20 优先，全篇带分号的示例视为待修正）；解析器遇 `;` 报错，`klang fmt` 删除分号；语句按换行分隔，表达式内二元/后缀运算符须与左侧同行（括号/方括号/复合字面量内除外）。
 - 函数：多函数、参数与返回值、递归、前向引用；`main` 必须为 `fn main() void` 且无参数；非 void 函数必须保证有返回路径。
 - 标准库入口：`std.io.println(x)` 支持字符串、布尔、≤64 位整数（字符串经 `printf("%.*s\n")`，布尔经 `puts`，整数经 `printf` 格式化）；不支持打印结构体/错误集/Result/Optional。
@@ -33,7 +34,7 @@
 
 ## 非目标（当前里程碑不做）
 
-通用 comptime 解释器、comptime 值参数/编译期函数、泛型结构体与泛型接口（如 `Iterator(Item)`）、子包目录与 `import` 命名空间、`klang.mod` 的 `require`/`alias`、`klang.lock`/`klang_path`/模块缓存与多版本共存、`build.klang`、`lib.klang` 独立库产物、字段级 `pub`、线程/协程、浮点类型与浮点转换（解析后报错）、128 位整数的 `std.io.println`、用户自定义迭代器协议（`for` 仅支持内建数组/切片/字符串/范围）、标准库容器与 allocator、运行时数组越界检查、隐式数组退化、错误 payload 打印、跨模块 ABI；泛型类型实参仅支持具名类型标识符且需显式写出；使用 `Self` 非接收者位置的接口仅支持静态分发，`Interface.from` 第二参数仅支持指向具体值的指针。
+通用 comptime 解释器、comptime 值参数/编译期函数、泛型结构体与泛型接口（如 `Iterator(Item)`）及关联类型 `type Item`、`std.iter.zip`/`enumerate`/`filter`、子包目录与 `import` 命名空间、`klang.mod` 的 `require`/`alias`、`klang.lock`/`klang_path`/模块缓存与多版本共存、`build.klang`、`lib.klang` 独立库产物、字段级 `pub`、线程/协程、浮点类型与浮点转换（解析后报错）、128 位整数的 `std.io.println`、标准库容器与 allocator、运行时数组越界检查、隐式数组退化、错误 payload 打印、跨模块 ABI；泛型类型实参仅支持具名类型标识符且需显式写出；使用 `Self` 非接收者位置的接口仅支持静态分发，`Interface.from` 第二参数仅支持指向具体值的指针。
 
 ## 命令
 
@@ -57,8 +58,8 @@
 - `src/lexer.zig`：词法，输出 Token（含注释、关键字、运算符、整数/字符串字面量、`=>`/`..`/`...`/`&`/`|`、`interface`/`comptime`/`where`）与诊断。
 - `src/ast.zig`：语法树结构（结构体/错误集/接口声明、类型表达式、复合字面量、索引/切片/范围、`switch`/`for`/`if` 表达式、泛型 AST 克隆与类型参数替换）。
 - `src/parser.zig`：语法分析，拒绝分号与不支持结构；处理换行分隔语句、接收者方法语法、接口方法签名、`comptime`/`where` 参数、`if` 表达式、`pub` 顶层声明与文件 id。
-- `src/sema.zig`：类型检查、作用域、结构体/错误集/接口/`Result`/`Optional` 类型解析、接口满足检查与 vtable 记录、泛型模板注册/约束检查/单态化、跨文件 `pub` 可见性检查、整数转换语义、左值与可变性、穷尽性检查、返回路径、调用解析（记录到 `Checked`）。
-- `src/codegen.zig`：LLVM IR 文本生成（结构体/数组/切片/指针、`Result`/`Optional` 标签结构、接口值/vtable/thunk/动态调用、泛型特化函数、整数转换、`switch`/`for`/`if` 表达式控制流、defer、`printf`/`puts` 降级）。
+- `src/sema.zig`：类型检查、作用域、结构体/错误集/接口/`Result`/`Optional` 类型解析、接口满足检查与 vtable 记录、泛型模板注册/约束检查/单态化、跨文件 `pub` 可见性检查、自定义迭代器协议检查与 `for` 展开记录、整数转换语义、左值与可变性、穷尽性检查、返回路径、调用解析（记录到 `Checked`）。
+- `src/codegen.zig`：LLVM IR 文本生成（结构体/数组/切片/指针、`Result`/`Optional` 标签结构、接口值/vtable/thunk/动态调用、泛型特化函数、整数转换、`switch`/`for`/`if` 表达式控制流、自定义迭代器循环、defer、`printf`/`puts` 降级）。
 - `src/llvm_c.zig`：LLVM-C API 绑定：解析 IR、验证、优化、生成目标文件。
 - `src/fmt.zig`：规范化格式化与行级 LCS diff（支持里程碑 6 `pub`、多文件与既有语法）。
 - `src/mod.zig`：`klang.mod` 解析与产物名推导。

@@ -2,7 +2,7 @@
 
 klang 是一门底层系统语言：显式优先，隐式付费。完整语言规范见 [docs/spec-v1.1.md](docs/spec-v1.1.md)。
 
-当前仓库是 klang 工具链的里程碑 6：用 Zig 0.17.1 实现的 `klang` 命令行工具，进程内调用 LLVM-C API 完成后端优化与目标文件生成；在核心语法之上支持结构体、数组/切片、指针、`switch`、错误集/`Result`/`Optional`、`for`、结构体方法、`interface`/vtable 动态分发、整数类型转换、`comptime` 泛型函数与 `where` 静态分发、`if` 表达式、同模块多文件与 `pub` 可见性。
+当前仓库是 klang 工具链的里程碑 7：用 Zig 0.17.1 实现的 `klang` 命令行工具，进程内调用 LLVM-C API 完成后端优化与目标文件生成；在核心语法之上支持结构体、数组/切片、指针、`switch`、错误集/`Result`/`Optional`、`for`、结构体方法、`interface`/vtable 动态分发、整数类型转换、`comptime` 泛型函数与 `where` 静态分发、`if` 表达式、同模块多文件与 `pub` 可见性、自定义迭代器协议。
 
 ## 怎么跑
 
@@ -107,7 +107,8 @@ fn main() void {
 - 类型转换：整数支持 `T.from(x)`（返回 `Result(T, CastError)`，`CastError = error{Overflow}`）、`T.truncate(x)`、`T.bitCast(x)`（同宽）、`T.wrap(x)`。
 - 泛型：`fn f(comptime T: type where T: Interface, ...) Ret` 以 `f(i32, ...)` 显式类型实参调用；在调用点检查约束、按具体类型单态化并静态分发方法；`if (cond) a else b` 可作表达式（分支类型必须一致）。
 - 语句无分号；`//` 行注释；字符串支持 `\n \r \t \\ \" \0`；语句按换行分隔。
-- 支持 `const`/`var`、算术/比较/逻辑（短路）表达式、多函数与递归、`if/else if/else`、`while`、`for`（数组/切片/字符串/范围，支持 `break`/`continue`）、`return`、`defer`（块级逆序执行，覆盖 return/break/continue）、方法调用糖 `x.f(y)` → `f(x, y)`（自动取址/解引用接收者）、结构体字段读写、数组/切片索引与切片、`&`/`*` 指针、复合字面量 `.{ ... }` / `Name{ ... }`、`switch`（整数/区间/错误标签/`Result`/`Optional`，穷尽检查与 payload 捕获）。
+- 支持 `const`/`var`、算术/比较/逻辑（短路）表达式、多函数与递归、`if/else if/else`、`while`、`for`（数组/切片/字符串/范围/自定义迭代器，支持 `break`/`continue`）、`return`、`defer`（块级逆序执行，覆盖 return/break/continue）、方法调用糖 `x.f(y)` → `f(x, y)`（自动取址/解引用接收者）、结构体字段读写、数组/切片索引与切片、`&`/`*` 指针、复合字面量 `.{ ... }` / `Name{ ... }`、`switch`（整数/区间/错误标签/`Result`/`Optional`，穷尽检查与 payload 捕获）。
+- 自定义迭代器：`for` 对非内建类型查找 `iterate(self) I`，再对 `I` 查找 `next(self) Optional(T)`；每轮调用 `next()`，`.some` 绑定元素、`.none` 结束，可选索引从 0 递增。
 - `std.io.println` 支持字符串、布尔与 ≤64 位整数。
 - 模块：项目根目录所有非测试 `.klang` 文件属于同一模块；顶层 `pub fn` / `pub const`（struct/error）/ `pub interface` 在模块内可见，非 `pub` 仅定义文件内可见；跨文件访问私有声明报错。
 - `klang.mod` 支持 `module <path>` 与 `version <v>`。
@@ -123,7 +124,7 @@ fn main() void {
 ## 已知限制
 
 - 尚未支持通用 comptime 解释器、comptime 值参数/编译期函数、泛型结构体与泛型接口（如 `Iterator(Item)`）、子包目录与 `import` 命名空间、`klang.mod` 的 `require`/`alias`、`klang.lock`、`klang_path`、`build.klang`、`lib.klang` 独立库产物、字段级 `pub`、线程/协程、浮点类型与浮点转换。
-- `for` 仅支持内建数组/切片/字符串/整数范围，不支持用户自定义迭代器协议；标准库容器/allocator 尚未实现。
+- 自定义迭代器协议为结构性检查，不支持泛型接口 `Iterator(Item)`、关联类型 `type Item` 与 `std.iter.zip`/`enumerate`/`filter`；标准库容器/allocator 尚未实现。
 - 泛型类型实参仅支持具名类型标识符且需显式写出；使用 `Self` 非接收者位置的接口仅支持静态分发；`Interface.from` 第二参数仅支持指向具体值的指针；`T.from` 等转换仅支持整数类型。
 - 无运行时数组越界检查、无隐式数组退化；`std.io.println` 不支持 128 位整数，也不能打印结构体/错误集/`Result`/`Optional`。
 - 链接阶段依赖 `zig cc` 提供的 C 运行时；LLVM 后端目前只覆盖 x86_64。

@@ -537,8 +537,88 @@ const Gen = struct {
         }
     }
 
+    fn genForCustom(self: *Gen, stmt: *const ast.Stmt, f: anytype, iter_call: *const ast.Expr, next_call: *const ast.Expr) anyerror!void {
+        const item_ty = self.checked.for_item_types.get(stmt).?;
+        const item_lt = try self.payloadType(item_ty);
+        const item_alloca = try self.newAlloca(item_lt);
+
+        const iter_ty = self.checked.exprType(iter_call);
+        const iter_val = try self.genExpr(iter_call);
+        const iter_lt = try self.llvmTypeAlloc(iter_ty);
+        const iter_alloca = try self.newAlloca(iter_lt);
+        try self.emit("  store {s} {s}, ptr {s}\n", .{ iter_lt, iter_val.repr, iter_alloca });
+
+        try self.pushScope();
+        try self.bindVar("__klang_iter", .{ .alloca = iter_alloca, .ty = iter_ty });
+
+        const next_ty = self.checked.exprType(next_call);
+        const opt_lt = try self.llvmTypeAlloc(next_ty);
+        const opt_alloca = try self.newAlloca(opt_lt);
+
+        var idx_alloca: ?[]const u8 = null;
+        if (f.index_name != null) {
+            idx_alloca = try self.newAlloca("i64");
+            try self.emit("  store i64 0, ptr {s}\n", .{idx_alloca.?});
+        }
+
+        const cond_lbl = try self.newLabel();
+        const body_lbl = try self.newLabel();
+        const inc_lbl = try self.newLabel();
+        const exit_lbl = try self.newLabel();
+        try self.emit("  br label %{s}\n", .{cond_lbl});
+        self.startBlock(cond_lbl);
+        const next_val = try self.genExpr(next_call);
+        try self.emit("  store {s} {s}, ptr {s}\n", .{ opt_lt, next_val.repr, opt_alloca });
+        const tag_ptr = try self.newTemp();
+        try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i32 0\n", .{ tag_ptr, opt_lt, opt_alloca });
+        const tag = try self.newTemp();
+        try self.emit("  {s} = load i8, ptr {s}\n", .{ tag, tag_ptr });
+        const is_some = try self.newTemp();
+        try self.emit("  {s} = icmp eq i8 {s}, 1\n", .{ is_some, tag });
+        try self.emit("  br i1 {s}, label %{s}, label %{s}\n", .{ is_some, body_lbl, exit_lbl });
+
+        self.startBlock(body_lbl);
+        const payload_ptr = try self.newTemp();
+        try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i32 1\n", .{ payload_ptr, opt_lt, opt_alloca });
+        const payload_val = try self.newTemp();
+        try self.emit("  {s} = load {s}, ptr {s}\n", .{ payload_val, item_lt, payload_ptr });
+        try self.emit("  store {s} {s}, ptr {s}\n", .{ item_lt, payload_val, item_alloca });
+
+        try self.loops.append(self.allocator, .{
+            .break_label = exit_lbl,
+            .continue_label = inc_lbl,
+            .scope_depth = self.scopes.items.len,
+        });
+        try self.pushScope();
+        try self.bindVar(f.item_name, .{ .alloca = item_alloca, .ty = item_ty });
+        if (f.index_name) |iname| {
+            try self.bindVar(iname, .{ .alloca = idx_alloca.?, .ty = .{ .int = .{ .signed = false, .bits = 64 } } });
+        }
+        const body_term = try self.genBlock(f.body);
+        self.popScope();
+        _ = self.loops.pop();
+        if (!body_term) {
+            try self.emit("  br label %{s}\n", .{inc_lbl});
+        }
+        self.startBlock(inc_lbl);
+        if (idx_alloca) |ia| {
+            const ic = try self.newTemp();
+            try self.emit("  {s} = load i64, ptr {s}\n", .{ ic, ia });
+            const inxt = try self.newTemp();
+            try self.emit("  {s} = add i64 {s}, 1\n", .{ inxt, ic });
+            try self.emit("  store i64 {s}, ptr {s}\n", .{ inxt, ia });
+        }
+        try self.emit("  br label %{s}\n", .{cond_lbl});
+        self.startBlock(exit_lbl);
+        self.popScope();
+    }
+
     fn genFor(self: *Gen, stmt: *const ast.Stmt) anyerror!void {
         const f = stmt.kind.for_stmt;
+        if (self.checked.for_iter_calls.get(stmt)) |iter_call| {
+            const next_call = self.checked.for_next_calls.get(stmt).?;
+            return self.genForCustom(stmt, f, iter_call, next_call);
+        }
         const item_ty = self.checked.for_item_types.get(stmt).?;
         const item_lt = try self.llvmTypeAlloc(item_ty);
         const item_alloca = try self.newAlloca(item_lt);

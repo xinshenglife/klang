@@ -2148,3 +2148,130 @@ test "e2e: test command includes module pub declarations" {
     try std.testing.expectEqualStrings("", res.stderr);
     try std.testing.expectEqualStrings("ok util_test.klang\n", try normalizeNewlines(arena, res.stdout));
 }
+
+test "e2e: run custom iterator protocol" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\const Counter = struct {
+        \\    limit: i32,
+        \\}
+        \\const CounterIter = struct {
+        \\    cur: i32,
+        \\    limit: i32,
+        \\}
+        \\fn (self: *Counter) iterate() CounterIter {
+        \\    return .{ .cur = 0, .limit = self.limit }
+        \\}
+        \\fn (self: *CounterIter) next() Optional(i32) {
+        \\    if (self.cur >= self.limit) {
+        \\        return .{ .none }
+        \\    }
+        \\    const v: i32 = self.cur
+        \\    self.cur += 1
+        \\    return .{ .some = v }
+        \\}
+        \\fn main() void {
+        \\    var c: Counter = .{ .limit = 3 }
+        \\    for c as item: i32, idx: usize {
+        \\        std.io.println(item)
+        \\        std.io.println(idx)
+        \\    }
+        \\    for c as item: _ {
+        \\        if (item == 1) {
+        \\            continue
+        \\        }
+        \\        if (item == 2) {
+        \\            break
+        \\        }
+        \\        std.io.println(item)
+        \\    }
+        \\}
+        \\
+    ;
+    try expectRunOutput(arena, &tmp, src, "0\n0\n1\n1\n2\n2\n0\n");
+}
+
+test "e2e: build errors for custom iterator protocol" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try expectBuildError(arena, &tmp,
+        \\const X = struct {
+        \\    a: i32,
+        \\}
+        \\fn main() void {
+        \\    var x: X = .{ .a = 1 }
+        \\    for x as item: i32 {
+        \\    }
+        \\}
+        \\
+    , "type 'X' is not iterable: missing method 'iterate'");
+
+    try expectBuildError(arena, &tmp,
+        \\const X = struct {
+        \\    a: i32,
+        \\}
+        \\const I = struct {
+        \\    b: i32,
+        \\}
+        \\fn (self: *X) iterate() I {
+        \\    return .{ .b = 0 }
+        \\}
+        \\fn main() void {
+        \\    var x: X = .{ .a = 1 }
+        \\    for x as item: i32 {
+        \\    }
+        \\}
+        \\
+    , "iterator type 'I' is missing method 'next'");
+
+    try expectBuildError(arena, &tmp,
+        \\const X = struct {
+        \\    a: i32,
+        \\}
+        \\const I = struct {
+        \\    b: i32,
+        \\}
+        \\fn (self: *X) iterate() I {
+        \\    return .{ .b = 0 }
+        \\}
+        \\fn (self: *I) next() i32 {
+        \\    return 1
+        \\}
+        \\fn main() void {
+        \\    var x: X = .{ .a = 1 }
+        \\    for x as item: i32 {
+        \\    }
+        \\}
+        \\
+    , "iterator method 'next' must return Optional(T), found 'i32' on type 'I'");
+
+    try expectBuildError(arena, &tmp,
+        \\const X = struct {
+        \\    a: i32,
+        \\}
+        \\const I = struct {
+        \\    b: i32,
+        \\}
+        \\fn (self: *X) iterate() I {
+        \\    return .{ .b = 0 }
+        \\}
+        \\fn (self: *I) next() Optional(i32) {
+        \\    return .{ .none }
+        \\}
+        \\fn main() void {
+        \\    var x: X = .{ .a = 1 }
+        \\    for x as item: u8 {
+        \\    }
+        \\}
+        \\
+    , "for binding type 'u8' does not match element type 'i32'");
+}

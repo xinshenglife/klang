@@ -225,6 +225,8 @@ pub const Checked = struct {
     decl_types: std.AutoHashMapUnmanaged(*const ast.Stmt, Type) = .empty,
     param_types: std.AutoHashMapUnmanaged(*const ast.Param, Type) = .empty,
     for_item_types: std.AutoHashMapUnmanaged(*const ast.Stmt, Type) = .empty,
+    for_iter_calls: std.AutoHashMapUnmanaged(*const ast.Stmt, *const ast.Expr) = .empty,
+    for_next_calls: std.AutoHashMapUnmanaged(*const ast.Stmt, *const ast.Expr) = .empty,
     switch_diverges: std.AutoHashMapUnmanaged(*const ast.Expr, bool) = .empty,
     error_tag_ids: std.StringHashMapUnmanaged(i32) = .empty,
     funcs: []const FuncInfo = &.{},
@@ -959,8 +961,16 @@ pub const Sema = struct {
         }
     }
 
+    fn makeSynthExpr(self: *Sema, loc: ast.Loc, kind: ast.Expr.Kind) error{OutOfMemory}!*ast.Expr {
+        const e = try self.allocator.create(ast.Expr);
+        e.* = .{ .loc = loc, .kind = kind };
+        return e;
+    }
+
     fn checkForStmt(self: *Sema, stmt: *const ast.Stmt, f: anytype) error{ Semantic, OutOfMemory }!bool {
         var item_type: Type = undefined;
+        var custom_iter_call: ?*const ast.Expr = null;
+        var custom_next_call: ?*const ast.Expr = null;
         if (f.iterable.kind == .range) {
             const r = f.iterable.kind.range;
             const start = r.start orelse return self.fail(f.iterable.loc, "for range requires a start value", .{});
@@ -986,8 +996,57 @@ pub const Sema = struct {
                 .slice => |s| item_type = s.elem.*,
                 .str => item_type = .{ .int = .{ .signed = false, .bits = 8 } },
                 else => {
-                    const d = try self.typeDesc(it);
-                    return self.fail(f.iterable.loc, "type '{s}' is not iterable", .{d});
+                    const src_desc = try self.typeDesc(it);
+                    const iter_call = try self.makeSynthExpr(f.iterable.loc, .{ .method_call = .{
+                        .receiver = f.iterable,
+                        .name = "iterate",
+                        .args = &.{},
+                    } });
+                    const iter_ty = self.checkMethodCall(iter_call, f.iterable, "iterate", &.{}) catch |err| switch (err) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        error.Semantic => {
+                            const d = self.diagnostic.?;
+                            if (std.mem.indexOf(u8, d.message, "undefined function 'iterate'") != null or
+                                std.mem.indexOf(u8, d.message, "has no receiver parameter") != null)
+                            {
+                                return self.fail(f.iterable.loc, "type '{s}' is not iterable: missing method 'iterate'", .{src_desc});
+                            }
+                            return err;
+                        },
+                    };
+                    try self.checked.expr_types.put(self.allocator, iter_call, iter_ty);
+                    try self.pushScope();
+                    try self.defineVar(f.iterable.loc, "__klang_iter", .{ .ty = iter_ty, .mutable = true });
+                    const iter_ident = try self.makeSynthExpr(f.iterable.loc, .{ .ident = "__klang_iter" });
+                    const next_call = try self.makeSynthExpr(f.iterable.loc, .{ .method_call = .{
+                        .receiver = iter_ident,
+                        .name = "next",
+                        .args = &.{},
+                    } });
+                    const next_ty = self.checkMethodCall(next_call, iter_ident, "next", &.{}) catch |err| switch (err) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        error.Semantic => {
+                            self.popScope();
+                            const d = self.diagnostic.?;
+                            if (std.mem.indexOf(u8, d.message, "undefined function 'next'") != null or
+                                std.mem.indexOf(u8, d.message, "has no receiver parameter") != null)
+                            {
+                                const iter_desc = try self.typeDesc(iter_ty);
+                                return self.fail(f.iterable.loc, "iterator type '{s}' is missing method 'next'", .{iter_desc});
+                            }
+                            return err;
+                        },
+                    };
+                    try self.checked.expr_types.put(self.allocator, next_call, next_ty);
+                    if (next_ty != .optional_t) {
+                        self.popScope();
+                        const iter_desc = try self.typeDesc(iter_ty);
+                        const ret_desc = try self.typeDesc(next_ty);
+                        return self.fail(f.iterable.loc, "iterator method 'next' must return Optional(T), found '{s}' on type '{s}'", .{ ret_desc, iter_desc });
+                    }
+                    item_type = next_ty.optional_t.payload.*;
+                    custom_iter_call = iter_call;
+                    custom_next_call = next_call;
                 },
             }
         }
@@ -995,6 +1054,7 @@ pub const Sema = struct {
         if (f.item_ty) |te| {
             bound_item = try self.resolveType(te);
             if (!bound_item.eql(item_type)) {
+                if (custom_iter_call != null) self.popScope();
                 const d1 = try self.typeDesc(bound_item);
                 const d2 = try self.typeDesc(item_type);
                 return self.fail(stmt.loc, "for binding type '{s}' does not match element type '{s}'", .{ d1, d2 });
@@ -1004,12 +1064,17 @@ pub const Sema = struct {
             const ity = try self.resolveType(te);
             const usize_ty = Type{ .int = .{ .signed = false, .bits = 64 } };
             if (!ity.eql(usize_ty)) {
+                if (custom_iter_call != null) self.popScope();
                 const d = try self.typeDesc(ity);
                 return self.fail(stmt.loc, "for index must have type 'usize', found '{s}'", .{d});
             }
         }
         try self.checked.for_item_types.put(self.allocator, stmt, bound_item);
-        try self.pushScope();
+        if (custom_iter_call == null) try self.pushScope();
+        if (custom_iter_call) |iter_call| {
+            try self.checked.for_iter_calls.put(self.allocator, stmt, iter_call);
+            try self.checked.for_next_calls.put(self.allocator, stmt, custom_next_call.?);
+        }
         try self.defineVar(stmt.loc, f.item_name, .{ .ty = bound_item, .mutable = false });
         if (f.index_name) |idx_name| {
             try self.defineVar(stmt.loc, idx_name, .{ .ty = .{ .int = .{ .signed = false, .bits = 64 } }, .mutable = false });
