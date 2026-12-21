@@ -3364,3 +3364,61 @@ test "e2e: runtime array and slice bounds checks" {
         try expectContains(try normalizeNewlines(arena, res.stdout), "error: index out of bounds");
     }
 }
+
+test "e2e: run allocator alloc and free" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\const Point = struct {
+        \\    x: i32,
+        \\    y: i32,
+        \\}
+        \\fn fill(allocator: std.mem.Allocator) void {
+        \\    const r = allocator.alloc(u8, 4)
+        \\    switch (r) {
+        \\        .ok => |buf| {
+        \\            buf[0] = 65
+        \\            buf[1] = 66
+        \\            std.io.println(buf[0..2])
+        \\            allocator.free(buf)
+        \\        },
+        \\        .err => |e| std.io.println(e),
+        \\    }
+        \\}
+        \\fn main() void {
+        \\    const allocator = std.heap.page_allocator
+        \\    fill(allocator)
+        \\    const r = allocator.alloc(Point, 2)
+        \\    switch (r) {
+        \\        .ok => |ps| {
+        \\            ps[0].x = 7
+        \\            ps[0].y = 8
+        \\            ps[1].x = 9
+        \\            ps[1].y = 10
+        \\            std.io.println(ps[0].x + ps[1].y)
+        \\            allocator.free(ps)
+        \\        },
+        \\        .err => |e| std.io.println(e),
+        \\    }
+        \\    const z = allocator.alloc(u8, 0)
+        \\    switch (z) {
+        \\        .ok => |zs| {
+        \\            std.io.println(zs.len)
+        \\            allocator.free(zs)
+        \\        },
+        \\        .err => |e| std.io.println(e),
+        \\    }
+        \\}
+        \\
+    ;
+    try expectRunOutput(arena, &tmp, src,
+        \\AB
+        \\17
+        \\0
+        \\
+    );
+}

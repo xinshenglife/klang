@@ -115,6 +115,7 @@ pub const Type = union(enum) {
     result_t: *const ResultInfo,
     optional_t: *const OptionalInfo,
     interface_t: *const InterfaceInfo,
+    allocator,
     self_t,
 
     pub fn eql(a: Type, b: Type) bool {
@@ -162,6 +163,7 @@ pub const Type = union(enum) {
                 .interface_t => |bi| ai == bi,
                 else => false,
             },
+            .allocator => b == .allocator,
             .self_t => b == .self_t,
         };
     }
@@ -216,6 +218,8 @@ pub const CallTarget = union(enum) {
     interface_from: usize,
     interface_method: struct { iface: *const InterfaceInfo, method_index: usize },
     int_conv: struct { op: IntConvOp, target: Type, source: Type },
+    allocator_alloc: Type,
+    allocator_free,
 };
 
 pub const FuncInfo = struct {
@@ -363,6 +367,7 @@ pub const Sema = struct {
             .result_t => |r| try std.fmt.allocPrint(self.allocator, "Result({s}, {s})", .{ try self.typeDesc(r.ok.*), try self.typeDesc(r.err.*) }),
             .optional_t => |o| try std.fmt.allocPrint(self.allocator, "Optional({s})", .{try self.typeDesc(o.payload.*)}),
             .interface_t => |i| i.name,
+            .allocator => "std.mem.Allocator",
             .self_t => "Self",
         };
     }
@@ -432,6 +437,7 @@ pub const Sema = struct {
                 if (std.mem.eql(u8, name, "bool")) return .bool_t;
                 if (std.mem.eql(u8, name, "usize")) return .{ .int = .{ .signed = false, .bits = 64 } };
                 if (std.mem.eql(u8, name, "isize")) return .{ .int = .{ .signed = true, .bits = 64 } };
+                if (std.mem.eql(u8, name, "std.mem.Allocator")) return .allocator;
                 if (parseBuiltinFloatTypeName(name)) |ft| {
                     return .{ .float = ft };
                 }
@@ -539,6 +545,9 @@ pub const Sema = struct {
         // Built-in CastError for integer conversions.
         const cast_err = try self.makeErrorSet("CastError", &.{"Overflow"}, .{ .line = 1, .col = 1 });
         try self.types.put(self.allocator, "CastError", cast_err);
+        const alloc_err = try self.makeErrorSet("AllocError", &.{"OutOfMemory"}, .{ .line = 1, .col = 1 });
+        try self.types.put(self.allocator, "AllocError", alloc_err);
+        try self.type_vis.put(self.allocator, "AllocError", .{ .file_id = 0, .is_pub = true });
 
         // Pass 1: register named error sets.
         for (program.error_sets) |*es| {
@@ -1247,6 +1256,12 @@ pub const Sema = struct {
     }
 
     fn checkField(self: *Sema, expr: *const ast.Expr, base: *const ast.Expr, name: []const u8) error{ Semantic, OutOfMemory }!Type {
+        if (std.mem.eql(u8, name, "page_allocator") and base.kind == .field) {
+            const inner = base.kind.field;
+            if (inner.base.kind == .ident and std.mem.eql(u8, inner.base.kind.ident, "std") and std.mem.eql(u8, inner.name, "heap")) {
+                return .allocator;
+            }
+        }
         const bt = try self.checkExpr(base, null);
         var cur = bt;
         if (cur == .pointer) cur = cur.pointer.elem.*;
@@ -2008,6 +2023,11 @@ pub const Sema = struct {
         }
 
         const recv_ty = try self.checkExpr(receiver, null);
+        if (recv_ty == .allocator) {
+            if (std.mem.eql(u8, name, "alloc")) return self.checkAllocatorAlloc(expr, args);
+            if (std.mem.eql(u8, name, "free")) return self.checkAllocatorFree(expr, args);
+            return self.fail(expr.loc, "std.mem.Allocator has no method '{s}'", .{name});
+        }
         if (recv_ty == .interface_t) {
             const iface = recv_ty.interface_t;
             var found: ?usize = null;
@@ -2107,10 +2127,52 @@ pub const Sema = struct {
 
     fn lookupTypeByName(self: *Sema, name: []const u8) ?Type {
         if (self.types.get(name)) |t| return t;
+        if (std.mem.eql(u8, name, "void")) return .void;
         if (std.mem.eql(u8, name, "bool")) return .bool_t;
+        if (std.mem.eql(u8, name, "str")) return .str;
+        if (std.mem.eql(u8, name, "usize")) return .{ .int = .{ .signed = false, .bits = 64 } };
+        if (std.mem.eql(u8, name, "isize")) return .{ .int = .{ .signed = true, .bits = 64 } };
+        if (std.mem.eql(u8, name, "std.mem.Allocator")) return .allocator;
         if (parseBuiltinIntTypeName(name)) |it| return .{ .int = it };
         if (parseBuiltinFloatTypeName(name)) |ft| return .{ .float = ft };
         return null;
+    }
+
+    fn checkAllocatorAlloc(self: *Sema, expr: *const ast.Expr, args: []const *ast.Expr) error{ Semantic, OutOfMemory }!Type {
+        if (args.len != 2) {
+            return self.fail(expr.loc, "'Allocator.alloc' expects 2 arguments, found {d}", .{args.len});
+        }
+        const tname = switch (args[0].kind) {
+            .ident => |n| n,
+            else => return self.fail(args[0].loc, "'Allocator.alloc' expects a type name as first argument", .{}),
+        };
+        const elem = self.lookupTypeByName(tname) orelse return self.fail(args[0].loc, "unknown type '{s}'", .{tname});
+        if (self.types.contains(tname) and !self.typeVisible(tname)) {
+            return self.fail(args[0].loc, "type '{s}' is private to its file", .{tname});
+        }
+        if (elem == .void) {
+            return self.fail(args[0].loc, "'Allocator.alloc' cannot allocate 'void'", .{});
+        }
+        _ = try self.checkExprWith(args[1], .{ .int = .{ .signed = false, .bits = 64 } });
+        const slice_ty = Type{ .slice = .{ .elem = try self.allocType(elem), .is_const = false } };
+        const err_ty = self.types.get("AllocError").?;
+        const info = try self.allocator.create(ResultInfo);
+        info.* = .{ .ok = try self.allocType(slice_ty), .err = try self.allocType(err_ty) };
+        try self.checked.call_targets.put(self.allocator, expr, .{ .allocator_alloc = elem });
+        return .{ .result_t = info };
+    }
+
+    fn checkAllocatorFree(self: *Sema, expr: *const ast.Expr, args: []const *ast.Expr) error{ Semantic, OutOfMemory }!Type {
+        if (args.len != 1) {
+            return self.fail(expr.loc, "'Allocator.free' expects 1 argument, found {d}", .{args.len});
+        }
+        const arg_ty = try self.checkExpr(args[0], null);
+        if (arg_ty != .slice and arg_ty != .pointer and arg_ty != .str) {
+            const d = try self.typeDesc(arg_ty);
+            return self.fail(args[0].loc, "'Allocator.free' expects a slice or pointer, found '{s}'", .{d});
+        }
+        try self.checked.call_targets.put(self.allocator, expr, .allocator_free);
+        return .void;
     }
 
     fn checkInterfaceFrom(self: *Sema, expr: *const ast.Expr, iface: *const InterfaceInfo, args: []const *ast.Expr) error{ Semantic, OutOfMemory }!Type {
@@ -2530,6 +2592,49 @@ test "sema rejects println for f128" {
         \\}
         \\
     , "'std.io.println' does not support type 'f128' in milestone 2");
+}
+
+test "sema accepts allocator alloc and free" {
+    var ts = try TestSema.run(std.testing.allocator,
+        \\fn fill(allocator: std.mem.Allocator) void {
+        \\    const r = allocator.alloc(u8, 4)
+        \\    switch (r) {
+        \\        .ok => |buf| allocator.free(buf),
+        \\        .err => |e| std.io.println(e),
+        \\    }
+        \\}
+        \\fn main() void {
+        \\    const a = std.heap.page_allocator
+        \\    fill(a)
+        \\}
+        \\
+    );
+    defer ts.deinit();
+    try std.testing.expect(ts.sema.diagnostic == null);
+}
+
+test "sema rejects invalid allocator calls" {
+    try expectSemaError(
+        \\fn main() void {
+        \\    const a = std.heap.page_allocator
+        \\    const r = a.alloc(Nope, 1)
+        \\}
+        \\
+    , "unknown type 'Nope'");
+    try expectSemaError(
+        \\fn main() void {
+        \\    const a = std.heap.page_allocator
+        \\    a.free(1)
+        \\}
+        \\
+    , "'Allocator.free' expects a slice or pointer, found 'i64'");
+    try expectSemaError(
+        \\fn main() void {
+        \\    const a = std.heap.page_allocator
+        \\    const r = a.alloc(u8)
+        \\}
+        \\
+    , "'Allocator.alloc' expects 2 arguments, found 1");
 }
 
 test "sema accepts println for error sets" {
