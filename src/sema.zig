@@ -237,6 +237,8 @@ pub const CallTarget = union(enum) {
     array_list_pop: Type,
     array_list_insert: Type,
     array_list_ordered_remove: Type,
+    array_list_swap_remove: Type,
+    array_list_ensure_total_capacity: Type,
 };
 
 pub const FuncInfo = struct {
@@ -2140,6 +2142,20 @@ pub const Sema = struct {
                 try self.checked.call_targets.put(self.allocator, expr, .{ .array_list_ordered_remove = elem });
                 return elem;
             }
+            if (std.mem.eql(u8, name, "swapRemove")) {
+                if (args.len != 1) return self.fail(expr.loc, "'ArrayList.swapRemove' expects 1 argument, found {d}", .{args.len});
+                if (!isLValueExpr(receiver)) return self.fail(expr.loc, "'ArrayList.swapRemove' requires an assignable receiver", .{});
+                _ = try self.checkExprWith(args[0], .{ .int = .{ .signed = false, .bits = 64 } });
+                try self.checked.call_targets.put(self.allocator, expr, .{ .array_list_swap_remove = elem });
+                return elem;
+            }
+            if (std.mem.eql(u8, name, "ensureTotalCapacity")) {
+                if (args.len != 1) return self.fail(expr.loc, "'ArrayList.ensureTotalCapacity' expects 1 argument, found {d}", .{args.len});
+                if (!isLValueExpr(receiver)) return self.fail(expr.loc, "'ArrayList.ensureTotalCapacity' requires an assignable receiver", .{});
+                _ = try self.checkExprWith(args[0], .{ .int = .{ .signed = false, .bits = 64 } });
+                try self.checked.call_targets.put(self.allocator, expr, .{ .array_list_ensure_total_capacity = elem });
+                return self.makeAllocVoidResult();
+            }
             return self.fail(expr.loc, "'ArrayList' has no method '{s}'", .{name});
         }
         if (recv_ty == .allocator) {
@@ -2851,6 +2867,9 @@ test "sema accepts ArrayList methods and rejects invalid usage" {
         \\    list.appendSlice("BC")
         \\    list.insert(1, 90)
         \\    const removed = list.orderedRemove(1)
+        \\    list.ensureTotalCapacity(8)
+        \\    const swapped = list.swapRemove(0)
+        \\    std.io.println(swapped)
         \\    const last = list.pop()
         \\    switch (last) {
         \\        .some => |v| std.io.println(v),

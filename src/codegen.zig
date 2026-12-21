@@ -1891,6 +1891,65 @@ const Gen = struct {
                 try self.emit("  store i64 {s}, ptr {s}\n", .{ new_len, len_field });
                 return .{ .repr = removed, .ty = elem };
             },
+            .array_list_swap_remove => |elem| {
+                const lv = try self.genLVal(receiver);
+                const list_lt = try self.llvmTypeAlloc(lv.ty);
+                const elem_lt = try self.llvmTypeAlloc(elem);
+                const idx = try self.genIndexI64(args[0]);
+                const ptr_field = try self.listFieldPtr(list_lt, lv.ptr, 0);
+                const len_field = try self.listFieldPtr(list_lt, lv.ptr, 1);
+                const raw = try self.newTemp();
+                try self.emit("  {s} = load ptr, ptr {s}\n", .{ raw, ptr_field });
+                const old_len = try self.newTemp();
+                try self.emit("  {s} = load i64, ptr {s}\n", .{ old_len, len_field });
+                try self.emitIndexBoundsCheck(idx, old_len);
+                const item_ptr = try self.newTemp();
+                try self.emit("  {s} = getelementptr {s}, ptr {s}, i64 {s}\n", .{ item_ptr, elem_lt, raw, idx });
+                const removed = try self.newTemp();
+                try self.emit("  {s} = load {s}, ptr {s}\n", .{ removed, elem_lt, item_ptr });
+                const last_idx = try self.newTemp();
+                try self.emit("  {s} = sub i64 {s}, 1\n", .{ last_idx, old_len });
+                const last_ptr = try self.newTemp();
+                try self.emit("  {s} = getelementptr {s}, ptr {s}, i64 {s}\n", .{ last_ptr, elem_lt, raw, last_idx });
+                const last = try self.newTemp();
+                try self.emit("  {s} = load {s}, ptr {s}\n", .{ last, elem_lt, last_ptr });
+                try self.emit("  store {s} {s}, ptr {s}\n", .{ elem_lt, last, item_ptr });
+                try self.emit("  store i64 {s}, ptr {s}\n", .{ last_idx, len_field });
+                return .{ .repr = removed, .ty = elem };
+            },
+            .array_list_ensure_total_capacity => |elem| {
+                const lv = try self.genLVal(receiver);
+                const list_lt = try self.llvmTypeAlloc(lv.ty);
+                const elem_lt = try self.llvmTypeAlloc(elem);
+                const new_cap = try self.genIndexI64(args[0]);
+                const ptr_field = try self.listFieldPtr(list_lt, lv.ptr, 0);
+                const cap_field = try self.listFieldPtr(list_lt, lv.ptr, 2);
+                const old_ptr = try self.newTemp();
+                try self.emit("  {s} = load ptr, ptr {s}\n", .{ old_ptr, ptr_field });
+                const old_cap = try self.newTemp();
+                try self.emit("  {s} = load i64, ptr {s}\n", .{ old_cap, cap_field });
+                const size_ptr = try self.newTemp();
+                try self.emit("  {s} = getelementptr {s}, ptr null, i64 {s}\n", .{ size_ptr, elem_lt, new_cap });
+                const bytes = try self.newTemp();
+                try self.emit("  {s} = ptrtoint ptr {s} to i64\n", .{ bytes, size_ptr });
+                const is_zero = try self.newTemp();
+                try self.emit("  {s} = icmp eq i64 {s}, 0\n", .{ is_zero, bytes });
+                const alloc_bytes = try self.newTemp();
+                try self.emit("  {s} = select i1 {s}, i64 1, i64 {s}\n", .{ alloc_bytes, is_zero, bytes });
+                const raw = try self.newTemp();
+                try self.emit("  {s} = call ptr @realloc(ptr {s}, i64 {s})\n", .{ raw, old_ptr, alloc_bytes });
+                const failed = try self.newTemp();
+                try self.emit("  {s} = icmp eq ptr {s}, null\n", .{ failed, raw });
+                const new_ptr = try self.newTemp();
+                try self.emit("  {s} = select i1 {s}, ptr {s}, ptr {s}\n", .{ new_ptr, failed, old_ptr, raw });
+                const stored_cap = try self.newTemp();
+                try self.emit("  {s} = select i1 {s}, i64 {s}, i64 {s}\n", .{ stored_cap, failed, old_cap, new_cap });
+                try self.emit("  store ptr {s}, ptr {s}\n", .{ new_ptr, ptr_field });
+                try self.emit("  store i64 {s}, ptr {s}\n", .{ stored_cap, cap_field });
+                const tag = try self.newTemp();
+                try self.emit("  {s} = select i1 {s}, i8 1, i8 0\n", .{ tag, failed });
+                return self.emitAllocResult(expr, tag, "", .void);
+            },
             .allocator_alloc => |elem| {
                 const len_val = try self.genExpr(args[1]);
                 const len_i64 = try self.toI64(len_val);

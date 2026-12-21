@@ -3779,3 +3779,40 @@ test "e2e: run ArrayList insert remove and pop" {
         \\
     );
 }
+
+test "e2e: run ArrayList swapRemove and ensureTotalCapacity" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\fn main() void {
+        \\    const a = std.heap.page_allocator
+        \\    var list = std.ArrayList(u8).init(a)
+        \\    defer list.deinit()
+        \\    list.append(65)
+        \\    list.append(66)
+        \\    list.append(67)
+        \\    const removed = list.swapRemove(1)
+        \\    std.io.println(removed)
+        \\    std.io.println(list.items)
+        \\    const cap_res = list.ensureTotalCapacity(8)
+        \\    switch (cap_res) {
+        \\        .ok => std.io.println("cap-ok"),
+        \\        .err => |e| std.io.println(e),
+        \\    }
+        \\    list.append(68)
+        \\    std.io.println(list.items)
+        \\}
+        \\
+    ;
+    try expectRunOutput(arena, &tmp, src,
+        \\66
+        \\AC
+        \\cap-ok
+        \\ACD
+        \\
+    );
+}
