@@ -294,6 +294,10 @@ pub const CallTarget = union(enum) {
     async_start: Type,
     async_map: Type,
     async_run: Type,
+    channel_init: Type,
+    channel_send: Type,
+    channel_receive: Type,
+    channel_close: Type,
 };
 
 pub const FuncInfo = struct {
@@ -407,6 +411,7 @@ pub const Sema = struct {
     mutex_type: ?Type = null,
     atomic_cache: std.StringHashMapUnmanaged(Type) = .empty,
     future_cache: std.StringHashMapUnmanaged(Type) = .empty,
+    channel_cache: std.StringHashMapUnmanaged(Type) = .empty,
 
     fn fail(self: *Sema, loc: ast.Loc, comptime fmt: []const u8, args: anytype) error{ Semantic, OutOfMemory } {
         const msg = try std.fmt.allocPrint(self.allocator, fmt, args);
@@ -469,6 +474,10 @@ pub const Sema = struct {
                 if (std.mem.startsWith(u8, s.name, "__klang.future.")) {
                     const ed = try self.typeDesc(s.fields[1].ty.*);
                     break :blk try std.fmt.allocPrint(self.allocator, "std.async.Future({s})", .{ed});
+                }
+                if (std.mem.startsWith(u8, s.name, "__klang.channel.")) {
+                    const ed = try self.typeDesc(s.fields[1].ty.*);
+                    break :blk try std.fmt.allocPrint(self.allocator, "std.sync.Channel({s})", .{ed});
                 }
                 break :blk s.name;
             },
@@ -688,6 +697,13 @@ pub const Sema = struct {
                     }
                     const elem = try self.resolveType(g.args[0].*);
                     return self.makeFutureType(elem, g.loc);
+                }
+                if (std.mem.eql(u8, g.name, "std.sync.Channel")) {
+                    if (g.args.len != 1) {
+                        return self.fail(g.loc, "'std.sync.Channel' expects 1 type argument, found {d}", .{g.args.len});
+                    }
+                    const elem = try self.resolveType(g.args[0].*);
+                    return self.makeChannelType(elem, g.loc);
                 }
                 return self.fail(g.loc, "unknown generic type '{s}'", .{g.name});
             },
@@ -2285,6 +2301,17 @@ pub const Sema = struct {
                 return self.fail(receiver.loc, "'{s}' expects 1 type argument, found {d}", .{ g.name, g.args.len });
             }
             const elem = try self.resolveTypeCtx(g.args[0].*, false);
+            if (std.mem.eql(u8, g.name, "std.sync.Channel")) {
+                const chan_ty = try self.makeChannelType(elem, receiver.loc);
+                if (std.mem.eql(u8, name, "init")) {
+                    if (args.len != 0) {
+                        return self.fail(expr.loc, "'std.sync.Channel.init' expects 0 arguments, found {d}", .{args.len});
+                    }
+                    try self.checked.call_targets.put(self.allocator, expr, .{ .channel_init = elem });
+                    return chan_ty;
+                }
+                return self.fail(expr.loc, "'std.sync.Channel' has no static method '{s}' (supported: init)", .{name});
+            }
             if (std.mem.eql(u8, g.name, "std.sync.Atomic")) {
                 const atomic_ty = try self.makeAtomicType(elem, receiver.loc);
                 if (std.mem.eql(u8, name, "init")) {
@@ -2413,6 +2440,37 @@ pub const Sema = struct {
             recv_ty.pointer.elem.*
         else
             null;
+        const channel_recv_ty: ?Type = if (recv_ty == .struct_t and std.mem.startsWith(u8, recv_ty.struct_t.name, "__klang.channel."))
+            recv_ty
+        else if (recv_ty == .pointer and recv_ty.pointer.elem.* == .struct_t and std.mem.startsWith(u8, recv_ty.pointer.elem.struct_t.name, "__klang.channel."))
+            recv_ty.pointer.elem.*
+        else
+            null;
+        if (channel_recv_ty) |cty| {
+            const elem = cty.struct_t.fields[1].ty.*;
+            if (recv_ty == .struct_t and !isLValueExpr(receiver)) {
+                return self.fail(expr.loc, "'Channel.{s}' requires an assignable receiver", .{name});
+            }
+            if (std.mem.eql(u8, name, "send")) {
+                if (args.len != 1) return self.fail(expr.loc, "'Channel.send' expects 1 argument, found {d}", .{args.len});
+                _ = try self.checkExprWith(args[0], elem);
+                try self.checked.call_targets.put(self.allocator, expr, .{ .channel_send = elem });
+                return .void;
+            }
+            if (std.mem.eql(u8, name, "receive")) {
+                if (args.len != 0) return self.fail(expr.loc, "'Channel.receive' expects 0 arguments, found {d}", .{args.len});
+                const info = try self.allocator.create(OptionalInfo);
+                info.* = .{ .payload = try self.allocType(elem) };
+                try self.checked.call_targets.put(self.allocator, expr, .{ .channel_receive = elem });
+                return .{ .optional_t = info };
+            }
+            if (std.mem.eql(u8, name, "close")) {
+                if (args.len != 0) return self.fail(expr.loc, "'Channel.close' expects 0 arguments, found {d}", .{args.len});
+                try self.checked.call_targets.put(self.allocator, expr, .{ .channel_close = elem });
+                return .void;
+            }
+            return self.fail(expr.loc, "Channel has no method '{s}' (supported: send, receive, close)", .{name});
+        }
         if (atomic_recv_ty) |aty| {
             const elem = aty.struct_t.fields[0].ty.*;
             if (recv_ty == .struct_t and !isLValueExpr(receiver)) {
@@ -2987,6 +3045,23 @@ pub const Sema = struct {
         if (self.task_type) |t| return t;
         const t = try self.makeSpawnType("__klang.task");
         self.task_type = t;
+        return t;
+    }
+
+    fn makeChannelType(self: *Sema, elem: Type, loc: ast.Loc) error{ Semantic, OutOfMemory }!Type {
+        if (elem == .void) return self.fail(loc, "'std.sync.Channel' element type cannot be 'void'", .{});
+        const key = try self.typeDesc(elem);
+        if (self.channel_cache.get(key)) |t| return t;
+        const u8_ty = Type{ .int = .{ .signed = false, .bits = 8 } };
+        const fields = try self.allocator.alloc(StructField, 2);
+        fields[0] = .{ .name = "inner", .ty = try self.allocType(Type{ .pointer = .{ .elem = try self.allocType(u8_ty), .is_const = false } }) };
+        fields[1] = .{ .name = "elem", .ty = try self.allocType(elem) };
+        const info = try self.allocator.create(StructInfo);
+        info.* = .{ .name = try std.fmt.allocPrint(self.allocator, "__klang.channel.{s}", .{key}), .fields = fields, .loc = loc, .file_id = 0, .is_pub = true };
+        try self.struct_infos.append(self.allocator, info);
+        self.checked.structs = self.struct_infos.items;
+        const t = Type{ .struct_t = info };
+        try self.channel_cache.put(self.allocator, key, t);
         return t;
     }
 
@@ -4855,4 +4930,66 @@ test "sema rejects Future with void element type" {
         \\}
         \\
     , "'std.async.Future' element type cannot be 'void'");
+}
+
+test "sema accepts std.sync.Channel with pointer and value receivers" {
+    var ts = try TestSema.run(std.testing.allocator,
+        \\const WorkerError = error{Failed}
+        \\fn producer(ch: *std.sync.Channel(i32)) Result(void, WorkerError) {
+        \\    ch.send(1)
+        \\    return .{ .ok = void }
+        \\}
+        \\fn main() void {
+        \\    var ch: std.sync.Channel(i32) = std.sync.Channel(i32).init()
+        \\    ch.send(5)
+        \\    const r = ch.receive()
+        \\    switch (r) {
+        \\        .some => |v| std.io.println(v),
+        \\        .none => std.io.println(0),
+        \\    }
+        \\    ch.close()
+        \\    const t = std.thread.spawn(producer, .{ &ch })
+        \\}
+        \\
+    );
+    defer ts.deinit();
+    try std.testing.expect(ts.sema.diagnostic == null);
+}
+
+test "sema rejects unknown method on Channel" {
+    try expectSemaError(
+        \\fn main() void {
+        \\    var ch = std.sync.Channel(i32).init()
+        \\    ch.trySend(1)
+        \\}
+        \\
+    , "Channel has no method 'trySend' (supported: send, receive, close)");
+}
+
+test "sema rejects Channel with void element type" {
+    try expectSemaError(
+        \\fn main() void {
+        \\    var ch: std.sync.Channel(void) = undefined
+        \\}
+        \\
+    , "'std.sync.Channel' element type cannot be 'void'");
+}
+
+test "sema rejects Channel.send with wrong argument type" {
+    try expectSemaError(
+        \\fn main() void {
+        \\    var ch = std.sync.Channel(i32).init()
+        \\    ch.send("x")
+        \\}
+        \\
+    , "expected type 'i32', found '[]const u8'");
+}
+
+test "sema rejects std.sync.Channel.init with arguments" {
+    try expectSemaError(
+        \\fn main() void {
+        \\    var ch = std.sync.Channel(i32).init(4)
+        \\}
+        \\
+    , "'std.sync.Channel.init' expects 0 arguments, found 1");
 }

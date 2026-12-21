@@ -4,9 +4,9 @@
 
 ## 目标
 
-按 `docs/spec-v1.1.md` 实现 klang 语言编译器与工具链。当前处于里程碑 38：Zig 0.17.1 实现，进程内 LLVM-C API 完成 IR 解析/验证/优化/目标文件生成，`zig cc` 负责链接；在里程碑 37 基础上支持 `std.async.Future(T)` 与 `std.async.start`/`map`/`run`。
+按 `docs/spec-v1.1.md` 实现 klang 语言编译器与工具链。当前处于里程碑 39：Zig 0.17.1 实现，进程内 LLVM-C API 完成 IR 解析/验证/优化/目标文件生成，`zig cc` 负责链接；在里程碑 38 基础上支持 `std.sync.Channel(T)` 通道。
 
-## 边界（里程碑 38 已实现）
+## 边界（里程碑 39 已实现）
 
 - 类型：`void`、`bool`、`i8/i16/i32/i64/i128`、`u8/u16/u32/u64/u128`、`usize`(=u64)、`isize`(=i64)、`f16/f32/f64/f128`、`[]const u8`（字符串/字节切片）、`[N]T`、`[]T`/`[]const T`、`*T`/`*const T`、函数类型 `fn(T1, T2) R`、元组类型 `(T1, T2)`、命名结构体、错误集 `error{...}` 与并集 `A | B`、`Result(T, E)`、`Optional(T)`、`interface` 类型。
 - 顶层声明：`const Name = struct { field: Type, ... }`、`const Name = error{Tag, ...}`、`interface Name { fn method(self: *Self, ...) Ret ... }`、函数；接收者方法语法 `fn (self: T) name(...) Ret { ... }` 等价于首参 `self: T` 的普通函数；同名方法可按接收者类型区分。
@@ -31,6 +31,7 @@
 - 互斥锁 `std.sync.Mutex`：类型名可用于 `std.sync.Mutex`/`*std.sync.Mutex` 标注；`std.sync.Mutex.init()` 在堆上初始化 `pthread_mutex_t` 并返回 Mutex 值；实例方法 `lock()`、`unlock()`、`deinit()`（`deinit` 销毁并释放内部内存）；方法接收者支持值与指针。
 - 原子 `std.sync.Atomic(T)`：`T` 为位宽 ≤64 的整数类型；`std.sync.Atomic(T).init(v)` 返回值类型原子变量，实例方法 `load()`、`store(v)`、`fetchAdd(v)`、`fetchSub(v)`、`swap(v)`（`load`/`fetchAdd`/`fetchSub`/`swap` 返回操作前旧值，`store` 返回 `void`）；支持值与指针接收者（值接收者须为可赋值左值），代码生成使用 LLVM 原子 `load`/`store`/`atomicrmw`（`seq_cst`）。
 - 异步 `std.async`：内置 `AsyncError = error{AsyncFailed}`；`std.async.Future(T)` 为泛型类型（`T` 不得为 `void`）；`std.async.start(worker, args)` 要求 `worker` 为函数值且返回 `Result(T, E)`、`args` 为逐项匹配的元组，返回 `Future(T)`；`std.async.map(fut, f)` 要求 `f: fn(T) U` 且 `U` 非 `void`，失败状态向结果 Future 传播；`std.async.run(fut)` 返回 `Result(T, AsyncError)`；当前 `start` 同步执行 worker，未提供并发/非阻塞调度与 `andThen`/`join`/`race`。
+- 通道 `std.sync.Channel(T)`：`T` 不得为 `void`；`std.sync.Channel(T).init()` 创建无界 FIFO 通道（堆上互斥锁、条件变量与链表队列）；实例方法 `send(v)`（加锁追加节点并唤醒等待者）、`receive()`（为空时阻塞等待，关闭且为空返回 `Optional(T)` 的 `.none`，否则 `.some` 返回队首元素）、`close()`（标记关闭并广播唤醒）；支持值与指针接收者（值接收者须为可赋值左值）；类型名可用于 `std.sync.Channel(T)`/`*std.sync.Channel(T)` 标注。
 - `for`：数组、切片、字符串、整数范围 `a..b`、自定义迭代器；绑定 `for iterable as item: T`，可带 `, idx: usize`；类型可写 `_` 推断；`break`/`continue` 支持嵌套循环与 `defer` 清理。
 - 自定义迭代器协议：非内建可迭代类型须有 `iterate(self) I` 方法，`I` 须有 `next(self) Optional(T)` 方法；`for` 展开为一次 `iterate()` 与循环 `next()`，`.some` 绑定元素、`.none` 结束，索引从 0 递增；`iterate`/`next` 的接收者支持值/指针/`*const` 与接口动态分发。
 - 语句**无分号**（§20 优先，全篇带分号的示例视为待修正）；解析器遇 `;` 报错，`klang fmt` 删除分号；语句按换行分隔，表达式内二元/后缀运算符须与左侧同行（括号/方括号/复合字面量内除外）。
@@ -47,7 +48,7 @@
 
 ## 非目标（当前里程碑不做）
 
-通用 comptime 解释器、comptime 值参数/编译期函数、泛型结构体与泛型接口（如 `Iterator(Item)`）及关联类型 `type Item`、联网下载/注册表与 `klang get` 网络拉取、语义化版本范围求解（仅精确版本）、Git 依赖、签名校验、并发下载、子包导入根包、跨包静态结构体方法、`build.klang`、库产物的跨模块链接消费、字段级 `pub`、线程/协程、`f128` 打印的 double 精度限制、`ArrayList` 的 `swapRemove` 之外更完整的标准库容器方法与 `ArrayListUnmanaged`、`Allocator` 自定义分配器、结构体与带 payload 错误结构打印、跨模块 ABI、`klang mod tidy` 联网补齐缺失依赖；泛型类型实参仅支持具名类型标识符且需显式写出；使用 `Self` 非接收者位置的接口仅支持静态分发，`Interface.from` 第二参数仅支持指向具体值的指针；捕获型闭包、匿名函数递归、泛型函数值、`Result.or_else`/`context`；元组解构语法、`std.iter` 接受自定义迭代器/范围源与流式缓冲；`std.sync.Channel`、条件变量、读写锁、`Atomic` 的 `cmpxchg`/非整数/128 位原子、`std.async` 的 `andThen`/`join`/`race` 组合子与并发/非阻塞调度、栈式协程调度器、线程池、worker 返回值向 `join` 传播、跨目标线程/任务运行。
+通用 comptime 解释器、comptime 值参数/编译期函数、泛型结构体与泛型接口（如 `Iterator(Item)`）及关联类型 `type Item`、联网下载/注册表与 `klang get` 网络拉取、语义化版本范围求解（仅精确版本）、Git 依赖、签名校验、并发下载、子包导入根包、跨包静态结构体方法、`build.klang`、库产物的跨模块链接消费、字段级 `pub`、线程/协程、`f128` 打印的 double 精度限制、`ArrayList` 的 `swapRemove` 之外更完整的标准库容器方法与 `ArrayListUnmanaged`、`Allocator` 自定义分配器、结构体与带 payload 错误结构打印、跨模块 ABI、`klang mod tidy` 联网补齐缺失依赖；泛型类型实参仅支持具名类型标识符且需显式写出；使用 `Self` 非接收者位置的接口仅支持静态分发，`Interface.from` 第二参数仅支持指向具体值的指针；捕获型闭包、匿名函数递归、泛型函数值、`Result.or_else`/`context`；元组解构语法、`std.iter` 接受自定义迭代器/范围源与流式缓冲；`std.sync.Channel` 的有界容量/背压与 `trySend`/`tryReceive`、条件变量公开 API、读写锁、`Atomic` 的 `cmpxchg`/非整数/128 位原子、`std.async` 的 `andThen`/`join`/`race` 组合子与并发/非阻塞调度、栈式协程调度器、线程池、worker 返回值向 `join` 传播、跨目标线程/任务运行。
 
 ## 命令
 
