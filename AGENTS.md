@@ -4,9 +4,9 @@
 
 ## 目标
 
-按 `docs/spec-v1.1.md` 实现 klang 语言编译器与工具链。当前处于里程碑 15：Zig 0.17.1 实现，进程内 LLVM-C API 完成 IR 解析/验证/优化/目标文件生成，`zig cc` 负责链接；在里程碑 14 基础上支持 `klang vet`、`klang list` 与 `klang mod download` 工具链命令。
+按 `docs/spec-v1.1.md` 实现 klang 语言编译器与工具链。当前处于里程碑 16：Zig 0.17.1 实现，进程内 LLVM-C API 完成 IR 解析/验证/优化/目标文件生成，`zig cc` 负责链接；在里程碑 15 基础上支持 `klang fmt` 对分组 `import (...)` 排序。
 
-## 边界（里程碑 15 已实现）
+## 边界（里程碑 16 已实现）
 
 - 类型：`void`、`bool`、`i8/i16/i32/i64/i128`、`u8/u16/u32/u64/u128`、`usize`(=u64)、`isize`(=i64)、`f16/f32/f64/f128`、`[]const u8`（字符串/字节切片）、`[N]T`、`[]T`/`[]const T`、`*T`/`*const T`、命名结构体、错误集 `error{...}` 与并集 `A | B`、`Result(T, E)`、`Optional(T)`、`interface` 类型。
 - 顶层声明：`const Name = struct { field: Type, ... }`、`const Name = error{Tag, ...}`、`interface Name { fn method(self: *Self, ...) Ret ... }`、函数；接收者方法语法 `fn (self: T) name(...) Ret { ... }` 等价于首参 `self: T` 的普通函数；同名方法可按接收者类型区分。
@@ -70,7 +70,7 @@
 - `src/sema.zig`：类型检查、作用域、结构体/错误集/接口/`Result`/`Optional` 类型解析、接口满足检查与 vtable 记录、泛型模板注册/约束检查/单态化、跨文件 `pub` 可见性检查、自定义迭代器协议检查与 `for` 展开记录、整数转换语义、左值与可变性、穷尽性检查、返回路径、调用解析（记录到 `Checked`）。
 - `src/codegen.zig`：LLVM IR 文本生成（结构体/数组/切片/指针、`Result`/`Optional` 标签结构、接口值/vtable/thunk/动态调用、泛型特化函数、整数转换、`switch`/`for`/`if` 表达式控制流、自定义迭代器循环、defer、`printf`/`puts` 降级）。
 - `src/llvm_c.zig`：LLVM-C API 绑定：解析 IR、验证、优化、生成目标文件。
-- `src/fmt.zig`：规范化格式化与行级 LCS diff（支持 `pub`、`import` 与分组导入、既有语法）。
+- `src/fmt.zig`：规范化格式化与行级 LCS diff（支持 `pub`、`import` 与分组导入、分组导入路径字典序排序、既有语法）。
 - `src/driver.zig`：`build`/`run`/`test`/`get`/`fmt` 工具链流程；递归收集根目录与子包文件、加载本地缓存依赖与传递依赖、生成/校验 `klang.lock`、按文件报告诊断、`klang test` 链接同模块库文件、子包与外部依赖文件。
 - `src/main.zig`：CLI 参数解析、`KLANG_PATH` 环境解析与退出码。
 - `tests/e2e.zig`：调用已安装 `zig-out/bin/klang` 的 CLI 端到端用例。

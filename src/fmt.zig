@@ -43,6 +43,18 @@ fn appendIndent(allocator: std.mem.Allocator, buf: *std.ArrayList(u8), depth: us
     }
 }
 
+fn sortStrings(items: [][]const u8) void {
+    var i: usize = 1;
+    while (i < items.len) : (i += 1) {
+        const key = items[i];
+        var j = i;
+        while (j > 0 and std.mem.order(u8, items[j - 1], key) == .gt) : (j -= 1) {
+            items[j] = items[j - 1];
+        }
+        items[j] = key;
+    }
+}
+
 pub fn format(allocator: std.mem.Allocator, source: []const u8) error{OutOfMemory}!FormatResult {
     var tokens: std.ArrayList(lexer.Token) = .empty;
     defer tokens.deinit(allocator);
@@ -97,6 +109,55 @@ pub fn format(allocator: std.mem.Allocator, source: []const u8) error{OutOfMemor
         }
         if (import_mode == .pending) {
             if (tok.kind == .l_paren) {
+                var entries: std.ArrayList([]const u8) = .empty;
+                var j = i + 1;
+                var current_line: u32 = 0;
+                var current_buf: std.ArrayList(u8) = .empty;
+                var sortable = true;
+                var found_close = false;
+                while (j < tokens.items.len) : (j += 1) {
+                    const inner = tokens.items[j];
+                    if (inner.kind == .r_paren) {
+                        found_close = true;
+                        break;
+                    }
+                    if (inner.kind == .line_comment or inner.kind == .keyword_import or inner.kind == .eof) {
+                        sortable = false;
+                        break;
+                    }
+                    if (current_line == 0) current_line = inner.line;
+                    if (inner.line != current_line) {
+                        if (current_buf.items.len > 0) {
+                            try entries.append(allocator, try allocator.dupe(u8, current_buf.items));
+                            current_buf.clearRetainingCapacity();
+                        }
+                        current_line = inner.line;
+                    }
+                    try current_buf.appendSlice(allocator, inner.lexeme);
+                }
+                if (found_close and current_buf.items.len > 0) {
+                    try entries.append(allocator, try allocator.dupe(u8, current_buf.items));
+                }
+                if (sortable and found_close) {
+                    sortStrings(entries.items);
+                    try buf.appendSlice(allocator, " (\n");
+                    depth += 1;
+                    for (entries.items) |entry| {
+                        try appendIndent(allocator, &buf, depth);
+                        try buf.appendSlice(allocator, entry);
+                        try buf.append(allocator, '\n');
+                    }
+                    depth -= 1;
+                    try appendIndent(allocator, &buf, depth);
+                    try buf.appendSlice(allocator, ")\n");
+                    at_line_start = true;
+                    prev = null;
+                    prev_unary = false;
+                    prev_line = tokens.items[j].line;
+                    import_mode = .none;
+                    i = j;
+                    continue;
+                }
                 try buf.appendSlice(allocator, " (\n");
                 depth += 1;
                 at_line_start = true;
@@ -426,6 +487,44 @@ test "format pub declarations idempotent" {
         .diagnostic => return error.TestUnexpectedResult,
     };
     try std.testing.expect(std.mem.indexOf(u8, text, "pub fn helper(x: i32) i32 {") != null);
+    const second = try format(a, text);
+    switch (second) {
+        .formatted => |out| try std.testing.expectEqualStrings(text, out),
+        .diagnostic => return error.TestUnexpectedResult,
+    }
+}
+
+test "format sorts grouped imports idempotent" {
+    const allocator = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const source =
+        \\import (
+        \\    github.com/user1/pkg/tcp
+        \\    github.com/user1/pkg/http
+        \\    github.com/user1/pkg/net
+        \\)
+        \\fn main() void {
+        \\}
+        \\
+    ;
+    const first = try format(a, source);
+    const text = switch (first) {
+        .formatted => |out| out,
+        .diagnostic => return error.TestUnexpectedResult,
+    };
+    try std.testing.expectEqualStrings(
+        \\import (
+        \\    github.com/user1/pkg/http
+        \\    github.com/user1/pkg/net
+        \\    github.com/user1/pkg/tcp
+        \\)
+        \\fn main() void {
+        \\}
+        \\
+    , text);
     const second = try format(a, text);
     switch (second) {
         .formatted => |out| try std.testing.expectEqualStrings(text, out),
