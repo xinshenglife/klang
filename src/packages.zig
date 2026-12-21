@@ -1,9 +1,19 @@
 const std = @import("std");
 const ast = @import("ast.zig");
+const mod = @import("mod.zig");
 
 pub const SourceFile = struct {
     name: []const u8,
     source: []const u8,
+    module_id: u32 = 0,
+    rel_dir: ?[]const u8 = null,
+};
+
+pub const ModuleSpec = struct {
+    path: []const u8,
+    version: []const u8 = "",
+    requires: []const mod.Require = &.{},
+    aliases: []const mod.Alias = &.{},
 };
 
 const DeclKind = enum { struct_decl, error_set, interface, function };
@@ -27,12 +37,14 @@ const FileInfo = struct {
     name: []const u8,
     file_id: u32,
     pkg_id: u32,
+    module_id: u32,
     stem: []const u8,
     dir: []const u8,
 };
 
 const Package = struct {
     id: u32,
+    module_id: u32,
     dir: []const u8,
     full_path: []const u8,
     decls: std.StringHashMapUnmanaged(DeclInfo) = .empty,
@@ -42,6 +54,47 @@ const Package = struct {
 const FileImports = struct {
     aliases: std.StringHashMapUnmanaged(u32) = .empty,
 };
+
+const AliasTarget = struct {
+    module: []const u8,
+    version: []const u8,
+};
+
+const ModuleInfo = struct {
+    spec: ModuleSpec,
+    alias_map: std.StringHashMapUnmanaged(AliasTarget) = .empty,
+    default_versions: std.StringHashMapUnmanaged([]const u8) = .empty,
+};
+
+const ImportResolution = struct {
+    module_id: u32,
+    rel_dir: []const u8,
+    namespace: []const u8,
+    pkg_id: u32,
+};
+
+const ImportLookup = union(enum) {
+    ok: ImportResolution,
+    err: []const u8,
+};
+
+fn packageKey(arena: std.mem.Allocator, module_id: u32, dir: []const u8) ![]const u8 {
+    return std.fmt.allocPrint(arena, "{d}:{s}", .{ module_id, dir });
+}
+
+fn moduleKey(arena: std.mem.Allocator, path: []const u8, version: []const u8) ![]const u8 {
+    return std.fmt.allocPrint(arena, "{s}@{s}", .{ path, version });
+}
+
+fn lastSegment(path: []const u8) []const u8 {
+    if (std.mem.lastIndexOfScalar(u8, path, '/')) |idx| return path[idx + 1 ..];
+    return path;
+}
+
+fn packageLabel(pkg: *const Package) []const u8 {
+    if (pkg.module_id == 0) return if (pkg.dir.len == 0) "." else pkg.dir;
+    return pkg.full_path;
+}
 
 fn printDiag(stderr: anytype, files: []const SourceFile, file_id: u32, loc: ast.Loc, msg: []const u8) !void {
     const name = if (file_id < files.len) files[file_id].name else "module";
@@ -78,46 +131,150 @@ fn mangledName(arena: std.mem.Allocator, pkg_id: u32, name: []const u8) ![]const
     return std.fmt.allocPrint(arena, "__pkg{d}${s}", .{ pkg_id, name });
 }
 
+fn resolveImport(
+    arena: std.mem.Allocator,
+    modules: []const ModuleSpec,
+    module_infos: []const ModuleInfo,
+    module_lookup: *const std.StringHashMapUnmanaged(u32),
+    pkg_lookup: *const std.StringHashMapUnmanaged(u32),
+    from_module_id: u32,
+    import_path: []const u8,
+) !ImportLookup {
+    const from_mod = &module_infos[from_module_id];
+    const slash_idx = std.mem.indexOfScalar(u8, import_path, '/');
+    const first = if (slash_idx) |idx| import_path[0..idx] else import_path;
+    const rest = if (slash_idx) |idx| import_path[idx + 1 ..] else "";
+
+    if (from_mod.alias_map.get(first)) |target| {
+        const key = try moduleKey(arena, target.module, target.version);
+        const target_mod_id = module_lookup.get(key) orelse {
+            return .{ .err = try std.fmt.allocPrint(arena, "unknown package '{s}'", .{import_path}) };
+        };
+        const rel = rest;
+        const namespace = if (rel.len > 0) lastSegment(rel) else first;
+        const pkg_id = pkg_lookup.get(try packageKey(arena, target_mod_id, rel)) orelse {
+            return .{ .err = try std.fmt.allocPrint(arena, "unknown package '{s}'", .{import_path}) };
+        };
+        return .{ .ok = .{ .module_id = target_mod_id, .rel_dir = rel, .namespace = namespace, .pkg_id = pkg_id } };
+    }
+
+    const own_path = from_mod.spec.path;
+    if (std.mem.eql(u8, import_path, own_path)) {
+        if (from_module_id == 0) {
+            return .{ .err = try std.fmt.allocPrint(arena, "cannot import module root package '{s}'", .{import_path}) };
+        }
+        const pkg_id = pkg_lookup.get(try packageKey(arena, from_module_id, "")) orelse {
+            return .{ .err = try std.fmt.allocPrint(arena, "unknown package '{s}'", .{import_path}) };
+        };
+        return .{ .ok = .{ .module_id = from_module_id, .rel_dir = "", .namespace = lastSegment(own_path), .pkg_id = pkg_id } };
+    }
+    const own_prefix = try std.fmt.allocPrint(arena, "{s}/", .{own_path});
+    if (std.mem.startsWith(u8, import_path, own_prefix) and import_path.len > own_prefix.len) {
+        const rel = import_path[own_prefix.len..];
+        const pkg_id = pkg_lookup.get(try packageKey(arena, from_module_id, rel)) orelse {
+            return .{ .err = try std.fmt.allocPrint(arena, "unknown package '{s}'", .{import_path}) };
+        };
+        return .{ .ok = .{ .module_id = from_module_id, .rel_dir = rel, .namespace = lastSegment(rel), .pkg_id = pkg_id } };
+    }
+
+    var best: ?mod.Require = null;
+    for (from_mod.spec.requires) |req| {
+        const matches = std.mem.eql(u8, import_path, req.module) or
+            (std.mem.startsWith(u8, import_path, req.module) and import_path.len > req.module.len and import_path[req.module.len] == '/');
+        if (!matches) continue;
+        if (best == null or req.module.len > best.?.module.len) best = req;
+    }
+    if (best) |req| {
+        const version = from_mod.default_versions.get(req.module) orelse {
+            const msg = try std.fmt.allocPrint(arena, "module '{s}' has no default version; import it via alias", .{req.module});
+            return .{ .err = msg };
+        };
+        const key = try moduleKey(arena, req.module, version);
+        const target_mod_id = module_lookup.get(key) orelse {
+            return .{ .err = try std.fmt.allocPrint(arena, "unknown package '{s}'", .{import_path}) };
+        };
+        const rel = if (std.mem.eql(u8, import_path, req.module)) "" else import_path[req.module.len + 1 ..];
+        const namespace = if (rel.len > 0) lastSegment(rel) else lastSegment(req.module);
+        const pkg_id = pkg_lookup.get(try packageKey(arena, target_mod_id, rel)) orelse {
+            return .{ .err = try std.fmt.allocPrint(arena, "unknown package '{s}'", .{import_path}) };
+        };
+        return .{ .ok = .{ .module_id = target_mod_id, .rel_dir = rel, .namespace = namespace, .pkg_id = pkg_id } };
+    }
+    _ = modules;
+    return .{ .err = try std.fmt.allocPrint(arena, "unknown package '{s}'", .{import_path}) };
+}
+
 pub fn prepare(
     arena: std.mem.Allocator,
     stderr: anytype,
-    module_path: []const u8,
+    modules: []const ModuleSpec,
     files: []const SourceFile,
     programs: []ast.Program,
 ) !?ast.Program {
     if (files.len == 0) return ast.Program{};
-    var dir_to_pkg: std.StringHashMapUnmanaged(u32) = .empty;
-    var dirs: std.ArrayList([]const u8) = .empty;
-    try dir_to_pkg.put(arena, "", 0);
-    try dirs.append(arena, "");
+    var pkg_lookup: std.StringHashMapUnmanaged(u32) = .empty;
+    var pkg_dirs: std.ArrayList([]const u8) = .empty;
+    var pkg_mods: std.ArrayList(u32) = .empty;
+    try pkg_lookup.put(arena, try packageKey(arena, 0, ""), 0);
+    try pkg_dirs.append(arena, "");
+    try pkg_mods.append(arena, 0);
 
     var file_infos = try arena.alloc(FileInfo, files.len);
     for (files, 0..) |file, i| {
-        const dir = packageIdForDir(dirOf(file.name));
+        const module_id: u32 = if (file.module_id < modules.len) file.module_id else 0;
+        const raw_dir = if (file.rel_dir) |rd| rd else dirOf(file.name);
+        const dir = if (module_id == 0) packageIdForDir(raw_dir) else raw_dir;
+        const key = try packageKey(arena, module_id, dir);
         var pkg_id: u32 = 0;
-        if (dir_to_pkg.get(dir)) |existing| {
+        if (pkg_lookup.get(key)) |existing| {
             pkg_id = existing;
         } else {
-            pkg_id = @intCast(dirs.items.len);
-            try dir_to_pkg.put(arena, dir, pkg_id);
-            try dirs.append(arena, dir);
+            pkg_id = @intCast(pkg_dirs.items.len);
+            try pkg_lookup.put(arena, key, pkg_id);
+            try pkg_dirs.append(arena, dir);
+            try pkg_mods.append(arena, module_id);
         }
         file_infos[i] = .{
             .name = file.name,
             .file_id = @intCast(i),
             .pkg_id = pkg_id,
+            .module_id = module_id,
             .stem = stemOf(file.name),
             .dir = dir,
         };
     }
 
-    var packages = try arena.alloc(Package, dirs.items.len);
-    for (dirs.items, 0..) |dir, pi| {
+    var packages = try arena.alloc(Package, pkg_dirs.items.len);
+    for (pkg_dirs.items, 0..) |dir, pi| {
+        const mod_path = modules[pkg_mods.items[pi]].path;
         const full_path = if (dir.len == 0)
-            module_path
+            mod_path
         else
-            try std.fmt.allocPrint(arena, "{s}/{s}", .{ module_path, dir });
-        packages[pi] = .{ .id = @intCast(pi), .dir = dir, .full_path = full_path };
+            try std.fmt.allocPrint(arena, "{s}/{s}", .{ mod_path, dir });
+        packages[pi] = .{
+            .id = @intCast(pi),
+            .module_id = pkg_mods.items[pi],
+            .dir = dir,
+            .full_path = full_path,
+        };
+    }
+
+    var module_infos = try arena.alloc(ModuleInfo, modules.len);
+    for (modules, 0..) |spec, mi| {
+        var info: ModuleInfo = .{ .spec = spec };
+        for (spec.requires) |req| {
+            if (req.alias == null and !info.default_versions.contains(req.module)) {
+                try info.default_versions.put(arena, req.module, req.version);
+            }
+        }
+        for (spec.aliases) |al| {
+            try info.alias_map.put(arena, al.name, .{ .module = al.module, .version = al.version });
+        }
+        module_infos[mi] = info;
+    }
+    var module_lookup: std.StringHashMapUnmanaged(u32) = .empty;
+    for (modules, 0..) |spec, mi| {
+        try module_lookup.put(arena, try moduleKey(arena, spec.path, spec.version), @intCast(mi));
     }
 
     for (programs, 0..) |*program, i| {
@@ -192,38 +349,31 @@ pub fn prepare(
     var edges: std.ArrayList(ImportEdge) = .empty;
     for (programs, 0..) |*program, i| {
         for (program.imports) |imp| {
-            if (std.mem.eql(u8, imp.path, module_path)) {
-                const msg = try std.fmt.allocPrint(arena, "cannot import module root package '{s}'", .{imp.path});
-                try printDiag(stderr, files, @intCast(i), imp.loc, msg);
-                return null;
-            }
-            const prefix = try std.fmt.allocPrint(arena, "{s}/", .{module_path});
-            if (!std.mem.startsWith(u8, imp.path, prefix) or imp.path.len == prefix.len) {
-                const msg = try std.fmt.allocPrint(arena, "unknown package '{s}'", .{imp.path});
-                try printDiag(stderr, files, @intCast(i), imp.loc, msg);
-                return null;
-            }
-            const rel = imp.path[prefix.len..];
-            const target = dir_to_pkg.get(rel) orelse {
-                const msg = try std.fmt.allocPrint(arena, "unknown package '{s}'", .{imp.path});
-                try printDiag(stderr, files, @intCast(i), imp.loc, msg);
-                return null;
+            const lookup = try resolveImport(
+                arena,
+                modules,
+                module_infos,
+                &module_lookup,
+                &pkg_lookup,
+                file_infos[i].module_id,
+                imp.path,
+            );
+            const res = switch (lookup) {
+                .ok => |r| r,
+                .err => |msg| {
+                    try printDiag(stderr, files, @intCast(i), imp.loc, msg);
+                    return null;
+                },
             };
-            const alias = baseName(rel);
-            if (alias.len == 0) {
-                const msg = try std.fmt.allocPrint(arena, "unknown package '{s}'", .{imp.path});
+            if (file_imports[i].aliases.contains(res.namespace)) {
+                const msg = try std.fmt.allocPrint(arena, "duplicate import alias '{s}'", .{res.namespace});
                 try printDiag(stderr, files, @intCast(i), imp.loc, msg);
                 return null;
             }
-            if (file_imports[i].aliases.contains(alias)) {
-                const msg = try std.fmt.allocPrint(arena, "duplicate import alias '{s}'", .{alias});
-                try printDiag(stderr, files, @intCast(i), imp.loc, msg);
-                return null;
-            }
-            try file_imports[i].aliases.put(arena, alias, target);
+            try file_imports[i].aliases.put(arena, res.namespace, res.pkg_id);
             try edges.append(arena, .{
                 .from = file_infos[i].pkg_id,
-                .to = target,
+                .to = res.pkg_id,
                 .file_id = @intCast(i),
                 .loc = imp.loc,
             });
@@ -301,12 +451,10 @@ fn checkCycle(
             }
             for (path.items[start_idx..], 0..) |p, idx| {
                 if (idx > 0) try buf.appendSlice(arena, " -> ");
-                const d = packages[p].dir;
-                try buf.appendSlice(arena, if (d.len == 0) "." else d);
+                try buf.appendSlice(arena, packageLabel(&packages[p]));
             }
             try buf.appendSlice(arena, " -> ");
-            const target_dir = packages[edge.to].dir;
-            try buf.appendSlice(arena, if (target_dir.len == 0) "." else target_dir);
+            try buf.appendSlice(arena, packageLabel(&packages[edge.to]));
             const msg = try std.fmt.allocPrint(arena, "circular module dependency: {s}", .{buf.items});
             try printDiag(stderr, files, edge.file_id, edge.loc, msg);
             return false;

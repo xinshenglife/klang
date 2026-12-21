@@ -3,6 +3,7 @@ const builtin = @import("builtin");
 const ast = @import("ast.zig");
 const parser = @import("parser.zig");
 const packages = @import("packages.zig");
+const lock_mod = @import("lock.zig");
 const sema = @import("sema.zig");
 const codegen = @import("codegen.zig");
 const llvm_c = @import("llvm_c.zig");
@@ -31,6 +32,8 @@ fn readFile(io: Io, dir: Io.Dir, path: []const u8, allocator: std.mem.Allocator)
 const SourceFile = struct {
     name: []const u8,
     source: []const u8,
+    module_id: u32 = 0,
+    rel_dir: ?[]const u8 = null,
 };
 
 const ParsedModule = struct {
@@ -38,7 +41,12 @@ const ParsedModule = struct {
     file_names: []const []const u8,
 };
 
-fn parseModule(arena: std.mem.Allocator, stderr: *Io.Writer, files: []const SourceFile, module_path: []const u8) !?ParsedModule {
+fn parseModule(
+    arena: std.mem.Allocator,
+    stderr: *Io.Writer,
+    files: []const SourceFile,
+    modules: []const packages.ModuleSpec,
+) !?ParsedModule {
     var names = try arena.alloc([]const u8, files.len);
     var programs = try arena.alloc(ast.Program, files.len);
     for (files, 0..) |file, i| {
@@ -56,9 +64,14 @@ fn parseModule(arena: std.mem.Allocator, stderr: *Io.Writer, files: []const Sour
     }
     const pkg_files = try arena.alloc(packages.SourceFile, files.len);
     for (files, 0..) |file, i| {
-        pkg_files[i] = .{ .name = file.name, .source = file.source };
+        pkg_files[i] = .{
+            .name = file.name,
+            .source = file.source,
+            .module_id = file.module_id,
+            .rel_dir = file.rel_dir,
+        };
     }
-    const merged = (try packages.prepare(arena, stderr, module_path, pkg_files, programs)) orelse return null;
+    const merged = (try packages.prepare(arena, stderr, modules, pkg_files, programs)) orelse return null;
     return .{
         .program = merged,
         .file_names = names,
@@ -132,13 +145,19 @@ fn loadSourceFiles(
     return files;
 }
 
+fn dirOf(name: []const u8) []const u8 {
+    const idx = std.mem.lastIndexOfScalar(u8, name, '/') orelse return "";
+    return name[0..idx];
+}
+
 fn loadManifest(arena: std.mem.Allocator, io: Io, cwd_dir: Io.Dir, stderr: *Io.Writer) !mod.Manifest {
     const source = (try readFile(io, cwd_dir, "klang.mod", arena)) orelse {
         try stderr.writeAll("error: klang.mod not found in current directory\n");
         return error.Reported;
     };
-    var mp = mod.Parser{};
+    var mp = mod.Parser{ .allocator = arena };
     return mp.parse(source) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
         error.Invalid => {
             const d = mp.diagnostic.?;
             try stderr.print("klang.mod:{d}:{d}: error: {s}\n", .{ d.line, d.col, d.message });
@@ -153,10 +172,10 @@ fn compileAndLink(
     cwd_dir: Io.Dir,
     stderr: *Io.Writer,
     files: []const SourceFile,
-    module_path: []const u8,
+    modules: []const packages.ModuleSpec,
     base_name: []const u8,
 ) !Artifacts {
-    const parsed = (try parseModule(arena, stderr, files, module_path)) orelse return error.Reported;
+    const parsed = (try parseModule(arena, stderr, files, modules)) orelse return error.Reported;
     const ir = (try compileParsed(arena, stderr, &parsed)) orelse return error.Reported;
 
     cwd_dir.createDirPath(io, out_dir) catch |err| {
@@ -214,6 +233,203 @@ fn runExecutable(io: Io, cwd_dir: Io.Dir, exe_abs: []const u8) !?u8 {
     };
 }
 
+const ExternalDeps = struct {
+    modules: []packages.ModuleSpec,
+    files: []SourceFile,
+    lock: lock_mod.Lock,
+};
+
+fn sortLockRequires(items: []lock_mod.LockRequire) void {
+    var i: usize = 1;
+    while (i < items.len) : (i += 1) {
+        const key = items[i];
+        var j = i;
+        while (j > 0) : (j -= 1) {
+            const prev = items[j - 1];
+            const ord = std.mem.order(u8, prev.module, key.module);
+            if (ord == .lt or (ord == .eq and std.mem.order(u8, prev.version, key.version) != .gt)) break;
+            items[j] = prev;
+        }
+        items[j] = key;
+    }
+}
+
+fn sortFileEntries(items: []lock_mod.FileEntry) void {
+    var i: usize = 1;
+    while (i < items.len) : (i += 1) {
+        const key = items[i];
+        var j = i;
+        while (j > 0 and std.mem.order(u8, items[j - 1].rel_path, key.rel_path) == .gt) : (j -= 1) {
+            items[j] = items[j - 1];
+        }
+        items[j] = key;
+    }
+}
+
+const LoadedRequire = struct {
+    module: []const u8,
+    version: []const u8,
+};
+
+fn prepareDependencies(
+    arena: std.mem.Allocator,
+    io: Io,
+    cwd_dir: Io.Dir,
+    stderr: *Io.Writer,
+    manifest: mod.Manifest,
+    klang_path: []const u8,
+    update_lock: bool,
+) !?ExternalDeps {
+    var modules_list: std.ArrayList(packages.ModuleSpec) = .empty;
+    try modules_list.append(arena, .{
+        .path = manifest.module_path,
+        .version = manifest.version,
+        .requires = manifest.requires,
+        .aliases = manifest.aliases,
+    });
+    var module_map: std.StringHashMapUnmanaged(u32) = .empty;
+    try module_map.put(arena, try std.fmt.allocPrint(arena, "{s}@{s}", .{ manifest.module_path, manifest.version }), 0);
+    var external_files: std.ArrayList(SourceFile) = .empty;
+    var lock_requires: std.ArrayList(lock_mod.LockRequire) = .empty;
+    var queue: std.ArrayList(LoadedRequire) = .empty;
+    for (manifest.requires) |req| {
+        try queue.append(arena, .{ .module = req.module, .version = req.version });
+    }
+    var qi: usize = 0;
+    while (qi < queue.items.len) : (qi += 1) {
+        const item = queue.items[qi];
+        const mod_key = try std.fmt.allocPrint(arena, "{s}@{s}", .{ item.module, item.version });
+        if (module_map.contains(mod_key)) continue;
+        const version_dir = try std.fs.path.join(arena, &.{ klang_path, "pkg", "mod", item.module, item.version });
+        var dir = cwd_dir.openDir(io, version_dir, .{ .iterate = true }) catch |err| switch (err) {
+            error.FileNotFound => {
+                try stderr.print("error: missing package '{s}@{s}' in klang_path\n", .{ item.module, item.version });
+                return null;
+            },
+            else => {
+                try stderr.print("error: cannot open package '{s}@{s}': {s}\n", .{ item.module, item.version, @errorName(err) });
+                return null;
+            },
+        };
+        defer dir.close(io);
+
+        const dep_manifest_source = dir.readFileAlloc(io, "klang.mod", arena, .limited(max_file_bytes)) catch {
+            try stderr.print("error: missing klang.mod in package '{s}@{s}'\n", .{ item.module, item.version });
+            return null;
+        };
+        var mp = mod.Parser{ .allocator = arena };
+        const dep_manifest = mp.parse(dep_manifest_source) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Invalid => {
+                const d = mp.diagnostic.?;
+                try stderr.print("package '{s}@{s}' klang.mod:{d}:{d}: error: {s}\n", .{ item.module, item.version, d.line, d.col, d.message });
+                return null;
+            },
+        };
+        if (!std.mem.eql(u8, dep_manifest.module_path, item.module) or !std.mem.eql(u8, dep_manifest.version, item.version)) {
+            try stderr.print("error: package manifest mismatch for '{s}@{s}'\n", .{ item.module, item.version });
+            return null;
+        }
+        const mod_id: u32 = @intCast(modules_list.items.len);
+        try module_map.put(arena, mod_key, mod_id);
+        try modules_list.append(arena, .{
+            .path = dep_manifest.module_path,
+            .version = dep_manifest.version,
+            .requires = dep_manifest.requires,
+            .aliases = dep_manifest.aliases,
+        });
+        for (dep_manifest.requires) |req| {
+            try queue.append(arena, .{ .module = req.module, .version = req.version });
+        }
+
+        var hash_entries: std.ArrayList(lock_mod.FileEntry) = .empty;
+        try hash_entries.append(arena, .{ .rel_path = "klang.mod", .content = dep_manifest_source });
+
+        var src_dir_opt = dir.openDir(io, "src", .{ .iterate = true }) catch null;
+        const has_src = src_dir_opt != null;
+        const walk_root = if (src_dir_opt) |*sd| sd else &dir;
+        defer if (src_dir_opt) |*sd| sd.close(io);
+        var walker = try walk_root.walk(arena);
+        defer walker.deinit();
+        while (true) {
+            const maybe_entry = walker.next(io) catch |err| {
+                try stderr.print("error: cannot walk package '{s}@{s}': {s}\n", .{ item.module, item.version, @errorName(err) });
+                return null;
+            };
+            const entry = maybe_entry orelse break;
+            if (entry.kind != .file) continue;
+            if (isBuildOutputDir(entry.path)) continue;
+            if (pathStartsWithDir(entry.path, "test")) continue;
+            if (!std.mem.endsWith(u8, entry.path, ".klang")) continue;
+            if (std.mem.endsWith(u8, entry.path, "_test.klang")) continue;
+            const rel = try normalizeSlashes(arena, entry.path);
+            const source = walk_root.readFileAlloc(io, entry.path, arena, .limited(max_file_bytes)) catch |err| {
+                try stderr.print("error: cannot read package '{s}@{s}' file '{s}': {s}\n", .{ item.module, item.version, rel, @errorName(err) });
+                return null;
+            };
+            const display = try std.fmt.allocPrint(arena, "ext/{s}/{s}/{s}", .{ item.module, item.version, rel });
+            try external_files.append(arena, .{
+                .name = display,
+                .source = source,
+                .module_id = mod_id,
+                .rel_dir = dirOf(rel),
+            });
+            const hash_rel = if (has_src) try std.fmt.allocPrint(arena, "src/{s}", .{rel}) else rel;
+            try hash_entries.append(arena, .{ .rel_path = hash_rel, .content = source });
+        }
+        sortFileEntries(hash_entries.items);
+        const hash = try lock_mod.hashFiles(arena, hash_entries.items);
+        try lock_requires.append(arena, .{ .module = item.module, .version = item.version, .hash = hash });
+    }
+
+    sortLockRequires(lock_requires.items);
+    const computed_lock: lock_mod.Lock = .{
+        .module_path = manifest.module_path,
+        .module_version = manifest.version,
+        .requires = try lock_requires.toOwnedSlice(arena),
+    };
+    const rendered_lock = try lock_mod.render(arena, computed_lock);
+    const existing_lock = try readFile(io, cwd_dir, "klang.lock", arena);
+    if (update_lock or existing_lock == null) {
+        cwd_dir.writeFile(io, .{ .sub_path = "klang.lock", .data = rendered_lock }) catch |err| {
+            try stderr.print("error: cannot write 'klang.lock': {s}\n", .{@errorName(err)});
+            return null;
+        };
+    } else {
+        const text = existing_lock.?;
+        const parsed_lock = (try lock_mod.parse(arena, text)) orelse {
+            try stderr.writeAll("error: invalid klang.lock\n");
+            return null;
+        };
+        if (!std.mem.eql(u8, parsed_lock.module_path, manifest.module_path) or
+            !std.mem.eql(u8, parsed_lock.module_version, manifest.version))
+        {
+            try stderr.writeAll("error: klang.lock does not match klang.mod; run 'klang get'\n");
+            return null;
+        }
+        if (parsed_lock.requires.len != computed_lock.requires.len) {
+            try stderr.writeAll("error: klang.lock is out of date; run 'klang get'\n");
+            return null;
+        }
+        for (computed_lock.requires, 0..) |req, idx| {
+            const lr = parsed_lock.requires[idx];
+            if (!std.mem.eql(u8, lr.module, req.module) or !std.mem.eql(u8, lr.version, req.version)) {
+                try stderr.writeAll("error: klang.lock is out of date; run 'klang get'\n");
+                return null;
+            }
+            if (!std.mem.eql(u8, lr.hash, req.hash)) {
+                try stderr.print("error: hash mismatch for package '{s}@{s}' in klang.lock\n", .{ req.module, req.version });
+                return null;
+            }
+        }
+    }
+    return .{
+        .modules = try modules_list.toOwnedSlice(arena),
+        .files = try external_files.toOwnedSlice(arena),
+        .lock = computed_lock,
+    };
+}
+
 fn loadModuleSources(
     arena: std.mem.Allocator,
     io: Io,
@@ -233,30 +449,45 @@ fn loadModuleSources(
     return loadSourceFiles(arena, io, cwd_dir, stderr, paths.items);
 }
 
-pub fn build(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, stderr: *Io.Writer) !u8 {
+fn appendExternalFiles(
+    arena: std.mem.Allocator,
+    root_files: []const SourceFile,
+    ext_files: []const SourceFile,
+) ![]SourceFile {
+    var list: std.ArrayList(SourceFile) = .empty;
+    try list.appendSlice(arena, root_files);
+    try list.appendSlice(arena, ext_files);
+    return list.toOwnedSlice(arena);
+}
+
+pub fn build(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, stderr: *Io.Writer, klang_path: []const u8) !u8 {
     _ = stdout;
     const cwd_dir = Io.Dir.cwd();
     const manifest = loadManifest(arena, io, cwd_dir, stderr) catch |err| switch (err) {
         error.Reported => return 1,
         else => return err,
     };
-    const files = (try loadModuleSources(arena, io, cwd_dir, stderr, true)) orelse return 1;
-    _ = compileAndLink(arena, io, cwd_dir, stderr, files, manifest.module_path, mod.artifactName(manifest.module_path)) catch |err| switch (err) {
+    const deps = (try prepareDependencies(arena, io, cwd_dir, stderr, manifest, klang_path, false)) orelse return 1;
+    const root_files = (try loadModuleSources(arena, io, cwd_dir, stderr, true)) orelse return 1;
+    const files = try appendExternalFiles(arena, root_files, deps.files);
+    _ = compileAndLink(arena, io, cwd_dir, stderr, files, deps.modules, mod.artifactName(manifest.module_path)) catch |err| switch (err) {
         error.Reported => return 1,
         else => return err,
     };
     return 0;
 }
 
-pub fn run(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, stderr: *Io.Writer) !u8 {
+pub fn run(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, stderr: *Io.Writer, klang_path: []const u8) !u8 {
     _ = stdout;
     const cwd_dir = Io.Dir.cwd();
     const manifest = loadManifest(arena, io, cwd_dir, stderr) catch |err| switch (err) {
         error.Reported => return 1,
         else => return err,
     };
-    const files = (try loadModuleSources(arena, io, cwd_dir, stderr, true)) orelse return 1;
-    const artifacts = compileAndLink(arena, io, cwd_dir, stderr, files, manifest.module_path, mod.artifactName(manifest.module_path)) catch |err| switch (err) {
+    const deps = (try prepareDependencies(arena, io, cwd_dir, stderr, manifest, klang_path, false)) orelse return 1;
+    const root_files = (try loadModuleSources(arena, io, cwd_dir, stderr, true)) orelse return 1;
+    const files = try appendExternalFiles(arena, root_files, deps.files);
+    const artifacts = compileAndLink(arena, io, cwd_dir, stderr, files, deps.modules, mod.artifactName(manifest.module_path)) catch |err| switch (err) {
         error.Reported => return 1,
         else => return err,
     };
@@ -265,6 +496,17 @@ pub fn run(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, stderr: *Io.Wri
         return 1;
     };
     return code;
+}
+
+pub fn get(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, stderr: *Io.Writer, klang_path: []const u8) !u8 {
+    _ = stdout;
+    const cwd_dir = Io.Dir.cwd();
+    const manifest = loadManifest(arena, io, cwd_dir, stderr) catch |err| switch (err) {
+        error.Reported => return 1,
+        else => return err,
+    };
+    _ = (try prepareDependencies(arena, io, cwd_dir, stderr, manifest, klang_path, true)) orelse return 1;
+    return 0;
 }
 
 fn pathStartsWithDir(path: []const u8, dir_name: []const u8) bool {
@@ -308,12 +550,13 @@ fn sourceHasMain(arena: std.mem.Allocator, source: []const u8) bool {
     return false;
 }
 
-pub fn runTests(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, stderr: *Io.Writer) !u8 {
+pub fn runTests(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, stderr: *Io.Writer, klang_path: []const u8) !u8 {
     const cwd_dir = Io.Dir.cwd();
     const manifest = loadManifest(arena, io, cwd_dir, stderr) catch |err| switch (err) {
         error.Reported => return 1,
         else => return err,
     };
+    const deps = (try prepareDependencies(arena, io, cwd_dir, stderr, manifest, klang_path, false)) orelse return 1;
 
     var walk_dir = cwd_dir.openDir(io, ".", .{ .iterate = true }) catch |err| {
         try stderr.print("error: cannot open current directory: {s}\n", .{@errorName(err)});
@@ -362,13 +605,14 @@ pub fn runTests(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, stderr: *I
             try module_paths.append(arena, root_path);
         }
         try module_paths.append(arena, path);
-        const files = (try loadSourceFiles(arena, io, cwd_dir, stderr, module_paths.items)) orelse {
+        const root_files = (try loadSourceFiles(arena, io, cwd_dir, stderr, module_paths.items)) orelse {
             try stdout.print("FAIL {s}\n", .{display});
             failed = true;
             continue;
         };
+        const files = try appendExternalFiles(arena, root_files, deps.files);
         const base_name = try std.fmt.allocPrint(arena, "test_{d}", .{idx});
-        const artifacts = compileAndLink(arena, io, cwd_dir, stderr, files, manifest.module_path, base_name) catch |err| switch (err) {
+        const artifacts = compileAndLink(arena, io, cwd_dir, stderr, files, deps.modules, base_name) catch |err| switch (err) {
             error.Reported => {
                 try stdout.print("FAIL {s}\n", .{display});
                 failed = true;

@@ -2,7 +2,7 @@
 
 klang 是一门底层系统语言：显式优先，隐式付费。完整语言规范见 [docs/spec-v1.1.md](docs/spec-v1.1.md)。
 
-当前仓库是 klang 工具链的里程碑 8：用 Zig 0.17.1 实现的 `klang` 命令行工具，进程内调用 LLVM-C API 完成后端优化与目标文件生成；在核心语法之上支持结构体、数组/切片、指针、`switch`、错误集/`Result`/`Optional`、`for`、结构体方法、`interface`/vtable 动态分发、整数类型转换、`comptime` 泛型函数与 `where` 静态分发、`if` 表达式、同模块多文件与 `pub` 可见性、自定义迭代器协议、同模块子包与 `import` 命名空间。
+当前仓库是 klang 工具链的里程碑 9：用 Zig 0.17.1 实现的 `klang` 命令行工具，进程内调用 LLVM-C API 完成后端优化与目标文件生成；在核心语法之上支持结构体、数组/切片、指针、`switch`、错误集/`Result`/`Optional`、`for`、结构体方法、`interface`/vtable 动态分发、整数类型转换、`comptime` 泛型函数与 `where` 静态分发、`if` 表达式、同模块多文件与 `pub` 可见性、自定义迭代器协议、同模块子包与 `import` 命名空间、`klang.mod` 依赖声明、`klang.lock` 与本地缓存外部模块导入。
 
 ## 怎么跑
 
@@ -28,7 +28,8 @@ cd examples/hello
 | `klang version` | 输出版本 `klang 0.1.0-dev` |
 | `klang build` | 读取当前目录 `klang.mod`、根目录非测试 `.klang` 文件与子包目录 `.klang` 文件（含 `main.klang`），生成 `.klang/out/<name>.ll`、`.obj` 并链接为可执行文件 |
 | `klang run` | 构建并运行产物，透传退出码 |
-| `klang test` | 发现 `*_test.klang` 与 `test/` 下 `.klang` 文件，逐个与同模块库文件及子包文件合并编译运行；退出码 0 记 `ok`，否则 `FAIL` |
+| `klang test` | 发现 `*_test.klang` 与 `test/` 下 `.klang` 文件，逐个与同模块库文件、子包及外部依赖合并编译运行；退出码 0 记 `ok`，否则 `FAIL` |
+| `klang get` | 校验本地缓存中的依赖并生成/更新 `klang.lock`（不联网） |
 | `klang fmt [-d\|-w] <path>...` | 默认输出格式化结果；`-d` 输出 diff 且有改动时退出码 1；`-w` 写回；目录会递归处理 `.klang` 文件 |
 
 ## 当前语言子集
@@ -112,19 +113,20 @@ fn main() void {
 - `std.io.println` 支持字符串、布尔与 ≤64 位整数。
 - 模块：项目根目录所有非测试 `.klang` 文件属于同一模块；顶层 `pub fn` / `pub const`（struct/error）/ `pub interface` 在模块内可见，非 `pub` 仅定义文件内可见；跨文件访问私有声明报错。
 - 子包：根目录下的子目录为独立子包；`import <module_path>/<rel_dir>`（支持 `import (...)` 分组）引入子包，以 `别名.<文件stem>.<声明>` 或 `别名.<声明>` 访问 `pub` 声明；支持函数、类型、接口、错误集、泛型与复合字面量；未知包、重复别名、导入根包、循环依赖与跨包私有访问报错。
+- 依赖：`klang.mod` 支持 `require (...)`/`require <module> <version> [as <alias>]` 与 `alias (...)`/`alias <name> = <module> <version>`；依赖从 `$KLANG_PATH/pkg/mod/<module>/<version>/`（未设置回退 `~/.klang`）加载，支持直接与传递依赖、完整模块路径/别名导入与多版本隔离；`klang.lock` 记录模块版本与 `h1:<sha256>` 哈希，构建/运行/测试时自动生成或校验，`klang get` 重新校验缓存并更新锁文件。
 - `klang.mod` 支持 `module <path>` 与 `version <v>`。
 - `klang fmt` 规则：4 空格缩进、`{` 不换行、运算符/逗号/冒号空格规范、去分号、保留源码换行、末尾单换行。
 
 ## 架构
 
-- 前端：`src/lexer.zig` → `src/parser.zig`（AST 见 `src/ast.zig`）→ `src/packages.zig`（子包与 `import` 解析、循环检测、限定名解析与改写）→ `src/sema.zig`（结构体/错误集/接口/`Result`/`Optional` 类型、跨文件 `pub` 可见性、穷尽性检查、泛型约束与单态化）。
-- 后端：`src/codegen.zig` 生成 LLVM IR 文本（结构体命名类型、切片 `{ptr, i64}`、`Result`/`Optional` 标签结构、接口值/vtable/thunk、泛型特化函数、`switch`/`for`/`if` 表达式控制流、自定义迭代器循环、整数转换）；`src/llvm_c.zig` 经 LLVM-C API 解析、验证、运行 `mem2reg,instcombine<no-verify-fixpoint>,simplifycfg` 并输出目标文件；`src/driver.zig` 合并解析同模块多文件与子包并调用 `zig cc` 链接。
-- 工具链：`src/main.zig`（CLI）、`src/driver.zig`（build/run/test/fmt、递归收集根目录与子包文件、按文件诊断）、`src/mod.zig`（klang.mod）、`src/fmt.zig`（格式化与 diff）。
+- 前端：`src/lexer.zig` → `src/parser.zig`（AST 见 `src/ast.zig`）→ `src/packages.zig`（多模块子包与 `import` 解析、循环检测、限定名解析与改写）→ `src/sema.zig`（结构体/错误集/接口/`Result`/`Optional` 类型、跨文件 `pub` 可见性、穷尽性检查、泛型约束与单态化）。
+- 后端：`src/codegen.zig` 生成 LLVM IR 文本（结构体命名类型、切片 `{ptr, i64}`、`Result`/`Optional` 标签结构、接口值/vtable/thunk、泛型特化函数、`switch`/`for`/`if` 表达式控制流、自定义迭代器循环、整数转换）；`src/llvm_c.zig` 经 LLVM-C API 解析、验证、运行 `mem2reg,instcombine<no-verify-fixpoint>,simplifycfg` 并输出目标文件；`src/driver.zig` 合并解析同模块多文件、子包与外部依赖并调用 `zig cc` 链接。
+- 工具链：`src/main.zig`（CLI、`KLANG_PATH`）、`src/driver.zig`（build/run/test/get/fmt、依赖加载与锁文件校验、按文件诊断）、`src/mod.zig`（klang.mod 解析与校验）、`src/lock.zig`（klang.lock 与哈希）、`src/fmt.zig`（格式化与 diff）。
 - 测试：各模块内单元测试 + `tests/e2e.zig`（黑盒调用已安装的 `klang` 可执行文件）。
 
 ## 已知限制
 
-- 尚未支持通用 comptime 解释器、comptime 值参数/编译期函数、泛型结构体与泛型接口（如 `Iterator(Item)`）、外部依赖 `klang.mod` 的 `require`/`alias`、`klang.lock`、`klang_path`、`klang get`、子包导入模块根包、跨包静态结构体方法、`build.klang`、`lib.klang` 独立库产物、字段级 `pub`、线程/协程、浮点类型与浮点转换。
+- 尚未支持通用 comptime 解释器、comptime 值参数/编译期函数、泛型结构体与泛型接口（如 `Iterator(Item)`）、联网下载/注册表与 `klang get` 网络拉取、语义化版本范围求解（仅精确版本）、Git 依赖、签名校验、子包导入模块根包、跨包静态结构体方法、`build.klang`、`lib.klang` 独立库产物、字段级 `pub`、线程/协程、浮点类型与浮点转换。
 - 自定义迭代器协议为结构性检查，不支持泛型接口 `Iterator(Item)`、关联类型 `type Item` 与 `std.iter.zip`/`enumerate`/`filter`；标准库容器/allocator 尚未实现。
 - 泛型类型实参仅支持具名类型标识符且需显式写出；使用 `Self` 非接收者位置的接口仅支持静态分发；`Interface.from` 第二参数仅支持指向具体值的指针；`T.from` 等转换仅支持整数类型。
 - 无运行时数组越界检查、无隐式数组退化；`std.io.println` 不支持 128 位整数，也不能打印结构体/错误集/`Result`/`Optional`。

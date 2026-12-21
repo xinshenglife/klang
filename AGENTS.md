@@ -4,9 +4,9 @@
 
 ## 目标
 
-按 `docs/spec-v1.1.md` 实现 klang 语言编译器与工具链。当前处于里程碑 8：Zig 0.17.1 实现，进程内 LLVM-C API 完成 IR 解析/验证/优化/目标文件生成，`zig cc` 负责链接；在里程碑 7 基础上支持同模块子包与 `import` 命名空间。
+按 `docs/spec-v1.1.md` 实现 klang 语言编译器与工具链。当前处于里程碑 9：Zig 0.17.1 实现，进程内 LLVM-C API 完成 IR 解析/验证/优化/目标文件生成，`zig cc` 负责链接；在里程碑 8 基础上支持 `klang.mod` 依赖声明、`klang.lock` 与本地缓存外部模块导入。
 
-## 边界（里程碑 8 已实现）
+## 边界（里程碑 9 已实现）
 
 - 类型：`void`、`bool`、`i8/i16/i32/i64/i128`、`u8/u16/u32/u64/u128`、`usize`(=u64)、`isize`(=i64)、`[]const u8`（字符串/字节切片）、`[N]T`、`[]T`/`[]const T`、`*T`/`*const T`、命名结构体、错误集 `error{...}` 与并集 `A | B`、`Result(T, E)`、`Optional(T)`、`interface` 类型。
 - 顶层声明：`const Name = struct { field: Type, ... }`、`const Name = error{Tag, ...}`、`interface Name { fn method(self: *Self, ...) Ret ... }`、函数；接收者方法语法 `fn (self: T) name(...) Ret { ... }` 等价于首参 `self: T` 的普通函数；同名方法可按接收者类型区分。
@@ -15,6 +15,7 @@
 - 泛型：支持 `fn f(comptime T: type where T: Interface, ...) Ret` 显式类型实参调用 `f(i32, ...)`；在调用点检查 `where` 约束、按具体类型单态化函数体并静态分发方法；`if (cond) a else b` 可作表达式（分支类型必须一致）。
 - 模块：项目根目录全部非测试 `.klang` 文件合并为同一模块；顶层 `pub fn` / `pub const`（struct/error）/ `pub interface` 在模块内自动可见，非 `pub` 声明仅定义文件内可见；跨文件访问私有函数/类型/方法报错；同模块顶层声明共享命名空间且重名报错；`klang test` 测试文件链接同模块非 `main` 库文件中的 `pub` 声明。
 - 子包：项目根目录下的子目录（排除 `test/`、构建目录与 `*_test.klang`）各自为独立子包；支持 `import <module_path>/<rel_dir>` 与分组 `import (...)`；导入别名为相对目录最后一段，用 `别名.<文件stem>.<声明>` 或 `别名.<声明>` 访问子包 `pub` 声明（函数、类型、接口、错误集、泛型、复合字面量、接口 `from`）；子包内同包 `pub` 跨文件可见、非 `pub` 仅文件内可见；子包间支持相互导入，未知包、重复别名、导入根包、循环依赖与跨包私有访问报错。
+- 依赖：`klang.mod` 支持 `module`、`version`、`require (...)`/`require <module> <version> [as <alias>]`、`alias (...)`/`alias <name> = <module> <version>`，校验同一模块第二次 require 必须用别名、别名不得与模块路径最后一段冲突、别名指向已 require 的模块版本；`build`/`run`/`test` 从 `$KLANG_PATH/pkg/mod/<module>/<version>/`（未设置回退 `~/.klang`）加载直接与传递依赖（源码根为缓存版本目录下 `src/`（存在时）或版本目录），支持按完整模块路径、默认版本、require `as` 别名与 `alias` 声明导入外部包、多版本隔离；自动生成/校验 `klang.lock`（模块版本与每个依赖 `h1:<sha256>` 哈希，不匹配报错）；`klang get` 校验本地缓存并重写锁文件。
 - 声明：`var name: Type = expr`、`const name: Type = expr`；省略类型时由初始化表达式推断（整数字面量推断为 `i64`）。
 - 表达式：整数字面量（十进制、`0x`、`0b`、下划线）、布尔、字符串、标识符、`void`、`.Tag` 错误标签、一元 `-` `!` `&` `*`、算术 `+ - * / %`、比较 `== != < <= > >=`、逻辑 `&& ||`（短路）、括号、函数调用、方法调用糖 `x.f(...)` → `f(x, ...)`（首参为 `*T` 且接收者为可变左值时自动取址，首参为值且接收者为指针时自动解引用）、字段访问 `x.f` 与 `.len`、索引 `a[i]`、切片 `a[start..end]`/`a[start..]`、复合字面量 `.{ ... }` / `Name{ ... }`、`switch` 表达式。
 - 语句：声明、左值赋值与复合赋值 `= += -= *= /= %=`（目标可为标识符、字段、索引、解引用）、`if/else if/else`、`while`、`for`、`break`/`continue`、`return`、`defer`（块级作用域，逆序执行，覆盖 return/break/continue 路径）、嵌套块、表达式语句（函数调用、方法调用、`switch`）。
@@ -35,7 +36,7 @@
 
 ## 非目标（当前里程碑不做）
 
-通用 comptime 解释器、comptime 值参数/编译期函数、泛型结构体与泛型接口（如 `Iterator(Item)`）及关联类型 `type Item`、`std.iter.zip`/`enumerate`/`filter`、外部依赖 `klang.mod` 的 `require`/`alias`、`klang.lock`/`klang_path`/模块缓存与多版本共存、`klang get`、子包导入模块根包、跨包静态结构体方法、`build.klang`、`lib.klang` 独立库产物、字段级 `pub`、线程/协程、浮点类型与浮点转换（解析后报错）、128 位整数的 `std.io.println`、标准库容器与 allocator、运行时数组越界检查、隐式数组退化、错误 payload 打印、跨模块 ABI；泛型类型实参仅支持具名类型标识符且需显式写出；使用 `Self` 非接收者位置的接口仅支持静态分发，`Interface.from` 第二参数仅支持指向具体值的指针。
+通用 comptime 解释器、comptime 值参数/编译期函数、泛型结构体与泛型接口（如 `Iterator(Item)`）及关联类型 `type Item`、`std.iter.zip`/`enumerate`/`filter`、联网下载/注册表与 `klang get` 网络拉取、语义化版本范围求解（仅精确版本）、Git 依赖、签名校验、并发下载、子包导入根包、跨包静态结构体方法、`build.klang`、`lib.klang` 独立库产物、字段级 `pub`、线程/协程、浮点类型与浮点转换（解析后报错）、128 位整数的 `std.io.println`、标准库容器与 allocator、运行时数组越界检查、隐式数组退化、错误 payload 打印、跨模块 ABI；泛型类型实参仅支持具名类型标识符且需显式写出；使用 `Self` 非接收者位置的接口仅支持静态分发，`Interface.from` 第二参数仅支持指向具体值的指针。
 
 ## 命令
 
@@ -59,13 +60,15 @@
 - `src/lexer.zig`：词法，输出 Token（含注释、关键字、运算符、整数/字符串字面量、`=>`/`..`/`...`/`&`/`|`、`interface`/`comptime`/`where`）与诊断。
 - `src/ast.zig`：语法树结构（结构体/错误集/接口声明、类型表达式、复合字面量、索引/切片/范围、`switch`/`for`/`if` 表达式、泛型 AST 克隆与类型参数替换）。
 - `src/parser.zig`：语法分析，拒绝分号与不支持结构；处理换行分隔语句、接收者方法语法、接口方法签名、`comptime`/`where` 参数、`if` 表达式、`pub` 顶层声明、`import` 路径与限定类型/复合字面量/`where` 约束。
-- `src/packages.zig`：子包发现与声明登记、`import` 解析、未知包/重复别名/根包导入/循环依赖检测、跨包限定名解析与内部名称改写、跨包私有访问诊断。
+- `src/packages.zig`：多模块子包发现与声明登记、按别名/完整路径/默认版本解析 `import`、未知包/重复别名/根包导入/循环依赖检测、跨包限定名解析与内部名称改写、跨包私有访问诊断。
+- `src/lock.zig`：`klang.lock` 渲染/解析与依赖文件集合 SHA-256 哈希。
+- `src/mod.zig`：`klang.mod` 解析与校验（`module`/`version`/`require`/`alias`）与产物名推导。
+- `src/main.zig`：CLI 参数解析、`KLANG_PATH` 环境解析与退出码。
 - `src/sema.zig`：类型检查、作用域、结构体/错误集/接口/`Result`/`Optional` 类型解析、接口满足检查与 vtable 记录、泛型模板注册/约束检查/单态化、跨文件 `pub` 可见性检查、自定义迭代器协议检查与 `for` 展开记录、整数转换语义、左值与可变性、穷尽性检查、返回路径、调用解析（记录到 `Checked`）。
 - `src/codegen.zig`：LLVM IR 文本生成（结构体/数组/切片/指针、`Result`/`Optional` 标签结构、接口值/vtable/thunk/动态调用、泛型特化函数、整数转换、`switch`/`for`/`if` 表达式控制流、自定义迭代器循环、defer、`printf`/`puts` 降级）。
 - `src/llvm_c.zig`：LLVM-C API 绑定：解析 IR、验证、优化、生成目标文件。
 - `src/fmt.zig`：规范化格式化与行级 LCS diff（支持 `pub`、`import` 与分组导入、既有语法）。
-- `src/mod.zig`：`klang.mod` 解析与产物名推导。
-- `src/driver.zig`：`build`/`run`/`test`/`fmt` 工具链流程；递归收集根目录与子包文件、传递模块路径、按文件报告诊断、`klang test` 链接同模块库文件与子包文件。
-- `src/main.zig`：CLI 参数解析与退出码。
+- `src/driver.zig`：`build`/`run`/`test`/`get`/`fmt` 工具链流程；递归收集根目录与子包文件、加载本地缓存依赖与传递依赖、生成/校验 `klang.lock`、按文件报告诊断、`klang test` 链接同模块库文件、子包与外部依赖文件。
+- `src/main.zig`：CLI 参数解析、`KLANG_PATH` 环境解析与退出码。
 - `tests/e2e.zig`：调用已安装 `zig-out/bin/klang` 的 CLI 端到端用例。
 - `docs/spec-v1.1.md`：语言规范归档。
