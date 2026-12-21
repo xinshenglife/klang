@@ -4380,6 +4380,97 @@ test "e2e: std.async.start runs worker concurrently" {
     );
 }
 
+test "e2e: std.async combinators run without blocking caller" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\const WorkerError = error{Failed}
+        \\fn waiter(flag: *std.sync.Atomic(i32)) Result(i32, WorkerError) {
+        \\    var i: i64 = 0
+        \\    while (i < 200000000) {
+        \\        if (flag.load() != 0) {
+        \\            return .{ .ok = 7 }
+        \\        }
+        \\        i += 1
+        \\    }
+        \\    return .{ .ok = 99 }
+        \\}
+        \\fn addOne(v: i32) i32 {
+        \\    return v + 1
+        \\}
+        \\fn identity(v: i32) Result(i32, WorkerError) {
+        \\    return .{ .ok = v }
+        \\}
+        \\fn makeFut(v: i32) std.async.Future(i32) {
+        \\    return std.async.start(identity, .{ v })
+        \\}
+        \\fn main() void {
+        \\    var f1 = std.sync.Atomic(i32).init(0)
+        \\    const s1 = std.async.start(waiter, .{ &f1 })
+        \\    const m1 = std.async.map(s1, addOne)
+        \\    f1.store(1)
+        \\    const r1 = std.async.run(m1)
+        \\    switch (r1) {
+        \\        .ok => |v| std.io.println(v),
+        \\        .err => |e| switch (e) {
+        \\            .AsyncFailed => std.io.println("m-failed"),
+        \\        },
+        \\    }
+        \\    var f2 = std.sync.Atomic(i32).init(0)
+        \\    const s2 = std.async.start(waiter, .{ &f2 })
+        \\    const a2 = std.async.andThen(s2, makeFut)
+        \\    f2.store(1)
+        \\    const r2 = std.async.run(a2)
+        \\    switch (r2) {
+        \\        .ok => |v| std.io.println(v),
+        \\        .err => |e| switch (e) {
+        \\            .AsyncFailed => std.io.println("a-failed"),
+        \\        },
+        \\    }
+        \\    var f3 = std.sync.Atomic(i32).init(0)
+        \\    var f4 = std.sync.Atomic(i32).init(0)
+        \\    const s3 = std.async.start(waiter, .{ &f3 })
+        \\    const s4 = std.async.start(waiter, .{ &f4 })
+        \\    const j = std.async.join(s3, s4)
+        \\    f3.store(1)
+        \\    f4.store(1)
+        \\    const rj = std.async.run(j)
+        \\    switch (rj) {
+        \\        .ok => |p| std.io.println(p.0 + p.1),
+        \\        .err => |e| switch (e) {
+        \\            .AsyncFailed => std.io.println("j-failed"),
+        \\        },
+        \\    }
+        \\    var f5 = std.sync.Atomic(i32).init(0)
+        \\    var f6 = std.sync.Atomic(i32).init(0)
+        \\    const s5 = std.async.start(waiter, .{ &f5 })
+        \\    const s6 = std.async.start(waiter, .{ &f6 })
+        \\    const rc = std.async.race(s5, s6)
+        \\    f5.store(1)
+        \\    f6.store(1)
+        \\    const rr = std.async.run(rc)
+        \\    switch (rr) {
+        \\        .ok => |v| std.io.println(v),
+        \\        .err => |e| switch (e) {
+        \\            .AsyncFailed => std.io.println("r-failed"),
+        \\        },
+        \\    }
+        \\}
+        \\
+    ;
+    try expectRunOutput(arena, &tmp, src,
+        \\8
+        \\7
+        \\14
+        \\7
+        \\
+    );
+}
+
 test "e2e: run std.sync Condvar wait signal and broadcast" {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
