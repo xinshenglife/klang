@@ -4533,6 +4533,63 @@ test "e2e: run std.sync Channel bounded" {
     );
 }
 
+test "e2e: run Channel trySend and tryReceive" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\fn main() void {
+        \\    var ch = std.sync.Channel(i32).init(1)
+        \\    const s1 = ch.trySend(1)
+        \\    std.io.println(s1)
+        \\    const s2 = ch.trySend(2)
+        \\    std.io.println(s2)
+        \\    const r1 = ch.tryReceive()
+        \\    const a = switch (r1) {
+        \\        .some => |v| v,
+        \\        .none => 0,
+        \\    }
+        \\    std.io.println(a)
+        \\    const r2 = ch.tryReceive()
+        \\    switch (r2) {
+        \\        .some => |v| std.io.println(v),
+        \\        .none => std.io.println("none"),
+        \\    }
+        \\    const s3 = ch.trySend(3)
+        \\    std.io.println(s3)
+        \\    ch.close()
+        \\    const s4 = ch.trySend(4)
+        \\    std.io.println(s4)
+        \\    const r3 = ch.tryReceive()
+        \\    const b = switch (r3) {
+        \\        .some => |v| v,
+        \\        .none => 0,
+        \\    }
+        \\    std.io.println(b)
+        \\    const r4 = ch.tryReceive()
+        \\    switch (r4) {
+        \\        .some => |v| std.io.println(v),
+        \\        .none => std.io.println("none"),
+        \\    }
+        \\}
+        \\
+    ;
+    try expectRunOutput(arena, &tmp, src,
+        \\true
+        \\false
+        \\1
+        \\none
+        \\true
+        \\false
+        \\3
+        \\none
+        \\
+    );
+}
+
 test "e2e: get adds cached dependencies with alias" {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();

@@ -304,6 +304,8 @@ pub const CallTarget = union(enum) {
     channel_send: Type,
     channel_receive: Type,
     channel_close: Type,
+    channel_try_send: Type,
+    channel_try_receive: Type,
 };
 
 pub const FuncInfo = struct {
@@ -2484,7 +2486,20 @@ pub const Sema = struct {
                 try self.checked.call_targets.put(self.allocator, expr, .{ .channel_close = elem });
                 return .void;
             }
-            return self.fail(expr.loc, "Channel has no method '{s}' (supported: send, receive, close)", .{name});
+            if (std.mem.eql(u8, name, "trySend")) {
+                if (args.len != 1) return self.fail(expr.loc, "'Channel.trySend' expects 1 argument, found {d}", .{args.len});
+                _ = try self.checkExprWith(args[0], elem);
+                try self.checked.call_targets.put(self.allocator, expr, .{ .channel_try_send = elem });
+                return .bool_t;
+            }
+            if (std.mem.eql(u8, name, "tryReceive")) {
+                if (args.len != 0) return self.fail(expr.loc, "'Channel.tryReceive' expects 0 arguments, found {d}", .{args.len});
+                const info = try self.allocator.create(OptionalInfo);
+                info.* = .{ .payload = try self.allocType(elem) };
+                try self.checked.call_targets.put(self.allocator, expr, .{ .channel_try_receive = elem });
+                return .{ .optional_t = info };
+            }
+            return self.fail(expr.loc, "Channel has no method '{s}' (supported: send, trySend, receive, tryReceive, close)", .{name});
         }
         if (atomic_recv_ty) |aty| {
             const elem = aty.struct_t.fields[0].ty.*;
@@ -5112,10 +5127,10 @@ test "sema rejects unknown method on Channel" {
     try expectSemaError(
         \\fn main() void {
         \\    var ch = std.sync.Channel(i32).init()
-        \\    ch.trySend(1)
+        \\    ch.tryPop(1)
         \\}
         \\
-    , "Channel has no method 'trySend' (supported: send, receive, close)");
+    , "Channel has no method 'tryPop' (supported: send, trySend, receive, tryReceive, close)");
 }
 
 test "sema rejects Channel with void element type" {
@@ -5166,6 +5181,47 @@ test "sema rejects std.sync.Channel.init with too many arguments" {
         \\}
         \\
     , "'std.sync.Channel.init' expects 0 or 1 arguments, found 2");
+}
+
+test "sema accepts Channel trySend and tryReceive" {
+    var ts = try TestSema.run(std.testing.allocator,
+        \\fn probe(ch: *std.sync.Channel(i32)) void {
+        \\    const ok = ch.trySend(1)
+        \\    std.io.println(ok)
+        \\    const r = ch.tryReceive()
+        \\    switch (r) {
+        \\        .some => |v| std.io.println(v),
+        \\        .none => std.io.println(0),
+        \\    }
+        \\}
+        \\fn main() void {
+        \\    var ch = std.sync.Channel(i32).init(1)
+        \\    probe(&ch)
+        \\}
+        \\
+    );
+    defer ts.deinit();
+    try std.testing.expect(ts.sema.diagnostic == null);
+}
+
+test "sema rejects Channel.trySend with wrong argument type" {
+    try expectSemaError(
+        \\fn main() void {
+        \\    var ch = std.sync.Channel(i32).init()
+        \\    const ok = ch.trySend("x")
+        \\}
+        \\
+    , "expected type 'i32', found '[]const u8'");
+}
+
+test "sema rejects Channel.tryReceive with arguments" {
+    try expectSemaError(
+        \\fn main() void {
+        \\    var ch = std.sync.Channel(i32).init()
+        \\    const r = ch.tryReceive(1)
+        \\}
+        \\
+    , "'Channel.tryReceive' expects 0 arguments, found 1");
 }
 
 test "sema accepts std.async andThen join race" {
