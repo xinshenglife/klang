@@ -234,6 +234,9 @@ pub const CallTarget = union(enum) {
     array_list_clear: Type,
     array_list_deinit: Type,
     array_list_to_owned: Type,
+    array_list_pop: Type,
+    array_list_insert: Type,
+    array_list_ordered_remove: Type,
 };
 
 pub const FuncInfo = struct {
@@ -2114,6 +2117,29 @@ pub const Sema = struct {
                 try self.checked.call_targets.put(self.allocator, expr, .{ .array_list_to_owned = elem });
                 return self.makeAllocResult(elem);
             }
+            if (std.mem.eql(u8, name, "pop")) {
+                if (args.len != 0) return self.fail(expr.loc, "'ArrayList.pop' expects 0 arguments, found {d}", .{args.len});
+                if (!isLValueExpr(receiver)) return self.fail(expr.loc, "'ArrayList.pop' requires an assignable receiver", .{});
+                try self.checked.call_targets.put(self.allocator, expr, .{ .array_list_pop = elem });
+                const info = try self.allocator.create(OptionalInfo);
+                info.* = .{ .payload = try self.allocType(elem) };
+                return .{ .optional_t = info };
+            }
+            if (std.mem.eql(u8, name, "insert")) {
+                if (args.len != 2) return self.fail(expr.loc, "'ArrayList.insert' expects 2 arguments, found {d}", .{args.len});
+                if (!isLValueExpr(receiver)) return self.fail(expr.loc, "'ArrayList.insert' requires an assignable receiver", .{});
+                _ = try self.checkExprWith(args[0], .{ .int = .{ .signed = false, .bits = 64 } });
+                _ = try self.checkExprWith(args[1], elem);
+                try self.checked.call_targets.put(self.allocator, expr, .{ .array_list_insert = elem });
+                return self.makeAllocVoidResult();
+            }
+            if (std.mem.eql(u8, name, "orderedRemove")) {
+                if (args.len != 1) return self.fail(expr.loc, "'ArrayList.orderedRemove' expects 1 argument, found {d}", .{args.len});
+                if (!isLValueExpr(receiver)) return self.fail(expr.loc, "'ArrayList.orderedRemove' requires an assignable receiver", .{});
+                _ = try self.checkExprWith(args[0], .{ .int = .{ .signed = false, .bits = 64 } });
+                try self.checked.call_targets.put(self.allocator, expr, .{ .array_list_ordered_remove = elem });
+                return elem;
+            }
             return self.fail(expr.loc, "'ArrayList' has no method '{s}'", .{name});
         }
         if (recv_ty == .allocator) {
@@ -2823,6 +2849,14 @@ test "sema accepts ArrayList methods and rejects invalid usage" {
         \\    defer list.deinit()
         \\    list.append(65)
         \\    list.appendSlice("BC")
+        \\    list.insert(1, 90)
+        \\    const removed = list.orderedRemove(1)
+        \\    const last = list.pop()
+        \\    switch (last) {
+        \\        .some => |v| std.io.println(v),
+        \\        .none => std.io.println("empty"),
+        \\    }
+        \\    std.io.println(removed)
         \\    std.io.println(list.items)
         \\    const owned = list.toOwnedSlice()
         \\    switch (owned) {

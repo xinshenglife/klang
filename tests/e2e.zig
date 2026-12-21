@@ -3733,3 +3733,49 @@ test "e2e: run ArrayList append and toOwnedSlice" {
         \\
     );
 }
+
+test "e2e: run ArrayList insert remove and pop" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\fn main() void {
+        \\    const a = std.heap.page_allocator
+        \\    var list = std.ArrayList(u8).init(a)
+        \\    defer list.deinit()
+        \\    list.append(65)
+        \\    list.append(67)
+        \\    list.insert(1, 66)
+        \\    const removed = list.orderedRemove(1)
+        \\    std.io.println(removed)
+        \\    const p1 = list.pop()
+        \\    switch (p1) {
+        \\        .some => |v| std.io.println(v),
+        \\        .none => std.io.println("none"),
+        \\    }
+        \\    std.io.println(list.items)
+        \\    const p2 = list.pop()
+        \\    switch (p2) {
+        \\        .some => |v| std.io.println(v),
+        \\        .none => std.io.println("none"),
+        \\    }
+        \\    const p3 = list.pop()
+        \\    switch (p3) {
+        \\        .some => |v| std.io.println(v),
+        \\        .none => std.io.println("none"),
+        \\    }
+        \\}
+        \\
+    ;
+    try expectRunOutput(arena, &tmp, src,
+        \\66
+        \\67
+        \\A
+        \\65
+        \\none
+        \\
+    );
+}
