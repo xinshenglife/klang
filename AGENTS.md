@@ -4,9 +4,9 @@
 
 ## 目标
 
-按 `docs/spec-v1.1.md` 实现 klang 语言编译器与工具链。当前处于里程碑 24：Zig 0.17.1 实现，进程内 LLVM-C API 完成 IR 解析/验证/优化/目标文件生成，`zig cc` 负责链接；在里程碑 23 基础上支持 `klang doc` 文档查看命令。
+按 `docs/spec-v1.1.md` 实现 klang 语言编译器与工具链。当前处于里程碑 25：Zig 0.17.1 实现，进程内 LLVM-C API 完成 IR 解析/验证/优化/目标文件生成，`zig cc` 负责链接；在里程碑 24 基础上支持数组到切片的隐式退化。
 
-## 边界（里程碑 24 已实现）
+## 边界（里程碑 25 已实现）
 
 - 类型：`void`、`bool`、`i8/i16/i32/i64/i128`、`u8/u16/u32/u64/u128`、`usize`(=u64)、`isize`(=i64)、`f16/f32/f64/f128`、`[]const u8`（字符串/字节切片）、`[N]T`、`[]T`/`[]const T`、`*T`/`*const T`、命名结构体、错误集 `error{...}` 与并集 `A | B`、`Result(T, E)`、`Optional(T)`、`interface` 类型。
 - 顶层声明：`const Name = struct { field: Type, ... }`、`const Name = error{Tag, ...}`、`interface Name { fn method(self: *Self, ...) Ret ... }`、函数；接收者方法语法 `fn (self: T) name(...) Ret { ... }` 等价于首参 `self: T` 的普通函数；同名方法可按接收者类型区分。
@@ -20,7 +20,7 @@
 - 表达式：整数字面量（十进制、`0x`、`0b`、下划线）、浮点字面量（十进制小数/指数、下划线，默认 `f64`）、布尔、字符串、标识符、`void`、`.Tag` 错误标签、一元 `-` `!` `&` `*`、算术 `+ - * / %`、比较 `== != < <= > >=`、逻辑 `&& ||`（短路）、括号、函数调用、方法调用糖 `x.f(...)` → `f(x, ...)`（首参为 `*T` 且接收者为可变左值时自动取址，首参为值且接收者为指针时自动解引用）、字段访问 `x.f` 与 `.len`、索引 `a[i]`、切片 `a[start..end]`/`a[start..]`、复合字面量 `.{ ... }` / `Name{ ... }`、`switch` 表达式。
 - 语句：声明、左值赋值与复合赋值 `= += -= *= /= %=`（目标可为标识符、字段、索引、解引用）、`if/else if/else`、`while`、`for`、`break`/`continue`、`return`、`defer`（块级作用域，逆序执行，覆盖 return/break/continue 路径）、嵌套块、表达式语句（函数调用、方法调用、`switch`）。
 - 结构体：值语义传参/返回/赋值；字段读写与嵌套；结构体字面量字段顺序任意但须完整且不重复；递归结构体必须经指针/切片间接。
-- 数组/切片：数组 `[N]T` 编译期长度，`.{...}` 初始化；切片为 `{ptr, i64}` 视图；数组/切片/字符串可索引（数组/可变切片可写）、可切片、可 `.len`、可 `for` 迭代；可变 `[N]u8`/`[]u8` 切片得到 `[]u8`，不可变 u8 数组/切片/字符串切片得到 `[]const u8`（str）；`[]u8` 可读视图可作字符串与 `std.io.println`；索引与切片在运行时检查越界/逆序（`icmp uge`/`ugt`），失败调用 `@klang.bounds_fail` 输出 `error: index out of bounds` 并以退出码 1 结束。
+- 数组/切片：数组 `[N]T` 编译期长度，`.{...}` 初始化；切片为 `{ptr, i64}` 视图；`[N]T` 可在函数实参、变量初始化、赋值、返回、结构体字段初始化与 `std.io.println` 中隐式退化为 `[]T`/`[]const T`（u8 数组退化为 `str`）；数组/切片/字符串可索引（数组/可变切片可写）、可切片、可 `.len`、可 `for` 迭代；可变 `[N]u8`/`[]u8` 切片得到 `[]u8`，不可变 u8 数组/切片/字符串切片得到 `[]const u8`（str）；`[]u8` 可读视图可作字符串与 `std.io.println`；索引与切片在运行时检查越界/逆序（`icmp uge`/`ugt`），失败调用 `@klang.bounds_fail` 输出 `error: index out of bounds` 并以退出码 1 结束。
 - 指针：`&lvalue` 生成 `*T`（不可变左值为 `*const T`），`*p` 解引用读写；指针到结构体字段访问自动解引用；指针到数组/切片/字符串支持索引/切片/`.len`/`for`；`*const` 禁止写。
 - `switch`：整数分支（字面量、`a...b` 闭区间、必须有 `else`）、错误集/`Result`/`Optional` 标签分支（必须穷尽或 `else`）、`=> |name|` 捕获 payload、分支体可为表达式/块/`return`；重复/重叠分支、缺失穷尽分支报错；可作表达式与语句。
 - 错误集/`Result`/`Optional`：错误集声明与 `A | B` 并集（标签全局唯一 id）；`Result(T, E)` 用 `.{ .ok = v }` / `.{ .err = e }`（`T=void` 用 `.{ .ok = void }`）；`Optional(T)` 用 `.{ .some = v }` / `.{ .none }`；`switch` 穷尽解包；窄错误集可赋给宽错误集。
@@ -39,7 +39,7 @@
 
 ## 非目标（当前里程碑不做）
 
-通用 comptime 解释器、comptime 值参数/编译期函数、泛型结构体与泛型接口（如 `Iterator(Item)`）及关联类型 `type Item`、`std.iter.zip`/`enumerate`/`filter`、联网下载/注册表与 `klang get` 网络拉取、语义化版本范围求解（仅精确版本）、Git 依赖、签名校验、并发下载、子包导入根包、跨包静态结构体方法、`build.klang`、库产物的跨模块链接消费、字段级 `pub`、线程/协程、`f128` 打印的 double 精度限制、标准库容器（如 `ArrayList`）、`Allocator` 自定义分配器、隐式数组退化、结构体与带 payload 错误结构打印、跨模块 ABI、`klang mod tidy` 联网补齐缺失依赖；泛型类型实参仅支持具名类型标识符且需显式写出；使用 `Self` 非接收者位置的接口仅支持静态分发，`Interface.from` 第二参数仅支持指向具体值的指针。
+通用 comptime 解释器、comptime 值参数/编译期函数、泛型结构体与泛型接口（如 `Iterator(Item)`）及关联类型 `type Item`、`std.iter.zip`/`enumerate`/`filter`、联网下载/注册表与 `klang get` 网络拉取、语义化版本范围求解（仅精确版本）、Git 依赖、签名校验、并发下载、子包导入根包、跨包静态结构体方法、`build.klang`、库产物的跨模块链接消费、字段级 `pub`、线程/协程、`f128` 打印的 double 精度限制、标准库容器（如 `ArrayList`）、`Allocator` 自定义分配器、结构体与带 payload 错误结构打印、跨模块 ABI、`klang mod tidy` 联网补齐缺失依赖；泛型类型实参仅支持具名类型标识符且需显式写出；使用 `Self` 非接收者位置的接口仅支持静态分发，`Interface.from` 第二参数仅支持指向具体值的指针。
 
 ## 命令
 

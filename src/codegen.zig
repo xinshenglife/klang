@@ -59,6 +59,7 @@ const Gen = struct {
     str_counter: usize = 0,
     current_label: []const u8 = "",
     is_main: bool = false,
+    current_ret: Type = .void,
     uses_fmt_i32: bool = false,
     uses_fmt_u32: bool = false,
     uses_fmt_i64: bool = false,
@@ -429,7 +430,10 @@ const Gen = struct {
 
     fn emitReturn(self: *Gen, maybe: ?*const ast.Expr) anyerror!void {
         if (maybe) |value| {
-            const val = try self.genExpr(value);
+            const val = if (self.current_ret == .slice or self.current_ret == .str)
+                try self.genArgVal(value, self.current_ret)
+            else
+                try self.genExpr(value);
             try self.emitAllDefers();
             if (self.is_main) {
                 try self.emit("  ret i32 0\n", .{});
@@ -453,10 +457,10 @@ const Gen = struct {
                 const ty = self.checked.decl_types.get(stmt).?;
                 const lt = try self.llvmTypeAlloc(ty);
                 const alloca_name = try self.newAlloca(lt);
-                if (d.init.kind == .composite) {
+                if (d.init.kind == .composite and !(ty == .slice or ty == .str)) {
                     try self.genCompositeInto(d.init, alloca_name);
                 } else {
-                    const val = try self.genExpr(d.init);
+                    const val = try self.genArgVal(d.init, ty);
                     try self.emit("  store {s} {s}, ptr {s}\n", .{ lt, val.repr, alloca_name });
                 }
                 try self.bindVar(d.name, .{ .alloca = alloca_name, .ty = ty });
@@ -465,7 +469,7 @@ const Gen = struct {
             .assign => |a| {
                 const lv = try self.genLVal(a.target);
                 const lt = try self.llvmTypeAlloc(lv.ty);
-                const val = try self.genExpr(a.value);
+                const val = if (a.op == .assign) try self.genArgVal(a.value, lv.ty) else try self.genExpr(a.value);
                 if (a.op == .assign) {
                     try self.emit("  store {s} {s}, ptr {s}\n", .{ lt, val.repr, lv.ptr });
                 } else {
@@ -1071,8 +1075,8 @@ const Gen = struct {
                 const struct_lt = try std.fmt.allocPrint(self.allocator, "%struct.{s}", .{si.name});
                 for (comp.entries) |entry| {
                     const idx = fieldIndex(si, entry.name.?).?;
-                    const val = try self.genExpr(entry.value.?);
                     const fty = si.fields[idx].ty.*;
+                    const val = try self.genArgVal(entry.value.?, fty);
                     const flt = try self.llvmTypeAlloc(fty);
                     const fptr = try self.newTemp();
                     try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i32 {d}\n", .{ fptr, struct_lt, ptr, idx });
@@ -1425,11 +1429,43 @@ const Gen = struct {
         }
     }
 
+    fn genArrayDecay(self: *Gen, expr: *const ast.Expr, target: Type) !Val {
+        const arr_ty = self.checked.exprType(expr);
+        var ptr: []const u8 = undefined;
+        const is_lv = switch (expr.kind) {
+            .ident, .field => true,
+            .unary => |u| u.op == .deref,
+            .index => |ix| ix.index.kind != .range,
+            else => false,
+        };
+        if (is_lv) {
+            const lv = try self.genAddr(expr);
+            ptr = lv.ptr;
+        } else {
+            const v = try self.genExpr(expr);
+            ptr = try self.materialize(v);
+        }
+        const target_lt = if (target == .str) "%klang.str" else "%klang.slice";
+        const s0 = try self.newTemp();
+        try self.emit("  {s} = insertvalue {s} zeroinitializer, ptr {s}, 0\n", .{ s0, target_lt, ptr });
+        const s1 = try self.newTemp();
+        try self.emit("  {s} = insertvalue {s} {s}, i64 {d}, 1\n", .{ s1, target_lt, s0, arr_ty.array.len });
+        return .{ .repr = s1, .ty = target };
+    }
+
+    fn genArgVal(self: *Gen, expr: *const ast.Expr, target: Type) !Val {
+        const actual = self.checked.exprType(expr);
+        if (actual == .array and (target == .slice or target == .str)) {
+            return self.genArrayDecay(expr, target);
+        }
+        return self.genExpr(expr);
+    }
+
     fn genArgs(self: *Gen, f: *const sema.FuncInfo, args: []const *ast.Expr) ![]const u8 {
         var buf: std.ArrayList(u8) = .empty;
         for (args, 0..) |arg, i| {
             if (i > 0) try buf.appendSlice(self.allocator, ", ");
-            const val = try self.genExpr(arg);
+            const val = try self.genArgVal(arg, f.params[i]);
             const lt = try self.llvmTypeAlloc(f.params[i]);
             try buf.print(self.allocator, "{s} {s}", .{ lt, val.repr });
         }
@@ -1467,8 +1503,9 @@ const Gen = struct {
         switch (target) {
             .builtin_println => {
                 const arg = args[0];
-                const val = try self.genExpr(arg);
-                try self.emitPrintln(val, self.checked.exprType(arg));
+                const arg_ty = self.checked.exprType(arg);
+                const val = if (arg_ty == .array) try self.genArrayDecay(arg, .str) else try self.genExpr(arg);
+                try self.emitPrintln(val, if (arg_ty == .array) .str else arg_ty);
                 return .{ .repr = "", .ty = .void };
             },
             .allocator_alloc => |elem| {
@@ -1625,7 +1662,7 @@ const Gen = struct {
                 const lt0 = try self.llvmTypeAlloc(f.params[0]);
                 try buf.print(self.allocator, "{s} {s}", .{ lt0, recv_val.repr });
                 for (args, 0..) |arg, i| {
-                    const val = try self.genExpr(arg);
+                    const val = try self.genArgVal(arg, f.params[i + 1]);
                     const lt = try self.llvmTypeAlloc(f.params[i + 1]);
                     try buf.print(self.allocator, ", {s} {s}", .{ lt, val.repr });
                 }
@@ -2069,6 +2106,7 @@ const Gen = struct {
         self.label_counter = 0;
         self.current_label = "entry";
         self.is_main = std.mem.eql(u8, func.name, "main");
+        self.current_ret = info.ret;
         self.last_switch_diverged = false;
 
         try self.pushScope();

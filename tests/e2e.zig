@@ -3659,3 +3659,40 @@ test "e2e: doc command prints declarations" {
     defer gpa.free(extra.stderr);
     try expectExit(extra, 2);
 }
+
+test "e2e: run implicit array decay" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\fn total(xs: []const i32) i32 {
+        \\    var s: i32 = 0
+        \\    for xs as x: i32 {
+        \\        s += x
+        \\    }
+        \\    return s
+        \\}
+        \\fn main() void {
+        \\    const nums: [3]i32 = .{ 1, 2, 3 }
+        \\    std.io.println(total(nums))
+        \\    const msg: [3]u8 = .{ 65, 66, 67 }
+        \\    std.io.println(msg)
+        \\    var s: []const u8 = msg
+        \\    std.io.println(s)
+        \\    const two: [2]i32 = .{ 4, 5 }
+        \\    const sl: []const i32 = two
+        \\    std.io.println(sl.len)
+        \\}
+        \\
+    ;
+    try expectRunOutput(arena, &tmp, src,
+        \\6
+        \\ABC
+        \\ABC
+        \\2
+        \\
+    );
+}

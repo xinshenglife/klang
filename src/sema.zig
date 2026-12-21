@@ -173,6 +173,12 @@ pub const Type = union(enum) {
         if (expected == .slice and actual == .slice) {
             return expected.slice.is_const and !actual.slice.is_const and expected.slice.elem.*.eql(actual.slice.elem.*);
         }
+        if (expected == .slice and actual == .array) {
+            return expected.slice.elem.*.eql(actual.array.elem.*);
+        }
+        if (expected == .str and actual == .array) {
+            return isU8(actual.array.elem.*);
+        }
         if (expected == .pointer and actual == .pointer) {
             return expected.pointer.is_const and !actual.pointer.is_const and expected.pointer.elem.*.eql(actual.pointer.elem.*);
         }
@@ -1982,6 +1988,12 @@ pub const Sema = struct {
                         },
                         .int, .error_set => {},
                         .float => {},
+                        .array => |a| {
+                            if (!isU8(a.elem.*)) {
+                                const d = try self.typeDesc(t);
+                                return self.fail(args[0].loc, "'std.io.println' does not support type '{s}'", .{d});
+                            }
+                        },
                         .void => return self.fail(args[0].loc, "'std.io.println' cannot print a void value", .{}),
                         else => {
                             const d = try self.typeDesc(t);
@@ -2683,6 +2695,39 @@ test "sema accepts allocator alloc and free" {
     );
     defer ts.deinit();
     try std.testing.expect(ts.sema.diagnostic == null);
+}
+
+test "sema accepts implicit array decay and rejects mismatched elements" {
+    var ts = try TestSema.run(std.testing.allocator,
+        \\fn total(xs: []const i32) i32 {
+        \\    var s: i32 = 0
+        \\    for xs as x: i32 {
+        \\        s += x
+        \\    }
+        \\    return s
+        \\}
+        \\fn main() void {
+        \\    const nums: [3]i32 = .{ 1, 2, 3 }
+        \\    std.io.println(total(nums))
+        \\    const msg: [3]u8 = .{ 65, 66, 67 }
+        \\    std.io.println(msg)
+        \\    var s: []const u8 = msg
+        \\    std.io.println(s)
+        \\}
+        \\
+    );
+    defer ts.deinit();
+    try std.testing.expect(ts.sema.diagnostic == null);
+    try expectSemaError(
+        \\fn total(xs: []const i32) i32 {
+        \\    return 0
+        \\}
+        \\fn main() void {
+        \\    const nums: [3]u8 = .{ 1, 2, 3 }
+        \\    std.io.println(total(nums))
+        \\}
+        \\
+    , "expected type '[]const i32', found '[3]u8'");
 }
 
 test "sema accepts undefined with expected type and rejects inference" {
