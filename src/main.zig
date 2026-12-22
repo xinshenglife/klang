@@ -60,6 +60,7 @@ fn parseBuildOptions(args: []const []const u8, stderr: *Io.Writer) !?driver.Buil
                 try stderr.print("error: invalid optimize mode '{s}' (expected Debug, ReleaseSafe, ReleaseFast, ReleaseSmall)\n", .{val});
                 return null;
             }
+            opts.optimize_explicit = true;
         } else {
             try stderr.print("error: unknown build flag '{s}'\n", .{arg});
             return null;

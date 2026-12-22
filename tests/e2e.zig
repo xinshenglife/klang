@@ -81,6 +81,11 @@ fn exeRel(arena: std.mem.Allocator) ![]const u8 {
     return std.fmt.allocPrint(arena, ".klang/out/myapp{s}", .{suffix});
 }
 
+fn exeRelNamed(arena: std.mem.Allocator, name: []const u8) ![]const u8 {
+    const suffix = if (builtin.os.tag == .windows) ".exe" else "";
+    return std.fmt.allocPrint(arena, ".klang/out/{s}{s}", .{ name, suffix });
+}
+
 fn writeProject(tmp: *std.testing.TmpDir, source: []const u8) !void {
     try tmp.dir.writeFile(io, .{ .sub_path = "klang.mod", .data = hello_mod });
     try tmp.dir.writeFile(io, .{ .sub_path = "main.klang", .data = source });
@@ -5053,6 +5058,94 @@ test "e2e: interface value construction and dynamic Self dispatch" {
         \\
     ;
     try expectBuildError(arena, &tmp, nested_self, "nested 'Self'");
+}
+
+test "e2e: build.klang directives and extra executables" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try writeNested(tmp.dir, "klang.mod", "module github.com/user1/build65\nversion v1.0.0\n");
+    try writeNested(tmp.dir, "main.klang",
+        \\fn main() void {
+        \\    std.io.println("main")
+        \\}
+        \\
+    );
+    try writeNested(tmp.dir, "tool.klang",
+        \\fn main() void {
+        \\    std.io.println("tool")
+        \\}
+        \\
+    );
+    try writeNested(tmp.dir, "build.klang",
+        \\fn main() void {
+        \\    std.io.println("name custom")
+        \\    std.io.println("optimize ReleaseFast")
+        \\    std.io.println("extra-exe tool tool.klang")
+        \\}
+        \\
+    );
+    const res = try runKlang(arena, tmp.dir, &.{"build"});
+    defer gpa.free(res.stdout);
+    defer gpa.free(res.stderr);
+    try expectExit(res, 0);
+    try tmp.dir.access(io, ".klang/out/custom.ll", .{});
+    try tmp.dir.access(io, ".klang/out/custom.obj", .{});
+    try tmp.dir.access(io, try exeRelNamed(arena, "custom"), .{});
+    try tmp.dir.access(io, ".klang/out/tool.ll", .{});
+    try tmp.dir.access(io, ".klang/out/tool.obj", .{});
+    try tmp.dir.access(io, try exeRelNamed(arena, "tool"), .{});
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, try exeRelNamed(arena, "build65"), .{}));
+
+    const run_res = try runKlang(arena, tmp.dir, &.{"run"});
+    defer gpa.free(run_res.stdout);
+    defer gpa.free(run_res.stderr);
+    try expectExit(run_res, 0);
+    try std.testing.expectEqualStrings("main\n", try normalizeNewlines(arena, run_res.stdout));
+
+    try writeNested(tmp.dir, "build.klang",
+        \\fn main() void {
+        \\    std.io.println("bogus x")
+        \\}
+        \\
+    );
+    try expectProjectBuildError(arena, &tmp, "unknown build directive 'bogus'");
+
+    try writeNested(tmp.dir, "build.klang",
+        \\fn main() void {
+        \\    std.io.println("optimize Fast")
+        \\}
+        \\
+    );
+    try expectProjectBuildError(arena, &tmp, "invalid optimize mode 'Fast'");
+
+    try writeNested(tmp.dir, "build.klang",
+        \\fn main() void {
+        \\    std.io.println("extra-exe tool missing.klang")
+        \\}
+        \\
+    );
+    try expectProjectBuildError(arena, &tmp, "extra-exe main file 'missing.klang' not found");
+
+    try writeNested(tmp.dir, "build.klang",
+        \\fn main() void {
+        \\    std.io.println("name bad/name")
+        \\}
+        \\
+    );
+    try expectProjectBuildError(arena, &tmp, "invalid artifact name 'bad/name'");
+
+    try writeNested(tmp.dir, "build.klang",
+        \\fn main() void {
+        \\    const x = nope
+        \\    std.io.println(x)
+        \\}
+        \\
+    );
+    try expectProjectBuildError(arena, &tmp, "undefined identifier 'nope'");
 }
 
 test "e2e: run std.thread spawn and join" {
