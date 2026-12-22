@@ -8646,3 +8646,120 @@ test "e2e: internal klang function ABI across modules" {
     try expectExit(bad_res, 1);
     try expectContains(bad_res.stderr, "cannot have a body");
 }
+
+test "e2e: std.iter reductions string time containers and target restrictions" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\const E = error{Bad}
+        \\fn add(acc: i64, x: i64) i64 {
+        \\    return acc + x
+        \\}
+        \\fn is_even(x: i64) bool {
+        \\    return x % 2 == 0
+        \\}
+        \\fn worker(x: i32) Result(void, E) {
+        \\    return .{ .ok = void }
+        \\}
+        \\fn main() void {
+        \\    const a: [4]i64 = .{ 1, 2, 3, 4 }
+        \\    std.io.println(std.iter.fold(a, 0, add))
+        \\    std.io.println(std.iter.any(a, is_even))
+        \\    std.io.println(std.iter.all(a, is_even))
+        \\    std.io.println(std.iter.count(a))
+        \\    const m = std.iter.map(a, fn(x: i64) i64 { return x * 2 })
+        \\    std.io.println(std.iter.fold(m, 0, add))
+        \\    std.io.println(std.iter.any(1..3, is_even))
+        \\    std.io.println(std.string.eql("abc", "abc"))
+        \\    std.io.println(std.string.eql("abc", "abd"))
+        \\    std.io.println(std.string.startsWith("hello", "he"))
+        \\    std.io.println(std.string.endsWith("hello", "lo"))
+        \\    std.io.println(std.string.eql("", ""))
+        \\    std.time.sleep(1)
+        \\    std.io.println(std.time.timestamp() > 0)
+        \\    var list = std.ArrayList(i32).init(std.heap.page_allocator)
+        \\    const r1 = list.append(3)
+        \\    const r2 = list.append(7)
+        \\    const idx = list.indexOf(7)
+        \\    switch (idx) {
+        \\        .some => |i| {
+        \\            std.io.println(i)
+        \\        },
+        \\        .none => {
+        \\            std.io.println(-1)
+        \\        },
+        \\    }
+        \\    std.io.println(list.contains(3))
+        \\    std.io.println(list.contains(9))
+        \\    list.deinit()
+        \\    const t = std.thread.spawn(worker, .{ 1 })
+        \\    switch (t) {
+        \\        .ok => |h| {
+        \\            h.detach()
+        \\        },
+        \\        .err => {
+        \\            std.io.println("spawn failed")
+        \\        },
+        \\    }
+        \\    std.time.sleep(5)
+        \\}
+        \\
+    ;
+    try expectRunOutput(arena, &tmp, src,
+        \\10
+        \\true
+        \\false
+        \\4
+        \\20
+        \\true
+        \\true
+        \\false
+        \\true
+        \\true
+        \\true
+        \\true
+        \\1
+        \\true
+        \\false
+        \\
+    );
+
+    const bad_string =
+        \\fn main() void {
+        \\    std.io.println(std.string.eql("a", 1))
+        \\}
+        \\
+    ;
+    try expectBuildError(arena, &tmp, bad_string, "expects string arguments");
+
+    const restricted_thread =
+        \\const E = error{Bad}
+        \\fn worker(x: i32) Result(void, E) {
+        \\    return .{ .ok = void }
+        \\}
+        \\fn main() void {
+        \\    const t = std.thread.spawn(worker, .{ 1 })
+        \\    switch (t) {
+        \\        .ok => |h| {
+        \\            const r = h.join()
+        \\            switch (r) {
+        \\                .ok => std.io.println("ok"),
+        \\                .err => std.io.println("err"),
+        \\            }
+        \\        },
+        \\        .err => std.io.println("spawn err"),
+        \\    }
+        \\}
+        \\
+    ;
+    try writeNested(tmp.dir, "main.klang", restricted_thread);
+    const res = try runKlang(arena, tmp.dir, &.{ "build", "-Dtarget=wasm32-freestanding" });
+    defer gpa.free(res.stdout);
+    defer gpa.free(res.stderr);
+    try expectExit(res, 1);
+    try expectContains(res.stderr, "not supported on wasm32/freestanding targets");
+}

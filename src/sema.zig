@@ -51,7 +51,7 @@ pub const FuncType = struct {
     ret: Type,
 };
 
-pub const IterKind = enum { zip, enumerate, filter, map, take, skip };
+pub const IterKind = enum { source, zip, enumerate, filter, map, take, skip };
 
 pub const IterSourceKind = enum { slice, range, custom };
 
@@ -369,6 +369,8 @@ pub const CallTarget = union(enum) {
     array_list_ensure_unused_capacity: Type,
     array_list_resize: Type,
     array_list_shrink: Type,
+    array_list_index_of: Type,
+    array_list_contains: Type,
     array_list_unmanaged_init: Type,
     array_list_unmanaged_append: Type,
     array_list_unmanaged_append_slice: Type,
@@ -395,10 +397,20 @@ pub const CallTarget = union(enum) {
     iter_map,
     iter_take,
     iter_skip,
+    iter_fold: struct { iter_ty: Type, acc_ty: Type },
+    iter_any: struct { iter_ty: Type },
+    iter_all: struct { iter_ty: Type },
+    iter_count: struct { iter_ty: Type },
+    time_timestamp,
+    time_sleep,
+    string_eql,
+    string_starts_with,
+    string_ends_with,
     iter_self,
     iter_next: *const IterInfo,
     thread_spawn,
     thread_join,
+    thread_detach,
     task_spawn,
     task_join,
     mutex_init,
@@ -4639,7 +4651,54 @@ pub const Sema = struct {
                 if (std.mem.eql(u8, name, "map")) return self.checkIterMap(expr, args);
                 if (std.mem.eql(u8, name, "take")) return self.checkIterTake(expr, args);
                 if (std.mem.eql(u8, name, "skip")) return self.checkIterSkip(expr, args);
-                return self.fail(expr.loc, "std.iter has no method '{s}' (supported: zip, enumerate, filter, map, take, skip)", .{name});
+                if (std.mem.eql(u8, name, "fold")) return self.checkIterFold(expr, args);
+                if (std.mem.eql(u8, name, "any")) return self.checkIterAnyAll(expr, args, "any", true);
+                if (std.mem.eql(u8, name, "all")) return self.checkIterAnyAll(expr, args, "all", false);
+                if (std.mem.eql(u8, name, "count")) return self.checkIterCount(expr, args);
+                return self.fail(expr.loc, "std.iter has no method '{s}' (supported: zip, enumerate, filter, map, take, skip, fold, any, all, count)", .{name});
+            }
+            if (rf.base.kind == .ident and std.mem.eql(u8, rf.base.kind.ident, "std") and std.mem.eql(u8, rf.name, "time")) {
+                if (std.mem.eql(u8, name, "timestamp")) {
+                    if (args.len != 0) return self.fail(expr.loc, "'std.time.timestamp' expects 0 arguments, found {d}", .{args.len});
+                    try self.checked.call_targets.put(self.allocator, expr, .time_timestamp);
+                    return .{ .int = .{ .signed = true, .bits = 64 } };
+                }
+                if (std.mem.eql(u8, name, "sleep")) {
+                    if (args.len != 1) return self.fail(expr.loc, "'std.time.sleep' expects 1 argument, found {d}", .{args.len});
+                    _ = try self.checkExprWith(args[0], .{ .int = .{ .signed = true, .bits = 64 } });
+                    try self.checked.call_targets.put(self.allocator, expr, .time_sleep);
+                    return .void;
+                }
+                return self.fail(expr.loc, "std.time has no method '{s}' (supported: timestamp, sleep)", .{name});
+            }
+            if (rf.base.kind == .ident and std.mem.eql(u8, rf.base.kind.ident, "std") and std.mem.eql(u8, rf.name, "string")) {
+                const op_kind: ?CallTarget = if (std.mem.eql(u8, name, "eql"))
+                    .string_eql
+                else if (std.mem.eql(u8, name, "startsWith"))
+                    .string_starts_with
+                else if (std.mem.eql(u8, name, "endsWith"))
+                    .string_ends_with
+                else
+                    null;
+                if (op_kind) |ct| {
+                    if (args.len != 2) return self.fail(expr.loc, "'std.string.{s}' expects 2 arguments, found {d}", .{ name, args.len });
+                    for (args, 0..) |a, ai| {
+                        const at = try self.checkExpr(a, null);
+                        const is_str = switch (at) {
+                            .str => true,
+                            .slice => |sl| isU8(sl.elem.*),
+                            else => false,
+                        };
+                        if (!is_str) {
+                            const d = try self.typeDesc(at);
+                            return self.fail(a.loc, "'std.string.{s}' expects string arguments, found '{s}'", .{ name, d });
+                        }
+                        _ = ai;
+                    }
+                    try self.checked.call_targets.put(self.allocator, expr, ct);
+                    return .bool_t;
+                }
+                return self.fail(expr.loc, "std.string has no method '{s}' (supported: eql, startsWith, endsWith)", .{name});
             }
             if (rf.base.kind == .ident and std.mem.eql(u8, rf.base.kind.ident, "std") and std.mem.eql(u8, rf.name, "io")) {
                 if (std.mem.eql(u8, name, "println") or std.mem.eql(u8, name, "print")) {
@@ -4929,6 +4988,11 @@ pub const Sema = struct {
                 info.* = .{ .ok = try self.allocType(ok_ty), .err = try self.allocType(err_ty) };
                 return .{ .result_t = info };
             }
+            if (!is_task and std.mem.eql(u8, name, "detach")) {
+                if (args.len != 0) return self.fail(expr.loc, "'detach' expects 0 arguments, found {d}", .{args.len});
+                try self.checked.call_targets.put(self.allocator, expr, .thread_detach);
+                return .void;
+            }
             return self.fail(expr.loc, "{s} has no method '{s}'", .{ if (is_task) "Task" else "Thread", name });
         }
         if (recv_ty == .struct_t) {
@@ -4999,6 +5063,26 @@ pub const Sema = struct {
                 _ = try self.checkExprWith(args[0], usize_ty);
                 try self.checked.call_targets.put(self.allocator, expr, .{ .array_list_get = elem });
                 return elem;
+            }
+            if (std.mem.eql(u8, name, "indexOf") or std.mem.eql(u8, name, "contains")) {
+                if (args.len != 1) return self.fail(expr.loc, "'ArrayListUnmanaged.{s}' expects 1 argument, found {d}", .{ name, args.len });
+                const comparable = switch (elem) {
+                    .int, .bool_t, .float, .pointer => true,
+                    else => false,
+                };
+                if (!comparable) {
+                    const d = try self.typeDesc(elem);
+                    return self.fail(expr.loc, "'ArrayListUnmanaged.{s}' does not support element type '{s}'", .{ name, d });
+                }
+                _ = try self.checkExprWith(args[0], elem);
+                if (std.mem.eql(u8, name, "indexOf")) {
+                    try self.checked.call_targets.put(self.allocator, expr, .{ .array_list_index_of = elem });
+                    const info = try self.allocator.create(OptionalInfo);
+                    info.* = .{ .payload = try self.allocType(usize_ty) };
+                    return .{ .optional_t = info };
+                }
+                try self.checked.call_targets.put(self.allocator, expr, .{ .array_list_contains = elem });
+                return .bool_t;
             }
             if (std.mem.eql(u8, name, "set")) {
                 if (args.len != 2) return self.fail(expr.loc, "'ArrayListUnmanaged.set' expects 2 arguments, found {d}", .{args.len});
@@ -5120,6 +5204,26 @@ pub const Sema = struct {
                 _ = try self.checkExprWith(args[0], .{ .int = .{ .signed = false, .bits = 64 } });
                 try self.checked.call_targets.put(self.allocator, expr, .{ .array_list_get = elem });
                 return elem;
+            }
+            if (std.mem.eql(u8, name, "indexOf") or std.mem.eql(u8, name, "contains")) {
+                if (args.len != 1) return self.fail(expr.loc, "'ArrayList.{s}' expects 1 argument, found {d}", .{ name, args.len });
+                const comparable = switch (elem) {
+                    .int, .bool_t, .float, .pointer => true,
+                    else => false,
+                };
+                if (!comparable) {
+                    const d = try self.typeDesc(elem);
+                    return self.fail(expr.loc, "'ArrayList.{s}' does not support element type '{s}'", .{ name, d });
+                }
+                _ = try self.checkExprWith(args[0], elem);
+                if (std.mem.eql(u8, name, "indexOf")) {
+                    try self.checked.call_targets.put(self.allocator, expr, .{ .array_list_index_of = elem });
+                    const info = try self.allocator.create(OptionalInfo);
+                    info.* = .{ .payload = try self.allocType(.{ .int = .{ .signed = false, .bits = 64 } }) };
+                    return .{ .optional_t = info };
+                }
+                try self.checked.call_targets.put(self.allocator, expr, .{ .array_list_contains = elem });
+                return .bool_t;
             }
             if (std.mem.eql(u8, name, "set")) {
                 if (args.len != 2) return self.fail(expr.loc, "'ArrayList.set' expects 2 arguments, found {d}", .{args.len});
@@ -6238,6 +6342,74 @@ pub const Sema = struct {
 
     fn checkIterSkip(self: *Sema, expr: *const ast.Expr, args: []const *ast.Expr) error{ Semantic, OutOfMemory }!Type {
         return self.checkIterCountOp(expr, args, "skip", .skip);
+    }
+
+    fn checkIterFold(self: *Sema, expr: *const ast.Expr, args: []const *ast.Expr) error{ Semantic, OutOfMemory }!Type {
+        if (args.len != 3) return self.fail(expr.loc, "'std.iter.fold' expects 3 arguments, found {d}", .{args.len});
+        const sa = (try self.resolveIterSource(args[0])) orelse {
+            const d = try self.typeDesc(self.checked.exprType(args[0]));
+            return self.fail(args[0].loc, "'std.iter.fold' expects an array, slice, or string argument, found '{s}'", .{d});
+        };
+        const init_ty = try self.checkExpr(args[1], null);
+        if (init_ty == .void) return self.fail(args[1].loc, "'std.iter.fold' initial value cannot be 'void'", .{});
+        const ft_val = try self.checkExpr(args[2], null);
+        if (ft_val != .func_t) {
+            const d = try self.typeDesc(ft_val);
+            return self.fail(args[2].loc, "'std.iter.fold' requires a function value as third argument, found '{s}'", .{d});
+        }
+        const ft = ft_val.func_t;
+        if (ft.params.len != 2 or !ft.params[0].eql(init_ty) or !ft.params[1].eql(sa.info.elem.*)) {
+            const d1 = try self.typeDesc(init_ty);
+            const d2 = try self.typeDesc(sa.info.elem.*);
+            return self.fail(args[2].loc, "'std.iter.fold' function must take arguments of types '{s}' and '{s}'", .{ d1, d2 });
+        }
+        if (!ft.ret.eql(init_ty)) {
+            const d1 = try self.typeDesc(init_ty);
+            const d2 = try self.typeDesc(ft.ret);
+            return self.fail(args[2].loc, "'std.iter.fold' function must return '{s}', found '{s}'", .{ d1, d2 });
+        }
+        const iter_ty = try self.makeIterType(.source, sa, null, null, sa.info.elem.*);
+        try self.checked.call_targets.put(self.allocator, expr, .{ .iter_fold = .{ .iter_ty = iter_ty, .acc_ty = init_ty } });
+        return init_ty;
+    }
+
+    fn checkIterAnyAll(self: *Sema, expr: *const ast.Expr, args: []const *ast.Expr, name: []const u8, is_any: bool) error{ Semantic, OutOfMemory }!Type {
+        if (args.len != 2) return self.fail(expr.loc, "'std.iter.{s}' expects 2 arguments, found {d}", .{ name, args.len });
+        const sa = (try self.resolveIterSource(args[0])) orelse {
+            const d = try self.typeDesc(self.checked.exprType(args[0]));
+            return self.fail(args[0].loc, "'std.iter.{s}' expects an array, slice, or string argument, found '{s}'", .{ name, d });
+        };
+        const ft_val = try self.checkExpr(args[1], null);
+        if (ft_val != .func_t) {
+            const d = try self.typeDesc(ft_val);
+            return self.fail(args[1].loc, "'std.iter.{s}' requires a function value as second argument, found '{s}'", .{ name, d });
+        }
+        const ft = ft_val.func_t;
+        if (ft.params.len != 1 or !ft.params[0].eql(sa.info.elem.*)) {
+            const d1 = try self.typeDesc(sa.info.elem.*);
+            return self.fail(args[1].loc, "'std.iter.{s}' function must take exactly one argument of type '{s}'", .{ name, d1 });
+        }
+        if (ft.ret != .bool_t) {
+            return self.fail(args[1].loc, "'std.iter.{s}' function must return 'bool'", .{name});
+        }
+        const iter_ty = try self.makeIterType(.source, sa, null, null, sa.info.elem.*);
+        if (is_any) {
+            try self.checked.call_targets.put(self.allocator, expr, .{ .iter_any = .{ .iter_ty = iter_ty } });
+        } else {
+            try self.checked.call_targets.put(self.allocator, expr, .{ .iter_all = .{ .iter_ty = iter_ty } });
+        }
+        return .bool_t;
+    }
+
+    fn checkIterCount(self: *Sema, expr: *const ast.Expr, args: []const *ast.Expr) error{ Semantic, OutOfMemory }!Type {
+        if (args.len != 1) return self.fail(expr.loc, "'std.iter.count' expects 1 argument, found {d}", .{args.len});
+        const sa = (try self.resolveIterSource(args[0])) orelse {
+            const d = try self.typeDesc(self.checked.exprType(args[0]));
+            return self.fail(args[0].loc, "'std.iter.count' expects an array, slice, or string argument, found '{s}'", .{d});
+        };
+        const iter_ty = try self.makeIterType(.source, sa, null, null, sa.info.elem.*);
+        try self.checked.call_targets.put(self.allocator, expr, .{ .iter_count = .{ .iter_ty = iter_ty } });
+        return .{ .int = .{ .signed = false, .bits = 64 } };
     }
 
     fn checkAllocatorDupe(self: *Sema, expr: *const ast.Expr, args: []const *ast.Expr) error{ Semantic, OutOfMemory }!Type {
@@ -7827,10 +7999,10 @@ test "sema rejects unknown method on Thread" {
         \\        .ok => |h| h,
         \\        .err => |e| return,
         \\    }
-        \\    handle.detach()
+        \\    handle.bogus()
         \\}
         \\
-    , "Thread has no method 'detach'");
+    , "Thread has no method 'bogus'");
 }
 
 test "sema accepts std.task spawn and join" {
