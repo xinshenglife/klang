@@ -96,6 +96,7 @@ const Gen = struct {
     trampolines: std.ArrayList([]const u8) = .empty,
     next_tramp_id: usize = 0,
     self_fn_init: ?struct { name: []const u8, alloca: []const u8 } = null,
+    dbg_id: usize = 0,
 
     fn newTemp(self: *Gen) ![]const u8 {
         const id = self.val_counter;
@@ -6485,13 +6486,35 @@ const Gen = struct {
         }
 
         if (self.is_main) {
-            try self.funcs.print(self.allocator, "define i32 @main() {{\nentry:\n", .{});
+            try self.funcs.print(self.allocator, "define i32 @main() !dbg !{d} {{\nentry:\n", .{self.dbg_id});
         } else {
             const rt = try self.llvmTypeAlloc(info.ret);
-            try self.funcs.print(self.allocator, "define {s} @{s}({s}) {{\nentry:\n", .{ rt, info.symbol, sig.items });
+            try self.funcs.print(self.allocator, "define {s} @{s}({s}) !dbg !{d} {{\nentry:\n", .{ rt, info.symbol, sig.items, self.dbg_id });
         }
         try self.funcs.appendSlice(self.allocator, self.allocas.items);
-        try self.funcs.appendSlice(self.allocator, self.body.items);
+        if (self.dbg_id != 0) {
+            var patched: std.ArrayList(u8) = .empty;
+            const text = self.body.items;
+            var start: usize = 0;
+            while (start < text.len) {
+                const end = std.mem.indexOfScalarPos(u8, text, start, '\n') orelse text.len;
+                const line = text[start..end];
+                const is_call = std.mem.indexOf(u8, line, "call ") != null and
+                    std.mem.indexOf(u8, line, "!dbg") == null and
+                    std.mem.indexOf(u8, line, "asm ") == null and
+                    !std.mem.startsWith(u8, line, ";");
+                if (is_call) {
+                    try patched.print(self.allocator, "{s}, !dbg !{d}", .{ line, 1000 + self.dbg_id });
+                } else {
+                    try patched.appendSlice(self.allocator, line);
+                }
+                if (end < text.len) try patched.append(self.allocator, '\n');
+                start = end + 1;
+            }
+            try self.funcs.appendSlice(self.allocator, patched.items);
+        } else {
+            try self.funcs.appendSlice(self.allocator, self.body.items);
+        }
         try self.funcs.appendSlice(self.allocator, "}\n\n");
     }
 };
@@ -6523,6 +6546,7 @@ pub fn emit(allocator: std.mem.Allocator, checked: *const sema.Checked, program:
     }
     for (checked.func_asts, 0..) |func, i| {
         if (checked.funcs[i].is_extern and !checked.funcs[i].is_extern_export) continue;
+        gen.dbg_id = 10 + i;
         try gen.genFunc(func, &checked.funcs[i]);
     }
 
@@ -6915,5 +6939,20 @@ pub fn emit(allocator: std.mem.Allocator, checked: *const sema.Checked, program:
     try out.appendSlice(allocator, "\ndeclare i32 @printf(ptr, ...)\ndeclare i32 @puts(ptr)\ndeclare i32 @putchar(i32)\ndeclare void @exit(i32)\ndeclare ptr @malloc(i64)\ndeclare ptr @realloc(ptr, i64)\ndeclare void @free(ptr)\ndeclare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)\ndeclare void @llvm.memmove.p0.p0.i64(ptr, ptr, i64, i1)\ndeclare i32 @pthread_create(ptr, ptr, ptr, ptr)\ndeclare i32 @pthread_join(i64, ptr)\ndeclare i32 @pthread_mutex_init(ptr, ptr)\ndeclare i32 @pthread_mutex_lock(ptr)\ndeclare i32 @pthread_mutex_unlock(ptr)\ndeclare i32 @pthread_mutex_destroy(ptr)\ndeclare i32 @pthread_mutex_trylock(ptr)\ndeclare i32 @pthread_cond_init(ptr, ptr)\ndeclare i32 @pthread_cond_wait(ptr, ptr)\ndeclare i32 @pthread_cond_signal(ptr)\ndeclare i32 @pthread_cond_broadcast(ptr)\ndeclare i32 @pthread_cond_destroy(ptr)\ndeclare ptr @calloc(i64, i64)\n\n");
     try out.appendSlice(allocator, gen.funcs.items);
     for (gen.trampolines.items) |tr| try out.appendSlice(allocator, tr);
+    try out.appendSlice(allocator, "!llvm.dbg.cu = !{!1}\n!llvm.module.flags = !{!3, !4}\n!0 = !DIFile(filename: \"");
+    try out.appendSlice(allocator, source_name);
+    try out.appendSlice(allocator,
+        \\", directory: ".")
+        \\!1 = distinct !DICompileUnit(language: DW_LANG_C99, file: !0, producer: "klang", isOptimized: false, runtimeVersion: 0, emissionKind: FullDebug, enums: !{}, retainedTypes: !{}, globals: !{}, imports: !{})
+        \\!2 = !DISubroutineType(types: !{})
+        \\!3 = !{i32 7, !"Dwarf Version", i32 4}
+        \\!4 = !{i32 2, !"Debug Info Version", i32 3}
+        \\
+    );
+    for (checked.func_asts, 0..) |func, i| {
+        if (checked.funcs[i].is_extern and !checked.funcs[i].is_extern_export) continue;
+        try out.print(allocator, "!{d} = distinct !DISubprogram(name: \"{s}\", scope: !1, file: !0, line: 1, type: !2, scopeLine: 1, spFlags: DISPFlagDefinition, unit: !1, retainedNodes: !{{}})\n", .{ 10 + i, func.name });
+        try out.print(allocator, "!{d} = !DILocation(line: 1, column: 1, scope: !{d})\n", .{ 1000 + 10 + i, 10 + i });
+    }
     return out.toOwnedSlice(allocator);
 }

@@ -4,9 +4,9 @@
 
 ## 目标
 
-按 `docs/spec-v1.1.md` 实现 klang 语言编译器与工具链。当前处于里程碑 66：Zig 0.17.1 实现，进程内 LLVM-C API 完成 IR 解析/验证/优化/目标文件生成，`zig cc` 负责链接；在里程碑 65 基础上支持外部函数声明、C ABI 导出、内联汇编与静态库跨模块链接消费。
+按 `docs/spec-v1.1.md` 实现 klang 语言编译器与工具链。当前处于里程碑 67：Zig 0.17.1 实现，进程内 LLVM-C API 完成 IR 解析/验证/优化/目标文件生成，`zig cc` 负责链接；在里程碑 66 基础上支持 DWARF 调试信息生成。
 
-## 边界（里程碑 66 已实现）
+## 边界（里程碑 67 已实现）
 
 - 类型：`void`、`bool`、`i8/i16/i32/i64/i128`、`u8/u16/u32/u64/u128`、`usize`(=u64)、`isize`(=i64)、`f16/f32/f64/f128`、`[]const u8`（字符串/字节切片）、`[N]T`、`[]T`/`[]const T`、`*T`/`*const T`、函数类型 `fn(T1, T2) R`、元组类型 `(T1, T2)`、命名结构体、错误集 `error{...}` 与并集 `A | B`、`Result(T, E)`、`Optional(T)`、`interface` 类型。
 - 顶层声明：`const Name = struct { field: Type, ... }`、`const Name = struct(comptime T: type) { ... }`、`const Name = error{Tag, ...}`、`interface Name { fn method(self: *Self, ...) Ret ... }`、`interface Name(comptime T: type) { ... }`、函数；接收者方法语法 `fn (self: T) name(...) Ret { ... }` 等价于首参 `self: T` 的普通函数；同名方法可按接收者类型区分。
@@ -48,6 +48,7 @@
 - 构建脚本：项目根目录 `build.klang` 在 `klang build` 与 `klang run` 前作为独立 klang 程序编译运行（不纳入模块源文件），其 stdout 行作为构建指令（空行与 `#` 开头注释忽略）：`name <artifact>` 覆盖产物名（仅字母/数字/`_`/`-`）、`optimize <Debug|ReleaseSafe|ReleaseFast|ReleaseSmall>` 设置默认优化级别（CLI `-Doptimize` 优先）、`target <triple>` 校验并设置默认目标（CLI `-Dtarget` 优先）、`extra-exe <name> <main_file>` 定义额外可执行产物（该主文件从主构建排除，额外产物由该主文件加其余根源文件与依赖编译生成 `<name>.ll/.obj/<name>.exe`）、`link-lib <path>` 将静态库路径传给 `zig cc` 链接；未知指令、非法参数、重复/缺失 token、缺失额外主文件、构建脚本编译失败或非零退出均报错。
 - C 互操作与 ABI：支持顶层 `extern fn name(params) Ret` 外部函数声明（C ABI，无隐藏 `env` 参数，LLVM `declare` 外部符号，支持 `pub`，参数/返回支持基础类型与指针，内置运行时符号如 `puts`/`malloc`/`free`/`realloc`/`memcpy`/`memmove` 不重复声明；外部函数不可作函数值或方法/comptime/泛型）；支持 `extern fn name(params) Ret { ... }` 导出 C ABI 函数（定义无隐藏 `env` 参数，静态库构建时以原名导出供跨模块/外部调用）；支持内联汇编表达式 `asm("...")`（生成 `call void asm sideeffect "<...>", ""()`，要求单个字符串字面量参数，无输入/输出约束）；库产物通过 `build.klang` 的 `link-lib <path>` 与 `extern fn` 声明被其他项目链接消费（如库项目 `lib.klang` 中 `pub extern fn` 导出、消费项目链接 `.klang/out/<lib>.lib`/`.a`）。
 - 产物目录 `.klang/out/`：可执行项目生成 `<name>.ll`、`<name>.obj`、`<name>.exe`；仅含 `lib.klang` 且无 `main.klang` 时 `klang build` 生成 `<name>.ll`、`<name>.obj` 与静态库 `<name>.lib`（Windows）或 `<name>.a`（其他平台，`zig ar rcs`），不要求 `main` 函数（模块路径最后一段为 `<name>`）；`klang run` 仍要求 `main.klang`。
+- 调试信息：`src/codegen.zig` 为每个模块生成 LLVM 调试元数据（`!llvm.dbg.cu`、`!llvm.module.flags` 的 `Dwarf Version`/`Debug Info Version`、`DICompileUnit`/`DIFile`/`DISubroutineType`/`DISubprogram`/`DILocation`），函数定义与调用指令附带 `!dbg` 位置；目标文件（如 ELF 目标）包含 `.debug_info` 等 DWARF 段。
 - 后端：`src/codegen.zig` 生成 LLVM IR 文本（结构体命名类型、切片 `{ptr,i64}`、`Result`/`Optional` 标签结构、接口 `%klang.iface.*`/`%klang.vtable.*`、vtable 全局与 thunk、`switch` 分支链、`for` 循环与 defer 清理、整数转换范围检查），`src/llvm_c.zig` 通过 LLVM-C API 解析、验证、运行优化 pass 并生成目标文件，`src/driver.zig` 调用 `zig cc` 链接。
 - 构建参数：`build`/`run`/`test` 支持 `-Doptimize=Debug|ReleaseSafe|ReleaseFast|ReleaseSmall`（默认 `Debug`，分别使用 LLVM codegen 级别 0/2/3/2 与 pass 串 `mem2reg,instcombine<no-verify-fixpoint>,simplifycfg`/`default<O2>`/`default<O3>`/`default<O2>`）与 `-Dtarget=<arch>-<os>[-<abi>]`（支持 `x86_64`/`x86`/`aarch64`/`arm`/`riscv64`/`wasm32`；`linux`/`windows`/`macos`/`freestanding`；`gnu`/`musl`/`none`/`msvc`）；显式目标通过 LLVM-C 初始化 X86/AArch64/ARM/RISCV/WebAssembly 目标并用 `zig cc -target <target>` 链接；非法参数或未知目标报错。
 - 工具链命令：`klang vet` 对当前项目（含依赖）执行解析与语义检查但不写产物；`klang doc [pkg]` 输出当前项目、子包或依赖包的声明签名；`klang list` 输出模块版本、`require` 与 `alias` 映射；`klang mod download` 校验本地依赖缓存并更新 `klang.lock`（不联网）；`klang mod tidy` 扫描项目（含测试文件）`import`，删除未使用的 `require`/`alias`，规范化重写 `klang.mod` 并校验缓存刷新 `klang.lock`（不联网补齐缺失依赖）。

@@ -5242,6 +5242,43 @@ test "e2e: extern functions, inline asm, and static library consumption" {
     try expectProjectBuildError(arena, &tmp, "'asm' requires a string literal");
 }
 
+test "e2e: DWARF debug info generation" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try writeProject(&tmp,
+        \\fn add(a: i32, b: i32) i32 {
+        \\    return a + b
+        \\}
+        \\fn main() void {
+        \\    std.io.println(add(2, 3))
+        \\}
+        \\
+    );
+    const res = try runKlang(arena, tmp.dir, &.{"build"});
+    defer gpa.free(res.stdout);
+    defer gpa.free(res.stderr);
+    try expectExit(res, 0);
+    const ir = try tmp.dir.readFileAlloc(io, ".klang/out/myapp.ll", arena, .limited(1 << 20));
+    try expectContains(ir, "!llvm.dbg.cu = !{!1}");
+    try expectContains(ir, "!llvm.module.flags = !{!3, !4}");
+    try expectContains(ir, "Dwarf Version\", i32 4");
+    try expectContains(ir, "Debug Info Version\", i32 3");
+    try expectContains(ir, "DICompileUnit(language: DW_LANG_C99");
+    try expectContains(ir, "DISubprogram(name: \"main\"");
+    try expectContains(ir, "define i32 @main() !dbg !");
+
+    const linux_res = try runKlang(arena, tmp.dir, &.{ "build", "-Dtarget=x86_64-linux" });
+    defer gpa.free(linux_res.stdout);
+    defer gpa.free(linux_res.stderr);
+    try expectExit(linux_res, 0);
+    const obj = try tmp.dir.readFileAlloc(io, ".klang/out/myapp.obj", arena, .limited(1 << 22));
+    try expectContains(obj, ".debug_info");
+}
+
 test "e2e: run std.thread spawn and join" {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
