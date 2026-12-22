@@ -5847,6 +5847,83 @@ test "e2e: transitive dependency version conflict" {
     try expectContains(got.stderr, "dependency conflict for 'github.com/user1/beta': 'v1.2.5' and 'v1.3.0'");
 }
 
+test "e2e: dependency conflict resolution minimal version" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var cache = std.testing.tmpDir(.{});
+    defer cache.cleanup();
+    var path_buf: [4096]u8 = undefined;
+    const cache_len = try cache.dir.realPath(io, &path_buf);
+    const cache_path = try arena.dupe(u8, path_buf[0..cache_len]);
+
+    const kp = try testSigningKey();
+    const pk_bytes = kp.public_key.toBytes();
+    const pubkey_hex = try hexLower(arena, &pk_bytes);
+
+    const alpha_bundle = try makeBundle(arena, &.{
+        .{ .path = "klang.mod", .content = "module github.com/user1/alpha\nversion v1.0.0\nrequire (\n    github.com/user1/beta ^1.0.0\n)\n" },
+        .{ .path = "src/lib.klang", .content = "import github.com/user1/beta\npub fn value() i32 {\n    return beta.value() + 1\n}\n" },
+    });
+    const alpha_sig = try hexLower(arena, &(try kp.sign(alpha_bundle, null)).toBytes());
+    const gamma_bundle = try makeBundle(arena, &.{
+        .{ .path = "klang.mod", .content = "module github.com/user1/gamma\nversion v1.0.0\nrequire (\n    github.com/user1/beta >=1.1.0\n)\n" },
+        .{ .path = "src/lib.klang", .content = "import github.com/user1/beta\npub fn value() i32 {\n    return beta.value() + 2\n}\n" },
+    });
+    const gamma_sig = try hexLower(arena, &(try kp.sign(gamma_bundle, null)).toBytes());
+    const beta_versions = "v1.1.0\nv1.2.5\nv1.3.0\n";
+    const beta_versions_sig = try hexLower(arena, &(try kp.sign(beta_versions, null)).toBytes());
+    const beta_bundle = try makeBundle(arena, &.{
+        .{ .path = "klang.mod", .content = "module github.com/user1/beta\nversion v1.1.0\n" },
+        .{ .path = "src/lib.klang", .content = "pub fn value() i32 {\n    return 10\n}\n" },
+    });
+    const beta_sig = try hexLower(arena, &(try kp.sign(beta_bundle, null)).toBytes());
+    const routes = [_]TestRoute{
+        .{ .path = "/mod/github.com/user1/alpha/@v/v1.0.0.klpkg", .body = alpha_bundle },
+        .{ .path = "/mod/github.com/user1/alpha/@v/v1.0.0.sig", .body = alpha_sig },
+        .{ .path = "/mod/github.com/user1/gamma/@v/v1.0.0.klpkg", .body = gamma_bundle },
+        .{ .path = "/mod/github.com/user1/gamma/@v/v1.0.0.sig", .body = gamma_sig },
+        .{ .path = "/mod/github.com/user1/beta/versions", .body = beta_versions },
+        .{ .path = "/mod/github.com/user1/beta/versions.sig", .body = beta_versions_sig },
+        .{ .path = "/mod/github.com/user1/beta/@v/v1.1.0.klpkg", .body = beta_bundle },
+        .{ .path = "/mod/github.com/user1/beta/@v/v1.1.0.sig", .body = beta_sig },
+    };
+    var srv = try startTestServer(arena, 39178, &routes, 8);
+    const registry_url = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}", .{srv.port});
+    try writeNested(tmp.dir, "klang.mod",
+        \\module github.com/user1/app90
+        \\version v1.0.0
+        \\require (
+        \\    github.com/user1/alpha v1.0.0
+        \\    github.com/user1/gamma v1.0.0
+        \\)
+        \\
+    );
+    try writeNested(tmp.dir, "main.klang",
+        \\import github.com/user1/alpha
+        \\import github.com/user1/gamma
+        \\fn main() void {
+        \\    std.io.println(alpha.value() + gamma.value())
+        \\}
+        \\
+    );
+    const got = try runKlangEnvRegistry(arena, tmp.dir, &.{"get"}, cache_path, registry_url, pubkey_hex);
+    defer gpa.free(got.stdout);
+    defer gpa.free(got.stderr);
+    srv.thread.join();
+    srv.server.deinit(io);
+    try expectExit(got, 0);
+    const lock_text = try tmp.dir.readFileAlloc(io, "klang.lock", arena, .limited(1 << 20));
+    try expectContains(lock_text, "github.com/user1/beta v1.1.0 h1:");
+    const run_res = try runKlangEnv(arena, tmp.dir, &.{"run"}, cache_path);
+    defer gpa.free(run_res.stdout);
+    defer gpa.free(run_res.stderr);
+    try expectExit(run_res, 0);
+    try std.testing.expectEqualStrings("23\n", try normalizeNewlines(arena, run_res.stdout));
+}
+
 test "e2e: git dependency fetch via klang get" {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();

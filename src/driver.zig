@@ -745,6 +745,159 @@ fn resolveVersionRange(
     return best;
 }
 
+const ConstraintState = struct {
+    specs: std.ArrayList([]const u8) = .empty,
+    selected: []const u8 = "",
+};
+
+const ResolutionState = struct {
+    constraints: std.StringHashMapUnmanaged(ConstraintState) = .empty,
+    versions_cache: std.StringHashMapUnmanaged([]const []const u8) = .empty,
+};
+
+fn versionSatisfiesSpec(spec: []const u8, version_str: []const u8) bool {
+    if (semver.isExact(spec)) return std.mem.eql(u8, spec, version_str);
+    const ver = semver.parseVersion(version_str) orelse return false;
+    return semver.matchesRange(spec, ver);
+}
+
+fn findLockedVersionForSpecs(
+    arena: std.mem.Allocator,
+    io: Io,
+    cwd_dir: Io.Dir,
+    module: []const u8,
+    specs: []const []const u8,
+) !?[]const u8 {
+    if (try readFile(io, cwd_dir, "klang.lock", arena)) |lock_text| {
+        if (try lock_mod.parse(arena, lock_text)) |parsed| {
+            for (parsed.requires) |lr| {
+                if (!std.mem.eql(u8, lr.module, module)) continue;
+                var ok = true;
+                for (specs) |sp| {
+                    if (!versionSatisfiesSpec(sp, lr.version)) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if (ok) return lr.version;
+            }
+        }
+    }
+    return null;
+}
+
+fn fetchVersionsCached(
+    arena: std.mem.Allocator,
+    io: Io,
+    stderr: *Io.Writer,
+    res: *ResolutionState,
+    module: []const u8,
+) !?[]const []const u8 {
+    if (res.versions_cache.get(module)) |cached| return cached;
+    const base = registry_url orelse {
+        try stderr.print("error: version range for '{s}' requires KLANG_REGISTRY\n", .{module});
+        return null;
+    };
+    const versions = (try fetchRegistryVersions(arena, io, stderr, base, module)) orelse return null;
+    try res.versions_cache.put(arena, try arena.dupe(u8, module), versions);
+    return versions;
+}
+
+fn resolveTransitiveConstraint(
+    arena: std.mem.Allocator,
+    io: Io,
+    cwd_dir: Io.Dir,
+    stderr: *Io.Writer,
+    res: *ResolutionState,
+    module: []const u8,
+    spec: []const u8,
+    update_lock: bool,
+) !?struct { version: []const u8, changed: bool } {
+    var state = res.constraints.get(module) orelse ConstraintState{};
+    var already = false;
+    for (state.specs.items) |existing| {
+        if (std.mem.eql(u8, existing, spec)) {
+            already = true;
+            break;
+        }
+    }
+    if (already) return .{ .version = state.selected, .changed = false };
+    try state.specs.append(arena, spec);
+
+    var exact_version: ?[]const u8 = null;
+    for (state.specs.items) |sp| {
+        if (semver.isExact(sp)) {
+            if (exact_version) |ev| {
+                if (!std.mem.eql(u8, ev, sp)) {
+                    try stderr.print("error: dependency conflict for '{s}': '{s}' and '{s}'\n", .{ module, ev, sp });
+                    return null;
+                }
+            } else {
+                exact_version = sp;
+            }
+        }
+    }
+
+    var selected: []const u8 = "";
+    if (exact_version) |ev| {
+        for (state.specs.items) |sp| {
+            if (!versionSatisfiesSpec(sp, ev)) {
+                try stderr.print("error: dependency conflict for '{s}': '{s}' and '{s}'\n", .{ module, ev, sp });
+                return null;
+            }
+        }
+        selected = ev;
+    } else if (state.specs.items.len == 1) {
+        const only = state.specs.items[0];
+        if (!update_lock) {
+            if (try findLockedVersionForSpecs(arena, io, cwd_dir, module, state.specs.items)) |lv| selected = lv;
+        }
+        if (selected.len == 0) {
+            const versions = (try fetchVersionsCached(arena, io, stderr, res, module)) orelse return null;
+            selected = semver.selectBestVersion(only, versions) orelse {
+                try stderr.print("error: no version of '{s}' satisfies '{s}'\n", .{ module, only });
+                return null;
+            };
+        }
+    } else {
+        if (!update_lock) {
+            if (try findLockedVersionForSpecs(arena, io, cwd_dir, module, state.specs.items)) |lv| selected = lv;
+        }
+        if (selected.len == 0) {
+            const versions = (try fetchVersionsCached(arena, io, stderr, res, module)) orelse return null;
+            var best: ?[]const u8 = null;
+            var best_ver: ?semver.Version = null;
+            for (versions) |v| {
+                const ver = semver.parseVersion(v) orelse continue;
+                var ok = true;
+                for (state.specs.items) |sp| {
+                    if (!semver.matchesRange(sp, ver)) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if (!ok) continue;
+                if (best_ver == null or semver.compare(ver, best_ver.?) == .lt) {
+                    best = v;
+                    best_ver = ver;
+                }
+            }
+            if (best) |b| {
+                selected = b;
+            } else {
+                try stderr.print("error: dependency conflict for '{s}': no version satisfies", .{module});
+                for (state.specs.items) |sp| try stderr.print(" '{s}'", .{sp});
+                try stderr.writeAll("\n");
+                return null;
+            }
+        }
+    }
+    const prev = state.selected;
+    state.selected = selected;
+    try res.constraints.put(arena, module, state);
+    return .{ .version = selected, .changed = prev.len > 0 and !std.mem.eql(u8, prev, selected) };
+}
+
 fn resolveTransitiveVersion(
     arena: std.mem.Allocator,
     io: Io,
@@ -817,6 +970,29 @@ fn prepareDependencies(
     klang_path: []const u8,
     update_lock: bool,
 ) !?ExternalDeps {
+    var res = ResolutionState{};
+    var attempts: usize = 0;
+    while (attempts < 16) : (attempts += 1) {
+        const result = prepareDependenciesInner(arena, io, cwd_dir, stderr, manifest, klang_path, update_lock, &res) catch |err| switch (err) {
+            error.RestartResolution => continue,
+            else => return err,
+        };
+        return result;
+    }
+    try stderr.writeAll("error: dependency resolution did not converge\n");
+    return null;
+}
+
+fn prepareDependenciesInner(
+    arena: std.mem.Allocator,
+    io: Io,
+    cwd_dir: Io.Dir,
+    stderr: *Io.Writer,
+    manifest: mod.Manifest,
+    klang_path: []const u8,
+    update_lock: bool,
+    res: *ResolutionState,
+) !?ExternalDeps {
     var modules_list: std.ArrayList(packages.ModuleSpec) = .empty;
     try modules_list.append(arena, .{
         .path = manifest.module_path,
@@ -833,7 +1009,6 @@ fn prepareDependencies(
     for (manifest.requires) |req| {
         try queue.append(arena, .{ .module = req.module, .version = req.version, .git_url = req.git_url, .git_ref = req.git_ref });
     }
-    var transitive_versions: std.StringHashMapUnmanaged([]const u8) = .empty;
     var qi: usize = 0;
     while (qi < queue.items.len) : (qi += 1) {
         var item = queue.items[qi];
@@ -876,17 +1051,9 @@ fn prepareDependencies(
         var dep_resolved_requires: std.ArrayList(mod.Require) = .empty;
         for (dep_manifest.requires) |req| {
             var resolved_req = req;
-            if (!semver.isExact(resolved_req.version)) {
-                resolved_req.version = (try resolveTransitiveVersion(arena, io, cwd_dir, stderr, resolved_req.module, resolved_req.version, update_lock)) orelse return null;
-            }
-            if (transitive_versions.get(resolved_req.module)) |prev| {
-                if (!std.mem.eql(u8, prev, resolved_req.version)) {
-                    try stderr.print("error: dependency conflict for '{s}': '{s}' and '{s}'\n", .{ resolved_req.module, prev, resolved_req.version });
-                    return null;
-                }
-            } else {
-                try transitive_versions.put(arena, resolved_req.module, resolved_req.version);
-            }
+            const outcome = (try resolveTransitiveConstraint(arena, io, cwd_dir, stderr, res, resolved_req.module, resolved_req.version, update_lock)) orelse return null;
+            if (outcome.changed) return error.RestartResolution;
+            resolved_req.version = outcome.version;
             try dep_resolved_requires.append(arena, resolved_req);
         }
         const resolved_dep_requires = try dep_resolved_requires.toOwnedSlice(arena);
