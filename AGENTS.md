@@ -4,13 +4,13 @@
 
 ## 目标
 
-按 `docs/spec-v1.1.md` 实现 klang 语言编译器与工具链。当前处于里程碑 71（进行中）：在里程碑 70 基线上按顺序完善 71 comptime 完整化、72 闭包与函数值增强、73 类型与接口边界、74 C 互操作与底层能力、75 标准库与运行时增强；已完成 71a（comptime `for`/`switch`/泛型调用）、71b（comptime 字符串与值参数）、74a（extern 可变参数）、75a（`std.iter.map`/`take`/`skip`）。
+按 `docs/spec-v1.1.md` 实现 klang 语言编译器与工具链。当前处于里程碑 76（进行中）：在里程碑 70 基线上按顺序完善 71 comptime 完整化、72 闭包与函数值增强、73 类型与接口边界、74 C 互操作与底层能力、75 标准库与运行时增强、76 泛型接口约束与关联类型动态分发、77 迭代器协议泛型化与元组解构扩展、78 闭包按引用捕获与可变写回、79 C ABI 结构体、extern 函数值与内联汇编操作数、80 comptime 泛型值参数与任意数组长度表达式；已完成 71a（comptime `for`/`switch`/泛型调用）、71b（comptime 字符串与值参数）、71c（comptime 数组/结构体/元组）、74a（extern 可变参数）、75a（`std.iter.map`/`take`/`skip`）、76（泛型接口约束与关联类型动态分发）。
 
 ## 边界（里程碑 70 已实现）
 
 - 类型：`void`、`bool`、`i8/i16/i32/i64/i128`、`u8/u16/u32/u64/u128`、`usize`(=u64)、`isize`(=i64)、`f16/f32/f64/f128`、`[]const u8`（字符串/字节切片）、`[N]T`、`[]T`/`[]const T`、`*T`/`*const T`、函数类型 `fn(T1, T2) R`、元组类型 `(T1, T2)`、命名结构体、错误集 `error{...}` 与并集 `A | B`、`Result(T, E)`、`Optional(T)`、`interface` 类型。
 - 顶层声明：`const Name = struct { field: Type, ... }`、`const Name = struct(comptime T: type) { ... }`、`const Name = error{Tag, ...}`、`interface Name { fn method(self: *Self, ...) Ret ... }`、`interface Name(comptime T: type) { ... }`、函数；接收者方法语法 `fn (self: T) name(...) Ret { ... }` 等价于首参 `self: T` 的普通函数；同名方法可按接收者类型区分。
-- 接口：`Interface.from(T, &value)` 与 `Interface.from(T, value)` 在构造点检查 `T` 的方法集并生成 vtable，接口值布局 `{ptr, ptr}`（指针参数共享原值，值参数堆拷贝具体值并持有）；`r.method(...)` 通过 vtable 动态分发；支持 `self: *Self`、`self: *const Self`、`self: Self` 接收者；接口方法签名允许在其他参数/返回值使用 `Self` 并支持动态分发（thunk 在接口值与具体类型之间解包/装箱，支持顶层 `Self`、`*Self`/`*const Self` 参数与顶层 `Self`、`*Self` 返回值；接口指针参数按只读接口值传递）；接口体内可声明关联类型 `type Item`，方法签名可用 `Self.Item`，`where T: Interface` 静态约束按方法逐一统一 `Self.Item` 与实现方法的具体类型并要求跨方法一致；含关联类型或嵌套 `Self`（如切片/`Optional`/`Result` 内）的接口动态构造与动态调用报错。
+- 接口：`Interface.from(T, &value)` 与 `Interface.from(T, value)` 在构造点检查 `T` 的方法集并生成 vtable，接口值布局 `{ptr, ptr}`（指针参数共享原值，值参数堆拷贝具体值并持有）；`r.method(...)` 通过 vtable 动态分发；支持 `self: *Self`、`self: *const Self`、`self: Self` 接收者；接口方法签名允许在其他参数/返回值使用 `Self` 并支持动态分发（thunk 在接口值与具体类型之间解包/装箱，支持顶层 `Self`、`*Self`/`*const Self` 参数与顶层 `Self`、`*Self` 返回值；接口指针参数按只读接口值传递）；接口体内可声明关联类型 `type Item`，方法签名可用 `Self.Item`，`where T: Interface` 静态约束按方法逐一统一 `Self.Item` 与实现方法的具体类型并要求跨方法一致；支持 `where T: GenericIface(args)` 泛型接口约束（含泛型结构体/接口约束与泛型函数调用点检查）；关联类型接口动态构造按具体类型绑定 `Self.Item` 并生成绑定接口类型与 vtable，动态调用解析绑定类型，未绑定关联类型的接口值动态调用关联类型方法报错；动态接口方法调用运行时校验 data 非空且 vtable 属于该接口（失败输出 `error: invalid interface value` 并以退出码 1 结束）；含嵌套 `Self`（如切片/`Optional`/`Result` 内）的接口动态构造与动态调用报错。
 - 类型转换：整数与浮点类型支持 `T.from(x)`（返回 `Result(T, CastError)`，`CastError = error{Overflow}`；整数↔整数、整数→浮点、浮点→整数、浮点↔浮点均做范围检查，浮点→整数按截断取整，浮点窄化允许 NaN）、`T.truncate(x)`（同类整数或同类浮点窄化）、`T.bitCast(x)`（同宽整数/浮点位重解释）、`T.wrap(x)`（整数）；`truncate`/`wrap` 目标不得宽于源类型。
 - 泛型：支持 `fn f(comptime T: type where T: Interface, ...) Ret` 显式类型实参调用 `f(i32, ...)`；在调用点检查 `where` 约束、按具体类型单态化函数体并静态分发方法；泛型结构体 `const Box = struct(comptime T: type) { value: T }` 与泛型接口 `interface Mapper(comptime T: type) { fn map(self: *Self, x: T) T }` 以 `Box(i32)` / `Mapper(i32)` 显式类型实参实例化（支持多类型参数、嵌套实例化、递归经指针/`Optional` 间接、`where` 约束检查）；泛型结构体支持推断复合字面量 `.{ ... }` 与显式 `Box(i32){ ... }`、字段读写/嵌套、接收者方法、递归打印显示 `Box{ ... }`；泛型接口支持 `Mapper(i32).from(T, &value)` 动态分发与打印显示 `Mapper(i32)@0x<hex>`；`if (cond) a else b` 可作表达式（分支类型必须一致）。
 - comptime：支持 `comptime fn name(params) Ret { ... }` 编译期函数（可 `pub`，仅能在 comptime 上下文调用，运行期调用报错）与 `comptime <expr>` 表达式；编译期解释器在语义分析阶段求值整型/布尔/浮点字面量、局部变量与赋值、`if`/`while`、`return`/`break`/`continue`、算术/比较/逻辑（短路）表达式、`if` 表达式与函数调用（可递归调用 comptime 函数与纯函数）；支持 `fn f(comptime n: i32, ...)` / `comptime flag: bool` / 浮点及 `comptime T: type, comptime n: T` 值参数（在调用点求值实参、按值单态化并内联为常量，值参数可用作数组长度 `[n]T`）；comptime 整数范围检查与除零/溢出诊断。
@@ -56,15 +56,20 @@
 - 构建参数：`build`/`run`/`test` 支持 `-Doptimize=Debug|ReleaseSafe|ReleaseFast|ReleaseSmall`（默认 `Debug`，分别使用 LLVM codegen 级别 0/2/3/2 与 pass 串 `mem2reg,instcombine<no-verify-fixpoint>,simplifycfg`/`default<O2>`/`default<O3>`/`default<O2>`）与 `-Dtarget=<arch>-<os>[-<abi>]`（支持 `x86_64`/`x86`/`aarch64`/`arm`/`riscv64`/`wasm32`；`linux`/`windows`/`macos`/`freestanding`；`gnu`/`musl`/`none`/`msvc`）；显式目标通过 LLVM-C 初始化 X86/AArch64/ARM/RISCV/WebAssembly 目标并用 `zig cc -target <target>` 链接；非法参数或未知目标报错。
 - 工具链命令：`klang vet` 对当前项目（含依赖）执行解析与语义检查但不写产物；`klang doc [pkg]` 输出当前项目、子包或依赖包的声明签名；`klang list` 输出模块版本、`require` 与 `alias` 映射；`klang mod download` 校验本地依赖缓存并更新 `klang.lock`（不联网）；`klang mod tidy` 扫描项目（含测试文件）`import`，删除未使用的 `require`/`alias`，规范化重写 `klang.mod` 并校验缓存刷新 `klang.lock`（不联网补齐缺失依赖）。
 
-## 新里程碑（71-75，按顺序完善）
+## 新里程碑（71-80，按顺序完善）
 
 - 71 comptime 完整化：解释器支持 `for`/`switch`/`defer`/字符串/数组/结构体，comptime 调用泛型函数，comptime 值参数用于泛型结构体/接口，任意 comptime 表达式作为数组长度；71a 已完成 `for` 整数范围、`switch` 整数分支与 comptime 泛型函数调用（`e2e: comptime control flow and generic calls`）；71b 已完成 comptime 字符串常量/值参数、字符串比较、`.len`、索引与字符串 `for` 迭代（`e2e: comptime strings and value params`）；71c 已完成 comptime 数组/结构体/元组字面量、索引与字段访问、`.len` 及数组 `for` 迭代（`e2e: comptime arrays and structs`）。
 - 72 闭包与函数值增强：按引用捕获、捕获变量可变与写回、捕获型闭包作为 `Allocator.init` 回调。
 - 73 类型与接口边界：泛型类型实参推断/省略、关联类型动态分发、嵌套 `Self` 动态分发、泛型函数体内 `Self.Item`、泛型/comptime 静态方法、赋值与函数参数位置元组解构、迭代器协议与泛型接口集成。
 - 74 C 互操作与底层能力：extern 可变参数、结构体 C ABI 布局保证、extern 函数值/方法、内联汇编操作数、内部 klang 函数跨模块 ABI、完整 DWARF 行号与局部变量信息；74a 已完成 extern 可变参数声明与调用（`e2e: extern variadic functions`）。
 - 75 标准库与运行时增强：`std.iter` 更多组合子（map/take/skip 等）、更多容器/字符串/IO/时间/网络设施、线程/任务/异步增强、`wasm32`/`freestanding` 限制处理；75a 已完成 `std.iter.map`/`take`/`skip`（`e2e: std.iter map take and skip`）。
+- 76 泛型接口约束与关联类型动态分发：`where T: GenericIface(args)` 泛型接口约束；接口关联类型 `Self.Item` 动态分发；动态接口值运行时具体类型/vtable 校验；验收测试 `e2e: generic interface constraints and associated type dispatch`（静态泛型调用输出 `6\n`，动态 `Seq(i32).from(...)` 返回 `42\n`；缺少方法报错含 `does not satisfy interface`，关联类型跨方法不一致报错含 `associated type`）；已完成。
+- 77 迭代器协议泛型化与元组解构扩展：泛型接口/关联类型参与 `for` 检查；赋值位置与函数参数位置元组解构（嵌套、`_` 忽略、可选类型注解）；验收测试 `e2e: generic iterator protocol and tuple destructuring`（泛型接口迭代器 `for` 输出 `1\n2\n3\n`，`(a, b) = (4, 5)` 与 `fn sum((x, y): (i32, i32)) i32` 输出 `9\n10`；缺少 `iterate`/`next` 或 `Item` 不匹配、元组元素数量不匹配报错）。
+- 78 闭包按引用捕获与可变写回：逃逸闭包共享捕获状态；捕获变量赋值写回；捕获型闭包作 `Allocator.init` 回调；验收测试 `e2e: closures by reference and mutable capture`（外层计数器闭包两次调用返回 `1\n2\n` 且外层变量变为 `2\n`，逃逸闭包多次调用保持状态，捕获型 `Allocator.init` 分配/释放成功；修改不可变捕获报错含 `cannot assign to captured constant`，回调签名不匹配报错）。
+- 79 C ABI 结构体、extern 函数值与内联汇编操作数：结构体 C ABI 布局保证并支持 `extern fn` 参数/返回结构体；extern fn 作函数值/方法；`asm` 输入/输出操作数；验收测试 `e2e: C ABI structs extern function values and asm operands`（静态库消费结构体、extern 函数值变量调用、asm 操作数输出与 IR 结构体布局/调用 ABI；非 extern `...`、asm 操作数/约束非法报错）。
+- 80 comptime 泛型值参数与任意数组长度表达式：comptime 值参数用于泛型结构体/接口声明；数组长度支持任意 comptime 表达式；验收测试 `e2e: comptime value params in generic types and array lengths`（`Box(i32, 3)` 等实例化与 `fn make(comptime N: i32) [N * 2]i32` 输出预期；非 comptime 数组长度、泛型值参数类型不匹配报错）。
 
-## 非目标（里程碑 70 基线；71-75 按新里程碑逐步移出）
+## 非目标（里程碑 70 基线；71-80 按新里程碑逐步移出）
 
 comptime 解释器对字符串/数组/结构体/`switch`/`for`/`defer` 与运行时变量的求值、泛型函数在 comptime 上下文的调用、comptime 值参数用于泛型结构体/接口声明、任意 comptime 表达式作为数组长度（仅字面量或函数 comptime 值参数）、泛型接口作为 `where` 约束（`where T: GenericIface(args)`）、关联类型的动态分发、嵌套 `Self`（切片/数组/`Optional`/`Result`/函数类型内）的动态分发与动态接口值运行时具体类型校验、在泛型函数体内显式命名 `Self.Item`、注册表元数据/版本列表签名、依赖冲突求解与最小版本选择（仅单个 require 范围取最高匹配版本）、Git 子模块与历史浅克隆、线程/协程、`ArrayList` 的 `swapRemove` 之外更完整的标准库容器方法与 `ArrayListUnmanaged`、内部 klang 函数跨模块 ABI（仅支持 `extern` 导出 C ABI 供跨模块链接消费）；静态方法仅支持非泛型结构体且不支持 comptime 静态方法、extern 函数不支持可变参数/结构体 C ABI 布局保证/函数值/方法，内联汇编仅支持无操作数 `asm("...")`、泛型类型实参需显式写出且仅支持类型表达式（不支持省略或推断类型实参）；使用关联类型的接口仅支持静态分发；`Interface.from` 第二参数支持指向具体值的指针或具体值本身；闭包按引用捕获与捕获变量可变性（当前按值捕获且捕获副本不可变）、捕获型闭包作为 `Allocator.init` 回调（回调需非捕获）；赋值与函数参数位置的元组解构（仅声明语句支持）；用户态栈切换协程、`wasm32`/`freestanding` 目标线程与任务运行。
 

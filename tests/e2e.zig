@@ -4718,22 +4718,22 @@ test "e2e: build errors for generic types and associated types" {
     const dynamic_assoc =
         \\interface Source {
         \\    type Item
-        \\    fn next(self: *Self) Optional(Self.Item)
+        \\    fn next(self: *Self) i32
         \\}
         \\const Counter = struct {
         \\    n: i32,
         \\}
-        \\fn (self: *Counter) next() Optional(i32) {
-        \\    return .{ .some = self.n }
+        \\fn (self: *Counter) next() i32 {
+        \\    return self.n
         \\}
         \\fn main() void {
         \\    var c = Counter{ .n = 1 }
         \\    const s: Source = Source.from(Counter, &c)
-        \\    std.io.println(c.n)
+        \\    std.io.println(s.next())
         \\}
         \\
     ;
-    try expectBuildError(arena, &tmp, dynamic_assoc, "only supports static dispatch");
+    try expectBuildError(arena, &tmp, dynamic_assoc, "associated type");
 
     const assoc_mismatch =
         \\interface Source {
@@ -7814,4 +7814,94 @@ test "e2e: comptime arrays and structs" {
     try expectExit(res, 0);
     try std.testing.expectEqualStrings("", res.stderr);
     try std.testing.expectEqualStrings("27\n22\n30\n", try normalizeNewlines(arena, res.stdout));
+}
+
+test "e2e: generic interface constraints and associated type dispatch" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\interface Seq(comptime T: type) {
+        \\    type Item
+        \\    fn first(self: *const Self) T
+        \\    fn second(self: *const Self) T
+        \\    fn item(self: *const Self) Self.Item
+        \\}
+        \\const Pair = struct {
+        \\    a: i32,
+        \\    b: i32,
+        \\    item: i32,
+        \\}
+        \\fn (self: *const Pair) first() i32 {
+        \\    return self.a
+        \\}
+        \\fn (self: *const Pair) second() i32 {
+        \\    return self.b
+        \\}
+        \\fn (self: *const Pair) item() i32 {
+        \\    return self.item
+        \\}
+        \\fn combine(comptime T: type where T: Seq(i32), v: *const T) i32 {
+        \\    return v.first() + v.second()
+        \\}
+        \\fn main() void {
+        \\    const p = Pair{ .a = 2, .b = 4, .item = 42 }
+        \\    std.io.println(combine(Pair, &p))
+        \\    const s = Seq(i32).from(Pair, &p)
+        \\    std.io.println(s.item())
+        \\}
+        \\
+    ;
+    try expectRunOutput(arena, &tmp, src, "6\n42\n");
+    const ir = try tmp.dir.readFileAlloc(io, ".klang/out/myapp.ll", arena, .limited(1 << 20));
+    try expectContains(ir, "@klang.iface_fail");
+    try expectContains(ir, "icmp eq ptr");
+
+    const missing_method =
+        \\interface Seq(comptime T: type) {
+        \\    fn first(self: *const Self) T
+        \\    fn second(self: *const Self) T
+        \\}
+        \\const Plain = struct {
+        \\    n: i32,
+        \\}
+        \\fn combine(comptime T: type where T: Seq(i32), v: *const T) i32 {
+        \\    return v.first() + v.second()
+        \\}
+        \\fn main() void {
+        \\    const p = Plain{ .n = 1 }
+        \\    std.io.println(combine(Plain, &p))
+        \\}
+        \\
+    ;
+    try expectBuildError(arena, &tmp, missing_method, "does not satisfy interface");
+
+    const assoc_mismatch =
+        \\interface Source {
+        \\    type Item
+        \\    fn first(self: *const Self) Optional(Self.Item)
+        \\    fn second(self: *const Self) Optional(Self.Item)
+        \\}
+        \\const Bad = struct {
+        \\    n: i32,
+        \\}
+        \\fn (self: *const Bad) first() Optional(i32) {
+        \\    return .{ .some = 1 }
+        \\}
+        \\fn (self: *const Bad) second() Optional(i64) {
+        \\    return .{ .some = 2 }
+        \\}
+        \\fn take(comptime S: type where S: Source, s: *const S) void {
+        \\    std.io.println(1)
+        \\}
+        \\fn main() void {
+        \\    const b = Bad{ .n = 0 }
+        \\    take(Bad, &b)
+        \\}
+        \\
+    ;
+    try expectBuildError(arena, &tmp, assoc_mismatch, "associated type");
 }

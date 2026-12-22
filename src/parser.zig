@@ -439,6 +439,7 @@ pub const Parser = struct {
                 _ = try self.expect(.colon, "expected ':' after parameter name");
                 const p_ty = try self.parseType();
                 var constraint: ?[]const u8 = null;
+                var constraint_args: []const *ast.TypeExpr = &.{};
                 if (self.peek().kind == .keyword_where) {
                     if (!is_comptime) {
                         return self.fail(locOf(self.peek()), "'where' constraints require a comptime parameter");
@@ -451,6 +452,24 @@ pub const Parser = struct {
                     _ = try self.expect(.colon, "expected ':' after 'where' parameter name");
                     const iface_tok = try self.expect(.identifier, "expected interface name in 'where' constraint");
                     constraint = try self.parseDottedName(iface_tok);
+                    if (self.peek().kind == .l_paren) {
+                        _ = self.nextToken();
+                        var args: std.ArrayList(*ast.TypeExpr) = .empty;
+                        if (self.peek().kind != .r_paren) {
+                            while (true) {
+                                const arg = try self.parseType();
+                                try args.append(self.allocator, try self.allocType(arg));
+                                if (self.peek().kind == .comma) {
+                                    _ = self.nextToken();
+                                    if (self.peek().kind == .r_paren) break;
+                                    continue;
+                                }
+                                break;
+                            }
+                        }
+                        _ = try self.expect(.r_paren, "expected ')' after constraint type arguments");
+                        constraint_args = try args.toOwnedSlice(self.allocator);
+                    }
                 }
                 try params.append(self.allocator, .{
                     .name = p_name.lexeme,
@@ -458,6 +477,7 @@ pub const Parser = struct {
                     .loc = locOf(p_name),
                     .is_comptime = is_comptime,
                     .constraint = constraint,
+                    .constraint_args = constraint_args,
                 });
                 if (self.peek().kind == .comma) {
                     _ = self.nextToken();

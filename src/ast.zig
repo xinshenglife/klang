@@ -24,6 +24,7 @@ pub const Param = struct {
     loc: Loc,
     is_comptime: bool = false,
     constraint: ?[]const u8 = null,
+    constraint_args: []const *TypeExpr = &.{},
 };
 
 pub const BinaryOp = enum {

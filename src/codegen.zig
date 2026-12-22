@@ -91,6 +91,7 @@ const Gen = struct {
     uses_print_f128: bool = false,
     uses_bool_puts: bool = false,
     uses_bounds_check: bool = false,
+    uses_iface_check: bool = false,
     emitted_err_tags: std.AutoHashMapUnmanaged(i32, void) = .empty,
     last_switch_diverged: bool = false,
     trampolines: std.ArrayList([]const u8) = .empty,
@@ -355,6 +356,33 @@ const Gen = struct {
         try self.emit("  br i1 {s}, label %{s}, label %{s}\n", .{ cond, fail_lbl, ok_lbl });
         self.startBlock(fail_lbl);
         try self.emit("  call void @klang.bounds_fail()\n  unreachable\n", .{});
+        self.startBlock(ok_lbl);
+    }
+
+    fn emitInterfaceValueCheck(self: *Gen, iface: *const sema.InterfaceInfo, data: []const u8, vt: []const u8) !void {
+        self.uses_iface_check = true;
+        const data_ok = try self.newTemp();
+        try self.emit("  {s} = icmp ne ptr {s}, null\n", .{ data_ok, data });
+        var matched: []const u8 = "false";
+        for (self.checked.iface_vtables, 0..) |cand, ci| {
+            if (cand.iface != iface) continue;
+            const cmp = try self.newTemp();
+            try self.emit("  {s} = icmp eq ptr {s}, @klang_vtable_{s}_{d}\n", .{ cmp, vt, cand.iface.name, ci });
+            if (std.mem.eql(u8, matched, "false")) {
+                matched = cmp;
+            } else {
+                const next = try self.newTemp();
+                try self.emit("  {s} = or i1 {s}, {s}\n", .{ next, matched, cmp });
+                matched = next;
+            }
+        }
+        const valid = try self.newTemp();
+        try self.emit("  {s} = and i1 {s}, {s}\n", .{ valid, data_ok, matched });
+        const fail_lbl = try self.newLabel();
+        const ok_lbl = try self.newLabel();
+        try self.emit("  br i1 {s}, label %{s}, label %{s}\n", .{ valid, ok_lbl, fail_lbl });
+        self.startBlock(fail_lbl);
+        try self.emit("  call void @klang.iface_fail()\n  unreachable\n", .{});
         self.startBlock(ok_lbl);
     }
 
@@ -5864,6 +5892,7 @@ const Gen = struct {
                 const vt = try self.newTemp();
                 try self.emit("  {s} = extractvalue {s} {s}, 0\n", .{ data, iface_lt, recv_val.repr });
                 try self.emit("  {s} = extractvalue {s} {s}, 1\n", .{ vt, iface_lt, recv_val.repr });
+                try self.emitInterfaceValueCheck(im.iface, data, vt);
                 const slot = try self.newTemp();
                 try self.emit("  {s} = getelementptr %klang.vtable.{s}, ptr {s}, i32 0, i32 {d}\n", .{ slot, im.iface.name, vt, im.method_index });
                 const fnptr = try self.newTemp();
@@ -7002,6 +7031,20 @@ pub fn emit(allocator: std.mem.Allocator, checked: *const sema.Checked, program:
             \\define void @klang.bounds_fail() {
             \\entry:
             \\  %r = call i32 @puts(ptr @.bounds.msg)
+            \\  call void @exit(i32 1)
+            \\  unreachable
+            \\}
+            \\
+            \\
+        );
+    }
+
+    if (gen.uses_iface_check) {
+        try gen.globals.appendSlice(allocator, "@.iface.msg = private unnamed_addr constant [31 x i8] c\"error: invalid interface value\\00\", align 1\n");
+        try gen.funcs.appendSlice(allocator,
+            \\define void @klang.iface_fail() {
+            \\entry:
+            \\  %r = call i32 @puts(ptr @.iface.msg)
             \\  call void @exit(i32 1)
             \\  unreachable
             \\}

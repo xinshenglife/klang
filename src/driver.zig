@@ -1355,7 +1355,17 @@ fn writeDocProgram(arena: std.mem.Allocator, stdout: *Io.Writer, program: ast.Pr
             if (i > 0) try stdout.writeAll(", ");
             if (p.is_comptime) try stdout.writeAll("comptime ");
             try stdout.print("{s}: {s}", .{ p.name, try docTypeString(arena, p.ty) });
-            if (p.constraint) |c| try stdout.print(" where {s}: {s}", .{ p.name, c });
+            if (p.constraint) |c| {
+                try stdout.print(" where {s}: {s}", .{ p.name, c });
+                if (p.constraint_args.len > 0) {
+                    try stdout.writeAll("(");
+                    for (p.constraint_args, 0..) |arg, ai| {
+                        if (ai > 0) try stdout.writeAll(", ");
+                        try stdout.writeAll(try docTypeString(arena, arg.*));
+                    }
+                    try stdout.writeAll(")");
+                }
+            }
         }
         try stdout.print(") {s}\n", .{try docTypeString(arena, f.return_type)});
     }

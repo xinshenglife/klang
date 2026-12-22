@@ -94,6 +94,11 @@ klang 是一门底层系统语言：显式优先，隐式付费。完整语言�
 | 73 | 类型与接口边界 | 泛型实参推断、关联类型/嵌套 Self 动态分发、泛型函数体 `Self.Item`、泛型/comptime 静态方法、赋值与参数元组解构、迭代器协议泛型集成 | 待补 | 待完成 |
 | 74 | C 互操作与底层能力 | extern 可变参数/结构体 C ABI/函数值/方法、内联汇编操作数、内部函数跨模块 ABI、完整 DWARF 调试信息 | `e2e: extern variadic functions`（74a 已覆盖 extern 可变参数） | 进行中 |
 | 75 | 标准库与运行时增强 | `std.iter` 组合子扩展、容器/字符串/IO/时间/网络、线程任务异步增强、wasm/freestanding 限制 | `e2e: std.iter map take and skip`（75a 已覆盖 map/take/skip） | 进行中 |
+| 76 | 泛型接口约束与关联类型动态分发 | `where T: GenericIface(args)` 泛型接口约束；接口关联类型 `Self.Item` 动态分发；动态接口值运行时具体类型/vtable 校验 | `e2e: generic interface constraints and associated type dispatch` | 已完成 |
+| 77 | 迭代器协议泛型化与元组解构扩展 | 泛型接口/关联类型参与 `for` 检查；赋值位置与函数参数位置元组解构（嵌套、`_`、可选类型注解） | `e2e: generic iterator protocol and tuple destructuring` | 待完成 |
+| 78 | 闭包按引用捕获与可变写回 | 逃逸闭包共享捕获状态；捕获变量赋值写回；捕获型闭包作 `Allocator.init` 回调 | `e2e: closures by reference and mutable capture` | 待完成 |
+| 79 | C ABI 结构体、extern 函数值与内联汇编操作数 | 结构体 C ABI 布局保证与 `extern fn` 参数/返回结构体；extern fn 作函数值/方法；`asm` 输入/输出操作数 | `e2e: C ABI structs extern function values and asm operands` | 待完成 |
+| 80 | comptime 泛型值参数与任意数组长度表达式 | comptime 值参数用于泛型结构体/接口声明；数组长度支持任意 comptime 表达式 | `e2e: comptime value params in generic types and array lengths` | 待完成 |
 
 ## 怎么跑
 
@@ -251,7 +256,7 @@ fn main() void {
 
 - 尚未支持 comptime 解释器对字符串/数组/结构体/`switch`/`for`/`defer` 与运行时变量的求值、泛型函数在 comptime 上下文的调用、comptime 值参数用于泛型结构体/接口声明、任意 comptime 表达式作为数组长度（仅字面量或函数 comptime 值参数）、泛型接口作为 `where` 约束（`where T: GenericIface(args)`）、关联类型动态分发、嵌套 `Self`（切片/数组/`Optional`/`Result`/函数类型内）的动态分发与动态接口值运行时具体类型校验、泛型函数体内显式命名 `Self.Item`、注册表元数据/版本列表签名、依赖冲突求解与最小版本选择（仅单个 require 范围取最高匹配版本）、Git 子模块与历史浅克隆、线程/协程、静态方法仅支持非泛型结构体且不支持 comptime 静态方法；extern 函数不支持可变参数、结构体 C ABI 布局保证、函数值或方法；内联汇编仅支持无操作数 `asm("...")`。
 - 自定义迭代器协议为结构性检查，尚未将泛型接口或关联类型用于 `for` 协议检查；`std.iter.zip`/`enumerate`/`filter` 已支持数组、切片、字符串、范围、自定义迭代器与组合子串联源；元组声明支持解构（嵌套、`_` 忽略、可选类型注解），赋值与函数参数位置不支持解构；支持嵌套元组链式数字字段访问（如 `nested.0.1`）；`std.thread`/`std.task` 目前仅支持 `spawn`/`join`，`std.task` 使用固定 4 工作线程池与每任务条件变量实现且未提供用户态栈切换协程，`std.async` 线程池及调度器，`std.thread`/`std.task`/`std.async`/`std.sync` 支持 `x86_64-linux`/`aarch64-linux`/`x86-linux`/`x86_64-windows` 等目标构建并在 Linux 目标运行。显式分配器支持 `std.mem.Allocator`/`std.heap.page_allocator` 的 `alloc`/`dupe`/`realloc`/`free` 与 `std.mem.Allocator.init` 自定义回调，内置 `std.ArrayList(T)`/`std.ArrayListUnmanaged(T)` 支持 `init`/`append`/`appendSlice`/`insert`/`pop`/`orderedRemove`/`swapRemove`/`ensureTotalCapacity`/`ensureUnusedCapacity`/`resize`/`shrinkRetainingCapacity`/`clearRetainingCapacity`/`deinit`/`toOwnedSlice`/`.items`。
-- 泛型类型实参需显式写出且仅支持类型表达式（不支持省略或推断类型实参）；使用关联类型的接口仅支持静态分发；`Interface.from` 第二参数支持指向具体值的指针或具体值本身；`T.from` 等转换覆盖整数与浮点。
+- 泛型类型实参需显式写出且仅支持类型表达式（不支持省略或推断类型实参）；`Interface.from` 第二参数支持指向具体值的指针或具体值本身；关联类型接口动态构造按具体类型绑定 `Self.Item`，未绑定关联类型的接口值动态调用关联类型方法报错；`T.from` 等转换覆盖整数与浮点。
 - 闭包按值捕获外层局部变量且捕获副本不可变，不支持按引用捕获与捕获变量写回；匿名函数递归通过变量自身名捕获闭包值实现；泛型函数值需显式写出类型实参 `f(T)` 且要求函数有运行时参数；`Allocator.init` 回调需为非捕获函数（不携带 env）。
 - 指针、接口、函数值、`Allocator` 与非 u8 数组/切片已支持打印；`f128` 在极大/极小/特殊值下回退 `double` `%.20f`。
 - 链接阶段依赖 `zig cc` 提供的 C 运行时；LLVM 后端已初始化 X86/AArch64/ARM/RISCV/WebAssembly 目标，`x86_64-linux`/`aarch64-linux`/`x86-linux` 等 Linux 目标与 Windows 目标可跨目标构建，Linux 目标产物可运行，`wasm32`/`freestanding` 目标不支持线程与任务运行。

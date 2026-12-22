@@ -633,6 +633,9 @@ const Rewriter = struct {
                 if (p.constraint) |c| {
                     p.constraint = try self.resolveConstraint(c, p.loc);
                 }
+                for (p.constraint_args) |arg| {
+                    try self.rewriteType(@constCast(arg));
+                }
                 try self.scopes.define(p.name);
             }
             try self.rewriteType(&func.return_type);
