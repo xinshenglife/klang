@@ -4,7 +4,7 @@
 
 ## 目标
 
-按 `docs/spec-v1.1.md` 实现 klang 语言编译器与工具链。当前处于里程碑 70：Zig 0.17.1 实现，进程内 LLVM-C API 完成 IR 解析/验证/优化/目标文件生成，`zig cc` 负责链接；在里程碑 69 基础上支持跨目标线程/任务构建运行与 Windows 输出行尾统一。
+按 `docs/spec-v1.1.md` 实现 klang 语言编译器与工具链。当前处于里程碑 71（进行中）：在里程碑 70 基线上按顺序完善 71 comptime 完整化、72 闭包与函数值增强、73 类型与接口边界、74 C 互操作与底层能力、75 标准库与运行时增强；71a 已支持 comptime `for` 范围循环、`switch` 整数分支与 comptime 调用显式类型实参泛型函数。
 
 ## 边界（里程碑 70 已实现）
 
@@ -56,7 +56,15 @@
 - 构建参数：`build`/`run`/`test` 支持 `-Doptimize=Debug|ReleaseSafe|ReleaseFast|ReleaseSmall`（默认 `Debug`，分别使用 LLVM codegen 级别 0/2/3/2 与 pass 串 `mem2reg,instcombine<no-verify-fixpoint>,simplifycfg`/`default<O2>`/`default<O3>`/`default<O2>`）与 `-Dtarget=<arch>-<os>[-<abi>]`（支持 `x86_64`/`x86`/`aarch64`/`arm`/`riscv64`/`wasm32`；`linux`/`windows`/`macos`/`freestanding`；`gnu`/`musl`/`none`/`msvc`）；显式目标通过 LLVM-C 初始化 X86/AArch64/ARM/RISCV/WebAssembly 目标并用 `zig cc -target <target>` 链接；非法参数或未知目标报错。
 - 工具链命令：`klang vet` 对当前项目（含依赖）执行解析与语义检查但不写产物；`klang doc [pkg]` 输出当前项目、子包或依赖包的声明签名；`klang list` 输出模块版本、`require` 与 `alias` 映射；`klang mod download` 校验本地依赖缓存并更新 `klang.lock`（不联网）；`klang mod tidy` 扫描项目（含测试文件）`import`，删除未使用的 `require`/`alias`，规范化重写 `klang.mod` 并校验缓存刷新 `klang.lock`（不联网补齐缺失依赖）。
 
-## 非目标（当前里程碑不做）
+## 新里程碑（71-75，按顺序完善）
+
+- 71 comptime 完整化：解释器支持 `for`/`switch`/`defer`/字符串/数组/结构体，comptime 调用泛型函数，comptime 值参数用于泛型结构体/接口，任意 comptime 表达式作为数组长度；71a 已完成 `for` 整数范围、`switch` 整数分支与 comptime 泛型函数调用（`e2e: comptime control flow and generic calls`）。
+- 72 闭包与函数值增强：按引用捕获、捕获变量可变与写回、捕获型闭包作为 `Allocator.init` 回调。
+- 73 类型与接口边界：泛型类型实参推断/省略、关联类型动态分发、嵌套 `Self` 动态分发、泛型函数体内 `Self.Item`、泛型/comptime 静态方法、赋值与函数参数位置元组解构、迭代器协议与泛型接口集成。
+- 74 C 互操作与底层能力：extern 可变参数、结构体 C ABI 布局保证、extern 函数值/方法、内联汇编操作数、内部 klang 函数跨模块 ABI、完整 DWARF 行号与局部变量信息。
+- 75 标准库与运行时增强：`std.iter` 更多组合子（map/take/skip 等）、更多容器/字符串/IO/时间/网络设施、线程/任务/异步增强、`wasm32`/`freestanding` 限制处理。
+
+## 非目标（里程碑 70 基线；71-75 按新里程碑逐步移出）
 
 comptime 解释器对字符串/数组/结构体/`switch`/`for`/`defer` 与运行时变量的求值、泛型函数在 comptime 上下文的调用、comptime 值参数用于泛型结构体/接口声明、任意 comptime 表达式作为数组长度（仅字面量或函数 comptime 值参数）、泛型接口作为 `where` 约束（`where T: GenericIface(args)`）、关联类型的动态分发、嵌套 `Self`（切片/数组/`Optional`/`Result`/函数类型内）的动态分发与动态接口值运行时具体类型校验、在泛型函数体内显式命名 `Self.Item`、注册表元数据/版本列表签名、依赖冲突求解与最小版本选择（仅单个 require 范围取最高匹配版本）、Git 子模块与历史浅克隆、线程/协程、`ArrayList` 的 `swapRemove` 之外更完整的标准库容器方法与 `ArrayListUnmanaged`、内部 klang 函数跨模块 ABI（仅支持 `extern` 导出 C ABI 供跨模块链接消费）；静态方法仅支持非泛型结构体且不支持 comptime 静态方法、extern 函数不支持可变参数/结构体 C ABI 布局保证/函数值/方法，内联汇编仅支持无操作数 `asm("...")`、泛型类型实参需显式写出且仅支持类型表达式（不支持省略或推断类型实参）；使用关联类型的接口仅支持静态分发；`Interface.from` 第二参数支持指向具体值的指针或具体值本身；闭包按引用捕获与捕获变量可变性（当前按值捕获且捕获副本不可变）、捕获型闭包作为 `Allocator.init` 回调（回调需非捕获）；赋值与函数参数位置的元组解构（仅声明语句支持）；用户态栈切换协程、`wasm32`/`freestanding` 目标线程与任务运行。
 

@@ -3161,6 +3161,47 @@ pub const Sema = struct {
                 return self.evalComptimeExpr(ctx, if (cb) ie.then_expr else ie.else_expr);
             },
             .call => |c| return self.evalComptimeCall(ctx, c.callee, c.args, expr.loc),
+            .switch_expr => |sw| {
+                const sv = try self.evalComptimeExpr(ctx, sw.scrutinee);
+                const scrutinee = switch (sv) {
+                    .int => |x| x,
+                    else => return self.fail(sw.scrutinee.loc, "comptime switch requires an integer scrutinee", .{}),
+                };
+                for (sw.prongs) |p| {
+                    var matched = false;
+                    switch (p.pattern) {
+                        .else_pattern => matched = true,
+                        .int_lit => |raw| {
+                            const v = parseComptimeIntText(raw) catch return self.fail(p.loc, "invalid integer pattern in comptime switch", .{});
+                            matched = scrutinee == v;
+                        },
+                        .int_range => |r| {
+                            const lo = parseComptimeIntText(r.start) catch return self.fail(p.loc, "invalid range pattern in comptime switch", .{});
+                            const hi = parseComptimeIntText(r.end) catch return self.fail(p.loc, "invalid range pattern in comptime switch", .{});
+                            matched = scrutinee >= lo and scrutinee <= hi;
+                        },
+                        .tag => return self.fail(p.loc, "comptime switch does not support tag patterns", .{}),
+                    }
+                    if (!matched) continue;
+                    try self.pushEvalScope(ctx);
+                    defer self.popEvalScope(ctx);
+                    if (p.capture) |name| {
+                        try self.defineEvalVar(ctx, name, sv, true);
+                    }
+                    return switch (p.body) {
+                        .expr => |e| self.evalComptimeExpr(ctx, e),
+                        .block => |b| blk: {
+                            const flow = try self.evalComptimeBlock(ctx, b);
+                            break :blk switch (flow) {
+                                .normal => |v| v,
+                                else => return self.fail(p.loc, "comptime switch block cannot return or branch", .{}),
+                            };
+                        },
+                        .return_stmt => return self.fail(p.loc, "comptime switch return prongs are not supported", .{}),
+                    };
+                }
+                return self.fail(sw.scrutinee.loc, "comptime switch has no matching branch", .{});
+            },
             else => return self.fail(expr.loc, "unsupported expression in comptime context", .{}),
         }
     }
@@ -3236,13 +3277,13 @@ pub const Sema = struct {
     }
 
     fn evalComptimeCall(self: *Sema, ctx: *EvalCtx, name: []const u8, arg_exprs: []const *ast.Expr, loc: ast.Loc) error{ Semantic, OutOfMemory }!ConstVal {
-        var vals: std.ArrayList(ConstVal) = .empty;
-        for (arg_exprs) |arg| {
-            try vals.append(self.allocator, try self.evalComptimeExpr(ctx, arg));
-        }
         if (self.comptime_funcs.get(name)) |cf| {
             if (!self.isVisible(cf.file_id, cf.is_pub)) {
                 return self.fail(loc, "function '{s}' is private to its file", .{name});
+            }
+            var vals: std.ArrayList(ConstVal) = .empty;
+            for (arg_exprs) |arg| {
+                try vals.append(self.allocator, try self.evalComptimeExpr(ctx, arg));
             }
             return self.evalComptimeFunction(ctx, cf.ast, vals.items, loc);
         }
@@ -3251,12 +3292,35 @@ pub const Sema = struct {
             if (!std.mem.eql(u8, f.name, name)) continue;
             if (f.is_method) continue;
             if (!self.isVisible(f.file_id, f.is_pub)) continue;
+            var vals: std.ArrayList(ConstVal) = .empty;
+            for (arg_exprs) |arg| {
+                try vals.append(self.allocator, try self.evalComptimeExpr(ctx, arg));
+            }
             return self.evalComptimeFunction(ctx, self.func_asts.items[i], vals.items, loc);
         }
         for (self.generic_funcs.items) |g| {
-            if (std.mem.eql(u8, g.name, name)) {
-                return self.fail(loc, "generic function '{s}' cannot be called in comptime context", .{name});
+            if (!std.mem.eql(u8, g.name, name)) continue;
+            if (!self.isVisible(g.file_id, g.is_pub)) {
+                return self.fail(loc, "function '{s}' is private to its file", .{name});
             }
+            if (arg_exprs.len != g.ast.params.len) {
+                return self.fail(loc, "generic function '{s}' expects {d} argument(s), found {d}", .{ g.name, g.ast.params.len, arg_exprs.len });
+            }
+            var vals = try self.allocator.alloc(ConstVal, arg_exprs.len);
+            for (arg_exprs, 0..) |arg, ai| {
+                if (ai < g.type_params.len and g.type_params[ai].kind == .type_param) {
+                    const tname = switch (arg.kind) {
+                        .ident => |n| n,
+                        else => return self.fail(arg.loc, "type argument must be a named type", .{}),
+                    };
+                    _ = self.lookupTypeByName(tname) orelse return self.fail(arg.loc, "unknown type '{s}'", .{tname});
+                    if (!self.typeVisible(tname)) return self.fail(arg.loc, "type '{s}' is private to its file", .{tname});
+                    vals[ai] = .void_val;
+                } else {
+                    vals[ai] = try self.evalComptimeExpr(ctx, arg);
+                }
+            }
+            return self.evalComptimeFunction(ctx, g.ast, vals, loc);
         }
         return self.fail(loc, "undefined comptime function '{s}'", .{name});
     }
@@ -3371,7 +3435,49 @@ pub const Sema = struct {
             },
             .break_stmt => return .brk,
             .continue_stmt => return .cont,
-            .for_stmt, .defer_stmt => return self.fail(stmt.loc, "unsupported statement in comptime function", .{}),
+            .for_stmt => |fs| {
+                const r = switch (fs.iterable.kind) {
+                    .range => |range| range,
+                    else => return self.fail(stmt.loc, "comptime for currently supports integer ranges only", .{}),
+                };
+                const start_expr = r.start orelse return self.fail(stmt.loc, "comptime range requires a start", .{});
+                const end_expr = r.end orelse return self.fail(stmt.loc, "comptime range requires an end", .{});
+                const start_val = try self.evalComptimeExpr(ctx, start_expr);
+                const end_val = try self.evalComptimeExpr(ctx, end_expr);
+                const start = switch (start_val) {
+                    .int => |x| x,
+                    else => return self.fail(stmt.loc, "comptime range bounds must be integers", .{}),
+                };
+                const end = switch (end_val) {
+                    .int => |x| x,
+                    else => return self.fail(stmt.loc, "comptime range bounds must be integers", .{}),
+                };
+                var i = start;
+                var index: i128 = 0;
+                while (i < end) : ({
+                    i += 1;
+                    index += 1;
+                }) {
+                    if (index > 100000) return self.fail(stmt.loc, "comptime loop iteration limit exceeded", .{});
+                    {
+                        try self.pushEvalScope(ctx);
+                        defer self.popEvalScope(ctx);
+                        try self.defineEvalVar(ctx, fs.item_name, .{ .int = i }, true);
+                        if (fs.index_name) |index_name| {
+                            try self.defineEvalVar(ctx, index_name, .{ .int = index }, true);
+                        }
+                        const flow = try self.evalComptimeBlock(ctx, fs.body);
+                        switch (flow) {
+                            .normal => {},
+                            .cont => continue,
+                            .brk => break,
+                            .ret => return flow,
+                        }
+                    }
+                }
+                return .{ .normal = .void_val };
+            },
+            .defer_stmt => return self.fail(stmt.loc, "unsupported statement in comptime function", .{}),
         }
     }
 

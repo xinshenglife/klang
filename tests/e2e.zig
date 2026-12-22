@@ -7581,3 +7581,64 @@ test "e2e: get adds cached dependencies with alias" {
     defer gpa.free(bad.stderr);
     try expectExit(bad, 2);
 }
+
+test "e2e: comptime control flow and generic calls" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\fn sum(comptime n: i32) i32 {
+        \\    var total: i32 = 0
+        \\    for 0..n as v: i32 {
+        \\        total += v
+        \\    }
+        \\    return total
+        \\}
+        \\fn sum_index(comptime n: i32) i32 {
+        \\    var total: i32 = 0
+        \\    for 0..n as v: i32, idx: usize {
+        \\        total += v * 2
+        \\        if (idx == 1) {
+        \\            continue
+        \\        }
+        \\        if (idx > 3) {
+        \\            break
+        \\        }
+        \\    }
+        \\    return total
+        \\}
+        \\fn pick(comptime n: i32) i32 {
+        \\    return switch (n) {
+        \\        0 => 10,
+        \\        1...3 => 20,
+        \\        else => 30,
+        \\    }
+        \\}
+        \\fn add(comptime T: type, a: T, b: T) T {
+        \\    return a + b
+        \\}
+        \\fn main() void {
+        \\    const S: i32 = comptime sum(5)
+        \\    const SI: i32 = comptime sum_index(5)
+        \\    const P: i32 = comptime pick(2)
+        \\    const Q: i32 = comptime pick(9)
+        \\    const A: i32 = comptime add(i32, 4, 6)
+        \\    std.io.println(S)
+        \\    std.io.println(SI)
+        \\    std.io.println(P)
+        \\    std.io.println(Q)
+        \\    std.io.println(A)
+        \\}
+        \\
+    ;
+    try writeProject(&tmp, src);
+    const res = try runKlang(arena, tmp.dir, &.{"run"});
+    defer gpa.free(res.stdout);
+    defer gpa.free(res.stderr);
+    try expectExit(res, 0);
+    try std.testing.expectEqualStrings("", res.stderr);
+    try std.testing.expectEqualStrings("10\n20\n20\n30\n10\n", try normalizeNewlines(arena, res.stdout));
+}
