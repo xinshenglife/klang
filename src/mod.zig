@@ -28,7 +28,12 @@ pub const Manifest = struct {
 };
 
 fn stripComment(line: []const u8) []const u8 {
-    if (std.mem.indexOf(u8, line, "//")) |idx| return line[0..idx];
+    var i: usize = 0;
+    while (i + 1 < line.len) : (i += 1) {
+        if (line[i] == '/' and line[i + 1] == '/') {
+            if (i == 0 or line[i - 1] == ' ' or line[i - 1] == '\t') return line[0..i];
+        }
+    }
     return line;
 }
 
@@ -388,4 +393,18 @@ test "reject missing module" {
     var p = Parser{};
     try std.testing.expectError(error.Invalid, p.parse("version v1.0.0\n"));
     try std.testing.expectEqualStrings("klang.mod must declare a module path", p.diagnostic.?.message);
+}
+
+test "git url scheme survives comment stripping" {
+    var p = Parser{};
+    const manifest = try p.parse(
+        \\module github.com/user1/app
+        \\version v1.0.0
+        \\require (
+        \\    github.com/user1/lib v1.0.0 git file:///tmp/lib ref abc123 // pinned
+        \\)
+        \\
+    );
+    try std.testing.expectEqualStrings("file:///tmp/lib", manifest.requires[0].git_url.?);
+    try std.testing.expectEqualStrings("abc123", manifest.requires[0].git_ref.?);
 }

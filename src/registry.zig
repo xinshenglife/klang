@@ -317,6 +317,27 @@ fn runGit(arena: std.mem.Allocator, io: Io, cwd_dir: Io.Dir, argv: []const []con
     return "";
 }
 
+fn removeGitMetadata(arena: std.mem.Allocator, io: Io, cwd_dir: Io.Dir, version_dir: []const u8) !void {
+    const git_dir = try std.fs.path.join(arena, &.{ version_dir, ".git" });
+    cwd_dir.deleteTree(io, git_dir) catch {};
+    var dir = cwd_dir.openDir(io, version_dir, .{ .iterate = true }) catch return;
+    defer dir.close(io);
+    var walker = dir.walk(arena) catch return;
+    defer walker.deinit();
+    var to_delete: std.ArrayList([]const u8) = .empty;
+    while (walker.next(io) catch null) |entry| {
+        if (std.mem.eql(u8, std.fs.path.basename(entry.path), ".git")) {
+            try to_delete.append(arena, try arena.dupe(u8, entry.path));
+        }
+    }
+    for (to_delete.items) |rel| {
+        const full = try std.fs.path.join(arena, &.{ version_dir, rel });
+        cwd_dir.deleteFile(io, full) catch {
+            cwd_dir.deleteTree(io, full) catch {};
+        };
+    }
+}
+
 pub fn fetchGitPackage(
     arena: std.mem.Allocator,
     io: Io,
@@ -336,7 +357,9 @@ pub fn fetchGitPackage(
         };
     }
     cwd_dir.deleteTree(io, version_dir) catch {};
-    const clone_msg = (try runGit(arena, io, cwd_dir, &.{ "git", "clone", "--quiet", git_url, version_dir })) orelse {
+    const clone_msg = (try runGit(arena, io, cwd_dir, &.{
+        "git", "-c", "protocol.file.allow=always", "clone", "--quiet", "--depth", "1", "--recurse-submodules", "--shallow-submodules", git_url, version_dir,
+    })) orelse {
         try stderr.print("error: failed to invoke 'git clone' for '{s}@{s}'\n", .{ module, version });
         return false;
     };
@@ -346,19 +369,24 @@ pub fn fetchGitPackage(
         return false;
     }
     if (git_ref) |ref| {
-        const checkout_msg = (try runGit(arena, io, cwd_dir, &.{ "git", "-C", version_dir, "checkout", "--quiet", ref })) orelse {
+        var checkout_msg = (try runGit(arena, io, cwd_dir, &.{ "git", "-C", version_dir, "checkout", "--quiet", ref })) orelse {
             try stderr.print("error: failed to invoke 'git checkout' for '{s}@{s}'\n", .{ module, version });
             cwd_dir.deleteTree(io, version_dir) catch {};
             return false;
         };
+        if (checkout_msg.len > 0) {
+            const fetch_msg = (try runGit(arena, io, cwd_dir, &.{ "git", "-C", version_dir, "fetch", "--quiet", "--depth", "1", "origin", ref })) orelse "";
+            if (fetch_msg.len == 0) {
+                checkout_msg = (try runGit(arena, io, cwd_dir, &.{ "git", "-C", version_dir, "checkout", "--quiet", ref })) orelse "";
+            }
+        }
         if (checkout_msg.len > 0) {
             try stderr.print("error: git checkout '{s}' failed for '{s}@{s}'\n{s}", .{ ref, module, version, checkout_msg });
             cwd_dir.deleteTree(io, version_dir) catch {};
             return false;
         }
     }
-    const git_dir = try std.fs.path.join(arena, &.{ version_dir, ".git" });
-    cwd_dir.deleteTree(io, git_dir) catch {};
+    try removeGitMetadata(arena, io, cwd_dir, version_dir);
     const manifest_path = try std.fs.path.join(arena, &.{ version_dir, "klang.mod" });
     const manifest_source = cwd_dir.readFileAlloc(io, manifest_path, arena, .limited(max_bundle_bytes)) catch {
         try stderr.print("error: missing klang.mod in package '{s}@{s}'\n", .{ module, version });

@@ -728,6 +728,30 @@ fn resolveVersionRange(
     return best;
 }
 
+fn resolveTransitiveVersion(
+    arena: std.mem.Allocator,
+    io: Io,
+    cwd_dir: Io.Dir,
+    stderr: *Io.Writer,
+    module: []const u8,
+    version_spec: []const u8,
+    update_lock: bool,
+) !?[]const u8 {
+    if (semver.isExact(version_spec)) return version_spec;
+    if (!update_lock) {
+        if (try readFile(io, cwd_dir, "klang.lock", arena)) |lock_text| {
+            if (try lock_mod.parse(arena, lock_text)) |parsed| {
+                for (parsed.requires) |lr| {
+                    if (!std.mem.eql(u8, lr.module, module)) continue;
+                    const ver = semver.parseVersion(lr.version) orelse continue;
+                    if (semver.matchesRange(version_spec, ver)) return lr.version;
+                }
+            }
+        }
+    }
+    return resolveVersionRange(arena, io, stderr, module, version_spec);
+}
+
 fn resolveManifestRanges(
     arena: std.mem.Allocator,
     io: Io,
@@ -794,7 +818,10 @@ fn prepareDependencies(
     }
     var qi: usize = 0;
     while (qi < queue.items.len) : (qi += 1) {
-        const item = queue.items[qi];
+        var item = queue.items[qi];
+        if (!semver.isExact(item.version)) {
+            item.version = (try resolveTransitiveVersion(arena, io, cwd_dir, stderr, item.module, item.version, update_lock)) orelse return null;
+        }
         const mod_key = try std.fmt.allocPrint(arena, "{s}@{s}", .{ item.module, item.version });
         if (module_map.contains(mod_key)) continue;
         if (!try ensurePackageAvailable(arena, io, cwd_dir, stderr, klang_path, item)) return null;
@@ -828,15 +855,24 @@ fn prepareDependencies(
             try stderr.print("error: package manifest mismatch for '{s}@{s}'\n", .{ item.module, item.version });
             return null;
         }
+        var dep_resolved_requires: std.ArrayList(mod.Require) = .empty;
+        for (dep_manifest.requires) |req| {
+            var resolved_req = req;
+            if (!semver.isExact(resolved_req.version)) {
+                resolved_req.version = (try resolveTransitiveVersion(arena, io, cwd_dir, stderr, resolved_req.module, resolved_req.version, update_lock)) orelse return null;
+            }
+            try dep_resolved_requires.append(arena, resolved_req);
+        }
+        const resolved_dep_requires = try dep_resolved_requires.toOwnedSlice(arena);
         const mod_id: u32 = @intCast(modules_list.items.len);
         try module_map.put(arena, mod_key, mod_id);
         try modules_list.append(arena, .{
             .path = dep_manifest.module_path,
             .version = dep_manifest.version,
-            .requires = dep_manifest.requires,
+            .requires = resolved_dep_requires,
             .aliases = dep_manifest.aliases,
         });
-        for (dep_manifest.requires) |req| {
+        for (resolved_dep_requires) |req| {
             try queue.append(arena, .{ .module = req.module, .version = req.version, .git_url = req.git_url, .git_ref = req.git_ref });
         }
 

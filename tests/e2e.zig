@@ -5685,6 +5685,73 @@ test "e2e: registry downloads with semver ranges, signatures, and concurrency" {
     try expectContains(no_match.stderr, "no version of 'github.com/user1/alpha' satisfies '^9.0.0'");
 }
 
+test "e2e: transitive dependency version ranges" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var cache = std.testing.tmpDir(.{});
+    defer cache.cleanup();
+    var path_buf: [4096]u8 = undefined;
+    const cache_len = try cache.dir.realPath(io, &path_buf);
+    const cache_path = try arena.dupe(u8, path_buf[0..cache_len]);
+
+    const kp = try testSigningKey();
+    const pk_bytes = kp.public_key.toBytes();
+    const pubkey_hex = try hexLower(arena, &pk_bytes);
+
+    const alpha_bundle = try makeBundle(arena, &.{
+        .{ .path = "klang.mod", .content = "module github.com/user1/alpha\nversion v1.0.0\nrequire (\n    github.com/user1/beta ^1.0.0\n)\n" },
+        .{ .path = "src/lib.klang", .content = "import github.com/user1/beta\npub fn value() i32 {\n    return beta.value() + 1\n}\n" },
+    });
+    const alpha_sig = try hexLower(arena, &(try kp.sign(alpha_bundle, null)).toBytes());
+    const beta_bundle = try makeBundle(arena, &.{
+        .{ .path = "klang.mod", .content = "module github.com/user1/beta\nversion v1.2.5\n" },
+        .{ .path = "src/lib.klang", .content = "pub fn value() i32 {\n    return 25\n}\n" },
+    });
+    const beta_sig = try hexLower(arena, &(try kp.sign(beta_bundle, null)).toBytes());
+    const routes = [_]TestRoute{
+        .{ .path = "/mod/github.com/user1/alpha/@v/v1.0.0.klpkg", .body = alpha_bundle },
+        .{ .path = "/mod/github.com/user1/alpha/@v/v1.0.0.sig", .body = alpha_sig },
+        .{ .path = "/mod/github.com/user1/beta/versions", .body = "v1.0.0\nv1.2.5\nv2.0.0\n" },
+        .{ .path = "/mod/github.com/user1/beta/@v/v1.2.5.klpkg", .body = beta_bundle },
+        .{ .path = "/mod/github.com/user1/beta/@v/v1.2.5.sig", .body = beta_sig },
+    };
+    var srv = try startTestServer(arena, 39175, &routes, 5);
+    const registry_url = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}", .{srv.port});
+    try writeNested(tmp.dir, "klang.mod",
+        \\module github.com/user1/app86
+        \\version v1.0.0
+        \\require (
+        \\    github.com/user1/alpha v1.0.0
+        \\)
+        \\
+    );
+    try writeNested(tmp.dir, "main.klang",
+        \\import github.com/user1/alpha
+        \\fn main() void {
+        \\    std.io.println(alpha.value())
+        \\}
+        \\
+    );
+    const got = try runKlangEnvRegistry(arena, tmp.dir, &.{"get"}, cache_path, registry_url, pubkey_hex);
+    defer gpa.free(got.stdout);
+    defer gpa.free(got.stderr);
+    srv.thread.join();
+    srv.server.deinit(io);
+    try expectExit(got, 0);
+    try std.testing.expectEqualStrings("", got.stderr);
+    const lock_text = try tmp.dir.readFileAlloc(io, "klang.lock", arena, .limited(1 << 20));
+    try expectContains(lock_text, "github.com/user1/alpha v1.0.0 h1:");
+    try expectContains(lock_text, "github.com/user1/beta v1.2.5 h1:");
+    const run_res = try runKlangEnv(arena, tmp.dir, &.{"run"}, cache_path);
+    defer gpa.free(run_res.stdout);
+    defer gpa.free(run_res.stderr);
+    try expectExit(run_res, 0);
+    try std.testing.expectEqualStrings("26\n", try normalizeNewlines(arena, run_res.stdout));
+}
+
 test "e2e: git dependency fetch via klang get" {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
@@ -5748,6 +5815,94 @@ test "e2e: git dependency fetch via klang get" {
     try expectContains(lock_text, "github.com/user1/gitlib v1.0.0 h1:");
     const cached_lib = try cache.dir.readFileAlloc(io, "pkg/mod/github.com/user1/gitlib/v1.0.0/src/lib.klang", arena, .limited(1 << 20));
     try expectContains(cached_lib, "answer");
+    const run_res = try runKlangEnv(arena, tmp.dir, &.{"run"}, cache_path);
+    defer gpa.free(run_res.stdout);
+    defer gpa.free(run_res.stderr);
+    try expectExit(run_res, 0);
+    try std.testing.expectEqualStrings("42\n", try normalizeNewlines(arena, run_res.stdout));
+}
+
+test "e2e: git shallow clone with submodules" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var cache = std.testing.tmpDir(.{});
+    defer cache.cleanup();
+    var repo = std.testing.tmpDir(.{});
+    defer repo.cleanup();
+    var sub = std.testing.tmpDir(.{});
+    defer sub.cleanup();
+    var path_buf: [4096]u8 = undefined;
+    const cache_len = try cache.dir.realPath(io, &path_buf);
+    const cache_path = try arena.dupe(u8, path_buf[0..cache_len]);
+    var repo_buf: [4096]u8 = undefined;
+    const repo_len = try repo.dir.realPath(io, &repo_buf);
+    const repo_path = try arena.dupe(u8, repo_buf[0..repo_len]);
+    var sub_buf: [4096]u8 = undefined;
+    const sub_len = try sub.dir.realPath(io, &sub_buf);
+    const sub_path = try arena.dupe(u8, sub_buf[0..sub_len]);
+
+    const sub_url_raw = try arena.dupe(u8, sub_path);
+    for (sub_url_raw) |*c| {
+        if (c.* == '\\') c.* = '/';
+    }
+    const sub_url = if (sub_url_raw[0] == '/') try std.fmt.allocPrint(arena, "file://{s}", .{sub_url_raw}) else try std.fmt.allocPrint(arena, "file:///{s}", .{sub_url_raw});
+    const repo_url_raw = try arena.dupe(u8, repo_path);
+    for (repo_url_raw) |*c| {
+        if (c.* == '\\') c.* = '/';
+    }
+    const repo_url = if (repo_url_raw[0] == '/') try std.fmt.allocPrint(arena, "file://{s}", .{repo_url_raw}) else try std.fmt.allocPrint(arena, "file:///{s}", .{repo_url_raw});
+
+    try writeNested(sub.dir, "note.txt", "submodule-data");
+    try expectExit(try runTool(arena, sub.dir, &.{ "git", "init" }), 0);
+    try expectExit(try runTool(arena, sub.dir, &.{ "git", "add", "." }), 0);
+    try expectExit(try runTool(arena, sub.dir, &.{ "git", "-c", "user.name=klang", "-c", "user.email=klang@example.com", "commit", "-m", "sub" }), 0);
+
+    try writeNested(repo.dir, "klang.mod", "module github.com/user1/gitsub\nversion v1.0.0\n");
+    try writeNested(repo.dir, "src/lib.klang", "pub fn answer() i32 {\n    return 42\n}\n");
+    try expectExit(try runTool(arena, repo.dir, &.{ "git", "init" }), 0);
+    try expectExit(try runTool(arena, repo.dir, &.{ "git", "-c", "protocol.file.allow=always", "submodule", "add", sub_url, "src/vendor/sub" }), 0);
+    try expectExit(try runTool(arena, repo.dir, &.{ "git", "add", "." }), 0);
+    try expectExit(try runTool(arena, repo.dir, &.{ "git", "-c", "user.name=klang", "-c", "user.email=klang@example.com", "commit", "-m", "first" }), 0);
+    const rev1 = try runTool(arena, repo.dir, &.{ "git", "rev-parse", "HEAD" });
+    try expectExit(rev1, 0);
+    const first_commit = try arena.dupe(u8, std.mem.trim(u8, rev1.stdout, " \t\r\n"));
+
+    try writeNested(repo.dir, "src/lib.klang", "pub fn answer() i32 {\n    return 99\n}\n");
+    try expectExit(try runTool(arena, repo.dir, &.{ "git", "add", "." }), 0);
+    try expectExit(try runTool(arena, repo.dir, &.{ "git", "-c", "user.name=klang", "-c", "user.email=klang@example.com", "commit", "-m", "second" }), 0);
+
+    const manifest = try std.fmt.allocPrint(arena,
+        \\module github.com/user1/app85git
+        \\version v1.0.0
+        \\require (
+        \\    github.com/user1/gitsub v1.0.0 git {s} ref {s}
+        \\)
+        \\
+    , .{ repo_url, first_commit });
+    try writeNested(tmp.dir, "klang.mod", manifest);
+    try writeNested(tmp.dir, "main.klang",
+        \\import github.com/user1/gitsub
+        \\fn main() void {
+        \\    std.io.println(gitsub.answer())
+        \\}
+        \\
+    );
+    const got = try runKlangEnv(arena, tmp.dir, &.{"get"}, cache_path);
+    defer gpa.free(got.stdout);
+    defer gpa.free(got.stderr);
+    try expectExit(got, 0);
+    const cached_lib = try cache.dir.readFileAlloc(io, "pkg/mod/github.com/user1/gitsub/v1.0.0/src/lib.klang", arena, .limited(1 << 20));
+    try expectContains(cached_lib, "return 42");
+    const cached_sub = try cache.dir.readFileAlloc(io, "pkg/mod/github.com/user1/gitsub/v1.0.0/src/vendor/sub/note.txt", arena, .limited(1 << 20));
+    try std.testing.expectEqualStrings("submodule-data", cached_sub);
+    if (cache.dir.openDir(io, "pkg/mod/github.com/user1/gitsub/v1.0.0/src/vendor/sub/.git", .{})) |d| {
+        var dir = d;
+        dir.close(io);
+        return error.TestUnexpectedResult;
+    } else |_| {}
     const run_res = try runKlangEnv(arena, tmp.dir, &.{"run"}, cache_path);
     defer gpa.free(run_res.stdout);
     defer gpa.free(run_res.stderr);
