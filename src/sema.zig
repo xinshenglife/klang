@@ -3289,7 +3289,8 @@ pub const Sema = struct {
             }
             const ok_ty = rt.result_t.ok.*;
             const ctx_ty = try self.checkExpr(args[1], null);
-            if (ctx_ty != .error_set) {
+            const ctx_allowed = ctx_ty == .error_set or ctx_ty == .str or ctx_ty == .struct_t;
+            if (!ctx_allowed) {
                 const d = try self.typeDesc(ctx_ty);
                 return self.fail(args[1].loc, "'Result.context' requires an error value, found '{s}'", .{d});
             }

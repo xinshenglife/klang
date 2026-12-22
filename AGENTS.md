@@ -4,9 +4,9 @@
 
 ## 目标
 
-按 `docs/spec-v1.1.md` 实现 klang 语言编译器与工具链。当前处于里程碑 57d：Zig 0.17.1 实现，进程内 LLVM-C API 完成 IR 解析/验证/优化/目标文件生成，`zig cc` 负责链接；在里程碑 57c 基础上实现 `std.mem.Allocator` 自定义分配器回调与 `Allocator.init` 构造。
+按 `docs/spec-v1.1.md` 实现 klang 语言编译器与工具链。当前处于里程碑 58：Zig 0.17.1 实现，进程内 LLVM-C API 完成 IR 解析/验证/优化/目标文件生成，`zig cc` 负责链接；在里程碑 57d 基础上支持带 payload 错误结构的打印与组合子语义，以及 `Result.context` 的字符串与动态载荷上下文。
 
-## 边界（里程碑 57d 已实现）
+## 边界（里程碑 58 已实现）
 
 - 类型：`void`、`bool`、`i8/i16/i32/i64/i128`、`u8/u16/u32/u64/u128`、`usize`(=u64)、`isize`(=i64)、`f16/f32/f64/f128`、`[]const u8`（字符串/字节切片）、`[N]T`、`[]T`/`[]const T`、`*T`/`*const T`、函数类型 `fn(T1, T2) R`、元组类型 `(T1, T2)`、命名结构体、错误集 `error{...}` 与并集 `A | B`、`Result(T, E)`、`Optional(T)`、`interface` 类型。
 - 顶层声明：`const Name = struct { field: Type, ... }`、`const Name = error{Tag, ...}`、`interface Name { fn method(self: *Self, ...) Ret ... }`、函数；接收者方法语法 `fn (self: T) name(...) Ret { ... }` 等价于首参 `self: T` 的普通函数；同名方法可按接收者类型区分。
@@ -23,7 +23,7 @@
 - 数组/切片：数组 `[N]T` 编译期长度，`.{...}` 初始化；切片为 `{ptr, i64}` 视图；`[N]T` 可在函数实参、变量初始化、赋值、返回、结构体字段初始化与 `std.io.println` 中隐式退化为 `[]T`/`[]const T`（u8 数组退化为 `str`）；数组/切片/字符串可索引（数组/可变切片可写）、可切片、可 `.len`、可 `for` 迭代；可变 `[N]u8`/`[]u8` 切片得到 `[]u8`，不可变 u8 数组/切片/字符串切片得到 `[]const u8`（str）；`[]u8` 可读视图可作字符串与 `std.io.println`；索引与切片在运行时检查越界/逆序（`icmp uge`/`ugt`），失败调用 `@klang.bounds_fail` 输出 `error: index out of bounds` 并以退出码 1 结束。
 - 指针：`&lvalue` 生成 `*T`（不可变左值为 `*const T`），`*p` 解引用读写；指针到结构体字段访问自动解引用；指针到数组/切片/字符串支持索引/切片/`.len`/`for`；`*const` 禁止写。
 - `switch`：整数分支（字面量、`a...b` 闭区间、必须有 `else`）、错误集/`Result`/`Optional` 标签分支（必须穷尽或 `else`）、`=> |name|` 捕获 payload、分支体可为表达式/块/`return`；重复/重叠分支、缺失穷尽分支报错；可作表达式与语句。
-- 错误集/`Result`/`Optional`：错误集声明与 `A | B` 并集（标签全局唯一 id）；`Result(T, E)` 用 `.{ .ok = v }` / `.{ .err = e }`（`T=void` 用 `.{ .ok = void }`）；`Optional(T)` 用 `.{ .some = v }` / `.{ .none }`；`switch` 穷尽解包；窄错误集可赋给宽错误集；组合子 `Optional.unwrapOr(opt, default)`、`Optional.map(opt, f)`、`Result.map(r, f)`、`Result.map_err(r, f)`、`Result.or_else(r, f)`（`f: fn(E) Result(T, F)`，成功时转换错误类型、失败时调用 `f(err)`，要求 ok 类型非 `void`）、`Result.context(r, ctx)`（`ctx` 为错误值，失败时以 `ctx` 替换错误，返回 `Result(T, CtxError)`）（函数值 `f` 为非捕获函数字面量或函数值，`Optional.map` 函数不能返回 `void`，`Result.map` 要求 ok 类型非 `void`，`Result.map_err` 函数不能返回 `void`）。
+- 错误集/`Result`/`Optional`：错误集声明与 `A | B` 并集（标签全局唯一 id）；`Result(T, E)` 用 `.{ .ok = v }` / `.{ .err = e }`（`T=void` 用 `.{ .ok = void }`）；`Optional(T)` 用 `.{ .some = v }` / `.{ .none }`；`switch` 穷尽解包；窄错误集可赋给宽错误集；组合子 `Optional.unwrapOr(opt, default)`、`Optional.map(opt, f)`、`Result.map(r, f)`、`Result.map_err(r, f)`、`Result.or_else(r, f)`（`f: fn(E) Result(T, F)`，成功时转换错误类型、失败时调用 `f(err)`，要求 ok 类型非 `void`）、`Result.context(r, ctx)`（`ctx` 可为错误集值、字符串 `str` 或带 payload 错误结构，失败时以 `ctx` 替换错误，返回 `Result(T, CtxType)`）；错误可带 payload：`const E = struct { tag: error{...}, ... }` 可作为 `Result` 错误类型，支持字面量构造、`switch` 解包与访问 `e.tag`/payload 字段、`Result.map_err`/`or_else`/`context`，递归打印输出 `Name{ .tag = Tag, ... }`（函数值 `f` 为非捕获函数字面量或函数值，`Optional.map` 函数不能返回 `void`，`Result.map` 要求 ok 类型非 `void`，`Result.map_err` 函数不能返回 `void`）。
 - 函数类型与函数值：类型语法 `fn(T1, T2) R`；非捕获函数字面量 `fn(x: T) R { ... }` 与具名非方法函数名均可作为函数值（LLVM 函数指针 `ptr`），可赋给变量、作为参数/返回值、通过变量或参数调用；函数字面量体不可引用外层局部变量；泛型函数体内函数字面量随单态化克隆。
 - 元组与 `std.iter`：元组类型 `(T1, T2, ...)` 与元组字面量 `(e1, e2, ...)` / 位置复合字面量 `. { e1, e2, ... }`（期望元组类型上下文逐元素按字段类型检查，元素不得为 `void`），用 `.0`/`.1` 等数字字段访问；`std.iter.zip(a, b)` 返回 `(A, B)` 元组迭代器（长度取两者较短者），`std.iter.enumerate(src)` 返回 `(usize, T)` 元组迭代器，`std.iter.filter(src, pred)` 返回满足 `fn(T) bool` 谓词的元素迭代器；源支持数组（自动退化为切片）、切片、字符串、整数范围 `a..b`、带 `iterate`/`next` 协议的自定义可迭代类型（或直接带 `next` 的迭代器类型）以及 `std.iter` 组合子结果，结果可直接用于 `for` 或存入变量后迭代，迭代器内部惰性保存源状态实现流式缓冲。
 - 线程 `std.thread`：内置 `ThreadError = error{SpawnFailed}`；`std.thread.spawn(worker, args)` 要求 `worker` 为函数值且返回 `Result(void, E)`、`args` 为与 `worker` 参数逐项匹配的元组（常写作 `. { ... }`），返回 `Result(Thread, ThreadError)`；`Thread.join()` 等待线程结束并返回 `Result(void, ThreadError)`；通过 `pthread_create`/`pthread_join` 启动与回收 OS 线程，worker 返回值不向 `join` 传播。
@@ -51,7 +51,7 @@
 
 ## 非目标（当前里程碑不做）
 
-通用 comptime 解释器、comptime 值参数/编译期函数、泛型结构体与泛型接口（如 `Iterator(Item)`）及关联类型 `type Item`、联网下载/注册表与 `klang get` 网络拉取、语义化版本范围求解（仅精确版本）、Git 依赖、签名校验、并发下载、子包导入根包、跨包静态结构体方法、`build.klang`、库产物的跨模块链接消费、字段级 `pub`、线程/协程、`ArrayList` 的 `swapRemove` 之外更完整的标准库容器方法与 `ArrayListUnmanaged`、带 payload 错误结构打印、跨模块 ABI、`klang mod tidy` 联网补齐缺失依赖；泛型类型实参仅支持具名类型标识符且需显式写出；使用 `Self` 非接收者位置的接口仅支持静态分发，`Interface.from` 第二参数仅支持指向具体值的指针；捕获型闭包、匿名函数递归、泛型函数值、`Result.context` 的字符串/动态载荷上下文；元组解构语法；用户态栈切换协程、跨目标线程/任务运行。
+通用 comptime 解释器、comptime 值参数/编译期函数、泛型结构体与泛型接口（如 `Iterator(Item)`）及关联类型 `type Item`、联网下载/注册表与 `klang get` 网络拉取、语义化版本范围求解（仅精确版本）、Git 依赖、签名校验、并发下载、子包导入根包、跨包静态结构体方法、`build.klang`、库产物的跨模块链接消费、字段级 `pub`、线程/协程、`ArrayList` 的 `swapRemove` 之外更完整的标准库容器方法与 `ArrayListUnmanaged`、跨模块 ABI、`klang mod tidy` 联网补齐缺失依赖；泛型类型实参仅支持具名类型标识符且需显式写出；使用 `Self` 非接收者位置的接口仅支持静态分发，`Interface.from` 第二参数仅支持指向具体值的指针；捕获型闭包、匿名函数递归、泛型函数值；元组解构语法；用户态栈切换协程、跨目标线程/任务运行。
 
 ## 命令
 

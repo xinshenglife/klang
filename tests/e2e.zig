@@ -5345,6 +5345,123 @@ test "e2e: run Result or_else and context" {
     );
 }
 
+test "e2e: payload error struct printing and semantics" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\const MyError = error{Bad}
+        \\const ParseError = struct {
+        \\    tag: error{Empty, InvalidChar},
+        \\    pos: usize,
+        \\}
+        \\fn fail() Result(i32, MyError) {
+        \\    return .{ .err = .Bad }
+        \\}
+        \\fn ok() Result(i32, MyError) {
+        \\    return .{ .ok = 5 }
+        \\}
+        \\fn toPayload(e: MyError) ParseError {
+        \\    return ParseError{ .tag = .Empty, .pos = 9 }
+        \\}
+        \\fn parse(src: []const u8) Result(i32, ParseError) {
+        \\    if (src.len == 0) {
+        \\        return .{ .err = ParseError{ .tag = .Empty, .pos = 0 } }
+        \\    }
+        \\    return .{ .ok = 42 }
+        \\}
+        \\fn main() void {
+        \\    const r = parse("")
+        \\    std.io.println(r)
+        \\    switch (r) {
+        \\        .ok => |v| std.io.println(v),
+        \\        .err => |e| switch (e.tag) {
+        \\            .Empty => std.io.println("empty"),
+        \\            .InvalidChar => std.io.println(e.pos),
+        \\        },
+        \\    }
+        \\    const r2 = parse("x")
+        \\    std.io.println(r2)
+        \\    const mapped = Result.map_err(fail(), toPayload)
+        \\    std.io.println(mapped)
+        \\    const ctx = ParseError{ .tag = .InvalidChar, .pos = 3 }
+        \\    std.io.println(Result.context(fail(), ctx))
+        \\    std.io.println(Result.context(ok(), ctx))
+        \\}
+        \\
+    ;
+    try expectRunOutput(arena, &tmp, src,
+        \\err(ParseError{ .tag = Empty, .pos = 0 })
+        \\empty
+        \\ok(42)
+        \\err(ParseError{ .tag = Empty, .pos = 9 })
+        \\err(ParseError{ .tag = InvalidChar, .pos = 3 })
+        \\ok(5)
+        \\
+    );
+}
+
+test "e2e: Result.context with string context" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\const MyError = error{Bad}
+        \\fn fail() Result(i32, MyError) {
+        \\    return .{ .err = .Bad }
+        \\}
+        \\fn ok() Result(i32, MyError) {
+        \\    return .{ .ok = 7 }
+        \\}
+        \\fn main() void {
+        \\    const r1 = Result.context(fail(), "read config")
+        \\    switch (r1) {
+        \\        .ok => |v| std.io.println(v),
+        \\        .err => |msg| std.io.println(msg),
+        \\    }
+        \\    const r2 = Result.context(ok(), "read config")
+        \\    switch (r2) {
+        \\        .ok => |v| std.io.println(v),
+        \\        .err => |msg| std.io.println(msg),
+        \\    }
+        \\    std.io.println(r1)
+        \\}
+        \\
+    ;
+    try expectRunOutput(arena, &tmp, src,
+        \\read config
+        \\7
+        \\err("read config")
+        \\
+    );
+}
+
+test "e2e: build errors for Result.context context types" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\fn ok() Result(i32, error{Bad}) {
+        \\    return .{ .ok = 1 }
+        \\}
+        \\fn main() void {
+        \\    const r = Result.context(ok(), void)
+        \\    std.io.println(r)
+        \\}
+        \\
+    ;
+    try expectBuildError(arena, &tmp, src, "'Result.context' requires an error value, found 'void'");
+}
+
 test "e2e: run Atomic cmpxchg" {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
