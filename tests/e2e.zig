@@ -4604,6 +4604,176 @@ test "e2e: build errors for generic types and associated types" {
     try expectBuildError(arena, &tmp, assoc_mismatch, "does not satisfy interface 'Source'");
 }
 
+test "e2e: comptime functions, value parameters, and compile-time evaluation" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\comptime fn fact(n: i64) i64 {
+        \\    if (n <= 1) {
+        \\        return 1
+        \\    }
+        \\    return n * fact(n - 1)
+        \\}
+        \\comptime fn add(a: i32, b: i32) i32 {
+        \\    return a + b
+        \\}
+        \\fn square(x: i64) i64 {
+        \\    return x * x
+        \\}
+        \\comptime fn sumSquares(n: i64) i64 {
+        \\    var s: i64 = 0
+        \\    var i: i64 = 0
+        \\    while (i < n) {
+        \\        s += square(i)
+        \\        i += 1
+        \\    }
+        \\    return s
+        \\}
+        \\fn addN(comptime n: i32, x: i32) i32 {
+        \\    return x + n
+        \\}
+        \\fn wrap(comptime T: type, comptime n: T, x: T) T {
+        \\    return x + n
+        \\}
+        \\fn pick(comptime flag: bool, a: i32, b: i32) i32 {
+        \\    if (flag) {
+        \\        return a
+        \\    }
+        \\    return b
+        \\}
+        \\fn repeatSum(comptime n: usize, x: i32) i32 {
+        \\    var sum: i32 = 0
+        \\    var i: usize = 0
+        \\    while (i < n) {
+        \\        sum += x
+        \\        i += 1
+        \\    }
+        \\    return sum
+        \\}
+        \\fn zeros(comptime n: usize) [n]i32 {
+        \\    var a: [n]i32 = undefined
+        \\    var i: usize = 0
+        \\    while (i < n) {
+        \\        a[i] = 0
+        \\        i += 1
+        \\    }
+        \\    return a
+        \\}
+        \\fn main() void {
+        \\    const f = comptime fact(5)
+        \\    std.io.println(f)
+        \\    const a: i32 = comptime add(2, 3)
+        \\    std.io.println(a)
+        \\    std.io.println(comptime sumSquares(4))
+        \\    std.io.println(addN(4, 10))
+        \\    std.io.println(addN(-2, 10))
+        \\    std.io.println(wrap(i32, 7, 5))
+        \\    std.io.println(pick(true, 1, 2))
+        \\    std.io.println(pick(false, 1, 2))
+        \\    std.io.println(repeatSum(4, 3))
+        \\    const z = zeros(3)
+        \\    std.io.println(z.len)
+        \\    std.io.println(z[0])
+        \\    const mixed = 4 + comptime add(1, 3)
+        \\    std.io.println(mixed)
+        \\    const fl: f64 = comptime 1.5 + 2.25
+        \\    std.io.println(fl)
+        \\}
+        \\
+    ;
+    try expectRunOutput(arena, &tmp, src,
+        \\120
+        \\5
+        \\14
+        \\14
+        \\8
+        \\12
+        \\1
+        \\2
+        \\12
+        \\3
+        \\0
+        \\8
+        \\3.750000
+        \\
+    );
+}
+
+test "e2e: build errors for comptime evaluation" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const runtime_call =
+        \\comptime fn add(a: i32, b: i32) i32 {
+        \\    return a + b
+        \\}
+        \\fn main() void {
+        \\    std.io.println(add(1, 2))
+        \\}
+        \\
+    ;
+    try expectBuildError(arena, &tmp, runtime_call, "comptime function 'add' can only be called in comptime context");
+
+    const non_const_arg =
+        \\fn addN(comptime n: i32, x: i32) i32 {
+        \\    return x + n
+        \\}
+        \\fn main() void {
+        \\    var k: i32 = 2
+        \\    std.io.println(addN(k, 1))
+        \\}
+        \\
+    ;
+    try expectBuildError(arena, &tmp, non_const_arg, "identifier 'k' is not a compile-time constant");
+
+    const div_zero =
+        \\fn main() void {
+        \\    const x = comptime 1 / 0
+        \\    std.io.println(x)
+        \\}
+        \\
+    ;
+    try expectBuildError(arena, &tmp, div_zero, "division by zero in comptime expression");
+
+    const type_mismatch =
+        \\fn main() void {
+        \\    const x: bool = comptime 1 + 2
+        \\    std.io.println(x)
+        \\}
+        \\
+    ;
+    try expectBuildError(arena, &tmp, type_mismatch, "comptime value is not a bool");
+
+    const const_assign =
+        \\comptime fn bad(n: i64) i64 {
+        \\    const x = n
+        \\    x = 3
+        \\    return x
+        \\}
+        \\fn main() void {
+        \\    std.io.println(comptime bad(1))
+        \\}
+        \\
+    ;
+    try expectBuildError(arena, &tmp, const_assign, "cannot assign to immutable variable 'x' in comptime expression");
+
+    const range_fail =
+        \\fn main() void {
+        \\    const x: i8 = comptime 200
+        \\    std.io.println(x)
+        \\}
+        \\
+    ;
+    try expectBuildError(arena, &tmp, range_fail, "comptime integer value 200 is out of range for type 'i8'");
+}
+
 test "e2e: run std.thread spawn and join" {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();

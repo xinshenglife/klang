@@ -169,13 +169,21 @@ pub const Parser = struct {
                 _ = self.nextToken();
                 is_pub = true;
                 const next = self.peek();
-                if (next.kind != .keyword_fn and next.kind != .keyword_const and next.kind != .keyword_interface) {
+                if (next.kind != .keyword_fn and next.kind != .keyword_const and next.kind != .keyword_interface and next.kind != .keyword_comptime) {
                     return self.fail(locOf(next), "'pub' must precede a top-level fn, const, or interface declaration");
                 }
             }
             const decl_tok = self.peek();
             if (decl_tok.kind == .keyword_fn) {
-                try funcs.append(self.allocator, try self.parseFunc(is_pub));
+                try funcs.append(self.allocator, try self.parseFunc(is_pub, false));
+                continue;
+            }
+            if (decl_tok.kind == .keyword_comptime) {
+                _ = self.nextToken();
+                if (self.peek().kind != .keyword_fn) {
+                    return self.fail(locOf(self.peek()), "'comptime' at top level must precede 'fn'");
+                }
+                try funcs.append(self.allocator, try self.parseFunc(is_pub, true));
                 continue;
             }
             if (decl_tok.kind == .keyword_interface) {
@@ -436,7 +444,7 @@ pub const Parser = struct {
         _ = try self.expect(.r_paren, "expected ')' after parameters");
     }
 
-    fn parseFunc(self: *Parser, is_pub: bool) error{ Syntax, OutOfMemory }!ast.Func {
+    fn parseFunc(self: *Parser, is_pub: bool, is_comptime: bool) error{ Syntax, OutOfMemory }!ast.Func {
         const fn_tok = try self.expect(.keyword_fn, "expected 'fn'");
         var params: std.ArrayList(ast.Param) = .empty;
         errdefer params.deinit(self.allocator);
@@ -473,6 +481,7 @@ pub const Parser = struct {
             .is_method = is_method,
             .is_pub = is_pub,
             .file_id = self.file_id,
+            .is_comptime = is_comptime,
         };
     }
 
@@ -502,7 +511,11 @@ pub const Parser = struct {
                     const elem = try self.parsePrimaryType();
                     return .{ .slice = .{ .elem = try self.allocType(elem), .is_const = is_const, .loc = loc } };
                 }
-                const len_tok = try self.expect(.int_literal, "expected array length or ']' in type");
+                const len_tok = self.peek();
+                if (len_tok.kind != .int_literal and len_tok.kind != .identifier) {
+                    return self.fail(locOf(len_tok), "expected array length or ']' in type");
+                }
+                _ = self.nextToken();
                 _ = try self.expect(.r_bracket, "expected ']' in array type");
                 const elem = try self.parsePrimaryType();
                 return .{ .array = .{ .len = len_tok.lexeme, .elem = try self.allocType(elem), .loc = loc } };
@@ -1322,6 +1335,10 @@ pub const Parser = struct {
             .keyword_fn => {
                 self.pos -= 1;
                 return self.parseFuncLit();
+            },
+            .keyword_comptime => {
+                const inner = try self.parseExpr();
+                return self.makeExpr(loc, .{ .comptime_expr = inner });
             },
             .dot => {
                 if (self.peek().kind == .l_brace) {

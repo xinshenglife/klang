@@ -125,9 +125,19 @@ pub const IfaceVtable = struct {
 
 pub const IntConvOp = enum { from, truncate, bitcast, wrap };
 
+pub const GenericParamKind = enum { type_param, value_param };
+
 pub const GenericTypeParam = struct {
     name: []const u8,
-    constraint: ?*const InterfaceInfo,
+    kind: GenericParamKind = .type_param,
+    constraint: ?*const InterfaceInfo = null,
+    value_ty: Type = .void,
+    value_ty_expr: ?ast.TypeExpr = null,
+};
+
+pub const ComptimeArg = union(enum) {
+    type_arg: Type,
+    value_arg: ast.ComptimeConst,
 };
 
 pub const GenericFuncInfo = struct {
@@ -142,8 +152,14 @@ pub const GenericFuncInfo = struct {
 
 pub const Specialization = struct {
     generic_index: usize,
-    type_args: []const Type,
+    comptime_args: []const ComptimeArg,
     func_index: usize,
+};
+
+pub const ComptimeFuncInfo = struct {
+    ast: *const ast.Func,
+    file_id: u32,
+    is_pub: bool,
 };
 
 pub const Type = union(enum) {
@@ -432,6 +448,7 @@ pub const Checked = struct {
     iface_vtables: []const IfaceVtable = &.{},
     iter_infos: std.AutoHashMapUnmanaged(*const StructInfo, *const IterInfo) = .empty,
     task_elems: std.AutoHashMapUnmanaged(*const StructInfo, Type) = .empty,
+    comptime_values: std.AutoHashMapUnmanaged(*const ast.Expr, []const u8) = .empty,
 
     pub fn lookupFunc(self: *const Checked, name: []const u8) ?*const FuncInfo {
         for (self.funcs) |*f| {
@@ -485,6 +502,78 @@ const CaptureFrame = struct {
 const TypeSubstFrame = struct {
     map: std.StringHashMapUnmanaged(Type) = .empty,
 };
+
+pub const ConstVal = union(enum) {
+    void_val,
+    int: i128,
+    bool_t: bool,
+    float: f64,
+};
+
+const EvalVar = struct {
+    value: ConstVal,
+    is_const: bool,
+};
+
+const EvalScope = struct {
+    vars: std.StringHashMapUnmanaged(EvalVar) = .empty,
+};
+
+const EvalCtx = struct {
+    scopes: std.ArrayList(EvalScope) = .empty,
+    depth: usize = 0,
+};
+
+const EvalFlow = union(enum) {
+    normal: ConstVal,
+    ret: ConstVal,
+    brk,
+    cont,
+};
+
+fn parseComptimeIntText(raw_in: []const u8) !i128 {
+    if (raw_in.len == 0) return error.InvalidCharacter;
+    if (raw_in[0] == '-') {
+        const v = try parseComptimeIntText(raw_in[1..]);
+        const neg = @subWithOverflow(@as(i128, 0), v);
+        if (neg[1] != 0) return error.Overflow;
+        return neg[0];
+    }
+    const v = try lexer.parseIntLiteral(raw_in);
+    if (v > @as(u128, @intCast(std.math.maxInt(i128)))) return error.Overflow;
+    return @intCast(v);
+}
+
+fn comptimeIntFits(v: i128, it: IntType) bool {
+    if (it.signed) {
+        if (it.bits >= 128) return true;
+        const half: i128 = @as(i128, 1) << @intCast(it.bits - 1);
+        return v >= -half and v <= half - 1;
+    }
+    if (v < 0) return false;
+    if (it.bits >= 127) return true;
+    const maxv: i128 = (@as(i128, 1) << @intCast(it.bits)) - 1;
+    return v <= maxv;
+}
+
+fn comptimeTypeName(a: std.mem.Allocator, ty: Type) error{OutOfMemory}![]const u8 {
+    return switch (ty) {
+        .bool_t => "bool",
+        .int => |it| try std.fmt.allocPrint(a, "{s}{d}", .{ if (it.signed) "i" else "u", it.bits }),
+        .float => |ft| try std.fmt.allocPrint(a, "f{d}", .{ft.bits}),
+        .str => "str",
+        else => "void",
+    };
+}
+
+fn findEvalVar(ctx: *EvalCtx, name: []const u8) ?*EvalVar {
+    var i = ctx.scopes.items.len;
+    while (i > 0) {
+        i -= 1;
+        if (ctx.scopes.items[i].vars.getPtr(name)) |p| return p;
+    }
+    return null;
+}
 
 const LValueInfo = struct {
     ty: Type,
@@ -545,6 +634,7 @@ pub const Sema = struct {
     next_gstruct_id: usize = 0,
     next_giface_id: usize = 0,
     current_iface: ?*const InterfaceInfo = null,
+    comptime_funcs: std.StringHashMapUnmanaged(ComptimeFuncInfo) = .empty,
 
     fn fail(self: *Sema, loc: ast.Loc, comptime fmt: []const u8, args: anytype) error{ Semantic, OutOfMemory } {
         const msg = try std.fmt.allocPrint(self.allocator, fmt, args);
@@ -1194,6 +1284,39 @@ pub const Sema = struct {
         // Pass 3: collect function signatures and generic templates.
         for (program.funcs) |*func| {
             self.current_file_id = func.file_id;
+            if (func.is_comptime) {
+                if (func.is_method) {
+                    return self.fail(func.loc, "comptime function '{s}' cannot be a method", .{func.name});
+                }
+                for (self.funcs.items) |existing| {
+                    if (std.mem.eql(u8, existing.name, func.name)) {
+                        return self.fail(func.loc, "duplicate function '{s}'", .{func.name});
+                    }
+                }
+                for (self.generic_funcs.items) |existing| {
+                    if (std.mem.eql(u8, existing.name, func.name)) {
+                        return self.fail(func.loc, "duplicate function '{s}'", .{func.name});
+                    }
+                }
+                if (self.comptime_funcs.contains(func.name)) {
+                    return self.fail(func.loc, "duplicate function '{s}'", .{func.name});
+                }
+                for (func.params) |*param| {
+                    if (param.is_comptime) {
+                        return self.fail(param.loc, "comptime function parameters cannot be comptime", .{});
+                    }
+                    const pty = try self.resolveType(param.ty);
+                    if (pty == .void) return self.fail(param.loc, "parameter '{s}' cannot have type 'void'", .{param.name});
+                }
+                const cret = try self.resolveType(func.return_type);
+                _ = cret;
+                try self.comptime_funcs.put(self.allocator, func.name, .{
+                    .ast = func,
+                    .file_id = func.file_id,
+                    .is_pub = func.is_pub,
+                });
+                continue;
+            }
             var comptime_count: usize = 0;
             for (func.params) |p| {
                 if (p.is_comptime) comptime_count += 1;
@@ -1212,29 +1335,51 @@ pub const Sema = struct {
                         return self.fail(func.loc, "duplicate function '{s}'", .{func.name});
                     }
                 }
+                if (self.comptime_funcs.contains(func.name)) {
+                    return self.fail(func.loc, "duplicate function '{s}'", .{func.name});
+                }
                 var tps = try self.allocator.alloc(GenericTypeParam, comptime_count);
                 for (func.params, 0..) |p, pi| {
                     if (pi < comptime_count) {
                         if (!p.is_comptime) {
                             return self.fail(p.loc, "comptime parameters must appear before runtime parameters", .{});
                         }
-                        if (p.ty != .type_kw) {
-                            return self.fail(p.loc, "only 'comptime T: type' parameters are supported in milestone 5", .{});
-                        }
-                        var iface_ptr: ?*const InterfaceInfo = null;
-                        if (p.constraint) |cname| {
-                            const ct = self.types.get(cname) orelse {
-                                return self.fail(p.loc, "unknown interface '{s}' in where constraint", .{cname});
-                            };
-                            if (!self.typeVisible(cname)) {
-                                return self.fail(p.loc, "interface '{s}' is private to its file", .{cname});
+                        if (p.ty == .type_kw) {
+                            var iface_ptr: ?*const InterfaceInfo = null;
+                            if (p.constraint) |cname| {
+                                const ct = self.types.get(cname) orelse {
+                                    return self.fail(p.loc, "unknown interface '{s}' in where constraint", .{cname});
+                                };
+                                if (!self.typeVisible(cname)) {
+                                    return self.fail(p.loc, "interface '{s}' is private to its file", .{cname});
+                                }
+                                if (ct != .interface_t) {
+                                    return self.fail(p.loc, "where constraint '{s}' is not an interface", .{cname});
+                                }
+                                iface_ptr = ct.interface_t;
                             }
-                            if (ct != .interface_t) {
-                                return self.fail(p.loc, "where constraint '{s}' is not an interface", .{cname});
+                            tps[pi] = .{ .name = p.name, .kind = .type_param, .constraint = iface_ptr };
+                        } else {
+                            if (p.constraint != null) {
+                                return self.fail(p.loc, "'where' constraint requires a type parameter", .{});
                             }
-                            iface_ptr = ct.interface_t;
+                            var refers_to_type_param = false;
+                            if (p.ty == .named) {
+                                for (tps[0..pi]) |prev| {
+                                    if (prev.kind == .type_param and std.mem.eql(u8, prev.name, p.ty.named.name)) {
+                                        refers_to_type_param = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (refers_to_type_param) {
+                                tps[pi] = .{ .name = p.name, .kind = .value_param, .value_ty_expr = p.ty };
+                            } else {
+                                const vt = try self.resolveType(p.ty);
+                                if (vt == .void) return self.fail(p.loc, "comptime parameter '{s}' cannot have type 'void'", .{p.name});
+                                tps[pi] = .{ .name = p.name, .kind = .value_param, .value_ty = vt };
+                            }
                         }
-                        tps[pi] = .{ .name = p.name, .constraint = iface_ptr };
                     } else if (p.is_comptime) {
                         return self.fail(p.loc, "comptime parameters must appear before runtime parameters", .{});
                     }
@@ -1261,6 +1406,9 @@ pub const Sema = struct {
                 try self.checked.param_types.put(self.allocator, param, pty);
             }
             const method_like = func.is_method or (func.params.len > 0 and std.mem.eql(u8, func.params[0].name, "self"));
+            if (!method_like and self.comptime_funcs.contains(func.name)) {
+                return self.fail(func.loc, "duplicate function '{s}'", .{func.name});
+            }
             for (self.funcs.items) |existing| {
                 if (std.mem.eql(u8, existing.name, func.name)) {
                     if (!(existing.is_method and method_like)) {
@@ -1786,6 +1934,43 @@ pub const Sema = struct {
                 break :blk .{ .float = .{ .bits = 64 } };
             },
             .bool_lit => .bool_t,
+            .comptime_const => |c| blk: {
+                const ty = self.lookupTypeByName(c.ty) orelse return self.fail(expr.loc, "unknown type '{s}'", .{c.ty});
+                switch (ty) {
+                    .int => |it| {
+                        const v = parseComptimeIntText(c.text) catch return self.fail(expr.loc, "invalid comptime integer constant", .{});
+                        if (!comptimeIntFits(v, it)) {
+                            const d = try self.typeDesc(ty);
+                            return self.fail(expr.loc, "comptime integer value {d} is out of range for type '{s}'", .{ v, d });
+                        }
+                    },
+                    .bool_t => {
+                        if (!std.mem.eql(u8, c.text, "true") and !std.mem.eql(u8, c.text, "false")) {
+                            return self.fail(expr.loc, "invalid comptime bool constant", .{});
+                        }
+                    },
+                    .float => {
+                        _ = std.fmt.parseFloat(f64, c.text) catch return self.fail(expr.loc, "invalid comptime float constant", .{});
+                    },
+                    else => return self.fail(expr.loc, "type '{s}' cannot be used for a comptime value", .{c.ty}),
+                }
+                break :blk ty;
+            },
+            .comptime_expr => |inner| blk: {
+                var ctx = EvalCtx{};
+                defer self.deinitEvalCtx(&ctx);
+                const val = try self.evalComptimeExpr(&ctx, inner);
+                if (val == .void_val) return self.fail(expr.loc, "comptime expression cannot have type 'void'", .{});
+                const target: Type = if (expected) |exp| exp else switch (val) {
+                    .int => Type{ .int = .{ .signed = true, .bits = 64 } },
+                    .bool_t => .bool_t,
+                    .float => Type{ .float = .{ .bits = 64 } },
+                    .void_val => .void,
+                };
+                const cc = try self.coerceComptimeConst(val, target, expr.loc);
+                try self.checked.comptime_values.put(self.allocator, expr, cc.text);
+                break :blk target;
+            },
             .string_lit => |raw| blk: {
                 if (hasNulLiteral(raw)) {
                     return self.fail(expr.loc, "string literal must not contain NUL byte", .{});
@@ -2521,6 +2706,12 @@ pub const Sema = struct {
                 return ft.ret;
             }
         }
+        if (self.comptime_funcs.get(callee)) |cf| {
+            if (!self.isVisible(cf.file_id, cf.is_pub)) {
+                return self.fail(expr.loc, "function '{s}' is private to its file", .{callee});
+            }
+            return self.fail(expr.loc, "comptime function '{s}' can only be called in comptime context", .{callee});
+        }
         var any_generic_named = false;
         for (self.generic_funcs.items, 0..) |g, gi| {
             if (std.mem.eql(u8, g.name, callee)) {
@@ -2576,36 +2767,66 @@ pub const Sema = struct {
         if (!self.isVisible(g.file_id, g.is_pub)) {
             return self.fail(expr.loc, "function '{s}' is private to its file", .{g.name});
         }
-        const type_arg_count = g.type_params.len;
-        if (args.len < type_arg_count) {
-            return self.fail(expr.loc, "generic function '{s}' expects {d} type argument(s), found {d}", .{ g.name, type_arg_count, args.len });
+        const comptime_count = g.type_params.len;
+        if (args.len < comptime_count) {
+            return self.fail(expr.loc, "generic function '{s}' expects {d} comptime argument(s), found {d}", .{ g.name, comptime_count, args.len });
         }
-        const is_func_value = args.len == type_arg_count and g.runtime_param_count > 0;
-        if (!is_func_value and args.len - type_arg_count != g.runtime_param_count) {
-            return self.fail(expr.loc, "generic function '{s}' expects {d} argument(s), found {d}", .{ g.name, g.runtime_param_count, args.len - type_arg_count });
+        var all_type_params = true;
+        for (g.type_params) |tp| {
+            if (tp.kind != .type_param) all_type_params = false;
         }
-        var type_args = try self.allocator.alloc(Type, type_arg_count);
-        var subst: ast.TypeSubst = .empty;
+        const is_func_value = all_type_params and args.len == comptime_count and g.runtime_param_count > 0;
+        if (!is_func_value and args.len - comptime_count != g.runtime_param_count) {
+            return self.fail(expr.loc, "generic function '{s}' expects {d} argument(s), found {d}", .{ g.name, g.runtime_param_count, args.len - comptime_count });
+        }
+        var comptime_args = try self.allocator.alloc(ComptimeArg, comptime_count);
+        var subst: ast.TypeSubst = .{};
         for (g.type_params, 0..) |tp, pi| {
             const arg = args[pi];
-            const tname = switch (arg.kind) {
-                .ident => |n| n,
-                else => return self.fail(arg.loc, "type argument must be a named type", .{}),
-            };
-            const ty = self.lookupTypeByName(tname) orelse return self.fail(arg.loc, "unknown type '{s}'", .{tname});
-            if (!self.typeVisible(tname)) return self.fail(arg.loc, "type '{s}' is private to its file", .{tname});
-            type_args[pi] = ty;
-            try subst.put(self.allocator, tp.name, tname);
-            if (tp.constraint) |iface| {
-                try self.checkTypeSatisfiesInterface(ty, iface, arg.loc, tname);
+            switch (tp.kind) {
+                .type_param => {
+                    const tname = switch (arg.kind) {
+                        .ident => |n| n,
+                        else => return self.fail(arg.loc, "type argument must be a named type", .{}),
+                    };
+                    const ty = self.lookupTypeByName(tname) orelse return self.fail(arg.loc, "unknown type '{s}'", .{tname});
+                    if (!self.typeVisible(tname)) return self.fail(arg.loc, "type '{s}' is private to its file", .{tname});
+                    comptime_args[pi] = .{ .type_arg = ty };
+                    try subst.types.put(self.allocator, tp.name, tname);
+                    if (tp.constraint) |iface| {
+                        try self.checkTypeSatisfiesInterface(ty, iface, arg.loc, tname);
+                    }
+                },
+                .value_param => {
+                    var ctx = EvalCtx{};
+                    defer self.deinitEvalCtx(&ctx);
+                    const val = try self.evalComptimeExpr(&ctx, arg);
+                    const vt: Type = if (tp.value_ty_expr) |te| blk: {
+                        const cloned_te = try ast.cloneTypeExpr(self.allocator, te, &subst);
+                        break :blk try self.resolveType(cloned_te);
+                    } else tp.value_ty;
+                    const cc = try self.coerceComptimeConst(val, vt, arg.loc);
+                    try subst.values.put(self.allocator, tp.name, cc);
+                    comptime_args[pi] = .{ .value_arg = cc };
+                },
             }
         }
         var func_index: ?usize = null;
         for (self.specs.items) |sp| {
-            if (sp.generic_index != generic_index or sp.type_args.len != type_args.len) continue;
+            if (sp.generic_index != generic_index or sp.comptime_args.len != comptime_args.len) continue;
             var same = true;
-            for (sp.type_args, type_args) |a, b| {
-                if (!a.eql(b)) {
+            for (sp.comptime_args, comptime_args) |a, b| {
+                const eq = switch (a) {
+                    .type_arg => |ta| switch (b) {
+                        .type_arg => |tb| ta.eql(tb),
+                        else => false,
+                    },
+                    .value_arg => |va| switch (b) {
+                        .value_arg => |vb| std.mem.eql(u8, va.text, vb.text) and std.mem.eql(u8, va.ty, vb.ty),
+                        else => false,
+                    },
+                };
+                if (!eq) {
                     same = false;
                     break;
                 }
@@ -2644,7 +2865,7 @@ pub const Sema = struct {
             try self.pending_specs.append(self.allocator, idx);
             try self.specs.append(self.allocator, .{
                 .generic_index = generic_index,
-                .type_args = type_args,
+                .comptime_args = comptime_args,
                 .func_index = idx,
             });
             func_index = idx;
@@ -2656,9 +2877,363 @@ pub const Sema = struct {
             try self.checked.call_targets.put(self.allocator, expr, .{ .func_ref = f.symbol });
             return .{ .func_t = ft_info };
         }
-        try self.checkArgs(expr.loc, &f, args[type_arg_count..]);
+        try self.checkArgs(expr.loc, &f, args[comptime_count..]);
         try self.checked.call_targets.put(self.allocator, expr, .{ .user = f.symbol });
         return f.ret;
+    }
+
+    fn deinitEvalCtx(self: *Sema, ctx: *EvalCtx) void {
+        for (ctx.scopes.items) |*s| s.vars.deinit(self.allocator);
+        ctx.scopes.deinit(self.allocator);
+    }
+
+    fn pushEvalScope(self: *Sema, ctx: *EvalCtx) error{OutOfMemory}!void {
+        try ctx.scopes.append(self.allocator, .{});
+    }
+
+    fn popEvalScope(self: *Sema, ctx: *EvalCtx) void {
+        var s = ctx.scopes.pop().?;
+        s.vars.deinit(self.allocator);
+    }
+
+    fn defineEvalVar(self: *Sema, ctx: *EvalCtx, name: []const u8, value: ConstVal, is_const: bool) error{OutOfMemory}!void {
+        if (ctx.scopes.items.len == 0) try self.pushEvalScope(ctx);
+        try ctx.scopes.items[ctx.scopes.items.len - 1].vars.put(self.allocator, name, .{ .value = value, .is_const = is_const });
+    }
+
+    fn coerceComptimeConst(self: *Sema, val: ConstVal, ty: Type, loc: ast.Loc) error{ Semantic, OutOfMemory }!ast.ComptimeConst {
+        switch (ty) {
+            .int => |it| {
+                const v = switch (val) {
+                    .int => |x| x,
+                    else => return self.fail(loc, "comptime value is not an integer", .{}),
+                };
+                if (!comptimeIntFits(v, it)) {
+                    const d = try self.typeDesc(ty);
+                    return self.fail(loc, "comptime integer value {d} is out of range for type '{s}'", .{ v, d });
+                }
+                const text = try std.fmt.allocPrint(self.allocator, "{d}", .{v});
+                return .{ .text = text, .ty = try comptimeTypeName(self.allocator, ty) };
+            },
+            .bool_t => {
+                const b = switch (val) {
+                    .bool_t => |x| x,
+                    else => return self.fail(loc, "comptime value is not a bool", .{}),
+                };
+                return .{ .text = if (b) "true" else "false", .ty = "bool" };
+            },
+            .float => {
+                const f: f64 = switch (val) {
+                    .float => |x| x,
+                    .int => |x| @floatFromInt(x),
+                    else => return self.fail(loc, "comptime value is not a number", .{}),
+                };
+                const text = try std.fmt.allocPrint(self.allocator, "{d}", .{f});
+                return .{ .text = text, .ty = try comptimeTypeName(self.allocator, ty) };
+            },
+            else => {
+                const d = try self.typeDesc(ty);
+                return self.fail(loc, "type '{s}' cannot be used for a comptime value", .{d});
+            },
+        }
+    }
+
+    fn evalComptimeExpr(self: *Sema, ctx: *EvalCtx, expr: *const ast.Expr) error{ Semantic, OutOfMemory }!ConstVal {
+        switch (expr.kind) {
+            .int_lit => |raw| {
+                const v = parseComptimeIntText(raw) catch return self.fail(expr.loc, "invalid integer literal in comptime expression", .{});
+                return .{ .int = v };
+            },
+            .float_lit => |raw| {
+                var buf: std.ArrayList(u8) = .empty;
+                for (raw) |c| {
+                    if (c != '_') try buf.append(self.allocator, c);
+                }
+                const text = try buf.toOwnedSlice(self.allocator);
+                const f = std.fmt.parseFloat(f64, text) catch return self.fail(expr.loc, "invalid float literal in comptime expression", .{});
+                return .{ .float = f };
+            },
+            .bool_lit => |b| return .{ .bool_t = b },
+            .ident => |name| {
+                if (findEvalVar(ctx, name)) |v| return v.value;
+                return self.fail(expr.loc, "identifier '{s}' is not a compile-time constant", .{name});
+            },
+            .comptime_expr => |inner| return self.evalComptimeExpr(ctx, inner),
+            .comptime_const => |c| {
+                const ty = self.lookupTypeByName(c.ty) orelse return self.fail(expr.loc, "unknown type '{s}'", .{c.ty});
+                return switch (ty) {
+                    .int => blk: {
+                        const v = parseComptimeIntText(c.text) catch return self.fail(expr.loc, "invalid comptime integer constant", .{});
+                        break :blk .{ .int = v };
+                    },
+                    .bool_t => .{ .bool_t = std.mem.eql(u8, c.text, "true") },
+                    .float => blk: {
+                        const f = std.fmt.parseFloat(f64, c.text) catch return self.fail(expr.loc, "invalid comptime float constant", .{});
+                        break :blk .{ .float = f };
+                    },
+                    else => return self.fail(expr.loc, "type '{s}' cannot be used in a comptime expression", .{c.ty}),
+                };
+            },
+            .unary => |u| {
+                const v = try self.evalComptimeExpr(ctx, u.operand);
+                switch (u.op) {
+                    .neg => switch (v) {
+                        .int => |x| {
+                            const r = @subWithOverflow(@as(i128, 0), x);
+                            if (r[1] != 0) return self.fail(expr.loc, "integer overflow in comptime expression", .{});
+                            return .{ .int = r[0] };
+                        },
+                        .float => |x| return .{ .float = -x },
+                        else => return self.fail(expr.loc, "comptime unary '-' requires a numeric operand", .{}),
+                    },
+                    .not => switch (v) {
+                        .bool_t => |b| return .{ .bool_t = !b },
+                        else => return self.fail(expr.loc, "comptime unary '!' requires a bool operand", .{}),
+                    },
+                    else => return self.fail(expr.loc, "unsupported unary operator in comptime expression", .{}),
+                }
+            },
+            .binary => |b| {
+                if (b.op == .and_op or b.op == .or_op) {
+                    const lv = try self.evalComptimeExpr(ctx, b.lhs);
+                    const lb = switch (lv) {
+                        .bool_t => |x| x,
+                        else => return self.fail(expr.loc, "comptime logical operator requires bool operands", .{}),
+                    };
+                    if (b.op == .and_op and !lb) return .{ .bool_t = false };
+                    if (b.op == .or_op and lb) return .{ .bool_t = true };
+                    const rv = try self.evalComptimeExpr(ctx, b.rhs);
+                    const rb = switch (rv) {
+                        .bool_t => |x| x,
+                        else => return self.fail(expr.loc, "comptime logical operator requires bool operands", .{}),
+                    };
+                    return .{ .bool_t = rb };
+                }
+                const lv = try self.evalComptimeExpr(ctx, b.lhs);
+                const rv = try self.evalComptimeExpr(ctx, b.rhs);
+                return self.applyComptimeBinary(lv, rv, b.op, expr.loc);
+            },
+            .if_expr => |ie| {
+                const c = try self.evalComptimeExpr(ctx, ie.cond);
+                const cb = switch (c) {
+                    .bool_t => |x| x,
+                    else => return self.fail(ie.cond.loc, "comptime if condition must be bool", .{}),
+                };
+                return self.evalComptimeExpr(ctx, if (cb) ie.then_expr else ie.else_expr);
+            },
+            .call => |c| return self.evalComptimeCall(ctx, c.callee, c.args, expr.loc),
+            else => return self.fail(expr.loc, "unsupported expression in comptime context", .{}),
+        }
+    }
+
+    fn applyComptimeBinary(self: *Sema, lhs: ConstVal, rhs: ConstVal, op: ast.BinaryOp, loc: ast.Loc) error{ Semantic, OutOfMemory }!ConstVal {
+        if (lhs == .bool_t and rhs == .bool_t) {
+            switch (op) {
+                .eq => return .{ .bool_t = lhs.bool_t == rhs.bool_t },
+                .ne => return .{ .bool_t = lhs.bool_t != rhs.bool_t },
+                else => return self.fail(loc, "comptime operator requires numeric operands", .{}),
+            }
+        }
+        if ((lhs == .int or lhs == .float) and (rhs == .int or rhs == .float)) {
+            if (lhs == .int and rhs == .int) {
+                const a = lhs.int;
+                const b = rhs.int;
+                switch (op) {
+                    .add => {
+                        const r = @addWithOverflow(a, b);
+                        if (r[1] != 0) return self.fail(loc, "integer overflow in comptime expression", .{});
+                        return .{ .int = r[0] };
+                    },
+                    .sub => {
+                        const r = @subWithOverflow(a, b);
+                        if (r[1] != 0) return self.fail(loc, "integer overflow in comptime expression", .{});
+                        return .{ .int = r[0] };
+                    },
+                    .mul => {
+                        const r = @mulWithOverflow(a, b);
+                        if (r[1] != 0) return self.fail(loc, "integer overflow in comptime expression", .{});
+                        return .{ .int = r[0] };
+                    },
+                    .div => {
+                        if (b == 0) return self.fail(loc, "division by zero in comptime expression", .{});
+                        if (a == std.math.minInt(i128) and b == -1) return self.fail(loc, "integer overflow in comptime expression", .{});
+                        return .{ .int = @divTrunc(a, b) };
+                    },
+                    .mod => {
+                        if (b == 0) return self.fail(loc, "division by zero in comptime expression", .{});
+                        if (a == std.math.minInt(i128) and b == -1) return .{ .int = 0 };
+                        return .{ .int = @rem(a, b) };
+                    },
+                    .eq => return .{ .bool_t = a == b },
+                    .ne => return .{ .bool_t = a != b },
+                    .lt => return .{ .bool_t = a < b },
+                    .le => return .{ .bool_t = a <= b },
+                    .gt => return .{ .bool_t = a > b },
+                    .ge => return .{ .bool_t = a >= b },
+                    else => return self.fail(loc, "unsupported binary operator in comptime expression", .{}),
+                }
+            }
+            const fa: f64 = if (lhs == .float) lhs.float else @floatFromInt(lhs.int);
+            const fb: f64 = if (rhs == .float) rhs.float else @floatFromInt(rhs.int);
+            switch (op) {
+                .add => return .{ .float = fa + fb },
+                .sub => return .{ .float = fa - fb },
+                .mul => return .{ .float = fa * fb },
+                .div => {
+                    if (fb == 0) return self.fail(loc, "division by zero in comptime expression", .{});
+                    return .{ .float = fa / fb };
+                },
+                .mod => return self.fail(loc, "'%' requires integer operands in comptime expression", .{}),
+                .eq => return .{ .bool_t = fa == fb },
+                .ne => return .{ .bool_t = fa != fb },
+                .lt => return .{ .bool_t = fa < fb },
+                .le => return .{ .bool_t = fa <= fb },
+                .gt => return .{ .bool_t = fa > fb },
+                .ge => return .{ .bool_t = fa >= fb },
+                else => return self.fail(loc, "unsupported binary operator in comptime expression", .{}),
+            }
+        }
+        return self.fail(loc, "comptime operator requires numeric operands", .{});
+    }
+
+    fn evalComptimeCall(self: *Sema, ctx: *EvalCtx, name: []const u8, arg_exprs: []const *ast.Expr, loc: ast.Loc) error{ Semantic, OutOfMemory }!ConstVal {
+        var vals: std.ArrayList(ConstVal) = .empty;
+        for (arg_exprs) |arg| {
+            try vals.append(self.allocator, try self.evalComptimeExpr(ctx, arg));
+        }
+        if (self.comptime_funcs.get(name)) |cf| {
+            if (!self.isVisible(cf.file_id, cf.is_pub)) {
+                return self.fail(loc, "function '{s}' is private to its file", .{name});
+            }
+            return self.evalComptimeFunction(ctx, cf.ast, vals.items, loc);
+        }
+        for (self.funcs.items, 0..) |f, i| {
+            if (i >= self.func_asts.items.len) break;
+            if (!std.mem.eql(u8, f.name, name)) continue;
+            if (f.is_method) continue;
+            if (!self.isVisible(f.file_id, f.is_pub)) continue;
+            return self.evalComptimeFunction(ctx, self.func_asts.items[i], vals.items, loc);
+        }
+        for (self.generic_funcs.items) |g| {
+            if (std.mem.eql(u8, g.name, name)) {
+                return self.fail(loc, "generic function '{s}' cannot be called in comptime context", .{name});
+            }
+        }
+        return self.fail(loc, "undefined comptime function '{s}'", .{name});
+    }
+
+    fn evalComptimeFunction(self: *Sema, ctx: *EvalCtx, func: *const ast.Func, args: []const ConstVal, loc: ast.Loc) error{ Semantic, OutOfMemory }!ConstVal {
+        if (ctx.depth >= 128) return self.fail(loc, "comptime recursion limit exceeded", .{});
+        if (args.len != func.params.len) {
+            return self.fail(loc, "function '{s}' expects {d} argument(s), found {d}", .{ func.name, func.params.len, args.len });
+        }
+        try self.pushEvalScope(ctx);
+        defer self.popEvalScope(ctx);
+        for (func.params, 0..) |p, i| {
+            try self.defineEvalVar(ctx, p.name, args[i], true);
+        }
+        ctx.depth += 1;
+        defer ctx.depth -= 1;
+        const flow = try self.evalComptimeBlock(ctx, func.body);
+        return switch (flow) {
+            .ret => |v| v,
+            .normal => |v| v,
+            .brk, .cont => return self.fail(loc, "break/continue outside loop in comptime function", .{}),
+        };
+    }
+
+    fn evalComptimeBlock(self: *Sema, ctx: *EvalCtx, block: *const ast.Block) error{ Semantic, OutOfMemory }!EvalFlow {
+        try self.pushEvalScope(ctx);
+        defer self.popEvalScope(ctx);
+        for (block.stmts) |*stmt| {
+            const flow = try self.evalComptimeStmt(ctx, stmt);
+            switch (flow) {
+                .normal => {},
+                else => return flow,
+            }
+        }
+        return .{ .normal = .void_val };
+    }
+
+    fn evalComptimeStmt(self: *Sema, ctx: *EvalCtx, stmt: *const ast.Stmt) error{ Semantic, OutOfMemory }!EvalFlow {
+        switch (stmt.kind) {
+            .var_decl => |d| {
+                const val = try self.evalComptimeExpr(ctx, d.init);
+                try self.defineEvalVar(ctx, d.name, val, d.is_const);
+                return .{ .normal = .void_val };
+            },
+            .return_stmt => |maybe| {
+                const val: ConstVal = if (maybe) |e| try self.evalComptimeExpr(ctx, e) else .void_val;
+                return .{ .ret = val };
+            },
+            .if_stmt => |is| {
+                const c = try self.evalComptimeExpr(ctx, is.cond);
+                const cb = switch (c) {
+                    .bool_t => |x| x,
+                    else => return self.fail(is.cond.loc, "comptime if condition must be bool", .{}),
+                };
+                if (cb) return self.evalComptimeBlock(ctx, is.then_block);
+                if (is.else_branch) |eb| {
+                    return switch (eb) {
+                        .block => |b| self.evalComptimeBlock(ctx, b),
+                        .if_stmt => |nested| self.evalComptimeStmt(ctx, nested),
+                    };
+                }
+                return .{ .normal = .void_val };
+            },
+            .while_stmt => |w| {
+                var iterations: usize = 0;
+                while (true) {
+                    iterations += 1;
+                    if (iterations > 100000) return self.fail(stmt.loc, "comptime loop iteration limit exceeded", .{});
+                    const c = try self.evalComptimeExpr(ctx, w.cond);
+                    const cb = switch (c) {
+                        .bool_t => |x| x,
+                        else => return self.fail(w.cond.loc, "comptime while condition must be bool", .{}),
+                    };
+                    if (!cb) break;
+                    const flow = try self.evalComptimeBlock(ctx, w.body);
+                    switch (flow) {
+                        .normal => {},
+                        .cont => continue,
+                        .brk => break,
+                        .ret => return flow,
+                    }
+                }
+                return .{ .normal = .void_val };
+            },
+            .block => |b| return self.evalComptimeBlock(ctx, b),
+            .assign => |as| {
+                const name = switch (as.target.kind) {
+                    .ident => |n| n,
+                    else => return self.fail(as.target.loc, "unsupported assignment target in comptime expression", .{}),
+                };
+                const var_ptr = findEvalVar(ctx, name) orelse return self.fail(stmt.loc, "undefined variable '{s}' in comptime expression", .{name});
+                if (var_ptr.is_const) return self.fail(stmt.loc, "cannot assign to immutable variable '{s}' in comptime expression", .{name});
+                const rhs = try self.evalComptimeExpr(ctx, as.value);
+                var new_val = rhs;
+                if (as.op != .assign) {
+                    const bop: ast.BinaryOp = switch (as.op) {
+                        .add => .add,
+                        .sub => .sub,
+                        .mul => .mul,
+                        .div => .div,
+                        .mod => .mod,
+                        .assign => unreachable,
+                    };
+                    new_val = try self.applyComptimeBinary(var_ptr.value, rhs, bop, stmt.loc);
+                }
+                var_ptr.value = new_val;
+                return .{ .normal = .void_val };
+            },
+            .expr_stmt => |e| {
+                _ = try self.evalComptimeExpr(ctx, e);
+                return .{ .normal = .void_val };
+            },
+            .break_stmt => return .brk,
+            .continue_stmt => return .cont,
+            .for_stmt, .defer_stmt => return self.fail(stmt.loc, "unsupported statement in comptime function", .{}),
+        }
     }
 
     fn makeMonoSymbol(self: *Sema, base: []const u8) error{OutOfMemory}![]const u8 {

@@ -732,7 +732,8 @@ const Rewriter = struct {
 
     fn rewriteExpr(self: *Rewriter, expr: *ast.Expr) anyerror!void {
         switch (expr.kind) {
-            .int_lit, .float_lit, .bool_lit, .string_lit, .enum_lit, .undefined_lit, .generic_type_value => {},
+            .int_lit, .float_lit, .bool_lit, .string_lit, .enum_lit, .undefined_lit, .generic_type_value, .comptime_const => {},
+            .comptime_expr => |e| try self.rewriteExpr(@constCast(e)),
             .ident => {
                 const id = &expr.kind.ident;
                 if (!self.scopes.isLocal(id.*)) {

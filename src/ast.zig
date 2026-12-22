@@ -98,6 +98,8 @@ pub const Expr = struct {
         if_expr: struct { cond: *Expr, then_expr: *Expr, else_expr: *Expr },
         func_lit: struct { params: []const Param, return_type: TypeExpr, body: *Block },
         tuple_lit: struct { elems: []const *Expr },
+        comptime_expr: *Expr,
+        comptime_const: struct { text: []const u8, ty: []const u8 },
     };
 };
 
@@ -146,6 +148,7 @@ pub const Func = struct {
     is_method: bool = false,
     is_pub: bool = false,
     file_id: u32 = 0,
+    is_comptime: bool = false,
 };
 
 pub const FieldDecl = struct {
@@ -202,11 +205,19 @@ pub const Program = struct {
     imports: []const ImportDecl = &.{},
 };
 
-pub const TypeSubst = std.StringHashMapUnmanaged([]const u8);
+pub const ComptimeConst = struct {
+    text: []const u8,
+    ty: []const u8,
+};
+
+pub const TypeSubst = struct {
+    types: std.StringHashMapUnmanaged([]const u8) = .empty,
+    values: std.StringHashMapUnmanaged(ComptimeConst) = .empty,
+};
 
 pub fn cloneTypeExpr(a: std.mem.Allocator, te: TypeExpr, subst: *const TypeSubst) error{OutOfMemory}!TypeExpr {
     return switch (te) {
-        .named => |n| if (subst.get(n.name)) |rep|
+        .named => |n| if (subst.types.get(n.name)) |rep|
             .{ .named = .{ .name = rep, .loc = n.loc } }
         else
             te,
@@ -219,7 +230,8 @@ pub fn cloneTypeExpr(a: std.mem.Allocator, te: TypeExpr, subst: *const TypeSubst
         .array => |ar| blk: {
             const elem = try a.create(TypeExpr);
             elem.* = try cloneTypeExpr(a, ar.elem.*, subst);
-            break :blk .{ .array = .{ .len = ar.len, .elem = elem, .loc = ar.loc } };
+            const len = if (subst.values.get(ar.len)) |c| c.text else ar.len;
+            break :blk .{ .array = .{ .len = len, .elem = elem, .loc = ar.loc } };
         },
         .pointer => |p| blk: {
             const elem = try a.create(TypeExpr);
@@ -274,7 +286,10 @@ pub fn cloneExpr(a: std.mem.Allocator, expr: *const Expr, subst: *const TypeSubs
         .float_lit => |v| .{ .float_lit = v },
         .bool_lit => |v| .{ .bool_lit = v },
         .string_lit => |v| .{ .string_lit = v },
-        .ident => |name| .{ .ident = subst.get(name) orelse name },
+        .ident => |name| if (subst.values.get(name)) |c|
+            .{ .comptime_const = .{ .text = c.text, .ty = c.ty } }
+        else
+            .{ .ident = subst.types.get(name) orelse name },
         .generic_type_value => |g| blk: {
             const args = try a.alloc(*TypeExpr, g.args.len);
             for (g.args, 0..) |arg, i| {
@@ -384,6 +399,8 @@ pub fn cloneExpr(a: std.mem.Allocator, expr: *const Expr, subst: *const TypeSubs
             for (tl.elems, 0..) |el, i| elems[i] = try cloneExpr(a, el, subst);
             break :blk .{ .tuple_lit = .{ .elems = elems } };
         },
+        .comptime_expr => |e| .{ .comptime_expr = try cloneExpr(a, e, subst) },
+        .comptime_const => |c| .{ .comptime_const = .{ .text = c.text, .ty = c.ty } },
     };
     return out;
 }
@@ -471,5 +488,6 @@ pub fn cloneFunc(a: std.mem.Allocator, func: *const Func, subst: *const TypeSubs
         .is_method = func.is_method,
         .is_pub = func.is_pub,
         .file_id = func.file_id,
+        .is_comptime = func.is_comptime,
     };
 }

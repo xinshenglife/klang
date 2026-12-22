@@ -1613,6 +1613,15 @@ const Gen = struct {
             .bool_lit => |v| {
                 return .{ .repr = if (v) "1" else "0", .ty = .bool_t };
             },
+            .comptime_const => |c| {
+                const ty = self.checked.exprType(expr);
+                return self.comptimeConstVal(c.text, ty);
+            },
+            .comptime_expr => {
+                const ty = self.checked.exprType(expr);
+                const text = self.checked.comptime_values.get(expr) orelse unreachable;
+                return self.comptimeConstVal(text, ty);
+            },
             .string_lit => |raw| {
                 const decoded = try lexer.decodeString(self.allocator, raw);
                 const id = self.str_counter;
@@ -1779,6 +1788,33 @@ const Gen = struct {
                 try self.emit("  {s} = load {s}, ptr {s}\n", .{ out, lt, ptr });
                 return .{ .repr = out, .ty = ty };
             },
+        }
+    }
+
+    fn comptimeConstVal(self: *Gen, text: []const u8, ty: Type) !Val {
+        switch (ty) {
+            .int => {
+                if (text.len > 0 and text[0] == '-') return .{ .repr = text, .ty = ty };
+                const value = try lexer.parseIntLiteral(text);
+                const repr = try std.fmt.allocPrint(self.allocator, "{d}", .{value});
+                return .{ .repr = repr, .ty = ty };
+            },
+            .bool_t => {
+                const truth = std.mem.eql(u8, text, "true") or std.mem.eql(u8, text, "1");
+                return .{ .repr = if (truth) "1" else "0", .ty = ty };
+            },
+            .float => |ft| {
+                var repr = try self.floatConstRepr(text);
+                if (ft.bits == 128) {
+                    const v = try std.fmt.parseFloat(f128, text);
+                    const bits: u128 = @bitCast(v);
+                    const lo: u64 = @truncate(bits);
+                    const hi: u64 = @truncate(bits >> 64);
+                    repr = try std.fmt.allocPrint(self.allocator, "0xL{x:0>16}{x:0>16}", .{ lo, hi });
+                }
+                return .{ .repr = repr, .ty = ty };
+            },
+            else => unreachable,
         }
     }
 
