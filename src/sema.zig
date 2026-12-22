@@ -551,6 +551,7 @@ const EvalVar = struct {
 
 const EvalScope = struct {
     vars: std.StringHashMapUnmanaged(EvalVar) = .empty,
+    defers: std.ArrayList(*const ast.Expr) = .empty,
 };
 
 const EvalCtx = struct {
@@ -3439,7 +3440,10 @@ pub const Sema = struct {
     }
 
     fn deinitEvalCtx(self: *Sema, ctx: *EvalCtx) void {
-        for (ctx.scopes.items) |*s| s.vars.deinit(self.allocator);
+        for (ctx.scopes.items) |*s| {
+            s.vars.deinit(self.allocator);
+            s.defers.deinit(self.allocator);
+        }
         ctx.scopes.deinit(self.allocator);
     }
 
@@ -3450,6 +3454,7 @@ pub const Sema = struct {
     fn popEvalScope(self: *Sema, ctx: *EvalCtx) void {
         var s = ctx.scopes.pop().?;
         s.vars.deinit(self.allocator);
+        s.defers.deinit(self.allocator);
     }
 
     fn defineEvalVar(self: *Sema, ctx: *EvalCtx, name: []const u8, value: ConstVal, is_const: bool) error{OutOfMemory}!void {
@@ -3863,14 +3868,24 @@ pub const Sema = struct {
     fn evalComptimeBlock(self: *Sema, ctx: *EvalCtx, block: *const ast.Block) error{ Semantic, OutOfMemory }!EvalFlow {
         try self.pushEvalScope(ctx);
         defer self.popEvalScope(ctx);
+        var result: EvalFlow = .{ .normal = .void_val };
         for (block.stmts) |*stmt| {
             const flow = try self.evalComptimeStmt(ctx, stmt);
             switch (flow) {
                 .normal => {},
-                else => return flow,
+                else => {
+                    result = flow;
+                    break;
+                },
             }
         }
-        return .{ .normal = .void_val };
+        const scope = &ctx.scopes.items[ctx.scopes.items.len - 1];
+        var di = scope.defers.items.len;
+        while (di > 0) {
+            di -= 1;
+            _ = try self.evalComptimeExpr(ctx, scope.defers.items[di]);
+        }
+        return result;
     }
 
     fn evalComptimeStmt(self: *Sema, ctx: *EvalCtx, stmt: *const ast.Stmt) error{ Semantic, OutOfMemory }!EvalFlow {
@@ -4041,7 +4056,11 @@ pub const Sema = struct {
                 }
                 return self.fail(stmt.loc, "comptime for supports integer ranges, strings, and arrays only", .{});
             },
-            .defer_stmt => return self.fail(stmt.loc, "unsupported statement in comptime function", .{}),
+            .defer_stmt => |expr| {
+                if (ctx.scopes.items.len == 0) try self.pushEvalScope(ctx);
+                try ctx.scopes.items[ctx.scopes.items.len - 1].defers.append(self.allocator, expr);
+                return .{ .normal = .void_val };
+            },
         }
     }
 

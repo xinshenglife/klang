@@ -89,8 +89,8 @@ klang 是一门底层系统语言：显式优先，隐式付费。完整语言�
 | 68 | 编译优化 | 增量编译与 LTO | `e2e: incremental compilation and LTO` | 已完成 |
 | 69 | 依赖网络能力 | `klang get`/`mod tidy` 联网、语义化版本范围、Git 依赖、签名校验、并发下载 | `e2e: registry downloads with semver ranges, signatures, and concurrency`、`e2e: git dependency fetch via klang get`、`semver parse compare and ranges` | 已完成 |
 | 70 | 跨目标与平台 | 跨目标运行线程/任务、Windows 输出行尾统一 | `e2e: cross-target threads/tasks and Windows newline normalization` | 已完成 |
-| 71 | comptime 完整化 | 解释器支持 for/switch/defer/字符串/数组/结构体、comptime 调用泛型函数、comptime 值参数用于泛型类型、任意 comptime 数组长度 | `e2e: comptime control flow and generic calls`、`e2e: comptime strings and value params`、`e2e: comptime arrays and structs`（71a/71b/71c 已完成） | 进行中 |
-| 72 | 闭包与函数值增强 | 按引用捕获与可变捕获、捕获型闭包作为 `Allocator.init` 回调 | 待补 | 待完成 |
+| 71 | comptime 完整化 | 解释器支持 for/switch/defer/字符串/数组/结构体、comptime 调用泛型函数、comptime 值参数用于泛型类型、任意 comptime 数组长度 | `e2e: comptime control flow and generic calls`、`e2e: comptime strings and value params`、`e2e: comptime arrays and structs`、`e2e: comptime defer cleanup` | 已完成 |
+| 72 | 闭包与函数值增强 | 按引用捕获与可变捕获、捕获型闭包作为 `Allocator.init` 回调 | `e2e: closures by reference and mutable capture`（78 已完成实现） | 已完成 |
 | 73 | 类型与接口边界 | 泛型实参推断、关联类型/嵌套 Self 动态分发、泛型函数体 `Self.Item`、泛型/comptime 静态方法、赋值与参数元组解构、迭代器协议泛型集成 | 待补 | 待完成 |
 | 74 | C 互操作与底层能力 | extern 可变参数/结构体 C ABI/函数值/方法、内联汇编操作数、内部函数跨模块 ABI、完整 DWARF 调试信息 | `e2e: extern variadic functions`（74a 已覆盖 extern 可变参数） | 进行中 |
 | 75 | 标准库与运行时增强 | `std.iter` 组合子扩展、容器/字符串/IO/时间/网络、线程任务异步增强、wasm/freestanding 限制 | `e2e: std.iter map take and skip`（75a 已覆盖 map/take/skip） | 进行中 |
@@ -254,7 +254,7 @@ fn main() void {
 
 ## 已知限制
 
-- 尚未支持 comptime 解释器对 `defer` 与运行时变量的求值、嵌套 `Self`（切片/数组/`Optional`/`Result`/函数类型内）的动态分发、泛型函数体内显式命名 `Self.Item`、注册表元数据/版本列表签名、依赖冲突求解与最小版本选择（仅单个 require 范围取最高匹配版本）、Git 子模块与历史浅克隆、线程/协程、静态方法仅支持非泛型结构体且不支持 comptime 静态方法。
+- 尚未支持 comptime 解释器对运行时变量的求值、嵌套 `Self`（切片/数组/`Optional`/`Result`/函数类型内）的动态分发、泛型函数体内显式命名 `Self.Item`、注册表元数据/版本列表签名、依赖冲突求解与最小版本选择（仅单个 require 范围取最高匹配版本）、Git 子模块与历史浅克隆、线程/协程、静态方法仅支持非泛型结构体且不支持 comptime 静态方法。
 - 自定义迭代器协议支持结构性检查以及泛型接口/关联类型动态分发的 `iterate`/`next` 协议检查；`std.iter.zip`/`enumerate`/`filter` 已支持数组、切片、字符串、范围、自定义迭代器与组合子串联源；元组声明、赋值与函数参数位置均支持解构（嵌套、`_` 忽略、声明可选类型注解）；支持嵌套元组链式数字字段访问（如 `nested.0.1`）；`std.thread`/`std.task` 目前仅支持 `spawn`/`join`，`std.task` 使用固定 4 工作线程池与每任务条件变量实现且未提供用户态栈切换协程，`std.async` 线程池及调度器，`std.thread`/`std.task`/`std.async`/`std.sync` 支持 `x86_64-linux`/`aarch64-linux`/`x86-linux`/`x86_64-windows` 等目标构建并在 Linux 目标运行。显式分配器支持 `std.mem.Allocator`/`std.heap.page_allocator` 的 `alloc`/`dupe`/`realloc`/`free` 与 `std.mem.Allocator.init` 自定义回调，内置 `std.ArrayList(T)`/`std.ArrayListUnmanaged(T)` 支持 `init`/`append`/`appendSlice`/`insert`/`pop`/`orderedRemove`/`swapRemove`/`ensureTotalCapacity`/`ensureUnusedCapacity`/`resize`/`shrinkRetainingCapacity`/`clearRetainingCapacity`/`deinit`/`toOwnedSlice`/`.items`。
 - 泛型类型实参需显式写出且仅支持类型表达式（不支持省略或推断类型实参）；`Interface.from` 第二参数支持指向具体值的指针或具体值本身；关联类型接口动态构造按具体类型绑定 `Self.Item`，未绑定关联类型的接口值动态调用关联类型方法报错；`T.from` 等转换覆盖整数与浮点。
 - 闭包按引用捕获外层局部变量（被捕获变量分配在堆单元上共享），支持逃逸闭包共享状态、捕获变量赋值写回外层变量，捕获常量赋值报错 `cannot assign to captured constant`；匿名函数递归通过变量自身名捕获闭包值实现；泛型函数值需显式写出类型实参 `f(T)` 且要求函数有运行时参数；`Allocator.init` 支持捕获型闭包回调（内部经 `%klang.alloc_ctx` 状态与适配函数传递各回调 env，分配器值保持 4 指针布局）。

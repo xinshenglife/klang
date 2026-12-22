@@ -4,7 +4,7 @@
 
 ## 目标
 
-按 `docs/spec-v1.1.md` 实现 klang 语言编译器与工具链。当前处于里程碑 80（已完成 71a/71b/71c/74a/75a/76/77/78/79/80，71-75 其余子项待继续完善）：在里程碑 70 基线上按顺序完善 71 comptime 完整化、72 闭包与函数值增强、73 类型与接口边界、74 C 互操作与底层能力、75 标准库与运行时增强、76 泛型接口约束与关联类型动态分发、77 迭代器协议泛型化与元组解构扩展、78 闭包按引用捕获与可变写回、79 C ABI 结构体、extern 函数值与内联汇编操作数、80 comptime 泛型值参数与任意数组长度表达式；已完成 71a（comptime `for`/`switch`/泛型调用）、71b（comptime 字符串与值参数）、71c（comptime 数组/结构体/元组）、74a（extern 可变参数）、75a（`std.iter.map`/`take`/`skip`）、76（泛型接口约束与关联类型动态分发）、77（迭代器协议泛型化与元组解构扩展）、78（闭包按引用捕获与可变写回）、79（C ABI 结构体、extern 函数值与内联汇编操作数）、80（comptime 泛型值参数与任意数组长度表达式）。
+按 `docs/spec-v1.1.md` 实现 klang 语言编译器与工具链。当前处于里程碑 80（已完成 71a/71b/71c/71d/72/74a/75a/76/77/78/79/80，73/74/75 其余子项待继续完善）：在里程碑 70 基线上按顺序完善 71 comptime 完整化、72 闭包与函数值增强、73 类型与接口边界、74 C 互操作与底层能力、75 标准库与运行时增强、76 泛型接口约束与关联类型动态分发、77 迭代器协议泛型化与元组解构扩展、78 闭包按引用捕获与可变写回、79 C ABI 结构体、extern 函数值与内联汇编操作数、80 comptime 泛型值参数与任意数组长度表达式；已完成 71a（comptime `for`/`switch`/泛型调用）、71b（comptime 字符串与值参数）、71c（comptime 数组/结构体/元组）、71d（comptime `defer`）、72（闭包按引用捕获与可变写回、捕获型闭包 `Allocator.init` 回调，由 78 实现）、74a（extern 可变参数）、75a（`std.iter.map`/`take`/`skip`）、76（泛型接口约束与关联类型动态分发）、77（迭代器协议泛型化与元组解构扩展）、78（闭包按引用捕获与可变写回）、79（C ABI 结构体、extern 函数值与内联汇编操作数）、80（comptime 泛型值参数与任意数组长度表达式）。
 
 ## 边界（里程碑 70 已实现）
 
@@ -58,8 +58,8 @@
 
 ## 新里程碑（71-80，按顺序完善）
 
-- 71 comptime 完整化：解释器支持 `for`/`switch`/`defer`/字符串/数组/结构体，comptime 调用泛型函数，comptime 值参数用于泛型结构体/接口，任意 comptime 表达式作为数组长度；71a 已完成 `for` 整数范围、`switch` 整数分支与 comptime 泛型函数调用（`e2e: comptime control flow and generic calls`）；71b 已完成 comptime 字符串常量/值参数、字符串比较、`.len`、索引与字符串 `for` 迭代（`e2e: comptime strings and value params`）；71c 已完成 comptime 数组/结构体/元组字面量、索引与字段访问、`.len` 及数组 `for` 迭代（`e2e: comptime arrays and structs`）。
-- 72 闭包与函数值增强：按引用捕获、捕获变量可变与写回、捕获型闭包作为 `Allocator.init` 回调。
+- 71 comptime 完整化：解释器支持 `for`/`switch`/`defer`/字符串/数组/结构体，comptime 调用泛型函数，comptime 值参数用于泛型结构体/接口，任意 comptime 表达式作为数组长度；71a 已完成 `for` 整数范围、`switch` 整数分支与 comptime 泛型函数调用（`e2e: comptime control flow and generic calls`）；71b 已完成 comptime 字符串常量/值参数、字符串比较、`.len`、索引与字符串 `for` 迭代（`e2e: comptime strings and value params`）；71c 已完成 comptime 数组/结构体/元组字面量、索引与字段访问、`.len` 及数组 `for` 迭代（`e2e: comptime arrays and structs`）；71d 已完成 comptime `defer`（块/函数退出时逆序执行，覆盖 return/break/continue 路径；`e2e: comptime defer cleanup`）；已完成。
+- 72 闭包与函数值增强：按引用捕获、捕获变量可变与写回、捕获型闭包作为 `Allocator.init` 回调；已由里程碑 78 实现并验证（`e2e: closures by reference and mutable capture`）；已完成。
 - 73 类型与接口边界：泛型类型实参推断/省略、关联类型动态分发、嵌套 `Self` 动态分发、泛型函数体内 `Self.Item`、泛型/comptime 静态方法、赋值与函数参数位置元组解构、迭代器协议与泛型接口集成。
 - 74 C 互操作与底层能力：extern 可变参数、结构体 C ABI 布局保证、extern 函数值/方法、内联汇编操作数、内部 klang 函数跨模块 ABI、完整 DWARF 行号与局部变量信息；74a 已完成 extern 可变参数声明与调用（`e2e: extern variadic functions`）。
 - 75 标准库与运行时增强：`std.iter` 更多组合子（map/take/skip 等）、更多容器/字符串/IO/时间/网络设施、线程/任务/异步增强、`wasm32`/`freestanding` 限制处理；75a 已完成 `std.iter.map`/`take`/`skip`（`e2e: std.iter map take and skip`）。

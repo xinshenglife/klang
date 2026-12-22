@@ -8339,3 +8339,40 @@ test "e2e: comptime value params in generic types and array lengths" {
     ;
     try expectBuildError(arena, &tmp, bad_value, "comptime value is not an integer");
 }
+
+test "e2e: comptime defer cleanup" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\comptime fn helper() void {
+        \\}
+        \\comptime fn value() i32 {
+        \\    defer helper()
+        \\    return 42
+        \\}
+        \\fn main() void {
+        \\    std.io.println(comptime value())
+        \\}
+        \\
+    ;
+    try expectRunOutput(arena, &tmp, src, "42\n");
+
+    const boom =
+        \\comptime fn boom() void {
+        \\    const x: i32 = 1 / 0
+        \\}
+        \\comptime fn value() i32 {
+        \\    defer boom()
+        \\    return 42
+        \\}
+        \\fn main() void {
+        \\    std.io.println(comptime value())
+        \\}
+        \\
+    ;
+    try expectBuildError(arena, &tmp, boom, "division by zero in comptime expression");
+}
