@@ -14,6 +14,8 @@ pub const FloatType = struct {
 pub const StructField = struct {
     name: []const u8,
     ty: *const Type,
+    is_pub: bool = true,
+    file_id: u32 = 0,
 };
 
 pub const StructInfo = struct {
@@ -314,6 +316,7 @@ fn isPrintableValue(t: Type) bool {
 
 pub const CallTarget = union(enum) {
     user: []const u8,
+    static_method: []const u8,
     builtin_println,
     builtin_print,
     interface_from: usize,
@@ -635,6 +638,8 @@ pub const Sema = struct {
     next_giface_id: usize = 0,
     current_iface: ?*const InterfaceInfo = null,
     comptime_funcs: std.StringHashMapUnmanaged(ComptimeFuncInfo) = .empty,
+    static_methods: std.StringHashMapUnmanaged(usize) = .empty,
+    next_static_id: usize = 0,
 
     fn fail(self: *Sema, loc: ast.Loc, comptime fmt: []const u8, args: anytype) error{ Semantic, OutOfMemory } {
         const msg = try std.fmt.allocPrint(self.allocator, fmt, args);
@@ -644,6 +649,16 @@ pub const Sema = struct {
 
     fn isVisible(self: *const Sema, file_id: u32, is_pub: bool) bool {
         return is_pub or file_id == self.current_file_id;
+    }
+
+    fn fieldVisible(self: *const Sema, f: StructField) bool {
+        return f.is_pub or f.file_id == self.current_file_id;
+    }
+
+    fn structDisplayName(si: *const StructInfo) []const u8 {
+        if (si.display_name) |d| return d;
+        if (std.mem.lastIndexOfScalar(u8, si.name, '$')) |i| return si.name[i + 1 ..];
+        return si.name;
     }
 
     fn typeVisible(self: *const Sema, name: []const u8) bool {
@@ -1135,7 +1150,7 @@ pub const Sema = struct {
             }
             const fty = try self.resolveType(fd.ty);
             if (fty == .void) return self.fail(fd.loc, "struct field '{s}' cannot have type 'void'", .{fd.name});
-            try fields.append(self.allocator, .{ .name = fd.name, .ty = try self.allocType(fty) });
+            try fields.append(self.allocator, .{ .name = fd.name, .ty = try self.allocType(fty), .is_pub = fd.is_pub, .file_id = decl.file_id });
         }
         self.current_file_id = prev_file;
         self.popTypeSubst();
@@ -1238,7 +1253,7 @@ pub const Sema = struct {
                 }
                 const fty = try self.resolveType(fd.ty);
                 if (fty == .void) return self.fail(fd.loc, "struct field '{s}' cannot have type 'void'", .{fd.name});
-                try fields.append(self.allocator, .{ .name = fd.name, .ty = try self.allocType(fty) });
+                try fields.append(self.allocator, .{ .name = fd.name, .ty = try self.allocType(fty), .is_pub = fd.is_pub, .file_id = sd.file_id });
             }
             _ = self.resolving_types.remove(sd.name);
             info.fields = try fields.toOwnedSlice(self.allocator);
@@ -1284,6 +1299,55 @@ pub const Sema = struct {
         // Pass 3: collect function signatures and generic templates.
         for (program.funcs) |*func| {
             self.current_file_id = func.file_id;
+            if (func.static_owner) |owner_name| {
+                if (func.is_comptime) {
+                    return self.fail(func.loc, "static method '{s}' cannot be comptime", .{func.name});
+                }
+                if (func.is_method) {
+                    return self.fail(func.loc, "invalid static method declaration '{s}'", .{func.name});
+                }
+                const owner_ty = self.lookupTypeByName(owner_name) orelse {
+                    return self.fail(func.loc, "unknown type '{s}' for static method '{s}'", .{ owner_name, func.name });
+                };
+                if (!self.typeVisible(owner_name)) {
+                    return self.fail(func.loc, "type '{s}' is private to its file", .{owner_name});
+                }
+                if (owner_ty != .struct_t) {
+                    return self.fail(func.loc, "static method owner '{s}' is not a struct", .{owner_name});
+                }
+                const key = try std.fmt.allocPrint(self.allocator, "{s}.{s}", .{ owner_ty.struct_t.name, func.name });
+                if (self.static_methods.contains(key)) {
+                    return self.fail(func.loc, "duplicate static method '{s}' on struct '{s}'", .{ func.name, owner_ty.struct_t.display_name orelse owner_ty.struct_t.name });
+                }
+                const ret = try self.resolveType(func.return_type);
+                var param_types = try self.allocator.alloc(Type, func.params.len);
+                for (func.params, 0..) |*param, i| {
+                    if (param.is_comptime) {
+                        return self.fail(param.loc, "static method parameters cannot be comptime", .{});
+                    }
+                    const pty = try self.resolveType(param.ty);
+                    if (pty == .void) {
+                        return self.fail(param.loc, "parameter '{s}' cannot have type 'void'", .{param.name});
+                    }
+                    param_types[i] = pty;
+                    try self.checked.param_types.put(self.allocator, param, pty);
+                }
+                const symbol = try std.fmt.allocPrint(self.allocator, "__klang.static.{d}", .{self.next_static_id});
+                self.next_static_id += 1;
+                const idx = self.funcs.items.len;
+                try self.funcs.append(self.allocator, .{
+                    .name = key,
+                    .params = param_types,
+                    .ret = ret,
+                    .symbol = symbol,
+                    .is_method = false,
+                    .file_id = func.file_id,
+                    .is_pub = func.is_pub,
+                });
+                try self.func_asts.append(self.allocator, func);
+                try self.static_methods.put(self.allocator, key, idx);
+                continue;
+            }
             if (func.is_comptime) {
                 if (func.is_method) {
                     return self.fail(func.loc, "comptime function '{s}' cannot be a method", .{func.name});
@@ -1837,8 +1901,12 @@ pub const Sema = struct {
             .field => |f| {
                 const base_ty = self.checked.exprType(f.base);
                 if (autoStructInfo(base_ty)) |si| {
-                    if (fieldIndexByName(si.fields, f.name) == null) {
+                    const fidx = fieldIndexByName(si.fields, f.name) orelse {
                         return self.fail(expr.loc, "expression is not assignable", .{});
+                    };
+                    if (!self.fieldVisible(si.fields[fidx])) {
+                        const sname = structDisplayName(si);
+                        return self.fail(expr.loc, "field '{s}' of struct '{s}' is private to its file", .{ f.name, sname });
                     }
                     if (base_ty == .pointer) {
                         return .{ .ty = self.checked.exprType(expr), .mutable = !base_ty.pointer.is_const };
@@ -2172,6 +2240,10 @@ pub const Sema = struct {
                 const d = try self.typeDesc(cur);
                 return self.fail(expr.loc, "type '{s}' has no field '{s}'", .{ d, name });
             };
+            if (!self.fieldVisible(si.fields[idx])) {
+                const sname = structDisplayName(si);
+                return self.fail(expr.loc, "field '{s}' of struct '{s}' is private to its file", .{ name, sname });
+            }
             return si.fields[idx].ty.*;
         }
         if (std.mem.eql(u8, name, "len")) {
@@ -2258,6 +2330,10 @@ pub const Sema = struct {
         for (entries) |entry| {
             const nm = entry.name orelse return self.fail(entry.loc, "struct literal requires field names", .{});
             const idx = fieldIndexByName(si.fields, nm) orelse return self.fail(entry.loc, "struct '{s}' has no field '{s}'", .{ si.name, nm });
+            if (!self.fieldVisible(si.fields[idx])) {
+                const sname = structDisplayName(si);
+                return self.fail(entry.loc, "field '{s}' of struct '{s}' is private to its file", .{ nm, sname });
+            }
             if (seen[idx]) return self.fail(entry.loc, "duplicate field '{s}' in struct literal", .{nm});
             seen[idx] = true;
             const v = entry.value orelse return self.fail(entry.loc, "struct field '{s}' requires a value", .{nm});
@@ -3470,6 +3546,23 @@ pub const Sema = struct {
                 if (rt == .interface_t) {
                     if (std.mem.eql(u8, name, "from")) return self.checkInterfaceFrom(expr, rt.interface_t, args);
                     return self.fail(expr.loc, "interface '{s}' has no static method '{s}' (only 'from' is supported)", .{ rname, name });
+                }
+                if (rt == .struct_t) {
+                    if (!self.typeVisible(rname)) {
+                        return self.fail(receiver.loc, "type '{s}' is private to its file", .{rname});
+                    }
+                    const key = try std.fmt.allocPrint(self.allocator, "{s}.{s}", .{ rt.struct_t.name, name });
+                    if (self.static_methods.get(key)) |fidx| {
+                        const sf = self.funcs.items[fidx];
+                        if (!self.isVisible(sf.file_id, sf.is_pub)) {
+                            return self.fail(expr.loc, "method '{s}' is private to its file", .{name});
+                        }
+                        try self.checkArgs(expr.loc, &sf, args);
+                        try self.checked.call_targets.put(self.allocator, expr, .{ .static_method = sf.symbol });
+                        return sf.ret;
+                    }
+                    const sname = structDisplayName(rt.struct_t);
+                    return self.fail(expr.loc, "struct '{s}' has no static method '{s}'", .{ sname, name });
                 }
             }
             if (parseBuiltinIntTypeName(rname)) |it| {

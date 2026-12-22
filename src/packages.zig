@@ -138,6 +138,7 @@ fn resolveImport(
     module_lookup: *const std.StringHashMapUnmanaged(u32),
     pkg_lookup: *const std.StringHashMapUnmanaged(u32),
     from_module_id: u32,
+    from_pkg_id: u32,
     import_path: []const u8,
 ) !ImportLookup {
     const from_mod = &module_infos[from_module_id];
@@ -160,8 +161,8 @@ fn resolveImport(
 
     const own_path = from_mod.spec.path;
     if (std.mem.eql(u8, import_path, own_path)) {
-        if (from_module_id == 0) {
-            return .{ .err = try std.fmt.allocPrint(arena, "cannot import module root package '{s}'", .{import_path}) };
+        if (from_pkg_id == 0) {
+            return .{ .err = try std.fmt.allocPrint(arena, "cannot import module root package '{s}' from root", .{import_path}) };
         }
         const pkg_id = pkg_lookup.get(try packageKey(arena, from_module_id, "")) orelse {
             return .{ .err = try std.fmt.allocPrint(arena, "unknown package '{s}'", .{import_path}) };
@@ -327,6 +328,7 @@ pub fn prepare(
         }
         const funcs = @constCast(program.funcs);
         for (funcs) |*func| {
+            if (func.static_owner != null) continue;
             const method_like = func.is_method or (func.params.len > 0 and std.mem.eql(u8, func.params[0].name, "self"));
             if (method_like) continue;
             const orig = func.name;
@@ -356,6 +358,7 @@ pub fn prepare(
                 &module_lookup,
                 &pkg_lookup,
                 file_infos[i].module_id,
+                file_infos[i].pkg_id,
                 imp.path,
             );
             const res = switch (lookup) {
@@ -438,6 +441,7 @@ fn checkCycle(
     try path.append(arena, pkg_id);
     for (edges) |edge| {
         if (edge.from != pkg_id) continue;
+        if (edge.to == 0) continue;
         if (state[edge.to] == 0) {
             if (!try checkCycle(arena, stderr, files, packages, edges, state, path, edge.to)) return false;
         } else if (state[edge.to] == 1) {
@@ -617,6 +621,9 @@ const Rewriter = struct {
         }
         const funcs = @constCast(program.funcs);
         for (funcs) |*func| {
+            if (func.static_owner) |owner| {
+                func.static_owner = try self.resolveTypeNameString(owner, func.loc);
+            }
             self.initScopes();
             try self.scopes.push();
             const params = @constCast(func.params);

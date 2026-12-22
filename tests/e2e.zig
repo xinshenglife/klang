@@ -106,6 +106,15 @@ fn expectBuildError(arena: std.mem.Allocator, tmp: *std.testing.TmpDir, source: 
     try expectContains(res.stderr, needle);
 }
 
+fn expectProjectBuildError(arena: std.mem.Allocator, tmp: *std.testing.TmpDir, needle: []const u8) !void {
+    const res = try runKlang(arena, tmp.dir, &.{"build"});
+    defer gpa.free(res.stdout);
+    defer gpa.free(res.stderr);
+    try expectExit(res, 1);
+    try std.testing.expectEqualStrings("", res.stdout);
+    try expectContains(res.stderr, needle);
+}
+
 test "e2e: version" {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
@@ -2025,7 +2034,7 @@ test "e2e: run multi-file module with pub visibility" {
         \\    return privateHelper(x)
         \\}
         \\pub const Point = struct {
-        \\    x: i32,
+        \\    pub x: i32,
         \\}
         \\pub fn (self: *Point) bump(dx: i32) void {
         \\    self.x += dx
@@ -2086,7 +2095,7 @@ test "e2e: build errors for private cross-file declarations" {
         \\    x: i32,
         \\}
         \\pub const Box = struct {
-        \\    x: i32,
+        \\    pub x: i32,
         \\}
         \\fn (self: *Box) hidden() i32 {
         \\    return self.x
@@ -2325,7 +2334,7 @@ test "e2e: run subpackage imports and pub declarations" {
         \\    return double(x) + tcp.calc.triple(x)
         \\}
         \\pub const Point = struct {
-        \\    x: i32,
+        \\    pub x: i32,
         \\}
         \\pub fn (self: *Point) bump(dx: i32) void {
         \\    self.x += dx
@@ -2401,7 +2410,7 @@ test "e2e: build errors for subpackage private declarations" {
         \\    x: i32,
         \\}
         \\pub const Box = struct {
-        \\    x: i32,
+        \\    pub x: i32,
         \\}
         \\fn (self: *Box) hidden() i32 {
         \\    return self.x
@@ -2646,7 +2655,7 @@ test "e2e: external dependency cache import and lock" {
         \\    return 7
         \\}
         \\pub const Client = struct {
-        \\    id: i32,
+        \\    pub id: i32,
         \\}
         \\pub fn (self: *Client) inc() i32 {
         \\    self.id += 1
@@ -2697,7 +2706,7 @@ test "e2e: external dependency cache import and lock" {
         \\    return 7
         \\}
         \\pub const Client = struct {
-        \\    id: i32,
+        \\    pub id: i32,
         \\}
         \\pub fn (self: *Client) inc() i32 {
         \\    self.id += 1
@@ -4772,6 +4781,186 @@ test "e2e: build errors for comptime evaluation" {
         \\
     ;
     try expectBuildError(arena, &tmp, range_fail, "comptime integer value 200 is out of range for type 'i8'");
+}
+
+test "e2e: pub struct fields and private field enforcement" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try writeNested(tmp.dir, "klang.mod", hello_mod);
+    try writeNested(tmp.dir, "util.klang",
+        \\pub const Point = struct {
+        \\    pub x: i32,
+        \\    y: i32,
+        \\}
+        \\pub fn makePoint(x: i32) Point {
+        \\    return Point{ .x = x, .y = x + 1 }
+        \\}
+        \\pub fn sumPoint(p: Point) i32 {
+        \\    return p.x + p.y
+        \\}
+        \\
+    );
+    try writeNested(tmp.dir, "main.klang",
+        \\fn main() void {
+        \\    const p = makePoint(3)
+        \\    std.io.println(p.x)
+        \\    std.io.println(sumPoint(p))
+        \\}
+        \\
+    );
+    const res = try runKlang(arena, tmp.dir, &.{"run"});
+    defer gpa.free(res.stdout);
+    defer gpa.free(res.stderr);
+    try expectExit(res, 0);
+    try std.testing.expectEqualStrings("3\n7\n", try normalizeNewlines(arena, res.stdout));
+
+    try writeNested(tmp.dir, "main.klang",
+        \\fn main() void {
+        \\    const p = makePoint(3)
+        \\    std.io.println(p.y)
+        \\}
+        \\
+    );
+    try expectProjectBuildError(arena, &tmp, "field 'y' of struct 'Point' is private to its file");
+
+    try writeNested(tmp.dir, "main.klang",
+        \\fn main() void {
+        \\    const p: Point = .{ .x = 1, .y = 2 }
+        \\    std.io.println(p.x)
+        \\}
+        \\
+    );
+    try expectProjectBuildError(arena, &tmp, "field 'y' of struct 'Point' is private to its file");
+
+    try writeNested(tmp.dir, "main.klang",
+        \\fn main() void {
+        \\    var p = makePoint(3)
+        \\    p.y = 9
+        \\    std.io.println(p.x)
+        \\}
+        \\
+    );
+    try expectProjectBuildError(arena, &tmp, "field 'y' of struct 'Point' is private to its file");
+}
+
+test "e2e: cross-package static struct methods" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "net");
+    try writeNested(tmp.dir, "klang.mod", "module github.com/user1/staticpkg\nversion v1.0.0\n");
+    try writeNested(tmp.dir, "net/http.klang",
+        \\pub const Point = struct {
+        \\    pub x: i32,
+        \\    y: i32,
+        \\}
+        \\pub fn Point.origin() Point {
+        \\    return Point{ .x = 0, .y = 0 }
+        \\}
+        \\pub fn Point.withX(x: i32) Point {
+        \\    return Point{ .x = x, .y = x + 1 }
+        \\}
+        \\fn Point.secret() Point {
+        \\    return Point{ .x = 1, .y = 1 }
+        \\}
+        \\pub fn (self: *Point) bump(dx: i32) void {
+        \\    self.x += dx
+        \\}
+        \\pub fn sumPoint(p: Point) i32 {
+        \\    return p.x + p.y
+        \\}
+        \\
+    );
+    try writeNested(tmp.dir, "main.klang",
+        \\import github.com/user1/staticpkg/net
+        \\fn main() void {
+        \\    const p = net.http.Point.origin()
+        \\    std.io.println(p.x)
+        \\    var q = net.http.Point.withX(5)
+        \\    q.bump(2)
+        \\    std.io.println(q.x)
+        \\    std.io.println(net.http.sumPoint(q))
+        \\}
+        \\
+    );
+    const res = try runKlang(arena, tmp.dir, &.{"run"});
+    defer gpa.free(res.stdout);
+    defer gpa.free(res.stderr);
+    try expectExit(res, 0);
+    try std.testing.expectEqualStrings("0\n7\n13\n", try normalizeNewlines(arena, res.stdout));
+
+    try writeNested(tmp.dir, "main.klang",
+        \\import github.com/user1/staticpkg/net
+        \\fn main() void {
+        \\    const p = net.http.Point.secret()
+        \\    std.io.println(p.x)
+        \\}
+        \\
+    );
+    try expectProjectBuildError(arena, &tmp, "method 'secret' is private to its file");
+
+    try writeNested(tmp.dir, "main.klang",
+        \\import github.com/user1/staticpkg/net
+        \\fn main() void {
+        \\    const p = net.http.Point.origin()
+        \\    std.io.println(p.y)
+        \\}
+        \\
+    );
+    try expectProjectBuildError(arena, &tmp, "field 'y' of struct 'Point' is private to its file");
+}
+
+test "e2e: subpackage imports root package" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "net");
+    try writeNested(tmp.dir, "klang.mod", "module github.com/user1/rootimp\nversion v1.0.0\n");
+    try writeNested(tmp.dir, "util.klang",
+        \\pub fn base() i32 {
+        \\    return 40
+        \\}
+        \\fn hidden() i32 {
+        \\    return 1
+        \\}
+        \\
+    );
+    try writeNested(tmp.dir, "net/http.klang",
+        \\import github.com/user1/rootimp
+        \\pub fn value() i32 {
+        \\    return rootimp.base() + 2
+        \\}
+        \\
+    );
+    try writeNested(tmp.dir, "main.klang",
+        \\import github.com/user1/rootimp/net
+        \\fn main() void {
+        \\    std.io.println(net.http.value())
+        \\}
+        \\
+    );
+    const res = try runKlang(arena, tmp.dir, &.{"run"});
+    defer gpa.free(res.stdout);
+    defer gpa.free(res.stderr);
+    try expectExit(res, 0);
+    try std.testing.expectEqualStrings("42\n", try normalizeNewlines(arena, res.stdout));
+
+    try writeNested(tmp.dir, "net/http.klang",
+        \\import github.com/user1/rootimp
+        \\pub fn value() i32 {
+        \\    return rootimp.hidden()
+        \\}
+        \\
+    );
+    try expectProjectBuildError(arena, &tmp, "function 'hidden' is private to its file");
 }
 
 test "e2e: run std.thread spawn and join" {

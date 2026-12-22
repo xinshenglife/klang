@@ -149,12 +149,14 @@ pub const Func = struct {
     is_pub: bool = false,
     file_id: u32 = 0,
     is_comptime: bool = false,
+    static_owner: ?[]const u8 = null,
 };
 
 pub const FieldDecl = struct {
     name: []const u8,
     ty: TypeExpr,
     loc: Loc,
+    is_pub: bool = false,
 };
 
 pub const StructDecl = struct {
@@ -489,5 +491,6 @@ pub fn cloneFunc(a: std.mem.Allocator, func: *const Func, subst: *const TypeSubs
         .is_pub = func.is_pub,
         .file_id = func.file_id,
         .is_comptime = func.is_comptime,
+        .static_owner = func.static_owner,
     };
 }

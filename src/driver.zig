@@ -782,7 +782,12 @@ fn docTypeString(arena: std.mem.Allocator, te: ast.TypeExpr) ![]const u8 {
 fn writeDocProgram(arena: std.mem.Allocator, stdout: *Io.Writer, program: ast.Program) !void {
     for (program.funcs) |f| {
         if (f.is_pub) try stdout.writeAll("pub ");
-        try stdout.print("fn {s}(", .{f.name});
+        if (f.is_comptime) try stdout.writeAll("comptime ");
+        if (f.static_owner) |owner| {
+            try stdout.print("fn {s}.{s}(", .{ owner, f.name });
+        } else {
+            try stdout.print("fn {s}(", .{f.name});
+        }
         for (f.params, 0..) |p, i| {
             if (i > 0) try stdout.writeAll(", ");
             if (p.is_comptime) try stdout.writeAll("comptime ");
@@ -795,7 +800,11 @@ fn writeDocProgram(arena: std.mem.Allocator, stdout: *Io.Writer, program: ast.Pr
         if (s.is_pub) try stdout.writeAll("pub ");
         try stdout.print("const {s} = struct {{\n", .{s.name});
         for (s.fields) |field| {
-            try stdout.print("    {s}: {s}\n", .{ field.name, try docTypeString(arena, field.ty) });
+            if (field.is_pub) {
+                try stdout.print("    pub {s}: {s}\n", .{ field.name, try docTypeString(arena, field.ty) });
+            } else {
+                try stdout.print("    {s}: {s}\n", .{ field.name, try docTypeString(arena, field.ty) });
+            }
         }
         try stdout.writeAll("}\n");
     }

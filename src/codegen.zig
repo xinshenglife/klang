@@ -5525,6 +5525,17 @@ const Gen = struct {
                 try self.emitFreePtr(alloc_val.repr, ptr_repr);
                 return .{ .repr = "", .ty = .void };
             },
+            .static_method => |symbol| {
+                const f = self.checked.lookupFuncBySymbol(symbol).?;
+                var buf: std.ArrayList(u8) = .empty;
+                for (args, 0..) |arg, i| {
+                    if (i > 0) try buf.appendSlice(self.allocator, ", ");
+                    const val = try self.genArgVal(arg, f.params[i]);
+                    const lt = try self.llvmTypeAlloc(f.params[i]);
+                    try buf.print(self.allocator, "{s} {s}", .{ lt, val.repr });
+                }
+                return self.emitUserCall(f, try buf.toOwnedSlice(self.allocator));
+            },
             .user => |symbol| {
                 const f = self.checked.lookupFuncBySymbol(symbol).?;
                 var buf: std.ArrayList(u8) = .empty;

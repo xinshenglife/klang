@@ -345,6 +345,11 @@ pub const Parser = struct {
             if (self.peek().kind == .eof) {
                 return self.fail(locOf(name_tok), "unterminated struct declaration: expected '}'");
             }
+            var field_pub = false;
+            if (self.peek().kind == .keyword_pub) {
+                _ = self.nextToken();
+                field_pub = true;
+            }
             const field_name = try self.expect(.identifier, "expected field name");
             _ = try self.expect(.colon, "expected ':' after field name");
             const field_ty = try self.parseType();
@@ -352,6 +357,7 @@ pub const Parser = struct {
                 .name = field_name.lexeme,
                 .ty = field_ty,
                 .loc = locOf(field_name),
+                .is_pub = field_pub,
             });
             if (self.peek().kind == .comma) {
                 _ = self.nextToken();
@@ -451,6 +457,7 @@ pub const Parser = struct {
 
         var name_tok: lexer.Token = undefined;
         var is_method = false;
+        var static_owner: ?[]const u8 = null;
         if (self.peek().kind == .l_paren) {
             is_method = true;
             // Receiver syntax: fn (self: T) name(params) Ret { ... }
@@ -467,7 +474,24 @@ pub const Parser = struct {
             name_tok = try self.expect(.identifier, "expected method name");
             try self.parseParamList(&params);
         } else {
-            name_tok = try self.expect(.identifier, "expected function name");
+            var parts: std.ArrayList([]const u8) = .empty;
+            const first = try self.expect(.identifier, "expected function name");
+            try parts.append(self.allocator, first.lexeme);
+            while (self.peek().kind == .dot) {
+                _ = self.nextToken();
+                const seg = try self.expect(.identifier, "expected identifier after '.' in function name");
+                try parts.append(self.allocator, seg.lexeme);
+            }
+            name_tok = first;
+            name_tok.lexeme = parts.items[parts.items.len - 1];
+            if (parts.items.len > 1) {
+                var owner_buf: std.ArrayList(u8) = .empty;
+                for (parts.items[0 .. parts.items.len - 1], 0..) |seg, i| {
+                    if (i > 0) try owner_buf.append(self.allocator, '.');
+                    try owner_buf.appendSlice(self.allocator, seg);
+                }
+                static_owner = try owner_buf.toOwnedSlice(self.allocator);
+            }
             try self.parseParamList(&params);
         }
         const ret_ty = try self.parseType();
@@ -482,6 +506,7 @@ pub const Parser = struct {
             .is_pub = is_pub,
             .file_id = self.file_id,
             .is_comptime = is_comptime,
+            .static_owner = static_owner,
         };
     }
 
