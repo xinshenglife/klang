@@ -1,0 +1,24 @@
+const ParseError = error{Empty, Invalid}
+const AppError = error{Empty, Invalid, Missing}
+
+fn parse(text: []const u8) Result(i32, AppError) {
+    if (text.len == 0) {
+        return .{ .err = .Empty }
+    }
+    return .{ .ok = 42 }
+}
+
+fn main() void {
+    switch (parse("ok")) {
+        .ok => |v| std.io.println(v),
+        .err => |e| std.io.println(e),
+    }
+    switch (parse("")) {
+        .ok => |v| std.io.println(v),
+        .err => |e| std.io.println(e),
+    }
+    const some: Optional(i32) = .{ .some = 5 }
+    const none: Optional(i32) = .{ .none }
+    std.io.println(Optional.unwrapOr(some, 0))
+    std.io.println(Optional.unwrapOr(none, 0))
+}

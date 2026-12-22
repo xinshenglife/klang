@@ -10,6 +10,7 @@
         "src",
         "tests",
         "examples",
+        "tools",
         "docs",
         "AGENTS.md",
         "README.md",

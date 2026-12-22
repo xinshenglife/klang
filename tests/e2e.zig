@@ -5815,6 +5815,110 @@ test "e2e: cross-target threads/tasks and Windows newline normalization" {
     try expectContains(x86_ir, "@pthread_join(i32");
 }
 
+test "e2e: run repository examples" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const repo_dir = Io.Dir.cwd();
+    const examples = [_]struct { name: []const u8, expected: []const u8 }{
+        .{ .name = "generics", .expected = "5\n14\n" },
+        .{ .name = "errors", .expected = "42\nEmpty\n5\n0\n" },
+        .{ .name = "concurrency", .expected = "42\n10\nok\n" },
+    };
+    for (examples) |ex| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const manifest_path = try std.fmt.allocPrint(arena, "examples/{s}/klang.mod", .{ex.name});
+        const main_path = try std.fmt.allocPrint(arena, "examples/{s}/main.klang", .{ex.name});
+        const manifest = try repo_dir.readFileAlloc(io, manifest_path, arena, .limited(1 << 20));
+        const main_src = try repo_dir.readFileAlloc(io, main_path, arena, .limited(1 << 20));
+        try writeNested(tmp.dir, "klang.mod", manifest);
+        try writeNested(tmp.dir, "main.klang", main_src);
+        const res = try runKlang(arena, tmp.dir, &.{"run"});
+        defer gpa.free(res.stdout);
+        defer gpa.free(res.stderr);
+        try expectExit(res, 0);
+        try std.testing.expectEqualStrings("", res.stderr);
+        try std.testing.expectEqualStrings(ex.expected, try normalizeNewlines(arena, res.stdout));
+    }
+}
+
+test "e2e: cross-target feature matrix" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\const Box = struct(comptime T: type) {
+        \\    value: T,
+        \\}
+        \\fn add(comptime T: type, a: T, b: T) T {
+        \\    return a + b
+        \\}
+        \\const CalcError = error{TooSmall}
+        \\fn calc(n: i32) Result(i32, CalcError) {
+        \\    if (n < 0) {
+        \\        return .{ .err = .TooSmall }
+        \\    }
+        \\    return .{ .ok = n * 2 }
+        \\}
+        \\interface Value {
+        \\    fn get(self: *Self) i32
+        \\}
+        \\fn (self: *i32) get() i32 {
+        \\    return *self
+        \\}
+        \\fn isEven(n: i64) bool {
+        \\    return n % 2 == 0
+        \\}
+        \\fn main() void {
+        \\    const b = Box(i32){ .value = add(i32, 2, 3) }
+        \\    std.io.println(b.value)
+        \\    switch (calc(b.value)) {
+        \\        .ok => |v| std.io.println(v),
+        \\        .err => std.io.println("small"),
+        \\    }
+        \\    var x: i32 = 9
+        \\    const v = Value.from(i32, &x)
+        \\    std.io.println(v.get())
+        \\    var total: i64 = 0
+        \\    for std.iter.filter(0..5, isEven) as n: i64 {
+        \\        total += n
+        \\    }
+        \\    std.io.println(total)
+        \\}
+        \\
+    ;
+    try writeProject(&tmp, src);
+    const native = try runKlang(arena, tmp.dir, &.{"run"});
+    defer gpa.free(native.stdout);
+    defer gpa.free(native.stderr);
+    try expectExit(native, 0);
+    try std.testing.expectEqualStrings("", native.stderr);
+    try std.testing.expectEqualStrings("5\n10\n9\n6\n", try normalizeNewlines(arena, native.stdout));
+
+    const targets = [_]struct { name: []const u8, magic: []const u8 }{
+        .{ .name = "x86_64-linux", .magic = "\x7fELF" },
+        .{ .name = "aarch64-linux", .magic = "\x7fELF" },
+        .{ .name = "x86-linux", .magic = "\x7fELF" },
+        .{ .name = "x86_64-windows", .magic = "\x64\x86" },
+    };
+    for (targets) |target| {
+        const res = try runKlang(arena, tmp.dir, &.{ "build", try std.fmt.allocPrint(arena, "-Dtarget={s}", .{target.name}) });
+        defer gpa.free(res.stdout);
+        defer gpa.free(res.stderr);
+        try expectExit(res, 0);
+        try std.testing.expectEqualStrings("", res.stderr);
+        const obj = try tmp.dir.readFileAlloc(io, ".klang/out/myapp.obj", arena, .limited(1 << 22));
+        try std.testing.expect(obj.len >= target.magic.len);
+        try std.testing.expectEqualSlices(u8, target.magic, obj[0..target.magic.len]);
+        _ = try tmp.dir.statFile(io, ".klang/out/myapp.ll", .{});
+        _ = try tmp.dir.statFile(io, ".klang/out/myapp.cache", .{});
+    }
+}
+
 test "e2e: run std.thread spawn and join" {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();

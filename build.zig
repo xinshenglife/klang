@@ -48,7 +48,35 @@ pub fn build(b: *std.Build) void {
     run_e2e_tests.setCwd(b.path("."));
     run_e2e_tests.setEnvironmentVariable("PATH", test_path);
 
+    const package_tool = b.addExecutable(.{
+        .name = "klang-package",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/package.zig"),
+            .target = b.graph.host,
+            .optimize = .ReleaseSafe,
+        }),
+    });
+    const run_package_tool = b.addRunArtifact(package_tool);
+    run_package_tool.setCwd(b.path("."));
+    run_package_tool.addArg("zig-out/bin");
+    run_package_tool.addArg("dist");
+    run_package_tool.addArg("0.1.0-dev");
+    run_package_tool.step.dependOn(b.getInstallStep());
+    const package_step = b.step("package", "Create release tar archive and SHA-256 checksum");
+    package_step.dependOn(&run_package_tool.step);
+
+    const tool_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/package.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    const run_tool_tests = b.addRunArtifact(tool_tests);
+    run_tool_tests.setEnvironmentVariable("PATH", test_path);
+
     const test_step = b.step("test", "Run unit and end-to-end tests");
     test_step.dependOn(&run_unit_tests.step);
     test_step.dependOn(&run_e2e_tests.step);
+    test_step.dependOn(&run_tool_tests.step);
 }

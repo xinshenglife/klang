@@ -1,0 +1,14 @@
+const Box = struct(comptime T: type) {
+    value: T,
+}
+
+fn add(comptime T: type, a: T, b: T) T {
+    return a + b
+}
+
+fn main() void {
+    const a = Box(i32){ .value = add(i32, 2, 3) }
+    const b = Box(i32){ .value = 9 }
+    std.io.println(a.value)
+    std.io.println(add(i32, a.value, b.value))
+}

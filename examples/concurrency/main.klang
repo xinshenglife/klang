@@ -1,0 +1,28 @@
+const WorkerError = error{Failed}
+
+fn worker(x: i32) Result(i32, WorkerError) {
+    return .{ .ok = x * 2 }
+}
+
+fn main() void {
+    const task = std.task.spawn(worker, .{ 21 })
+    switch (task) {
+        .ok => |h| {
+            switch (h.join()) {
+                .ok => |v| std.io.println(v),
+                .err => std.io.println("task failed"),
+            }
+        },
+        .err => std.io.println("spawn failed"),
+    }
+    const fut = std.async.start(worker, .{ 5 })
+    switch (std.async.run(fut)) {
+        .ok => |v| std.io.println(v),
+        .err => std.io.println("async failed"),
+    }
+    const m = std.sync.Mutex.init()
+    m.lock()
+    m.unlock()
+    m.deinit()
+    std.io.println("ok")
+}

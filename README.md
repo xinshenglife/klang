@@ -96,25 +96,31 @@ klang 是一门底层系统语言：显式优先，隐式付费。完整语言�
 
 ```bash
 zig build                 # 构建并安装 zig-out/bin/klang 与 LLVM-C.dll
-zig build test            # 运行单元测试 + CLI 端到端测试
-zig fmt --check src tests build.zig
+zig build test            # 运行单元测试 + CLI 端到端测试 + 工具单测（示例、跨目标矩阵、打包）
+zig build package         # 生成 dist/klang-0.1.0-dev-<os>-<arch>.tar 与 .sha256
+zig fmt --check src tests tools build.zig
 ```
 
-试跑示例：
+试跑示例（也可在对应目录执行 `../../zig-out/bin/klang run`）：
 
 ```bash
 cd examples/hello
-../../zig-out/bin/klang run    # 输出 Hello, klang!
+../../zig-out/bin/klang run          # 输出 Hello, klang!
+cd ../generics && ../../zig-out/bin/klang run        # 输出 5 / 14
+cd ../errors && ../../zig-out/bin/klang run          # 输出 42 / Empty / 5 / 0
+cd ../concurrency && ../../zig-out/bin/klang run     # 输出 42 / 10 / ok
 ```
+
+发布打包：`zig build package` 生成 `dist/klang-0.1.0-dev-<os>-<arch>.tar` 及对应 `.sha256`（归档含 `bin/klang(.exe)`、存在时的 `LLVM-C.dll`、`README.md`、`AGENTS.md`、`docs/spec-v1.1.md`、`examples/` 与 `VERSION`）；`zig build test` 会运行示例端到端测试、跨目标特性矩阵（`x86_64-linux`/`aarch64-linux`/`x86-linux`/`x86_64-windows`）与打包归档单元测试。
 
 ## 命令
 
 | 命令 | 说明 |
 |---|---|
 | `klang version` | 输出版本 `klang 0.1.0-dev` |
-| `klang build [-Dtarget=...] [-Doptimize=...]` | 读取当前目录 `klang.mod`、根目录非测试 `.klang` 文件与子包目录 `.klang` 文件；含 `main.klang` 时生成 `.klang/out/<name>.ll`、`.obj` 并链接为可执行文件；仅含 `lib.klang` 时生成 `.klang/out/<name>.ll`、`.obj` 与静态库 `<name>.lib`（Windows）或 `<name>.a`；支持 `Debug`/`ReleaseSafe`/`ReleaseFast`/`ReleaseSmall` 与交叉目标（如 `aarch64-linux`、`x86_64-windows`） |
-| `klang run [-Dtarget=...] [-Doptimize=...]` | 构建并运行产物，透传退出码 |
-| `klang test [-Dtarget=...] [-Doptimize=...]` | 发现 `*_test.klang` 与 `test/` 下 `.klang` 文件，逐个与同模块库文件、子包及外部依赖合并编译运行；退出码 0 记 `ok`，否则 `FAIL` |
+| `klang build [-Dtarget=...] [-Doptimize=...] [-Dlto]` | 读取当前目录 `klang.mod`、根目录非测试 `.klang` 文件与子包目录 `.klang` 文件；含 `main.klang` 时生成 `.klang/out/<name>.ll`、`.obj` 并链接为可执行文件；仅含 `lib.klang` 时生成 `.klang/out/<name>.ll`、`.obj` 与静态库 `<name>.lib`（Windows）或 `<name>.a`；支持 `Debug`/`ReleaseSafe`/`ReleaseFast`/`ReleaseSmall` 与交叉目标（如 `aarch64-linux`、`x86_64-windows`） |
+| `klang run [-Dtarget=...] [-Doptimize=...] [-Dlto]` | 构建并运行产物，透传退出码 |
+| `klang test [-Dtarget=...] [-Doptimize=...] [-Dlto]` | 发现 `*_test.klang` 与 `test/` 下 `.klang` 文件，逐个与同模块库文件、子包及外部依赖合并编译运行；退出码 0 记 `ok`，否则 `FAIL` |
 | `klang get` | 校验本地缓存并生成/更新 `klang.lock`；设置 `KLANG_REGISTRY` 时联网下载缺失依赖并解析语义化版本范围 |
 | `klang get <module>@<version> [as <alias>]` | 校验本地缓存或从注册表下载（含版本范围解析）、写入 `klang.mod` 依赖并刷新 `klang.lock` |
 | `klang doc [pkg]` | 输出当前项目、子包或依赖包的声明签名 |

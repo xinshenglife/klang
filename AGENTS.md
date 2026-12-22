@@ -63,10 +63,11 @@ comptime 解释器对字符串/数组/结构体/`switch`/`for`/`defer` 与运行
 ## 命令
 
 - 构建：`zig build`
-- 构建参数示例：`klang build -Doptimize=ReleaseFast`、`klang build -Dtarget=aarch64-linux`
-- 全量门禁（单元 + CLI 端到端）：`zig build test`
-- Zig 源码格式检查：`zig fmt --check src tests build.zig`
-- 运行示例：在 `examples/hello` 下执行 `../../zig-out/bin/klang run`（Windows 为 `..\..\zig-out\bin\klang.exe run`）
+- 构建参数示例：`klang build -Doptimize=ReleaseFast`、`klang build -Dtarget=aarch64-linux`、`klang build -Dlto`
+- 全量门禁（单元 + CLI 端到端 + 工具单测）：`zig build test`（含 `examples/{generics,errors,concurrency}` 示例运行、跨目标特性矩阵、`tools/package.zig` 打包归档测试）
+- 发布打包：`zig build package` 生成 `dist/klang-0.1.0-dev-<os>-<arch>.tar` 与 `.sha256`
+- Zig 源码格式检查：`zig fmt --check src tests tools build.zig`
+- 运行示例：在 `examples/hello`、`examples/generics`、`examples/errors`、`examples/concurrency` 下执行 `../../zig-out/bin/klang run`（Windows 为 `..\..\zig-out\bin\klang.exe run`）
 - LLVM 依赖：读取环境变量 `LLVM_LIB_DIR`（未设置时回退 `C:\Users\hello\scoop\apps\llvm\current\lib`）；构建会链接 `LLVM-C.lib` 并把 `LLVM-C.dll` 安装到 `zig-out/bin/`。
 - 门禁全绿后允许本地提交：`git add -A && git commit -m "..."`；**禁止 `git push`**。
 
@@ -95,5 +96,7 @@ comptime 解释器对字符串/数组/结构体/`switch`/`for`/`defer` 与运行
 - `src/fmt.zig`：规范化格式化与行级 LCS diff（支持 `pub`、`import` 与分组导入、分组导入路径字典序排序、既有语法）。
 - `src/driver.zig`：`build`/`run`/`test`/`get`/`fmt` 工具链流程；递归收集根目录与子包文件、加载本地缓存依赖与传递依赖、生成/校验 `klang.lock`、按文件报告诊断、`klang test` 链接同模块库文件、子包与外部依赖文件。
 - `src/main.zig`：CLI 参数解析、`KLANG_PATH` 环境解析与退出码。
+- `tools/package.zig`：发布打包工具，生成含二进制/文档/示例的 USTAR tar 归档与 SHA-256 校验文件。
+- `examples/`：可运行示例项目（`hello`/`generics`/`errors`/`concurrency`），由端到端测试覆盖。
 - `tests/e2e.zig`：调用已安装 `zig-out/bin/klang` 的 CLI 端到端用例。
 - `docs/spec-v1.1.md`：语言规范归档。
