@@ -5729,6 +5729,92 @@ test "e2e: git dependency fetch via klang get" {
     try std.testing.expectEqualStrings("42\n", try normalizeNewlines(arena, run_res.stdout));
 }
 
+test "e2e: cross-target threads/tasks and Windows newline normalization" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\const WorkerError = error{Failed}
+        \\fn worker(x: i32) Result(void, WorkerError) {
+        \\    std.io.println(x)
+        \\    return .{ .ok = void }
+        \\}
+        \\fn compute(x: i32) Result(i32, WorkerError) {
+        \\    return .{ .ok = x + 1 }
+        \\}
+        \\fn main() void {
+        \\    const t = std.thread.spawn(worker, .{ 7 })
+        \\    switch (t) {
+        \\        .ok => |h| {
+        \\            const jr = h.join()
+        \\            switch (jr) {
+        \\                .ok => std.io.println(7),
+        \\                .err => return,
+        \\            }
+        \\        },
+        \\        .err => return,
+        \\    }
+        \\    const task = std.task.spawn(compute, .{ 41 })
+        \\    switch (task) {
+        \\        .ok => |h| {
+        \\            switch (h.join()) {
+        \\                .ok => |v| std.io.println(v),
+        \\                .err => return,
+        \\            }
+        \\        },
+        \\        .err => return,
+        \\    }
+        \\    const fut = std.async.start(compute, .{ 99 })
+        \\    switch (std.async.run(fut)) {
+        \\        .ok => |v| std.io.println(v),
+        \\        .err => return,
+        \\    }
+        \\    const m = std.sync.Mutex.init()
+        \\    m.lock()
+        \\    m.unlock()
+        \\    m.deinit()
+        \\    std.io.println("done")
+        \\}
+        \\
+    ;
+    try writeProject(&tmp, src);
+    const run_res = try runKlang(arena, tmp.dir, &.{"run"});
+    defer gpa.free(run_res.stdout);
+    defer gpa.free(run_res.stderr);
+    try expectExit(run_res, 0);
+    try std.testing.expectEqualStrings("", run_res.stderr);
+    try std.testing.expectEqualStrings("7\n7\n42\n100\ndone\n", run_res.stdout);
+
+    const ll_rel = ".klang/out/myapp.ll";
+    const win_build = try runKlang(arena, tmp.dir, &.{ "build", "-Dtarget=x86_64-windows" });
+    defer gpa.free(win_build.stdout);
+    defer gpa.free(win_build.stderr);
+    try expectExit(win_build, 0);
+    const win_ir = try tmp.dir.readFileAlloc(io, ll_rel, arena, .limited(1 << 20));
+    try expectContains(win_ir, "declare i32 @_setmode(i32, i32)");
+    try expectContains(win_ir, "call i32 @_setmode(i32 1, i32 32768)");
+
+    const linux_build = try runKlang(arena, tmp.dir, &.{ "build", "-Dtarget=x86_64-linux" });
+    defer gpa.free(linux_build.stdout);
+    defer gpa.free(linux_build.stderr);
+    try expectExit(linux_build, 0);
+    const linux_ir = try tmp.dir.readFileAlloc(io, ll_rel, arena, .limited(1 << 20));
+    try expectContains(linux_ir, "declare i32 @pthread_join(i64, ptr)");
+    try expectContains(linux_ir, "@klang.task.submit");
+    if (std.mem.indexOf(u8, linux_ir, "_setmode") != null) return error.TestUnexpectedResult;
+
+    const x86_build = try runKlang(arena, tmp.dir, &.{ "build", "-Dtarget=x86-linux" });
+    defer gpa.free(x86_build.stdout);
+    defer gpa.free(x86_build.stderr);
+    try expectExit(x86_build, 0);
+    const x86_ir = try tmp.dir.readFileAlloc(io, ll_rel, arena, .limited(1 << 20));
+    try expectContains(x86_ir, "declare i32 @pthread_join(i32, ptr)");
+    try expectContains(x86_ir, "@pthread_join(i32");
+}
+
 test "e2e: run std.thread spawn and join" {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();

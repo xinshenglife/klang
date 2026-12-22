@@ -4,9 +4,9 @@
 
 ## 目标
 
-按 `docs/spec-v1.1.md` 实现 klang 语言编译器与工具链。当前处于里程碑 69：Zig 0.17.1 实现，进程内 LLVM-C API 完成 IR 解析/验证/优化/目标文件生成，`zig cc` 负责链接；在里程碑 68 基础上支持依赖网络下载、语义化版本范围、Git 依赖、签名校验与并发下载。
+按 `docs/spec-v1.1.md` 实现 klang 语言编译器与工具链。当前处于里程碑 70：Zig 0.17.1 实现，进程内 LLVM-C API 完成 IR 解析/验证/优化/目标文件生成，`zig cc` 负责链接；在里程碑 69 基础上支持跨目标线程/任务构建运行与 Windows 输出行尾统一。
 
-## 边界（里程碑 69 已实现）
+## 边界（里程碑 70 已实现）
 
 - 类型：`void`、`bool`、`i8/i16/i32/i64/i128`、`u8/u16/u32/u64/u128`、`usize`(=u64)、`isize`(=i64)、`f16/f32/f64/f128`、`[]const u8`（字符串/字节切片）、`[N]T`、`[]T`/`[]const T`、`*T`/`*const T`、函数类型 `fn(T1, T2) R`、元组类型 `(T1, T2)`、命名结构体、错误集 `error{...}` 与并集 `A | B`、`Result(T, E)`、`Optional(T)`、`interface` 类型。
 - 顶层声明：`const Name = struct { field: Type, ... }`、`const Name = struct(comptime T: type) { ... }`、`const Name = error{Tag, ...}`、`interface Name { fn method(self: *Self, ...) Ret ... }`、`interface Name(comptime T: type) { ... }`、函数；接收者方法语法 `fn (self: T) name(...) Ret { ... }` 等价于首参 `self: T` 的普通函数；同名方法可按接收者类型区分。
@@ -50,6 +50,7 @@
 - C 互操作与 ABI：支持顶层 `extern fn name(params) Ret` 外部函数声明（C ABI，无隐藏 `env` 参数，LLVM `declare` 外部符号，支持 `pub`，参数/返回支持基础类型与指针，内置运行时符号如 `puts`/`malloc`/`free`/`realloc`/`memcpy`/`memmove` 不重复声明；外部函数不可作函数值或方法/comptime/泛型）；支持 `extern fn name(params) Ret { ... }` 导出 C ABI 函数（定义无隐藏 `env` 参数，静态库构建时以原名导出供跨模块/外部调用）；支持内联汇编表达式 `asm("...")`（生成 `call void asm sideeffect "<...>", ""()`，要求单个字符串字面量参数，无输入/输出约束）；库产物通过 `build.klang` 的 `link-lib <path>` 与 `extern fn` 声明被其他项目链接消费（如库项目 `lib.klang` 中 `pub extern fn` 导出、消费项目链接 `.klang/out/<lib>.lib`/`.a`）。
 - 产物目录 `.klang/out/`：可执行项目生成 `<name>.ll`、`<name>.obj`、`<name>.exe`；仅含 `lib.klang` 且无 `main.klang` 时 `klang build` 生成 `<name>.ll`、`<name>.obj` 与静态库 `<name>.lib`（Windows）或 `<name>.a`（其他平台，`zig ar rcs`），不要求 `main` 函数（模块路径最后一段为 `<name>`）；`klang run` 仍要求 `main.klang`。
 - 调试信息：`src/codegen.zig` 为每个模块生成 LLVM 调试元数据（`!llvm.dbg.cu`、`!llvm.module.flags` 的 `Dwarf Version`/`Debug Info Version`、`DICompileUnit`/`DIFile`/`DISubroutineType`/`DISubprogram`/`DILocation`），函数定义与调用指令附带 `!dbg` 位置；目标文件（如 ELF 目标）包含 `.debug_info` 等 DWARF 段。
+- 跨目标与平台：`src/codegen.zig` 按目标平台生成代码；Windows 目标在 `main` 入口调用 `_setmode(1, 32768)` 与 `_setmode(2, 32768)` 将 stdout/stderr 切为二进制模式，所有目标输出行尾统一为 `\n`；`pthread_t` 在 32 位目标（`x86`/`arm`/`wasm32`）为 `i32`、64 位目标为 `i64`，`pthread_join` 声明、线程/异步 tid 存取与 `std.task` 工作线程创建按目标位宽转换；`std.thread`/`std.task`/`std.async`/`std.sync` 支持 `x86_64-linux`/`aarch64-linux`/`x86-linux`/`x86_64-windows` 等目标构建，Linux 目标产物可运行（`x86_64-linux` 经 WSL 验证线程/任务/异步/互斥锁输出）。
 - 后端：`src/codegen.zig` 生成 LLVM IR 文本（结构体命名类型、切片 `{ptr,i64}`、`Result`/`Optional` 标签结构、接口 `%klang.iface.*`/`%klang.vtable.*`、vtable 全局与 thunk、`switch` 分支链、`for` 循环与 defer 清理、整数转换范围检查），`src/llvm_c.zig` 通过 LLVM-C API 解析、验证、运行优化 pass 并生成目标文件，`src/driver.zig` 调用 `zig cc` 链接。
 - 增量编译与 LTO：`build`/`run`/`test` 在 `.klang/out/<name>.cache` 记录源文件内容、依赖模块、产物名、优化级别、目标、LTO 开关与链接库内容/路径的 SHA-256 指纹；产物（`.ll`/`.obj`/可执行文件或库，LTO 时含 `.bc`）齐全且指纹一致时跳过解析、语义检查、LLVM 代码生成与链接（`klang run` 仍运行已构建可执行文件），源文件/选项/链接库变化或产物缺失时重建；`-Dlto`/`-Dlto=true|false` 启用 LTO 模式（非 `pub` 非 `extern` 函数生成 `internal` 链接，使用 `default<O2>,globaldce` 或 `default<O3>,globaldce` 全程序优化删除未使用函数，并写出 `.klang/out/<name>.bc` LLVM bitcode；非法值报错）。
 - 构建参数：`build`/`run`/`test` 支持 `-Doptimize=Debug|ReleaseSafe|ReleaseFast|ReleaseSmall`（默认 `Debug`，分别使用 LLVM codegen 级别 0/2/3/2 与 pass 串 `mem2reg,instcombine<no-verify-fixpoint>,simplifycfg`/`default<O2>`/`default<O3>`/`default<O2>`）与 `-Dtarget=<arch>-<os>[-<abi>]`（支持 `x86_64`/`x86`/`aarch64`/`arm`/`riscv64`/`wasm32`；`linux`/`windows`/`macos`/`freestanding`；`gnu`/`musl`/`none`/`msvc`）；显式目标通过 LLVM-C 初始化 X86/AArch64/ARM/RISCV/WebAssembly 目标并用 `zig cc -target <target>` 链接；非法参数或未知目标报错。
@@ -57,7 +58,7 @@
 
 ## 非目标（当前里程碑不做）
 
-comptime 解释器对字符串/数组/结构体/`switch`/`for`/`defer` 与运行时变量的求值、泛型函数在 comptime 上下文的调用、comptime 值参数用于泛型结构体/接口声明、任意 comptime 表达式作为数组长度（仅字面量或函数 comptime 值参数）、泛型接口作为 `where` 约束（`where T: GenericIface(args)`）、关联类型的动态分发、嵌套 `Self`（切片/数组/`Optional`/`Result`/函数类型内）的动态分发与动态接口值运行时具体类型校验、在泛型函数体内显式命名 `Self.Item`、注册表元数据/版本列表签名、依赖冲突求解与最小版本选择（仅单个 require 范围取最高匹配版本）、Git 子模块与历史浅克隆、线程/协程、`ArrayList` 的 `swapRemove` 之外更完整的标准库容器方法与 `ArrayListUnmanaged`、内部 klang 函数跨模块 ABI（仅支持 `extern` 导出 C ABI 供跨模块链接消费）；静态方法仅支持非泛型结构体且不支持 comptime 静态方法、extern 函数不支持可变参数/结构体 C ABI 布局保证/函数值/方法，内联汇编仅支持无操作数 `asm("...")`、泛型类型实参需显式写出且仅支持类型表达式（不支持省略或推断类型实参）；使用关联类型的接口仅支持静态分发；`Interface.from` 第二参数支持指向具体值的指针或具体值本身；闭包按引用捕获与捕获变量可变性（当前按值捕获且捕获副本不可变）、捕获型闭包作为 `Allocator.init` 回调（回调需非捕获）；赋值与函数参数位置的元组解构（仅声明语句支持）；用户态栈切换协程、跨目标线程/任务运行。
+comptime 解释器对字符串/数组/结构体/`switch`/`for`/`defer` 与运行时变量的求值、泛型函数在 comptime 上下文的调用、comptime 值参数用于泛型结构体/接口声明、任意 comptime 表达式作为数组长度（仅字面量或函数 comptime 值参数）、泛型接口作为 `where` 约束（`where T: GenericIface(args)`）、关联类型的动态分发、嵌套 `Self`（切片/数组/`Optional`/`Result`/函数类型内）的动态分发与动态接口值运行时具体类型校验、在泛型函数体内显式命名 `Self.Item`、注册表元数据/版本列表签名、依赖冲突求解与最小版本选择（仅单个 require 范围取最高匹配版本）、Git 子模块与历史浅克隆、线程/协程、`ArrayList` 的 `swapRemove` 之外更完整的标准库容器方法与 `ArrayListUnmanaged`、内部 klang 函数跨模块 ABI（仅支持 `extern` 导出 C ABI 供跨模块链接消费）；静态方法仅支持非泛型结构体且不支持 comptime 静态方法、extern 函数不支持可变参数/结构体 C ABI 布局保证/函数值/方法，内联汇编仅支持无操作数 `asm("...")`、泛型类型实参需显式写出且仅支持类型表达式（不支持省略或推断类型实参）；使用关联类型的接口仅支持静态分发；`Interface.from` 第二参数支持指向具体值的指针或具体值本身；闭包按引用捕获与捕获变量可变性（当前按值捕获且捕获副本不可变）、捕获型闭包作为 `Allocator.init` 回调（回调需非捕获）；赋值与函数参数位置的元组解构（仅声明语句支持）；用户态栈切换协程、`wasm32`/`freestanding` 目标线程与任务运行。
 
 ## 命令
 

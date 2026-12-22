@@ -98,6 +98,8 @@ const Gen = struct {
     self_fn_init: ?struct { name: []const u8, alloca: []const u8 } = null,
     dbg_id: usize = 0,
     lto: bool = false,
+    windows: bool = false,
+    ptr_bits: u8 = @bitSizeOf(usize),
 
     fn newTemp(self: *Gen) ![]const u8 {
         const id = self.val_counter;
@@ -1246,6 +1248,28 @@ const Gen = struct {
         , .{ state_reg, state_reg, cell_reg, state_reg, state_reg });
     }
 
+    fn pthreadType(self: *Gen) []const u8 {
+        return if (self.ptr_bits == 32) "i32" else "i64";
+    }
+
+    fn tidFromPthread(self: *Gen, val: []const u8) ![]const u8 {
+        if (self.ptr_bits == 32) {
+            const z = try self.newTemp();
+            try self.emit("  {s} = zext i32 {s} to i64\n", .{ z, val });
+            return z;
+        }
+        return val;
+    }
+
+    fn tidToPthread(self: *Gen, val: []const u8) ![]const u8 {
+        if (self.ptr_bits == 32) {
+            const t = try self.newTemp();
+            try self.emit("  {s} = trunc i64 {s} to i32\n", .{ t, val });
+            return t;
+        }
+        return val;
+    }
+
     fn emitAsyncStateInit(self: *Gen) ![]const u8 {
         const state = try self.newTemp();
         try self.emit("  {s} = call ptr @calloc(i64 1, i64 256)\n", .{state});
@@ -1261,7 +1285,8 @@ const Gen = struct {
     }
 
     fn emitAsyncSpawn(self: *Gen, state: []const u8, tramp_name: []const u8, ctx: []const u8, elem_lt: []const u8) !void {
-        const tid_slot = try self.newAlloca("i64");
+        const pt = self.pthreadType();
+        const tid_slot = try self.newAlloca(pt);
         const rc = try self.newTemp();
         try self.emit("  {s} = call i32 @pthread_create(ptr {s}, ptr null, ptr @{s}, ptr {s})\n", .{ rc, tid_slot, tramp_name, ctx });
         const spawned = try self.newTemp();
@@ -1271,8 +1296,9 @@ const Gen = struct {
         const merge_lbl = try self.newLabel();
         try self.emit("  br i1 {s}, label %{s}, label %{s}\n", .{ spawned, ok_lbl, fail_lbl });
         self.startBlock(ok_lbl);
-        const tid = try self.newTemp();
-        try self.emit("  {s} = load i64, ptr {s}\n", .{ tid, tid_slot });
+        const tid_raw = try self.newTemp();
+        try self.emit("  {s} = load {s}, ptr {s}\n", .{ tid_raw, pt, tid_slot });
+        const tid = try self.tidFromPthread(tid_raw);
         const tidp = try self.newTemp();
         try self.emit("  {s} = getelementptr i8, ptr {s}, i64 152\n", .{ tidp, state });
         try self.emit("  store i64 {s}, ptr {s}\n", .{ tid, tidp });
@@ -3146,7 +3172,7 @@ const Gen = struct {
                     const argp = try self.newTemp();
                     try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i32 1\n", .{ argp, ctx_lt, ctx });
                     try self.emit("  store {s} {s}, ptr {s}\n", .{ tuple_lt, args_val.repr, argp });
-                    tid_slot = try self.newAlloca("i64");
+                    tid_slot = try self.newAlloca(self.pthreadType());
                     const rc = try self.newTemp();
                     try self.emit("  {s} = call i32 @pthread_create(ptr {s}, ptr null, ptr @{s}, ptr {s})\n", .{ rc, tid_slot, tramp_name, ctx });
                     const spawned = try self.newTemp();
@@ -3158,9 +3184,9 @@ const Gen = struct {
                 self.startBlock(ok_lbl);
                 var tid: []const u8 = "0";
                 if (!is_task) {
-                    const t = try self.newTemp();
-                    try self.emit("  {s} = load i64, ptr {s}\n", .{ t, tid_slot });
-                    tid = t;
+                    const t_raw = try self.newTemp();
+                    try self.emit("  {s} = load {s}, ptr {s}\n", .{ t_raw, self.pthreadType(), tid_slot });
+                    tid = try self.tidFromPthread(t_raw);
                 }
                 const thread_ptr = try self.newAlloca(thread_lt);
                 const tf0 = try self.newTemp();
@@ -3756,7 +3782,7 @@ const Gen = struct {
                 const stp = try self.newTemp();
                 try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i32 2\n", .{ stp, ctx_lt, ctx });
                 try self.emit("  store ptr {s}, ptr {s}\n", .{ state, stp });
-                const tid_slot = try self.newAlloca("i64");
+                const tid_slot = try self.newAlloca(self.pthreadType());
                 const rc = try self.newTemp();
                 try self.emit("  {s} = call i32 @pthread_create(ptr {s}, ptr null, ptr @{s}, ptr {s})\n", .{ rc, tid_slot, tramp_name, ctx });
                 const spawned = try self.newTemp();
@@ -3766,8 +3792,9 @@ const Gen = struct {
                 const merge_lbl = try self.newLabel();
                 try self.emit("  br i1 {s}, label %{s}, label %{s}\n", .{ spawned, ok_lbl, fail_lbl });
                 self.startBlock(ok_lbl);
-                const tid = try self.newTemp();
-                try self.emit("  {s} = load i64, ptr {s}\n", .{ tid, tid_slot });
+                const tid_raw = try self.newTemp();
+                try self.emit("  {s} = load {s}, ptr {s}\n", .{ tid_raw, self.pthreadType(), tid_slot });
+                const tid = try self.tidFromPthread(tid_raw);
                 const tidp = try self.newTemp();
                 try self.emit("  {s} = getelementptr i8, ptr {s}, i64 152\n", .{ tidp, state });
                 try self.emit("  store i64 {s}, ptr {s}\n", .{ tid, tidp });
@@ -4683,7 +4710,6 @@ const Gen = struct {
                 const recv_val = try self.genExpr(receiver);
                 const thread_ty = self.checked.exprType(receiver);
                 const thread_lt = try self.llvmTypeAlloc(thread_ty);
-                const tid_lt = try self.llvmTypeAlloc(thread_ty.struct_t.fields[1].ty.*);
                 const ctx = try self.newTemp();
                 try self.emit("  {s} = extractvalue {s} {s}, 0\n", .{ ctx, thread_lt, recv_val.repr });
                 const result_ty = self.checked.exprType(expr);
@@ -4766,10 +4792,11 @@ const Gen = struct {
                     try self.emit("  {s} = load {s}, ptr {s}\n", .{ out, rlt, res_ptr });
                     return .{ .repr = out, .ty = result_ty };
                 }
-                const tid = try self.newTemp();
-                try self.emit("  {s} = extractvalue {s} {s}, 1\n", .{ tid, thread_lt, recv_val.repr });
+                const tid_i64 = try self.newTemp();
+                try self.emit("  {s} = extractvalue {s} {s}, 1\n", .{ tid_i64, thread_lt, recv_val.repr });
+                const tid = try self.tidToPthread(tid_i64);
                 const rc = try self.newTemp();
-                try self.emit("  {s} = call i32 @pthread_join({s} {s}, ptr null)\n", .{ rc, tid_lt, tid });
+                try self.emit("  {s} = call i32 @pthread_join({s} {s}, ptr null)\n", .{ rc, self.pthreadType(), tid });
                 try self.emit("  call void @free(ptr {s})\n", .{ctx});
                 const ok = try self.newTemp();
                 try self.emit("  {s} = icmp eq i32 {s}, 0\n", .{ ok, rc });
@@ -6465,6 +6492,10 @@ const Gen = struct {
                 }
             }
         }
+        if (self.is_main and self.windows) {
+            try self.emit("  %klang.setmode.out = call i32 @_setmode(i32 1, i32 32768)\n", .{});
+            try self.emit("  %klang.setmode.err = call i32 @_setmode(i32 2, i32 32768)\n", .{});
+        }
 
         var terminated = false;
         for (func.body.stmts) |*stmt| {
@@ -6529,9 +6560,9 @@ fn isBuiltinRuntimeSymbol(name: []const u8) bool {
     return false;
 }
 
-pub fn emit(allocator: std.mem.Allocator, checked: *const sema.Checked, program: *const ast.Program, source_name: []const u8, lto: bool) ![]u8 {
+pub fn emit(allocator: std.mem.Allocator, checked: *const sema.Checked, program: *const ast.Program, source_name: []const u8, lto: bool, windows: bool, ptr_bits: u8) ![]u8 {
     _ = program;
-    var gen = Gen{ .allocator = allocator, .checked = checked, .lto = lto };
+    var gen = Gen{ .allocator = allocator, .checked = checked, .lto = lto, .windows = windows, .ptr_bits = ptr_bits };
     try gen.emitStructDefs();
     try gen.emitInterfaceSupport();
     for (checked.funcs) |f| {
@@ -6768,6 +6799,10 @@ pub fn emit(allocator: std.mem.Allocator, checked: *const sema.Checked, program:
     }
 
     if (gen.uses_async) {
+        const async_join = if (gen.ptr_bits == 32)
+            "  %tid32 = trunc i64 %tid to i32\n  %jrc = call i32 @pthread_join(i32 %tid32, ptr null)\n"
+        else
+            "  %jrc = call i32 @pthread_join(i64 %tid, ptr null)\n";
         try gen.funcs.appendSlice(allocator,
             \\define ptr @klang.async.resolve(ptr %cell, ptr %state) {
             \\entry:
@@ -6803,7 +6838,10 @@ pub fn emit(allocator: std.mem.Allocator, checked: *const sema.Checked, program:
             \\claim:
             \\  store i32 1, ptr %joinedp
             \\  %urc0 = call i32 @pthread_mutex_unlock(ptr %mptr)
-            \\  %jrc = call i32 @pthread_join(i64 %tid, ptr null)
+            \\
+        );
+        try gen.funcs.appendSlice(allocator, async_join);
+        try gen.funcs.appendSlice(allocator,
             \\  ret ptr %res
             \\unlock_done:
             \\  %urc1 = call i32 @pthread_mutex_unlock(ptr %mptr)
@@ -6867,7 +6905,10 @@ pub fn emit(allocator: std.mem.Allocator, checked: *const sema.Checked, program:
             \\init:
             \\  %mr = call i32 @pthread_mutex_init(ptr @klang.task.mutex, ptr null)
             \\  %cr = call i32 @pthread_cond_init(ptr @klang.task.cond, ptr null)
-            \\  %ts = alloca i64
+            \\
+        );
+        try gen.funcs.print(allocator, "  %ts = alloca {s}\n", .{gen.pthreadType()});
+        try gen.funcs.appendSlice(allocator,
             \\  %w0 = call i32 @pthread_create(ptr %ts, ptr null, ptr @klang.task.worker, ptr null)
             \\  %w1 = call i32 @pthread_create(ptr %ts, ptr null, ptr @klang.task.worker, ptr null)
             \\  %w2 = call i32 @pthread_create(ptr %ts, ptr null, ptr @klang.task.worker, ptr null)
@@ -6938,7 +6979,13 @@ pub fn emit(allocator: std.mem.Allocator, checked: *const sema.Checked, program:
     try out.print(allocator, "; Generated by klang 0.1.0-dev\nsource_filename = \"{s}\"\n\n", .{source_name});
     try out.appendSlice(allocator, "%klang.str = type { ptr, i64 }\n%klang.slice = type { ptr, i64 }\n\n");
     try out.appendSlice(allocator, gen.globals.items);
-    try out.appendSlice(allocator, "\ndeclare i32 @printf(ptr, ...)\ndeclare i32 @puts(ptr)\ndeclare i32 @putchar(i32)\ndeclare void @exit(i32)\ndeclare ptr @malloc(i64)\ndeclare ptr @realloc(ptr, i64)\ndeclare void @free(ptr)\ndeclare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)\ndeclare void @llvm.memmove.p0.p0.i64(ptr, ptr, i64, i1)\ndeclare i32 @pthread_create(ptr, ptr, ptr, ptr)\ndeclare i32 @pthread_join(i64, ptr)\ndeclare i32 @pthread_mutex_init(ptr, ptr)\ndeclare i32 @pthread_mutex_lock(ptr)\ndeclare i32 @pthread_mutex_unlock(ptr)\ndeclare i32 @pthread_mutex_destroy(ptr)\ndeclare i32 @pthread_mutex_trylock(ptr)\ndeclare i32 @pthread_cond_init(ptr, ptr)\ndeclare i32 @pthread_cond_wait(ptr, ptr)\ndeclare i32 @pthread_cond_signal(ptr)\ndeclare i32 @pthread_cond_broadcast(ptr)\ndeclare i32 @pthread_cond_destroy(ptr)\ndeclare ptr @calloc(i64, i64)\n\n");
+    try out.appendSlice(allocator, "\ndeclare i32 @printf(ptr, ...)\ndeclare i32 @puts(ptr)\ndeclare i32 @putchar(i32)\ndeclare void @exit(i32)\ndeclare ptr @malloc(i64)\ndeclare ptr @realloc(ptr, i64)\ndeclare void @free(ptr)\ndeclare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)\ndeclare void @llvm.memmove.p0.p0.i64(ptr, ptr, i64, i1)\ndeclare i32 @pthread_create(ptr, ptr, ptr, ptr)\n");
+    try out.print(allocator, "declare i32 @pthread_join({s}, ptr)\n", .{gen.pthreadType()});
+    try out.appendSlice(allocator, "declare i32 @pthread_mutex_init(ptr, ptr)\ndeclare i32 @pthread_mutex_lock(ptr)\ndeclare i32 @pthread_mutex_unlock(ptr)\ndeclare i32 @pthread_mutex_destroy(ptr)\ndeclare i32 @pthread_mutex_trylock(ptr)\ndeclare i32 @pthread_cond_init(ptr, ptr)\ndeclare i32 @pthread_cond_wait(ptr, ptr)\ndeclare i32 @pthread_cond_signal(ptr)\ndeclare i32 @pthread_cond_broadcast(ptr)\ndeclare i32 @pthread_cond_destroy(ptr)\ndeclare ptr @calloc(i64, i64)\n");
+    if (gen.windows) {
+        try out.appendSlice(allocator, "declare i32 @_setmode(i32, i32)\n");
+    }
+    try out.appendSlice(allocator, "\n");
     try out.appendSlice(allocator, gen.funcs.items);
     for (gen.trampolines.items) |tr| try out.appendSlice(allocator, tr);
     try out.appendSlice(allocator, "!llvm.dbg.cu = !{!1}\n!llvm.module.flags = !{!3, !4}\n!0 = !DIFile(filename: \"");
