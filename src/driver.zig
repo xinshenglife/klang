@@ -833,6 +833,7 @@ fn prepareDependencies(
     for (manifest.requires) |req| {
         try queue.append(arena, .{ .module = req.module, .version = req.version, .git_url = req.git_url, .git_ref = req.git_ref });
     }
+    var transitive_versions: std.StringHashMapUnmanaged([]const u8) = .empty;
     var qi: usize = 0;
     while (qi < queue.items.len) : (qi += 1) {
         var item = queue.items[qi];
@@ -877,6 +878,14 @@ fn prepareDependencies(
             var resolved_req = req;
             if (!semver.isExact(resolved_req.version)) {
                 resolved_req.version = (try resolveTransitiveVersion(arena, io, cwd_dir, stderr, resolved_req.module, resolved_req.version, update_lock)) orelse return null;
+            }
+            if (transitive_versions.get(resolved_req.module)) |prev| {
+                if (!std.mem.eql(u8, prev, resolved_req.version)) {
+                    try stderr.print("error: dependency conflict for '{s}': '{s}' and '{s}'\n", .{ resolved_req.module, prev, resolved_req.version });
+                    return null;
+                }
+            } else {
+                try transitive_versions.put(arena, resolved_req.module, resolved_req.version);
             }
             try dep_resolved_requires.append(arena, resolved_req);
         }

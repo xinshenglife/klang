@@ -107,6 +107,7 @@ klang 是一门底层系统语言：显式优先，隐式付费。完整语言�
 | 86 | 传递依赖版本范围解析 | 解析依赖包 `klang.mod` 中的语义化版本范围并写入锁文件；离线构建优先复用 `klang.lock` 中满足范围的版本 | `e2e: transitive dependency version ranges` | 已完成 |
 | 87 | 注册表版本列表签名校验 | 拉取 `/versions` 后强制拉取 `/versions.sig` 并用 `KLANG_REGISTRY_PUBKEY` 校验 Ed25519 签名，失败报错 | `e2e: registry dependency download and version ranges` | 已完成 |
 | 88 | comptime 本地常量传播 | 不可变局部 `const` 的 comptime 可求值初始化结果可用于后续 `comptime` 表达式、数组长度与编译期下标；可变运行时变量仍报 `not a compile-time constant` | `e2e: comptime local const evaluation` | 已完成 |
+| 89 | 传递依赖版本冲突检测 | 不同传递依赖对同一模块要求不同版本时在加载阶段报 `dependency conflict` 错误；保留根项目显式多版本隔离 | `e2e: transitive dependency version conflict` | 已完成 |
 
 ## 怎么跑
 
@@ -262,7 +263,7 @@ fn main() void {
 
 ## 已知限制
 
-- 尚未支持 comptime 解释器对可变运行时变量的求值、依赖冲突求解与最小版本选择（当前按范围选择最高匹配版本，支持传递依赖范围解析与锁文件离线复用）、用户态栈切换协程。
+- 尚未支持 comptime 解释器对可变运行时变量的求值、依赖最小版本选择与多版本约束自动合并（当前按范围选择最高匹配版本，支持传递依赖范围解析、锁文件离线复用与传递依赖版本冲突报错，保留根项目显式多版本隔离）、用户态栈切换协程。
 - 自定义迭代器协议支持结构性检查以及泛型接口/关联类型动态分发的 `iterate`/`next` 协议检查；`std.iter.zip`/`enumerate`/`filter` 已支持数组、切片、字符串、范围、自定义迭代器与组合子串联源；元组声明、赋值与函数参数位置均支持解构（嵌套、`_` 忽略、声明可选类型注解）；支持嵌套元组链式数字字段访问（如 `nested.0.1`）；`std.thread` 支持 `spawn`/`join`/`detach`，`std.task` 仅支持 `spawn`/`join` 且使用固定 4 工作线程池与每任务条件变量实现，未提供用户态栈切换协程；`std.thread`/`std.task`/`std.async`/`std.sync` 支持 `x86_64-linux`/`aarch64-linux`/`x86-linux`/`x86_64-windows` 等目标构建并在 Linux 目标运行；`wasm32`/`freestanding` 目标使用线程/任务/异步/同步/通道原语在构建期报错。`std.iter` 支持 `map`/`filter`/`zip`/`enumerate`/`take`/`skip`、归约组合子 `fold`/`any`/`all`/`count` 与查找组合子 `find`/`position`/`last`/`nth`；`std.string` 支持 `eql`/`startsWith`/`endsWith`/`indexOf`/`contains`/`trim`；`std.time` 支持 `timestamp`/`sleep`/`nanoTimestamp`/`millis`；`Task` 支持 `isDone`。显式分配器支持 `std.mem.Allocator`/`std.heap.page_allocator` 的 `alloc`/`dupe`/`realloc`/`free` 与 `std.mem.Allocator.init` 自定义回调，内置 `std.ArrayList(T)`/`std.ArrayListUnmanaged(T)` 支持 `init`/`append`/`appendSlice`/`insert`/`pop`/`get`/`set`/`first`/`last`/`indexOf`/`contains`/`reverse`/`orderedRemove`/`swapRemove`/`ensureTotalCapacity`/`ensureUnusedCapacity`/`resize`/`shrinkRetainingCapacity`/`clearRetainingCapacity`/`deinit`/`toOwnedSlice`/`.items`。
 - 泛型函数调用与泛型结构体复合字面量支持省略类型实参并按实参/字段推断，泛型结构体/接口类型标注仍显式写出类型实参；`Interface.from` 第二参数支持指向具体值的指针或具体值本身；关联类型接口动态构造按具体类型绑定 `Self.Item`，未绑定关联类型的接口值动态调用关联类型方法报错；`T.from` 等转换覆盖整数与浮点。
 - 闭包按引用捕获外层局部变量（被捕获变量分配在堆单元上共享），支持逃逸闭包共享状态、捕获变量赋值写回外层变量，捕获常量赋值报错 `cannot assign to captured constant`；匿名函数递归通过变量自身名捕获闭包值实现；泛型函数值需显式写出类型实参 `f(T)` 且要求函数有运行时参数；`Allocator.init` 支持捕获型闭包回调（内部经 `%klang.alloc_ctx` 状态与适配函数传递各回调 env，分配器值保持 4 指针布局）。
