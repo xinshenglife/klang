@@ -4,7 +4,7 @@
 
 ## 目标
 
-按 `docs/spec-v1.1.md` 实现 klang 语言编译器与工具链。当前处于里程碑 71（进行中）：在里程碑 70 基线上按顺序完善 71 comptime 完整化、72 闭包与函数值增强、73 类型与接口边界、74 C 互操作与底层能力、75 标准库与运行时增强；71a 已支持 comptime `for` 范围循环、`switch` 整数分支与 comptime 调用显式类型实参泛型函数。
+按 `docs/spec-v1.1.md` 实现 klang 语言编译器与工具链。当前处于里程碑 71（进行中）：在里程碑 70 基线上按顺序完善 71 comptime 完整化、72 闭包与函数值增强、73 类型与接口边界、74 C 互操作与底层能力、75 标准库与运行时增强；已完成 71a（comptime `for`/`switch`/泛型调用）、71b（comptime 字符串与值参数）、74a（extern 可变参数）、75a（`std.iter.map`/`take`/`skip`）。
 
 ## 边界（里程碑 70 已实现）
 
@@ -47,7 +47,7 @@
 - 依赖网络能力：设置 `KLANG_REGISTRY=<base_url>` 后 `klang get`、`klang mod download`、`klang mod tidy` 与构建缺失依赖时从 `<base_url>/mod/<module>/@v/<version>.klpkg` 下载 `KLANGPKG1` 包（`<file_count>` 与每项 `<path_len> <content_len>` 后接路径与内容），从 `<base_url>/mod/<module>/@v/<version>.sig` 下载 Ed25519 十六进制签名并用 `KLANG_REGISTRY_PUBKEY`（64 位十六进制公钥）校验，校验通过且 `klang.mod` 模块/版本匹配后才写入缓存；`require` 版本支持语义化版本范围（`^`、`~`、`>=`/`>`/`<=`/`<`、`1.x`、`1.2.x`、`*` 及空格/逗号分隔组合），`klang get`/`mod tidy`/`get <module>@<range>` 通过 `<base_url>/mod/<module>/versions` 列表选择最高匹配版本并写回精确版本，无匹配或缺少 `KLANG_REGISTRY`/`KLANG_REGISTRY_PUBKEY` 报错；`require <module> <version> [as <alias>] git <url> [ref <ref>]` 通过 `git clone`/`git checkout` 拉取到缓存并移除 `.git`；缺失的直接依赖并发下载（每依赖独立线程），下载失败或签名/包格式/manifest 校验失败报错且不写缓存；未设置 `KLANG_REGISTRY` 且无 `git` 时保持离线报错 `missing package '<module>@<version>' in klang_path`。
 - `klang test`：测试文件 = `*_test.klang` 或 `test/` 目录下的 `.klang`，按独立 klang 程序编译运行，退出码 0 即通过。
 - 构建脚本：项目根目录 `build.klang` 在 `klang build` 与 `klang run` 前作为独立 klang 程序编译运行（不纳入模块源文件），其 stdout 行作为构建指令（空行与 `#` 开头注释忽略）：`name <artifact>` 覆盖产物名（仅字母/数字/`_`/`-`）、`optimize <Debug|ReleaseSafe|ReleaseFast|ReleaseSmall>` 设置默认优化级别（CLI `-Doptimize` 优先）、`target <triple>` 校验并设置默认目标（CLI `-Dtarget` 优先）、`extra-exe <name> <main_file>` 定义额外可执行产物（该主文件从主构建排除，额外产物由该主文件加其余根源文件与依赖编译生成 `<name>.ll/.obj/<name>.exe`）、`link-lib <path>` 将静态库路径传给 `zig cc` 链接；未知指令、非法参数、重复/缺失 token、缺失额外主文件、构建脚本编译失败或非零退出均报错。
-- C 互操作与 ABI：支持顶层 `extern fn name(params) Ret` 外部函数声明（C ABI，无隐藏 `env` 参数，LLVM `declare` 外部符号，支持 `pub`，参数/返回支持基础类型与指针，内置运行时符号如 `puts`/`malloc`/`free`/`realloc`/`memcpy`/`memmove` 不重复声明；外部函数不可作函数值或方法/comptime/泛型）；支持 `extern fn name(params) Ret { ... }` 导出 C ABI 函数（定义无隐藏 `env` 参数，静态库构建时以原名导出供跨模块/外部调用）；支持内联汇编表达式 `asm("...")`（生成 `call void asm sideeffect "<...>", ""()`，要求单个字符串字面量参数，无输入/输出约束）；库产物通过 `build.klang` 的 `link-lib <path>` 与 `extern fn` 声明被其他项目链接消费（如库项目 `lib.klang` 中 `pub extern fn` 导出、消费项目链接 `.klang/out/<lib>.lib`/`.a`）。
+- C 互操作与 ABI：支持顶层 `extern fn name(params) Ret` 外部函数声明（C ABI，无隐藏 `env` 参数，LLVM `declare` 外部符号，支持 `pub`，参数/返回支持基础类型与指针，支持末尾 `...` 可变参数并按 C 默认提升传递整数/浮点/指针实参，内置运行时符号如 `puts`/`printf`/`malloc`/`free`/`realloc`/`memcpy`/`memmove` 不重复声明；外部函数不可作函数值或方法/comptime/泛型）；支持 `extern fn name(params) Ret { ... }` 导出 C ABI 函数（定义无隐藏 `env` 参数，静态库构建时以原名导出供跨模块/外部调用）；支持内联汇编表达式 `asm("...")`（生成 `call void asm sideeffect "<...>", ""()`，要求单个字符串字面量参数，无输入/输出约束）；库产物通过 `build.klang` 的 `link-lib <path>` 与 `extern fn` 声明被其他项目链接消费（如库项目 `lib.klang` 中 `pub extern fn` 导出、消费项目链接 `.klang/out/<lib>.lib`/`.a`）。
 - 产物目录 `.klang/out/`：可执行项目生成 `<name>.ll`、`<name>.obj`、`<name>.exe`；仅含 `lib.klang` 且无 `main.klang` 时 `klang build` 生成 `<name>.ll`、`<name>.obj` 与静态库 `<name>.lib`（Windows）或 `<name>.a`（其他平台，`zig ar rcs`），不要求 `main` 函数（模块路径最后一段为 `<name>`）；`klang run` 仍要求 `main.klang`。
 - 调试信息：`src/codegen.zig` 为每个模块生成 LLVM 调试元数据（`!llvm.dbg.cu`、`!llvm.module.flags` 的 `Dwarf Version`/`Debug Info Version`、`DICompileUnit`/`DIFile`/`DISubroutineType`/`DISubprogram`/`DILocation`），函数定义与调用指令附带 `!dbg` 位置；目标文件（如 ELF 目标）包含 `.debug_info` 等 DWARF 段。
 - 跨目标与平台：`src/codegen.zig` 按目标平台生成代码；Windows 目标在 `main` 入口调用 `_setmode(1, 32768)` 与 `_setmode(2, 32768)` 将 stdout/stderr 切为二进制模式，所有目标输出行尾统一为 `\n`；`pthread_t` 在 32 位目标（`x86`/`arm`/`wasm32`）为 `i32`、64 位目标为 `i64`，`pthread_join` 声明、线程/异步 tid 存取与 `std.task` 工作线程创建按目标位宽转换；`std.thread`/`std.task`/`std.async`/`std.sync` 支持 `x86_64-linux`/`aarch64-linux`/`x86-linux`/`x86_64-windows` 等目标构建，Linux 目标产物可运行（`x86_64-linux` 经 WSL 验证线程/任务/异步/互斥锁输出）。
@@ -61,7 +61,7 @@
 - 71 comptime 完整化：解释器支持 `for`/`switch`/`defer`/字符串/数组/结构体，comptime 调用泛型函数，comptime 值参数用于泛型结构体/接口，任意 comptime 表达式作为数组长度；71a 已完成 `for` 整数范围、`switch` 整数分支与 comptime 泛型函数调用（`e2e: comptime control flow and generic calls`）；71b 已完成 comptime 字符串常量/值参数、字符串比较、`.len`、索引与字符串 `for` 迭代（`e2e: comptime strings and value params`）。
 - 72 闭包与函数值增强：按引用捕获、捕获变量可变与写回、捕获型闭包作为 `Allocator.init` 回调。
 - 73 类型与接口边界：泛型类型实参推断/省略、关联类型动态分发、嵌套 `Self` 动态分发、泛型函数体内 `Self.Item`、泛型/comptime 静态方法、赋值与函数参数位置元组解构、迭代器协议与泛型接口集成。
-- 74 C 互操作与底层能力：extern 可变参数、结构体 C ABI 布局保证、extern 函数值/方法、内联汇编操作数、内部 klang 函数跨模块 ABI、完整 DWARF 行号与局部变量信息。
+- 74 C 互操作与底层能力：extern 可变参数、结构体 C ABI 布局保证、extern 函数值/方法、内联汇编操作数、内部 klang 函数跨模块 ABI、完整 DWARF 行号与局部变量信息；74a 已完成 extern 可变参数声明与调用（`e2e: extern variadic functions`）。
 - 75 标准库与运行时增强：`std.iter` 更多组合子（map/take/skip 等）、更多容器/字符串/IO/时间/网络设施、线程/任务/异步增强、`wasm32`/`freestanding` 限制处理；75a 已完成 `std.iter.map`/`take`/`skip`（`e2e: std.iter map take and skip`）。
 
 ## 非目标（里程碑 70 基线；71-75 按新里程碑逐步移出）

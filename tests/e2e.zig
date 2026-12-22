@@ -7736,3 +7736,37 @@ test "e2e: comptime strings and value params" {
     try std.testing.expectEqualStrings("", res.stderr);
     try std.testing.expectEqualStrings("hello\ntrue\n5\n4\ngeneric-string\n", try normalizeNewlines(arena, res.stdout));
 }
+
+test "e2e: extern variadic functions" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\extern fn printf(fmt: *const u8, ...) i32
+        \\fn main() void {
+        \\    const f1: []const u8 = "value=%d\n"
+        \\    const p1: *const u8 = &f1[0]
+        \\    printf(p1, 42)
+        \\    const f2: []const u8 = "pi=%.1f\n"
+        \\    const p2: *const u8 = &f2[0]
+        \\    printf(p2, 2.5)
+        \\    const f3: []const u8 = "pair=%d,%d\n"
+        \\    const p3: *const u8 = &f3[0]
+        \\    printf(p3, 3, 4)
+        \\}
+        \\
+    ;
+    try writeProject(&tmp, src);
+    const res = try runKlang(arena, tmp.dir, &.{"run"});
+    defer gpa.free(res.stdout);
+    defer gpa.free(res.stderr);
+    try expectExit(res, 0);
+    try std.testing.expectEqualStrings("", res.stderr);
+    try std.testing.expectEqualStrings("value=42\npi=2.5\npair=3,4\n", try normalizeNewlines(arena, res.stdout));
+    const ir = try tmp.dir.readFileAlloc(io, ".klang/out/myapp.ll", arena, .limited(1 << 20));
+    try expectContains(ir, "declare i32 @printf(ptr, ...)");
+    try expectContains(ir, "call i32 (ptr, ...) @printf");
+}

@@ -2700,6 +2700,50 @@ const Gen = struct {
         switch (target) {
             .user => |symbol| {
                 const f = self.checked.lookupFuncBySymbol(symbol).?;
+                if (f.is_varargs) {
+                    const fixed_str = try self.genArgs(f, args[0..f.params.len]);
+                    var buf: std.ArrayList(u8) = .empty;
+                    if (fixed_str.len > 0) try buf.appendSlice(self.allocator, fixed_str);
+                    for (args[f.params.len..]) |arg| {
+                        if (buf.items.len > 0) try buf.appendSlice(self.allocator, ", ");
+                        const v = try self.genExpr(arg);
+                        const at = self.checked.exprType(arg);
+                        switch (at) {
+                            .int => |it| {
+                                if (it.bits < 32) {
+                                    const t = try self.newTemp();
+                                    try self.emit("  {s} = {s} i{d} {s} to i32\n", .{ t, if (it.signed) "sext" else "zext", it.bits, v.repr });
+                                    try buf.print(self.allocator, "i32 {s}", .{t});
+                                } else {
+                                    const lt = try self.llvmTypeAlloc(at);
+                                    try buf.print(self.allocator, "{s} {s}", .{ lt, v.repr });
+                                }
+                            },
+                            .bool_t => {
+                                const blt = try self.llvmTypeAlloc(.bool_t);
+                                const t = try self.newTemp();
+                                try self.emit("  {s} = zext {s} {s} to i32\n", .{ t, blt, v.repr });
+                                try buf.print(self.allocator, "i32 {s}", .{t});
+                            },
+                            .float => |ft| {
+                                if (ft.bits < 64) {
+                                    const flt = try self.llvmTypeAlloc(at);
+                                    const t = try self.newTemp();
+                                    try self.emit("  {s} = fpext {s} {s} to double\n", .{ t, flt, v.repr });
+                                    try buf.print(self.allocator, "double {s}", .{t});
+                                } else {
+                                    const lt = try self.llvmTypeAlloc(at);
+                                    try buf.print(self.allocator, "{s} {s}", .{ lt, v.repr });
+                                }
+                            },
+                            else => {
+                                const lt = try self.llvmTypeAlloc(at);
+                                try buf.print(self.allocator, "{s} {s}", .{ lt, v.repr });
+                            },
+                        }
+                    }
+                    return self.emitUserCall(f, buf.items);
+                }
                 const skip = args.len - f.params.len;
                 const arg_str = try self.genArgs(f, args[skip..]);
                 return self.emitUserCall(f, arg_str);
@@ -2740,6 +2784,25 @@ const Gen = struct {
             "ptr null"
         else
             try std.fmt.allocPrint(self.allocator, "ptr null, {s}", .{arg_str});
+        if (f.is_varargs) {
+            var ft: std.ArrayList(u8) = .empty;
+            try ft.appendSlice(self.allocator, "(");
+            for (f.params, 0..) |pt, pi| {
+                if (pi > 0) try ft.appendSlice(self.allocator, ", ");
+                const plt = try self.llvmTypeAlloc(pt);
+                try ft.appendSlice(self.allocator, plt);
+            }
+            if (f.params.len > 0) try ft.appendSlice(self.allocator, ", ");
+            try ft.appendSlice(self.allocator, "...)");
+            if (f.ret == .void) {
+                try self.emit("  call void {s} @{s}({s})\n", .{ ft.items, f.symbol, full });
+                return .{ .repr = "", .ty = .void };
+            }
+            const rt = try self.llvmTypeAlloc(f.ret);
+            const t = try self.newTemp();
+            try self.emit("  {s} = call {s} {s} @{s}({s})\n", .{ t, rt, ft.items, f.symbol, full });
+            return .{ .repr = t, .ty = f.ret };
+        }
         if (f.ret == .void) {
             try self.emit("  call void @{s}({s})\n", .{ f.symbol, full });
             return .{ .repr = "", .ty = .void };
@@ -6698,7 +6761,7 @@ const Gen = struct {
 };
 
 fn isBuiltinRuntimeSymbol(name: []const u8) bool {
-    const builtins = [_][]const u8{ "puts", "malloc", "free", "realloc", "memcpy", "memmove" };
+    const builtins = [_][]const u8{ "puts", "printf", "putchar", "exit", "malloc", "free", "realloc", "memcpy", "memmove" };
     for (builtins) |b| {
         if (std.mem.eql(u8, b, name)) return true;
     }
@@ -6718,6 +6781,10 @@ pub fn emit(allocator: std.mem.Allocator, checked: *const sema.Checked, program:
                 if (pi > 0) try gen.funcs.appendSlice(allocator, ", ");
                 const plt = try gen.llvmTypeAlloc(pt);
                 try gen.funcs.print(allocator, "{s}", .{plt});
+            }
+            if (f.is_varargs) {
+                if (f.params.len > 0) try gen.funcs.appendSlice(allocator, ", ");
+                try gen.funcs.appendSlice(allocator, "...");
             }
             try gen.funcs.appendSlice(allocator, ")\n\n");
         }

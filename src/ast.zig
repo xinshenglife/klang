@@ -152,6 +152,7 @@ pub const Func = struct {
     static_owner: ?[]const u8 = null,
     is_extern: bool = false,
     is_extern_export: bool = false,
+    is_varargs: bool = false,
 };
 
 pub const FieldDecl = struct {
@@ -496,5 +497,6 @@ pub fn cloneFunc(a: std.mem.Allocator, func: *const Func, subst: *const TypeSubs
         .static_owner = func.static_owner,
         .is_extern = func.is_extern,
         .is_extern_export = func.is_extern_export,
+        .is_varargs = func.is_varargs,
     };
 }

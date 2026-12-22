@@ -431,6 +431,7 @@ pub const FuncInfo = struct {
     is_pub: bool = false,
     is_extern: bool = false,
     is_extern_export: bool = false,
+    is_varargs: bool = false,
 };
 
 pub const Capture = struct {
@@ -1310,6 +1311,14 @@ pub const Sema = struct {
                 if (func.is_comptime or func.is_method or func.static_owner != null) {
                     return self.fail(func.loc, "invalid extern function declaration '{s}'", .{func.name});
                 }
+                if (func.is_varargs) {
+                    if (func.is_extern_export) {
+                        return self.fail(func.loc, "variadic extern function '{s}' cannot have a body", .{func.name});
+                    }
+                    if (func.params.len == 0) {
+                        return self.fail(func.loc, "variadic extern function '{s}' requires at least one fixed parameter", .{func.name});
+                    }
+                }
                 for (self.funcs.items) |existing| {
                     if (std.mem.eql(u8, existing.name, func.name)) {
                         return self.fail(func.loc, "duplicate function '{s}'", .{func.name});
@@ -1347,6 +1356,7 @@ pub const Sema = struct {
                     .is_pub = func.is_pub,
                     .is_extern = true,
                     .is_extern_export = func.is_extern_export,
+                    .is_varargs = func.is_varargs,
                 });
                 try self.func_asts.append(self.allocator, func);
                 _ = idx;
@@ -2817,6 +2827,25 @@ pub const Sema = struct {
     }
 
     fn checkArgs(self: *Sema, loc: ast.Loc, f: *const FuncInfo, args: []const *ast.Expr) error{ Semantic, OutOfMemory }!void {
+        if (f.is_varargs) {
+            if (args.len < f.params.len) {
+                return self.fail(loc, "function '{s}' expects at least {d} argument(s), found {d}", .{ f.name, f.params.len, args.len });
+            }
+            for (args[0..f.params.len], f.params) |arg, pty| {
+                _ = try self.checkExprWith(arg, pty);
+            }
+            for (args[f.params.len..]) |arg| {
+                const at = try self.checkExpr(arg, null);
+                switch (at) {
+                    .int, .float, .bool_t, .pointer => {},
+                    else => {
+                        const d = try self.typeDesc(at);
+                        return self.fail(arg.loc, "unsupported variadic argument type '{s}'", .{d});
+                    },
+                }
+            }
+            return;
+        }
         if (args.len != f.params.len) {
             return self.fail(loc, "function '{s}' expects {d} argument(s), found {d}", .{ f.name, f.params.len, args.len });
         }

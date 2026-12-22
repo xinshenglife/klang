@@ -262,7 +262,8 @@ pub const Parser = struct {
         const name_tok = try self.expect(.identifier, "expected interface name");
         var type_params: std.ArrayList(ast.Param) = .empty;
         if (self.peek().kind == .l_paren) {
-            try self.parseParamList(&type_params);
+            var unused_varargs = false;
+            try self.parseParamList(&type_params, false, &unused_varargs);
         }
         _ = try self.expect(.l_brace, "expected '{' after interface name");
         var methods: std.ArrayList(ast.InterfaceMethod) = .empty;
@@ -305,10 +306,12 @@ pub const Parser = struct {
                     .loc = locOf(recv_name),
                 });
                 method_name = try self.expect(.identifier, "expected method name");
-                try self.parseParamList(&params);
+                var unused_varargs = false;
+                try self.parseParamList(&params, false, &unused_varargs);
             } else {
                 method_name = try self.expect(.identifier, "expected method name");
-                try self.parseParamList(&params);
+                var unused_varargs = false;
+                try self.parseParamList(&params, false, &unused_varargs);
             }
             const ret_ty = try self.parseType();
             if (self.peek().kind == .l_brace) {
@@ -340,7 +343,8 @@ pub const Parser = struct {
         _ = try self.expect(.keyword_struct, "expected 'struct'");
         var type_params: std.ArrayList(ast.Param) = .empty;
         if (self.peek().kind == .l_paren) {
-            try self.parseParamList(&type_params);
+            var unused_varargs = false;
+            try self.parseParamList(&type_params, false, &unused_varargs);
         }
         _ = try self.expect(.l_brace, "expected '{' after 'struct'");
         var fields: std.ArrayList(ast.FieldDecl) = .empty;
@@ -414,10 +418,18 @@ pub const Parser = struct {
         };
     }
 
-    fn parseParamList(self: *Parser, params: *std.ArrayList(ast.Param)) error{ Syntax, OutOfMemory }!void {
+    fn parseParamList(self: *Parser, params: *std.ArrayList(ast.Param), allow_varargs: bool, is_varargs: *bool) error{ Syntax, OutOfMemory }!void {
         _ = try self.expect(.l_paren, "expected '(' before parameters");
         if (self.peek().kind != .r_paren) {
             while (true) {
+                if (self.peek().kind == .dot_dot_dot) {
+                    if (!allow_varargs) {
+                        return self.fail(locOf(self.peek()), "'...' is only allowed in extern function parameters");
+                    }
+                    _ = self.nextToken();
+                    is_varargs.* = true;
+                    break;
+                }
                 var is_comptime = false;
                 if (self.peek().kind == .keyword_comptime) {
                     _ = self.nextToken();
@@ -465,6 +477,7 @@ pub const Parser = struct {
 
         var name_tok: lexer.Token = undefined;
         var is_method = false;
+        var varargs = false;
         var static_owner: ?[]const u8 = null;
         if (self.peek().kind == .l_paren) {
             is_method = true;
@@ -480,7 +493,8 @@ pub const Parser = struct {
                 .loc = locOf(recv_name),
             });
             name_tok = try self.expect(.identifier, "expected method name");
-            try self.parseParamList(&params);
+            var unused_varargs = false;
+            try self.parseParamList(&params, false, &unused_varargs);
         } else {
             var parts: std.ArrayList([]const u8) = .empty;
             const first = try self.expect(.identifier, "expected function name");
@@ -500,7 +514,12 @@ pub const Parser = struct {
                 }
                 static_owner = try owner_buf.toOwnedSlice(self.allocator);
             }
-            try self.parseParamList(&params);
+            var is_varargs = false;
+            try self.parseParamList(&params, is_extern, &is_varargs);
+            if (is_varargs and params.items.len == 0) {
+                return self.fail(locOf(fn_tok), "variadic extern function requires at least one fixed parameter");
+            }
+            varargs = is_varargs;
         }
         const ret_ty = try self.parseType();
         var body: *ast.Block = undefined;
@@ -530,6 +549,7 @@ pub const Parser = struct {
             .static_owner = static_owner,
             .is_extern = is_extern,
             .is_extern_export = extern_export,
+            .is_varargs = varargs,
         };
     }
 
@@ -1425,7 +1445,8 @@ pub const Parser = struct {
         const fn_tok = try self.expect(.keyword_fn, "expected 'fn'");
         var params: std.ArrayList(ast.Param) = .empty;
         errdefer params.deinit(self.allocator);
-        try self.parseParamList(&params);
+        var unused_varargs = false;
+        try self.parseParamList(&params, false, &unused_varargs);
         const ret_ty = try self.parseType();
         const body = try self.parseBlock();
         return self.makeExpr(locOf(fn_tok), .{ .func_lit = .{
