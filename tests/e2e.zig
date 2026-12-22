@@ -5375,7 +5375,11 @@ test "e2e: extern functions, inline asm, and static library consumption" {
         \\}
         \\
     );
-    try expectProjectBuildError(arena, &tmp, "extern function 'abs' cannot be used as a function value");
+    const fv_res = try runKlang(arena, tmp.dir, &.{"run"});
+    defer gpa.free(fv_res.stdout);
+    defer gpa.free(fv_res.stderr);
+    try expectExit(fv_res, 0);
+    try std.testing.expectEqualStrings("1\n", try normalizeNewlines(arena, fv_res.stdout));
 
     try writeNested(tmp.dir, "main.klang",
         \\fn main() void {
@@ -8133,4 +8137,125 @@ test "e2e: closures by reference and mutable capture" {
         \\
     ;
     try expectBuildError(arena, &tmp, bad_callback, "expected type");
+}
+
+test "e2e: C ABI structs extern function values and asm operands" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try writeNested(tmp.dir, "klang.mod", "module example.com/ptlib\nversion v1.0.0\n");
+    try writeNested(tmp.dir, "lib.klang",
+        \\pub const Point = struct {
+        \\    x: i32,
+        \\    y: i64,
+        \\}
+        \\pub extern fn point_sum(p: Point) i32 {
+        \\    return p.x
+        \\}
+        \\pub extern fn point_make(x: i32, y: i64) Point {
+        \\    return Point{ .x = x, .y = y }
+        \\}
+        \\pub extern fn point_scale(p: Point, k: i32) Point {
+        \\    return Point{ .x = p.x * k, .y = p.y + p.y }
+        \\}
+        \\pub extern fn (self: Point) point_total() i32 {
+        \\    return self.x
+        \\}
+        \\
+    );
+    const lib_res = try runKlang(arena, tmp.dir, &.{"build"});
+    defer gpa.free(lib_res.stdout);
+    defer gpa.free(lib_res.stderr);
+    try expectExit(lib_res, 0);
+    const lib_ir = try tmp.dir.readFileAlloc(io, ".klang/out/ptlib.ll", arena, .limited(1 << 20));
+    try expectContains(lib_ir, "%struct.Point = type { i32, i64 }");
+    try expectContains(lib_ir, "define i32 @point_sum(%struct.Point %arg.0)");
+    try expectContains(lib_ir, "define %struct.Point @point_make(i32 %arg.0, i64 %arg.1)");
+    try expectContains(lib_ir, "define i32 @point_total(%struct.Point %arg.0)");
+
+    const lib_suffix = if (builtin.os.tag == .windows) ".lib" else ".a";
+    try tmp.dir.deleteFile(io, "lib.klang");
+    tmp.dir.deleteFile(io, "klang.lock") catch {};
+    try writeNested(tmp.dir, "klang.mod", "module example.com/ptapp\nversion v1.0.0\n");
+    try writeNested(tmp.dir, "build.klang", try std.fmt.allocPrint(arena,
+        \\fn main() void {{
+        \\    std.io.println("link-lib .klang/out/ptlib{s}")
+        \\}}
+        \\
+    , .{lib_suffix}));
+    try writeNested(tmp.dir, "main.klang",
+        \\const Point = struct {
+        \\    x: i32,
+        \\    y: i64,
+        \\}
+        \\extern fn point_sum(p: Point) i32
+        \\extern fn point_make(x: i32, y: i64) Point
+        \\extern fn point_scale(p: Point, k: i32) Point
+        \\extern fn point_total(self: Point) i32
+        \\fn main() void {
+        \\    const p = point_make(3, 4)
+        \\    std.io.println(point_sum(p))
+        \\    std.io.println(p.x)
+        \\    std.io.println(p.y)
+        \\    const f: fn(Point, i32) Point = point_scale
+        \\    const q = f(p, 2)
+        \\    std.io.println(q.x)
+        \\    std.io.println(q.y)
+        \\    std.io.println(p.point_total())
+        \\    var out: i32 = 0
+        \\    const a: i32 = 5
+        \\    asm("movl $1, $0", "=r,r", out, a)
+        \\    std.io.println(out)
+        \\}
+        \\
+    );
+    const app_res = try runKlang(arena, tmp.dir, &.{"run"});
+    defer gpa.free(app_res.stdout);
+    defer gpa.free(app_res.stderr);
+    try expectExit(app_res, 0);
+    try std.testing.expectEqualStrings("3\n3\n4\n6\n8\n3\n5\n", try normalizeNewlines(arena, app_res.stdout));
+    const app_ir = try tmp.dir.readFileAlloc(io, ".klang/out/ptapp.ll", arena, .limited(1 << 20));
+    try expectContains(app_ir, "asm sideeffect \"movl $1, $0\", \"=r,r\"");
+    try expectContains(app_ir, "define internal i32 @klang.extern_wrap.point_total(ptr %env, %struct.Point %arg.0)");
+    try expectContains(app_ir, "call i32 @point_sum(%struct.Point");
+
+    try writeNested(tmp.dir, "main.klang",
+        \\fn f(a: i32, ...) i32 {
+        \\    return a
+        \\}
+        \\fn main() void {
+        \\    std.io.println(f(1))
+        \\}
+        \\
+    );
+    try expectProjectBuildError(arena, &tmp, "'...' is only allowed in extern function parameters");
+
+    try writeNested(tmp.dir, "main.klang",
+        \\fn main() void {
+        \\    var out: i32 = 0
+        \\    asm("nop", "=?", out)
+        \\}
+        \\
+    );
+    try expectProjectBuildError(arena, &tmp, "invalid asm constraint");
+
+    try writeNested(tmp.dir, "main.klang",
+        \\fn main() void {
+        \\    var out: i32 = 0
+        \\    asm("nop", "=r,r", out)
+        \\}
+        \\
+    );
+    try expectProjectBuildError(arena, &tmp, "asm operand count");
+
+    try writeNested(tmp.dir, "main.klang",
+        \\fn main() void {
+        \\    asm("nop", "=r", 1)
+        \\}
+        \\
+    );
+    try expectProjectBuildError(arena, &tmp, "not assignable");
 }

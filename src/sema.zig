@@ -329,7 +329,12 @@ fn isPrintableValue(t: Type) bool {
 pub const CallTarget = union(enum) {
     user: []const u8,
     static_method: []const u8,
-    inline_asm: []const u8,
+    inline_asm: struct {
+        template: []const u8,
+        constraints: []const u8 = "\"\"",
+        output_index: ?usize = null,
+        output_ty: Type = .void,
+    },
     builtin_println,
     builtin_print,
     interface_from: struct { vti: usize, by_value: bool },
@@ -1347,7 +1352,7 @@ pub const Sema = struct {
         for (program.funcs) |*func| {
             self.current_file_id = func.file_id;
             if (func.is_extern) {
-                if (func.is_comptime or func.is_method or func.static_owner != null) {
+                if (func.is_comptime or func.static_owner != null) {
                     return self.fail(func.loc, "invalid extern function declaration '{s}'", .{func.name});
                 }
                 if (func.is_varargs) {
@@ -1390,7 +1395,7 @@ pub const Sema = struct {
                     .params = param_types,
                     .ret = ret,
                     .symbol = func.name,
-                    .is_method = false,
+                    .is_method = func.is_method,
                     .file_id = func.file_id,
                     .is_pub = func.is_pub,
                     .is_extern = true,
@@ -2285,7 +2290,7 @@ pub const Sema = struct {
             .ident => |name| blk: {
                 if (try self.lookupVar(name)) |v| break :blk v.ty;
                 if (self.lookupFuncInfo(name)) |fi| {
-                    if (fi.is_extern) return self.fail(expr.loc, "extern function '{s}' cannot be used as a function value", .{name});
+                    if (fi.is_varargs) return self.fail(expr.loc, "variadic extern function '{s}' cannot be used as a function value", .{name});
                     const info = try self.allocator.create(FuncType);
                     info.* = .{ .params = fi.params, .ret = fi.ret };
                     break :blk Type{ .func_t = info };
@@ -3025,6 +3030,98 @@ pub const Sema = struct {
         }
     }
 
+    fn checkAsmCall(self: *Sema, expr: *const ast.Expr, args: []const *ast.Expr) error{ Semantic, OutOfMemory }!Type {
+        if (args.len == 0) {
+            return self.fail(expr.loc, "'asm' expects a string literal argument", .{});
+        }
+        const template_raw = switch (args[0].kind) {
+            .string_lit => |r| r,
+            else => return self.fail(args[0].loc, "'asm' requires a string literal", .{}),
+        };
+        _ = try self.checkExpr(args[0], null);
+        if (args.len == 1) {
+            try self.checked.call_targets.put(self.allocator, expr, .{ .inline_asm = .{ .template = template_raw } });
+            return .void;
+        }
+        const constraints_raw = switch (args[1].kind) {
+            .string_lit => |r| r,
+            else => return self.fail(args[1].loc, "'asm' constraints must be a string literal", .{}),
+        };
+        _ = try self.checkExpr(args[1], null);
+        const decoded = lexer.decodeString(self.allocator, constraints_raw) catch {
+            return self.fail(args[1].loc, "invalid asm constraint string", .{});
+        };
+        const operand_exprs = args[2..];
+        var constraint_count: usize = 0;
+        var output_index: ?usize = null;
+        var output_ty: Type = .void;
+        var seen_input = false;
+        var it = std.mem.splitScalar(u8, decoded, ',');
+        while (it.next()) |part| {
+            const c = std.mem.trim(u8, part, " \t\r\n");
+            if (c.len == 0) {
+                return self.fail(args[1].loc, "invalid asm constraint: empty constraint", .{});
+            }
+            for (c) |ch| {
+                const ok = (ch >= 'a' and ch <= 'z') or (ch >= 'A' and ch <= 'Z') or (ch >= '0' and ch <= '9') or
+                    ch == '=' or ch == '+' or ch == '-' or ch == '&' or ch == '*' or ch == '^' or ch == '~' or
+                    ch == '%' or ch == '{' or ch == '}' or ch == '|';
+                if (!ok) {
+                    return self.fail(args[1].loc, "invalid asm constraint '{s}'", .{c});
+                }
+            }
+            if (constraint_count >= operand_exprs.len) {
+                return self.fail(expr.loc, "asm operand count ({d}) does not match constraint count", .{operand_exprs.len});
+            }
+            const is_output = c[0] == '=' or c[0] == '+';
+            if (c[0] == '+') {
+                return self.fail(args[1].loc, "unsupported asm constraint '{s}'", .{c});
+            }
+            if (is_output) {
+                if (seen_input) {
+                    return self.fail(args[1].loc, "asm output constraints must precede input constraints", .{});
+                }
+                if (output_index != null) {
+                    return self.fail(args[1].loc, "inline asm supports at most one output operand", .{});
+                }
+                if (c.len == 1) {
+                    return self.fail(args[1].loc, "invalid asm constraint '{s}'", .{c});
+                }
+                const op = operand_exprs[constraint_count];
+                _ = try self.checkExpr(op, null);
+                const lv = try self.lvalueInfo(op);
+                if (!lv.mutable) {
+                    return self.fail(op.loc, "asm output operand must be a mutable lvalue", .{});
+                }
+                switch (lv.ty) {
+                    .int, .float, .pointer => {},
+                    else => return self.fail(op.loc, "unsupported asm output operand type", .{}),
+                }
+                output_index = constraint_count;
+                output_ty = lv.ty;
+            } else {
+                seen_input = true;
+                const op = operand_exprs[constraint_count];
+                const ot = try self.checkExpr(op, null);
+                switch (ot) {
+                    .int, .float, .pointer => {},
+                    else => return self.fail(op.loc, "unsupported asm input operand type", .{}),
+                }
+            }
+            constraint_count += 1;
+        }
+        if (constraint_count != operand_exprs.len) {
+            return self.fail(expr.loc, "asm operand count ({d}) does not match constraint count ({d})", .{ operand_exprs.len, constraint_count });
+        }
+        try self.checked.call_targets.put(self.allocator, expr, .{ .inline_asm = .{
+            .template = template_raw,
+            .constraints = constraints_raw,
+            .output_index = output_index,
+            .output_ty = output_ty,
+        } });
+        return if (output_index != null) output_ty else .void;
+    }
+
     fn checkCall(self: *Sema, expr: *const ast.Expr, callee: []const u8, args: []const *ast.Expr) error{ Semantic, OutOfMemory }!Type {
         if (try self.lookupVar(callee)) |v| {
             if (v.ty == .func_t) {
@@ -3040,16 +3137,7 @@ pub const Sema = struct {
             }
         }
         if (std.mem.eql(u8, callee, "asm")) {
-            if (args.len != 1) {
-                return self.fail(expr.loc, "'asm' expects 1 string literal argument, found {d}", .{args.len});
-            }
-            const raw = switch (args[0].kind) {
-                .string_lit => |r| r,
-                else => return self.fail(args[0].loc, "'asm' requires a string literal", .{}),
-            };
-            _ = try self.checkExpr(args[0], null);
-            try self.checked.call_targets.put(self.allocator, expr, .{ .inline_asm = raw });
-            return .void;
+            return self.checkAsmCall(expr, args);
         }
         if (self.comptime_funcs.get(callee)) |cf| {
             if (!self.isVisible(cf.file_id, cf.is_pub)) {

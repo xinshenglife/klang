@@ -1891,8 +1891,12 @@ const Gen = struct {
                 }
                 if (self.checked.lookupFunc(name)) |f| {
                     if (!f.is_method) {
+                        const target = if (f.is_extern)
+                            try std.fmt.allocPrint(self.allocator, "klang.extern_wrap.{s}", .{f.symbol})
+                        else
+                            f.symbol;
                         const t0 = try self.newTemp();
-                        try self.emit("  {s} = insertvalue %klang.fn zeroinitializer, ptr @{s}, 0\n", .{ t0, f.symbol });
+                        try self.emit("  {s} = insertvalue %klang.fn zeroinitializer, ptr @{s}, 0\n", .{ t0, target });
                         const t1 = try self.newTemp();
                         try self.emit("  {s} = insertvalue %klang.fn {s}, ptr null, 1\n", .{ t1, t0 });
                         return .{ .repr = t1, .ty = self.checked.exprType(expr) };
@@ -2828,8 +2832,29 @@ const Gen = struct {
                 try self.emit("  {s} = insertvalue %klang.fn {s}, ptr null, 1\n", .{ t1, t0 });
                 return .{ .repr = t1, .ty = result_ty };
             },
-            .inline_asm => |raw| {
-                try self.emit("  call void asm sideeffect {s}, \"\"()\n", .{raw});
+            .inline_asm => |ia| {
+                const operand_exprs = if (args.len >= 2) args[2..] else args[0..0];
+                var call_args: std.ArrayList(u8) = .empty;
+                var first_arg = true;
+                for (operand_exprs, 0..) |op, oi| {
+                    if (ia.output_index != null and oi == ia.output_index.?) continue;
+                    const v = try self.genExpr(op);
+                    const ot = self.checked.exprType(op);
+                    const olt = try self.llvmTypeAlloc(ot);
+                    if (!first_arg) try call_args.appendSlice(self.allocator, ", ");
+                    first_arg = false;
+                    try call_args.print(self.allocator, "{s} {s}", .{ olt, v.repr });
+                }
+                if (ia.output_index) |oi| {
+                    const oty = ia.output_ty;
+                    const olt = try self.llvmTypeAlloc(oty);
+                    const res = try self.newTemp();
+                    try self.emit("  {s} = call {s} asm sideeffect {s}, {s}({s})\n", .{ res, olt, ia.template, ia.constraints, call_args.items });
+                    const lv = try self.genLVal(operand_exprs[oi]);
+                    try self.emit("  store {s} {s}, ptr {s}\n", .{ olt, res, lv.ptr });
+                    return .{ .repr = res, .ty = oty };
+                }
+                try self.emit("  call void asm sideeffect {s}, {s}({s})\n", .{ ia.template, ia.constraints, call_args.items });
                 return .{ .repr = "", .ty = .void };
             },
             else => unreachable,
@@ -6829,6 +6854,27 @@ const Gen = struct {
         }
         try self.funcs.appendSlice(self.allocator, "}\n\n");
     }
+
+    fn emitExternWrapper(self: *Gen, f: *const sema.FuncInfo) !void {
+        const rt = try self.llvmTypeAlloc(f.ret);
+        try self.funcs.print(self.allocator, "define internal {s} @klang.extern_wrap.{s}(ptr %env", .{ rt, f.symbol });
+        for (f.params, 0..) |pt, pi| {
+            const plt = try self.llvmTypeAlloc(pt);
+            try self.funcs.print(self.allocator, ", {s} %arg.{d}", .{ plt, pi });
+        }
+        try self.funcs.appendSlice(self.allocator, ") {\nentry:\n");
+        var call_args: std.ArrayList(u8) = .empty;
+        for (f.params, 0..) |_, pi| {
+            if (pi > 0) try call_args.appendSlice(self.allocator, ", ");
+            const plt = try self.llvmTypeAlloc(f.params[pi]);
+            try call_args.print(self.allocator, "{s} %arg.{d}", .{ plt, pi });
+        }
+        if (f.ret == .void) {
+            try self.funcs.print(self.allocator, "  call void @{s}({s})\n  ret void\n}}\n\n", .{ f.symbol, call_args.items });
+        } else {
+            try self.funcs.print(self.allocator, "  %r = call {s} @{s}({s})\n  ret {s} %r\n}}\n\n", .{ rt, f.symbol, call_args.items, rt });
+        }
+    }
 };
 
 fn isBuiltinRuntimeSymbol(name: []const u8) bool {
@@ -6858,6 +6904,11 @@ pub fn emit(allocator: std.mem.Allocator, checked: *const sema.Checked, program:
                 try gen.funcs.appendSlice(allocator, "...");
             }
             try gen.funcs.appendSlice(allocator, ")\n\n");
+        }
+    }
+    for (checked.funcs) |f| {
+        if (f.is_extern and !f.is_varargs) {
+            try gen.emitExternWrapper(&f);
         }
     }
     for (checked.func_asts, 0..) |func, i| {
