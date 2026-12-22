@@ -2982,6 +2982,24 @@ const Gen = struct {
         return t;
     }
 
+    fn isSpaceByte(self: *Gen, ch: []const u8) ![]const u8 {
+        const e32 = try self.newTemp();
+        try self.emit("  {s} = icmp eq i8 {s}, 32\n", .{ e32, ch });
+        const e9 = try self.newTemp();
+        try self.emit("  {s} = icmp eq i8 {s}, 9\n", .{ e9, ch });
+        const o1 = try self.newTemp();
+        try self.emit("  {s} = or i1 {s}, {s}\n", .{ o1, e32, e9 });
+        const e10 = try self.newTemp();
+        try self.emit("  {s} = icmp eq i8 {s}, 10\n", .{ e10, ch });
+        const o2 = try self.newTemp();
+        try self.emit("  {s} = or i1 {s}, {s}\n", .{ o2, o1, e10 });
+        const e13 = try self.newTemp();
+        try self.emit("  {s} = icmp eq i8 {s}, 13\n", .{ e13, ch });
+        const o3 = try self.newTemp();
+        try self.emit("  {s} = or i1 {s}, {s}\n", .{ o3, o2, e13 });
+        return o3;
+    }
+
     fn listFieldPtr(self: *Gen, list_lt: []const u8, base_ptr: []const u8, idx: u32) ![]const u8 {
         const p = try self.newTemp();
         try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i32 {d}\n", .{ p, list_lt, base_ptr, idx });
@@ -3406,6 +3424,51 @@ const Gen = struct {
         switch (target) {
             .inline_asm => return self.genCall(expr, "", args),
             .array_list_unmanaged_init, .array_list_unmanaged_append, .array_list_unmanaged_append_slice, .array_list_unmanaged_deinit, .array_list_unmanaged_to_owned, .array_list_unmanaged_insert, .array_list_unmanaged_ordered_remove, .array_list_unmanaged_swap_remove, .array_list_unmanaged_ensure_total, .array_list_unmanaged_ensure_unused, .array_list_unmanaged_resize, .array_list_unmanaged_shrink => unreachable,
+            .optional_is_some, .optional_is_none => {
+                const opt_val = try self.genExpr(args[0]);
+                const ot = self.checked.exprType(args[0]);
+                const opt_lt = try self.llvmTypeAlloc(ot);
+                const tag = try self.newTemp();
+                try self.emit("  {s} = extractvalue {s} {s}, 0\n", .{ tag, opt_lt, opt_val.repr });
+                const res = try self.newTemp();
+                if (target == .optional_is_some) {
+                    try self.emit("  {s} = icmp ne i8 {s}, 0\n", .{ res, tag });
+                } else {
+                    try self.emit("  {s} = icmp eq i8 {s}, 0\n", .{ res, tag });
+                }
+                return .{ .repr = res, .ty = .bool_t };
+            },
+            .optional_map_or => {
+                const opt_val = try self.genExpr(args[0]);
+                const ot = self.checked.exprType(args[0]);
+                const payload = ot.optional_t.payload.*;
+                const opt_lt = try self.llvmTypeAlloc(ot);
+                const plt = try self.payloadType(payload);
+                const out_ty = self.checked.exprType(expr);
+                const out_lt = try self.llvmTypeAlloc(out_ty);
+                const tag = try self.newTemp();
+                try self.emit("  {s} = extractvalue {s} {s}, 0\n", .{ tag, opt_lt, opt_val.repr });
+                const some_val = try self.newTemp();
+                try self.emit("  {s} = extractvalue {s} {s}, 1\n", .{ some_val, opt_lt, opt_val.repr });
+                const def_val = try self.genArgVal(args[1], out_ty);
+                const fv = try self.genExpr(args[2]);
+                const res_ptr = try self.newAlloca(out_lt);
+                const is_some = try self.newTemp();
+                try self.emit("  {s} = icmp ne i8 {s}, 0\n", .{ is_some, tag });
+                const some_lbl = try self.newLabel();
+                const none_lbl = try self.newLabel();
+                const merge_lbl = try self.newLabel();
+                try self.emit("  br i1 {s}, label %{s}, label %{s}\n", .{ is_some, some_lbl, none_lbl });
+                self.startBlock(some_lbl);
+                const mapped = try self.invokeFnValue(fv.repr, try std.fmt.allocPrint(self.allocator, "{s} {s}", .{ plt, some_val }), out_ty);
+                try self.emit("  store {s} {s}, ptr {s}\n  br label %{s}\n", .{ out_lt, mapped.repr, res_ptr, merge_lbl });
+                self.startBlock(none_lbl);
+                try self.emit("  store {s} {s}, ptr {s}\n  br label %{s}\n", .{ out_lt, def_val.repr, res_ptr, merge_lbl });
+                self.startBlock(merge_lbl);
+                const out = try self.newTemp();
+                try self.emit("  {s} = load {s}, ptr {s}\n", .{ out, out_lt, res_ptr });
+                return .{ .repr = out, .ty = out_ty };
+            },
             .optional_unwrap_or => {
                 const opt_val = try self.genExpr(args[0]);
                 const ot = self.checked.exprType(args[0]);
@@ -3468,6 +3531,78 @@ const Gen = struct {
                 self.startBlock(none_lbl);
                 try self.emit("  store {s} zeroinitializer, ptr {s}\n", .{ rlt, res_ptr });
                 try self.emit("  br label %{s}\n", .{merge_lbl});
+                self.startBlock(merge_lbl);
+                const out = try self.newTemp();
+                try self.emit("  {s} = load {s}, ptr {s}\n", .{ out, rlt, res_ptr });
+                return .{ .repr = out, .ty = result_ty };
+            },
+            .result_is_ok, .result_is_err => {
+                const r_val = try self.genExpr(args[0]);
+                const rt = self.checked.exprType(args[0]);
+                const in_lt = try self.llvmTypeAlloc(rt);
+                const tag = try self.newTemp();
+                try self.emit("  {s} = extractvalue {s} {s}, 0\n", .{ tag, in_lt, r_val.repr });
+                const res = try self.newTemp();
+                if (target == .result_is_ok) {
+                    try self.emit("  {s} = icmp eq i8 {s}, 0\n", .{ res, tag });
+                } else {
+                    try self.emit("  {s} = icmp ne i8 {s}, 0\n", .{ res, tag });
+                }
+                return .{ .repr = res, .ty = .bool_t };
+            },
+            .result_unwrap_or => {
+                const r_val = try self.genExpr(args[0]);
+                const rt = self.checked.exprType(args[0]);
+                const ok_ty = rt.result_t.ok.*;
+                const in_lt = try self.llvmTypeAlloc(rt);
+                const ok_lt = try self.payloadType(ok_ty);
+                const tag = try self.newTemp();
+                try self.emit("  {s} = extractvalue {s} {s}, 0\n", .{ tag, in_lt, r_val.repr });
+                const ok_val = try self.newTemp();
+                try self.emit("  {s} = extractvalue {s} {s}, 1\n", .{ ok_val, in_lt, r_val.repr });
+                const def_val = try self.genArgVal(args[1], ok_ty);
+                const res_ptr = try self.newAlloca(ok_lt);
+                const is_ok = try self.newTemp();
+                try self.emit("  {s} = icmp eq i8 {s}, 0\n", .{ is_ok, tag });
+                const ok_lbl = try self.newLabel();
+                const err_lbl = try self.newLabel();
+                const merge_lbl = try self.newLabel();
+                try self.emit("  br i1 {s}, label %{s}, label %{s}\n", .{ is_ok, ok_lbl, err_lbl });
+                self.startBlock(ok_lbl);
+                try self.emit("  store {s} {s}, ptr {s}\n  br label %{s}\n", .{ ok_lt, ok_val, res_ptr, merge_lbl });
+                self.startBlock(err_lbl);
+                try self.emit("  store {s} {s}, ptr {s}\n  br label %{s}\n", .{ ok_lt, def_val.repr, res_ptr, merge_lbl });
+                self.startBlock(merge_lbl);
+                const out = try self.newTemp();
+                try self.emit("  {s} = load {s}, ptr {s}\n", .{ out, ok_lt, res_ptr });
+                return .{ .repr = out, .ty = ok_ty };
+            },
+            .result_to_optional => {
+                const r_val = try self.genExpr(args[0]);
+                const rt = self.checked.exprType(args[0]);
+                const ok_ty = rt.result_t.ok.*;
+                const in_lt = try self.llvmTypeAlloc(rt);
+                const ok_lt = try self.payloadType(ok_ty);
+                const result_ty = self.checked.exprType(expr);
+                const rlt = try self.llvmTypeAlloc(result_ty);
+                const res_ptr = try self.newAlloca(rlt);
+                const tag = try self.newTemp();
+                try self.emit("  {s} = extractvalue {s} {s}, 0\n", .{ tag, in_lt, r_val.repr });
+                const ok_val = try self.newTemp();
+                try self.emit("  {s} = extractvalue {s} {s}, 1\n", .{ ok_val, in_lt, r_val.repr });
+                const is_ok = try self.newTemp();
+                try self.emit("  {s} = icmp eq i8 {s}, 0\n", .{ is_ok, tag });
+                const ok_lbl = try self.newLabel();
+                const none_lbl = try self.newLabel();
+                const merge_lbl = try self.newLabel();
+                try self.emit("  br i1 {s}, label %{s}, label %{s}\n", .{ is_ok, ok_lbl, none_lbl });
+                self.startBlock(ok_lbl);
+                const o0 = try self.newTemp();
+                try self.emit("  {s} = insertvalue {s} zeroinitializer, i8 1, 0\n", .{ o0, rlt });
+                const o1 = try self.newTemp();
+                try self.emit("  {s} = insertvalue {s} {s}, {s} {s}, 1\n  store {s} {s}, ptr {s}\n  br label %{s}\n", .{ o1, rlt, o0, ok_lt, ok_val, rlt, o1, res_ptr, merge_lbl });
+                self.startBlock(none_lbl);
+                try self.emit("  store {s} zeroinitializer, ptr {s}\n  br label %{s}\n", .{ rlt, res_ptr, merge_lbl });
                 self.startBlock(merge_lbl);
                 const out = try self.newTemp();
                 try self.emit("  {s} = load {s}, ptr {s}\n", .{ out, rlt, res_ptr });
@@ -3829,10 +3964,179 @@ const Gen = struct {
                 try self.emit("  {s} = load i64, ptr {s}\n", .{ res, cnt_ptr });
                 return .{ .repr = res, .ty = .{ .int = .{ .signed = false, .bits = 64 } } };
             },
+            .iter_find, .iter_position => {
+                const is_find = target == .iter_find;
+                const iter_ty = if (is_find) target.iter_find.iter_ty else target.iter_position.iter_ty;
+                const si = iter_ty.struct_t;
+                const info = self.checked.iter_infos.get(si).?;
+                const iter_lt = try self.llvmTypeAlloc(iter_ty);
+                const struct_lt = try std.fmt.allocPrint(self.allocator, "%struct.{s}", .{si.name});
+                const state_ptr = try self.newAlloca(iter_lt);
+                try self.emitInitIterSource(state_ptr, struct_lt, info.a, args[0]);
+                const elem_lt = try self.payloadType(info.elem.*);
+                const result_ty = self.checked.exprType(expr);
+                const rlt = try self.llvmTypeAlloc(result_ty);
+                const res_ptr = try self.newAlloca(rlt);
+                try self.emit("  store {s} zeroinitializer, ptr {s}\n", .{ rlt, res_ptr });
+                const fn_val = try self.genExpr(args[1]);
+                const idx_ptr = try self.newAlloca("i64");
+                try self.emit("  store i64 0, ptr {s}\n", .{idx_ptr});
+                const cond_l = try self.newLabel();
+                const body_l = try self.newLabel();
+                const next_l = try self.newLabel();
+                const found_l = try self.newLabel();
+                const exit_l = try self.newLabel();
+                try self.emit("  br label %{s}\n", .{cond_l});
+                self.startBlock(cond_l);
+                const opt = try self.emitIterNextAt(state_ptr, iter_ty, info);
+                const opt_lt = try self.llvmTypeAlloc(opt.ty);
+                const tag = try self.newTemp();
+                try self.emit("  {s} = extractvalue {s} {s}, 0\n", .{ tag, opt_lt, opt.repr });
+                const val = try self.newTemp();
+                try self.emit("  {s} = extractvalue {s} {s}, 1\n", .{ val, opt_lt, opt.repr });
+                const some = try self.newTemp();
+                try self.emit("  {s} = icmp eq i8 {s}, 1\n  br i1 {s}, label %{s}, label %{s}\n", .{ some, tag, some, body_l, exit_l });
+                self.startBlock(body_l);
+                const pred = try self.invokeFnValue(fn_val.repr, try std.fmt.allocPrint(self.allocator, "{s} {s}", .{ elem_lt, val }), .bool_t);
+                try self.emit("  br i1 {s}, label %{s}, label %{s}\n", .{ pred.repr, found_l, next_l });
+                self.startBlock(next_l);
+                const idx = try self.newTemp();
+                try self.emit("  {s} = load i64, ptr {s}\n", .{ idx, idx_ptr });
+                const nidx = try self.newTemp();
+                try self.emit("  {s} = add i64 {s}, 1\n  store i64 {s}, ptr {s}\n  br label %{s}\n", .{ nidx, idx, nidx, idx_ptr, cond_l });
+                self.startBlock(found_l);
+                const o0 = try self.newTemp();
+                try self.emit("  {s} = insertvalue {s} zeroinitializer, i8 1, 0\n", .{ o0, rlt });
+                const o1 = try self.newTemp();
+                if (is_find) {
+                    try self.emit("  {s} = insertvalue {s} {s}, {s} {s}, 1\n", .{ o1, rlt, o0, elem_lt, val });
+                } else {
+                    const fidx = try self.newTemp();
+                    try self.emit("  {s} = load i64, ptr {s}\n", .{ fidx, idx_ptr });
+                    try self.emit("  {s} = insertvalue {s} {s}, i64 {s}, 1\n", .{ o1, rlt, o0, fidx });
+                }
+                try self.emit("  store {s} {s}, ptr {s}\n  br label %{s}\n", .{ rlt, o1, res_ptr, exit_l });
+                self.startBlock(exit_l);
+                const out = try self.newTemp();
+                try self.emit("  {s} = load {s}, ptr {s}\n", .{ out, rlt, res_ptr });
+                return .{ .repr = out, .ty = result_ty };
+            },
+            .iter_last => {
+                const iter_ty = target.iter_last.iter_ty;
+                const si = iter_ty.struct_t;
+                const info = self.checked.iter_infos.get(si).?;
+                const iter_lt = try self.llvmTypeAlloc(iter_ty);
+                const struct_lt = try std.fmt.allocPrint(self.allocator, "%struct.{s}", .{si.name});
+                const state_ptr = try self.newAlloca(iter_lt);
+                try self.emitInitIterSource(state_ptr, struct_lt, info.a, args[0]);
+                const elem_lt = try self.payloadType(info.elem.*);
+                const result_ty = self.checked.exprType(expr);
+                const rlt = try self.llvmTypeAlloc(result_ty);
+                const res_ptr = try self.newAlloca(rlt);
+                try self.emit("  store {s} zeroinitializer, ptr {s}\n", .{ rlt, res_ptr });
+                const cond_l = try self.newLabel();
+                const body_l = try self.newLabel();
+                const exit_l = try self.newLabel();
+                try self.emit("  br label %{s}\n", .{cond_l});
+                self.startBlock(cond_l);
+                const opt = try self.emitIterNextAt(state_ptr, iter_ty, info);
+                const opt_lt = try self.llvmTypeAlloc(opt.ty);
+                const tag = try self.newTemp();
+                try self.emit("  {s} = extractvalue {s} {s}, 0\n", .{ tag, opt_lt, opt.repr });
+                const val = try self.newTemp();
+                try self.emit("  {s} = extractvalue {s} {s}, 1\n", .{ val, opt_lt, opt.repr });
+                const some = try self.newTemp();
+                try self.emit("  {s} = icmp eq i8 {s}, 1\n  br i1 {s}, label %{s}, label %{s}\n", .{ some, tag, some, body_l, exit_l });
+                self.startBlock(body_l);
+                const o0 = try self.newTemp();
+                try self.emit("  {s} = insertvalue {s} zeroinitializer, i8 1, 0\n", .{ o0, rlt });
+                const o1 = try self.newTemp();
+                try self.emit("  {s} = insertvalue {s} {s}, {s} {s}, 1\n  store {s} {s}, ptr {s}\n  br label %{s}\n", .{ o1, rlt, o0, elem_lt, val, rlt, o1, res_ptr, cond_l });
+                self.startBlock(exit_l);
+                const out = try self.newTemp();
+                try self.emit("  {s} = load {s}, ptr {s}\n", .{ out, rlt, res_ptr });
+                return .{ .repr = out, .ty = result_ty };
+            },
+            .iter_nth => {
+                const iter_ty = target.iter_nth.iter_ty;
+                const si = iter_ty.struct_t;
+                const info = self.checked.iter_infos.get(si).?;
+                const iter_lt = try self.llvmTypeAlloc(iter_ty);
+                const struct_lt = try std.fmt.allocPrint(self.allocator, "%struct.{s}", .{si.name});
+                const state_ptr = try self.newAlloca(iter_lt);
+                try self.emitInitIterSource(state_ptr, struct_lt, info.a, args[0]);
+                const elem_lt = try self.payloadType(info.elem.*);
+                const result_ty = self.checked.exprType(expr);
+                const rlt = try self.llvmTypeAlloc(result_ty);
+                const res_ptr = try self.newAlloca(rlt);
+                try self.emit("  store {s} zeroinitializer, ptr {s}\n", .{ rlt, res_ptr });
+                const n_val = try self.genExpr(args[1]);
+                const n64 = try self.toI64(n_val);
+                const idx_ptr = try self.newAlloca("i64");
+                try self.emit("  store i64 0, ptr {s}\n", .{idx_ptr});
+                const cond_l = try self.newLabel();
+                const body_l = try self.newLabel();
+                const next_l = try self.newLabel();
+                const found_l = try self.newLabel();
+                const exit_l = try self.newLabel();
+                try self.emit("  br label %{s}\n", .{cond_l});
+                self.startBlock(cond_l);
+                const opt = try self.emitIterNextAt(state_ptr, iter_ty, info);
+                const opt_lt = try self.llvmTypeAlloc(opt.ty);
+                const tag = try self.newTemp();
+                try self.emit("  {s} = extractvalue {s} {s}, 0\n", .{ tag, opt_lt, opt.repr });
+                const val = try self.newTemp();
+                try self.emit("  {s} = extractvalue {s} {s}, 1\n", .{ val, opt_lt, opt.repr });
+                const some = try self.newTemp();
+                try self.emit("  {s} = icmp eq i8 {s}, 1\n  br i1 {s}, label %{s}, label %{s}\n", .{ some, tag, some, body_l, exit_l });
+                self.startBlock(body_l);
+                const idx = try self.newTemp();
+                try self.emit("  {s} = load i64, ptr {s}\n", .{ idx, idx_ptr });
+                const eq = try self.newTemp();
+                try self.emit("  {s} = icmp eq i64 {s}, {s}\n  br i1 {s}, label %{s}, label %{s}\n", .{ eq, idx, n64, eq, found_l, next_l });
+                self.startBlock(next_l);
+                const nidx = try self.newTemp();
+                try self.emit("  {s} = add i64 {s}, 1\n  store i64 {s}, ptr {s}\n  br label %{s}\n", .{ nidx, idx, nidx, idx_ptr, cond_l });
+                self.startBlock(found_l);
+                const o0 = try self.newTemp();
+                try self.emit("  {s} = insertvalue {s} zeroinitializer, i8 1, 0\n", .{ o0, rlt });
+                const o1 = try self.newTemp();
+                try self.emit("  {s} = insertvalue {s} {s}, {s} {s}, 1\n  store {s} {s}, ptr {s}\n  br label %{s}\n", .{ o1, rlt, o0, elem_lt, val, rlt, o1, res_ptr, exit_l });
+                self.startBlock(exit_l);
+                const out = try self.newTemp();
+                try self.emit("  {s} = load {s}, ptr {s}\n", .{ out, rlt, res_ptr });
+                return .{ .repr = out, .ty = result_ty };
+            },
             .time_timestamp => {
                 const t = try self.newTemp();
                 try self.emit("  {s} = call i64 @time(ptr null)\n", .{t});
                 return .{ .repr = t, .ty = .{ .int = .{ .signed = true, .bits = 64 } } };
+            },
+            .time_nano_timestamp, .time_millis => {
+                const ts_ptr = try self.newAlloca("[2 x i64]");
+                try self.emit("  store [2 x i64] zeroinitializer, ptr {s}\n", .{ts_ptr});
+                const rc = try self.newTemp();
+                try self.emit("  {s} = call i32 @timespec_get(ptr {s}, i32 1)\n", .{ rc, ts_ptr });
+                const secp = try self.newTemp();
+                try self.emit("  {s} = getelementptr [2 x i64], ptr {s}, i32 0, i32 0\n", .{ secp, ts_ptr });
+                const sec = try self.newTemp();
+                try self.emit("  {s} = load i64, ptr {s}\n", .{ sec, secp });
+                const nsecp = try self.newTemp();
+                try self.emit("  {s} = getelementptr [2 x i64], ptr {s}, i32 0, i32 1\n", .{ nsecp, ts_ptr });
+                const nsec32 = try self.newTemp();
+                try self.emit("  {s} = load i32, ptr {s}\n", .{ nsec32, nsecp });
+                const nsec = try self.newTemp();
+                try self.emit("  {s} = sext i32 {s} to i64\n", .{ nsec, nsec32 });
+                const secns = try self.newTemp();
+                try self.emit("  {s} = mul i64 {s}, 1000000000\n", .{ secns, sec });
+                const total = try self.newTemp();
+                try self.emit("  {s} = add i64 {s}, {s}\n", .{ total, secns, nsec });
+                if (target == .time_nano_timestamp) {
+                    return .{ .repr = total, .ty = .{ .int = .{ .signed = true, .bits = 64 } } };
+                }
+                const ms = try self.newTemp();
+                try self.emit("  {s} = sdiv i64 {s}, 1000000\n", .{ ms, total });
+                return .{ .repr = ms, .ty = .{ .int = .{ .signed = true, .bits = 64 } } };
             },
             .time_sleep => {
                 const ms = try self.genExpr(args[0]);
@@ -3847,6 +4151,139 @@ const Gen = struct {
                     try self.emit("  {s} = trunc i64 {s} to i32\n  call i32 @usleep(i32 {s})\n", .{ usec32, usec, usec32 });
                 }
                 return .{ .repr = "", .ty = .void };
+            },
+            .string_index_of, .string_contains => {
+                const is_index = target == .string_index_of;
+                const v0 = try self.genExpr(args[0]);
+                const v1 = try self.genExpr(args[1]);
+                const t0 = self.checked.exprType(args[0]);
+                const t1 = self.checked.exprType(args[1]);
+                const lt0 = try self.llvmTypeAlloc(t0);
+                const lt1 = try self.llvmTypeAlloc(t1);
+                const p0 = try self.newTemp();
+                const l0 = try self.newTemp();
+                const p1 = try self.newTemp();
+                const l1 = try self.newTemp();
+                try self.emit("  {s} = extractvalue {s} {s}, 0\n  {s} = extractvalue {s} {s}, 1\n", .{ p0, lt0, v0.repr, l0, lt0, v0.repr });
+                try self.emit("  {s} = extractvalue {s} {s}, 0\n  {s} = extractvalue {s} {s}, 1\n", .{ p1, lt1, v1.repr, l1, lt1, v1.repr });
+                const result_ty = self.checked.exprType(expr);
+                const rlt: []const u8 = if (is_index) try self.llvmTypeAlloc(result_ty) else "i1";
+                const res_ptr = try self.newAlloca(rlt);
+                try self.emit("  store {s} zeroinitializer, ptr {s}\n", .{ rlt, res_ptr });
+                const too_long = try self.newTemp();
+                try self.emit("  {s} = icmp ugt i64 {s}, {s}\n", .{ too_long, l1, l0 });
+                const scan_l = try self.newLabel();
+                const body_l = try self.newLabel();
+                const found_l = try self.newLabel();
+                const next_l = try self.newLabel();
+                const exit_l = try self.newLabel();
+                const idx_ptr = try self.newAlloca("i64");
+                try self.emit("  store i64 0, ptr {s}\n", .{idx_ptr});
+                try self.emit("  br i1 {s}, label %{s}, label %{s}\n", .{ too_long, exit_l, scan_l });
+                self.startBlock(scan_l);
+                const idx = try self.newTemp();
+                try self.emit("  {s} = load i64, ptr {s}\n", .{ idx, idx_ptr });
+                const end = try self.newTemp();
+                try self.emit("  {s} = add i64 {s}, {s}\n", .{ end, idx, l1 });
+                const in_range = try self.newTemp();
+                try self.emit("  {s} = icmp ule i64 {s}, {s}\n  br i1 {s}, label %{s}, label %{s}\n", .{ in_range, end, l0, in_range, body_l, exit_l });
+                self.startBlock(body_l);
+                const ep = try self.newTemp();
+                try self.emit("  {s} = getelementptr i8, ptr {s}, i64 {s}\n", .{ ep, p0, idx });
+                const c = try self.newTemp();
+                try self.emit("  {s} = call i32 @memcmp(ptr {s}, ptr {s}, i64 {s})\n", .{ c, ep, p1, l1 });
+                const eq = try self.newTemp();
+                try self.emit("  {s} = icmp eq i32 {s}, 0\n  br i1 {s}, label %{s}, label %{s}\n", .{ eq, c, eq, found_l, next_l });
+                self.startBlock(next_l);
+                const nidx = try self.newTemp();
+                try self.emit("  {s} = add i64 {s}, 1\n  store i64 {s}, ptr {s}\n  br label %{s}\n", .{ nidx, idx, nidx, idx_ptr, scan_l });
+                self.startBlock(found_l);
+                if (is_index) {
+                    const fidx = try self.newTemp();
+                    try self.emit("  {s} = load i64, ptr {s}\n", .{ fidx, idx_ptr });
+                    const o0 = try self.newTemp();
+                    try self.emit("  {s} = insertvalue {s} zeroinitializer, i8 1, 0\n", .{ o0, rlt });
+                    const o1 = try self.newTemp();
+                    try self.emit("  {s} = insertvalue {s} {s}, i64 {s}, 1\n  store {s} {s}, ptr {s}\n", .{ o1, rlt, o0, fidx, rlt, o1, res_ptr });
+                } else {
+                    try self.emit("  store i1 1, ptr {s}\n", .{res_ptr});
+                }
+                try self.emit("  br label %{s}\n", .{exit_l});
+                self.startBlock(exit_l);
+                const out = try self.newTemp();
+                try self.emit("  {s} = load {s}, ptr {s}\n", .{ out, rlt, res_ptr });
+                return .{ .repr = out, .ty = result_ty };
+            },
+            .string_trim => {
+                const v0 = try self.genExpr(args[0]);
+                const t0 = self.checked.exprType(args[0]);
+                const lt0 = try self.llvmTypeAlloc(t0);
+                const p0 = try self.newTemp();
+                const l0 = try self.newTemp();
+                try self.emit("  {s} = extractvalue {s} {s}, 0\n  {s} = extractvalue {s} {s}, 1\n", .{ p0, lt0, v0.repr, l0, lt0, v0.repr });
+                const start_ptr = try self.newAlloca("i64");
+                const end_ptr = try self.newAlloca("i64");
+                try self.emit("  store i64 0, ptr {s}\n  store i64 {s}, ptr {s}\n", .{ start_ptr, l0, end_ptr });
+                const scond_l = try self.newLabel();
+                const sbody_l = try self.newLabel();
+                const sincr_l = try self.newLabel();
+                const sdone_l = try self.newLabel();
+                try self.emit("  br label %{s}\n", .{scond_l});
+                self.startBlock(scond_l);
+                const s = try self.newTemp();
+                try self.emit("  {s} = load i64, ptr {s}\n", .{ s, start_ptr });
+                const scmp = try self.newTemp();
+                try self.emit("  {s} = icmp slt i64 {s}, {s}\n  br i1 {s}, label %{s}, label %{s}\n", .{ scmp, s, l0, scmp, sbody_l, sdone_l });
+                self.startBlock(sbody_l);
+                const sep = try self.newTemp();
+                try self.emit("  {s} = getelementptr i8, ptr {s}, i64 {s}\n", .{ sep, p0, s });
+                const sch = try self.newTemp();
+                try self.emit("  {s} = load i8, ptr {s}\n", .{ sch, sep });
+                const sws = try self.isSpaceByte(sch);
+                try self.emit("  br i1 {s}, label %{s}, label %{s}\n", .{ sws, sincr_l, sdone_l });
+                self.startBlock(sincr_l);
+                const ns = try self.newTemp();
+                try self.emit("  {s} = add i64 {s}, 1\n  store i64 {s}, ptr {s}\n  br label %{s}\n", .{ ns, s, ns, start_ptr, scond_l });
+                self.startBlock(sdone_l);
+                const econd_l = try self.newLabel();
+                const ebody_l = try self.newLabel();
+                const edecr_l = try self.newLabel();
+                const edone_l = try self.newLabel();
+                try self.emit("  br label %{s}\n", .{econd_l});
+                self.startBlock(econd_l);
+                const e = try self.newTemp();
+                try self.emit("  {s} = load i64, ptr {s}\n", .{ e, end_ptr });
+                const cs = try self.newTemp();
+                try self.emit("  {s} = load i64, ptr {s}\n", .{ cs, start_ptr });
+                const ecmp = try self.newTemp();
+                try self.emit("  {s} = icmp sgt i64 {s}, {s}\n  br i1 {s}, label %{s}, label %{s}\n", .{ ecmp, e, cs, ecmp, ebody_l, edone_l });
+                self.startBlock(ebody_l);
+                const eidx = try self.newTemp();
+                try self.emit("  {s} = sub i64 {s}, 1\n", .{ eidx, e });
+                const eep = try self.newTemp();
+                try self.emit("  {s} = getelementptr i8, ptr {s}, i64 {s}\n", .{ eep, p0, eidx });
+                const ech = try self.newTemp();
+                try self.emit("  {s} = load i8, ptr {s}\n", .{ ech, eep });
+                const ews = try self.isSpaceByte(ech);
+                try self.emit("  br i1 {s}, label %{s}, label %{s}\n", .{ ews, edecr_l, edone_l });
+                self.startBlock(edecr_l);
+                const ne = try self.newTemp();
+                try self.emit("  {s} = sub i64 {s}, 1\n  store i64 {s}, ptr {s}\n  br label %{s}\n", .{ ne, e, ne, end_ptr, econd_l });
+                self.startBlock(edone_l);
+                const fs = try self.newTemp();
+                try self.emit("  {s} = load i64, ptr {s}\n", .{ fs, start_ptr });
+                const fe = try self.newTemp();
+                try self.emit("  {s} = load i64, ptr {s}\n", .{ fe, end_ptr });
+                const flen = try self.newTemp();
+                try self.emit("  {s} = sub i64 {s}, {s}\n", .{ flen, fe, fs });
+                const fptr = try self.newTemp();
+                try self.emit("  {s} = getelementptr i8, ptr {s}, i64 {s}\n", .{ fptr, p0, fs });
+                const str_lt = try self.llvmTypeAlloc(.str);
+                const r0 = try self.newTemp();
+                try self.emit("  {s} = insertvalue {s} zeroinitializer, ptr {s}, 0\n", .{ r0, str_lt, fptr });
+                const r1 = try self.newTemp();
+                try self.emit("  {s} = insertvalue {s} {s}, i64 {s}, 1\n", .{ r1, str_lt, r0, flen });
+                return .{ .repr = r1, .ty = .str };
             },
             .string_eql, .string_starts_with, .string_ends_with => {
                 const mode: u8 = if (target == .string_eql) 0 else if (target == .string_starts_with) 1 else 2;
@@ -5588,6 +6025,30 @@ const Gen = struct {
                 try self.emit("  {s} = call i32 @pthread_detach({s} {s})\n", .{ rc, self.pthreadType(), tid });
                 return .{ .repr = "", .ty = .void };
             },
+            .task_is_done => {
+                const recv_val = try self.genExpr(receiver);
+                const recv_ty = self.checked.exprType(receiver);
+                const thread_lt = try self.llvmTypeAlloc(recv_ty);
+                const ctx = try self.newTemp();
+                try self.emit("  {s} = extractvalue {s} {s}, 0\n", .{ ctx, thread_lt, recv_val.repr });
+                const sp = try self.newTemp();
+                try self.emit("  {s} = getelementptr {{ ptr, %klang.fn, ptr, ptr }}, ptr {s}, i32 0, i32 3\n", .{ sp, ctx });
+                const state = try self.newTemp();
+                try self.emit("  {s} = load ptr, ptr {s}\n", .{ state, sp });
+                const mptr = try self.newTemp();
+                try self.emit("  {s} = getelementptr i8, ptr {s}, i64 0\n", .{ mptr, state });
+                const lrc = try self.newTemp();
+                try self.emit("  {s} = call i32 @pthread_mutex_lock(ptr {s})\n", .{ lrc, mptr });
+                const donep = try self.newTemp();
+                try self.emit("  {s} = getelementptr i8, ptr {s}, i64 144\n", .{ donep, state });
+                const done = try self.newTemp();
+                try self.emit("  {s} = load i32, ptr {s}\n", .{ done, donep });
+                const urc = try self.newTemp();
+                try self.emit("  {s} = call i32 @pthread_mutex_unlock(ptr {s})\n", .{ urc, mptr });
+                const res = try self.newTemp();
+                try self.emit("  {s} = icmp ne i32 {s}, 0\n", .{ res, done });
+                return .{ .repr = res, .ty = .bool_t };
+            },
             .thread_join, .task_join => {
                 const is_task = target == .task_join;
                 const recv_val = try self.genExpr(receiver);
@@ -5956,6 +6417,44 @@ const Gen = struct {
                 const ev = try self.newTemp();
                 try self.emit("  {s} = load {s}, ptr {s}\n", .{ ev, elem_lt, ep });
                 return .{ .repr = ev, .ty = elem };
+            },
+            .array_list_reverse => |elem| {
+                const lv = try self.genLVal(receiver);
+                const list_lt = try self.llvmTypeAlloc(lv.ty);
+                const elem_lt = try self.llvmTypeAlloc(elem);
+                const rawp = try self.listFieldPtr(list_lt, lv.ptr, 0);
+                const raw = try self.newTemp();
+                try self.emit("  {s} = load ptr, ptr {s}\n", .{ raw, rawp });
+                const lenp = try self.listFieldPtr(list_lt, lv.ptr, 1);
+                const len = try self.newTemp();
+                try self.emit("  {s} = load i64, ptr {s}\n", .{ len, lenp });
+                const i_ptr = try self.newAlloca("i64");
+                const j_ptr = try self.newAlloca("i64");
+                const j0 = try self.newTemp();
+                try self.emit("  {s} = sub i64 {s}, 1\n  store i64 0, ptr {s}\n  store i64 {s}, ptr {s}\n", .{ j0, len, i_ptr, j0, j_ptr });
+                const cond_l = try self.newLabel();
+                const body_l = try self.newLabel();
+                const exit_l = try self.newLabel();
+                try self.emit("  br label %{s}\n", .{cond_l});
+                self.startBlock(cond_l);
+                const i = try self.newTemp();
+                const j = try self.newTemp();
+                try self.emit("  {s} = load i64, ptr {s}\n  {s} = load i64, ptr {s}\n", .{ i, i_ptr, j, j_ptr });
+                const cmp = try self.newTemp();
+                try self.emit("  {s} = icmp slt i64 {s}, {s}\n  br i1 {s}, label %{s}, label %{s}\n", .{ cmp, i, j, cmp, body_l, exit_l });
+                self.startBlock(body_l);
+                const pi = try self.newTemp();
+                const pj = try self.newTemp();
+                try self.emit("  {s} = getelementptr {s}, ptr {s}, i64 {s}\n  {s} = getelementptr {s}, ptr {s}, i64 {s}\n", .{ pi, elem_lt, raw, i, pj, elem_lt, raw, j });
+                const vi = try self.newTemp();
+                const vj = try self.newTemp();
+                try self.emit("  {s} = load {s}, ptr {s}\n  {s} = load {s}, ptr {s}\n", .{ vi, elem_lt, pi, vj, elem_lt, pj });
+                try self.emit("  store {s} {s}, ptr {s}\n  store {s} {s}, ptr {s}\n", .{ elem_lt, vj, pi, elem_lt, vi, pj });
+                const ni = try self.newTemp();
+                const nj = try self.newTemp();
+                try self.emit("  {s} = add i64 {s}, 1\n  {s} = sub i64 {s}, 1\n  store i64 {s}, ptr {s}\n  store i64 {s}, ptr {s}\n  br label %{s}\n", .{ ni, i, nj, j, ni, i_ptr, nj, j_ptr, cond_l });
+                self.startBlock(exit_l);
+                return .{ .repr = "", .ty = .void };
             },
             .array_list_index_of, .array_list_contains => |elem| {
                 const is_index = target == .array_list_index_of;
@@ -8042,7 +8541,7 @@ pub fn emit(allocator: std.mem.Allocator, checked: *const sema.Checked, program:
     try out.print(allocator, "; Generated by klang 0.1.0-dev\nsource_filename = \"{s}\"\n\n", .{source_name});
     try out.appendSlice(allocator, "%klang.str = type { ptr, i64 }\n%klang.slice = type { ptr, i64 }\n\n");
     try out.appendSlice(allocator, gen.globals.items);
-    try out.appendSlice(allocator, "\ndeclare i32 @printf(ptr, ...)\ndeclare i32 @puts(ptr)\ndeclare i32 @putchar(i32)\ndeclare void @exit(i32)\ndeclare ptr @malloc(i64)\ndeclare ptr @realloc(ptr, i64)\ndeclare void @free(ptr)\ndeclare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)\ndeclare void @llvm.memmove.p0.p0.i64(ptr, ptr, i64, i1)\ndeclare void @llvm.dbg.declare(metadata, metadata, metadata)\ndeclare i64 @time(ptr)\ndeclare i32 @memcmp(ptr, ptr, i64)\n");
+    try out.appendSlice(allocator, "\ndeclare i32 @printf(ptr, ...)\ndeclare i32 @puts(ptr)\ndeclare i32 @putchar(i32)\ndeclare void @exit(i32)\ndeclare ptr @malloc(i64)\ndeclare ptr @realloc(ptr, i64)\ndeclare void @free(ptr)\ndeclare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)\ndeclare void @llvm.memmove.p0.p0.i64(ptr, ptr, i64, i1)\ndeclare void @llvm.dbg.declare(metadata, metadata, metadata)\ndeclare i64 @time(ptr)\ndeclare i32 @timespec_get(ptr, i32)\ndeclare i32 @memcmp(ptr, ptr, i64)\n");
     if (gen.windows) {
         try out.appendSlice(allocator, "declare void @Sleep(i32)\n");
     } else {

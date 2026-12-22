@@ -8763,3 +8763,246 @@ test "e2e: std.iter reductions string time containers and target restrictions" {
     try expectExit(res, 1);
     try expectContains(res.stderr, "not supported on wasm32/freestanding targets");
 }
+
+test "e2e: string search trim and list reverse" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\fn showIdx(o: Optional(usize)) void {
+        \\    switch (o) {
+        \\        .some => |v| std.io.println(v),
+        \\        .none => std.io.println(-1),
+        \\    }
+        \\}
+        \\fn main() void {
+        \\    showIdx(std.string.indexOf("hello", "ll"))
+        \\    showIdx(std.string.indexOf("hello", "xyz"))
+        \\    showIdx(std.string.indexOf("abc", ""))
+        \\    std.io.println(std.string.contains("hello", "ell"))
+        \\    std.io.println(std.string.contains("hello", "xyz"))
+        \\    std.io.println(std.string.eql(std.string.trim("  \t hi \n"), "hi"))
+        \\    std.io.println(std.string.eql(std.string.trim("   "), ""))
+        \\    var list = std.ArrayList(i32).init(std.heap.page_allocator)
+        \\    const r1 = list.append(1)
+        \\    const r2 = list.append(2)
+        \\    const r3 = list.append(3)
+        \\    list.reverse()
+        \\    std.io.println(list.items)
+        \\    list.deinit()
+        \\    var ul = std.ArrayListUnmanaged(i32).init()
+        \\    const u1 = ul.append(std.heap.page_allocator, 4)
+        \\    const u2 = ul.append(std.heap.page_allocator, 5)
+        \\    ul.reverse()
+        \\    std.io.println(ul.items)
+        \\    ul.deinit(std.heap.page_allocator)
+        \\}
+        \\
+    ;
+    try expectRunOutput(arena, &tmp, src,
+        \\2
+        \\-1
+        \\0
+        \\true
+        \\false
+        \\true
+        \\true
+        \\[3, 2, 1]
+        \\[5, 4]
+        \\
+    );
+
+    try expectBuildError(arena, &tmp, "fn main() void {\n    std.io.println(std.string.indexOf(\"a\", 1))\n}\n", "expects string arguments");
+}
+
+test "e2e: optional and result combinators" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\const E = error{Bad}
+        \\fn add1(x: i64) i64 {
+        \\    return x + 1
+        \\}
+        \\fn showOpt(o: Optional(i64)) void {
+        \\    switch (o) {
+        \\        .some => |v| std.io.println(v),
+        \\        .none => std.io.println(-1),
+        \\    }
+        \\}
+        \\fn main() void {
+        \\    const a: Optional(i64) = .{ .some = 5 }
+        \\    const b: Optional(i64) = .{ .none }
+        \\    std.io.println(Optional.isSome(a))
+        \\    std.io.println(Optional.isNone(b))
+        \\    std.io.println(Optional.isSome(b))
+        \\    std.io.println(Optional.mapOr(a, 0, add1))
+        \\    std.io.println(Optional.mapOr(b, 99, add1))
+        \\    const okr: Result(i64, E) = .{ .ok = 7 }
+        \\    const errr: Result(i64, E) = .{ .err = .Bad }
+        \\    std.io.println(Result.isOk(okr))
+        \\    std.io.println(Result.isErr(errr))
+        \\    std.io.println(Result.isOk(errr))
+        \\    std.io.println(Result.unwrapOr(okr, 0))
+        \\    std.io.println(Result.unwrapOr(errr, 42))
+        \\    showOpt(Result.toOptional(okr))
+        \\    showOpt(Result.toOptional(errr))
+        \\}
+        \\
+    ;
+    try expectRunOutput(arena, &tmp, src,
+        \\true
+        \\true
+        \\false
+        \\6
+        \\99
+        \\true
+        \\true
+        \\false
+        \\7
+        \\42
+        \\7
+        \\-1
+        \\
+    );
+
+    try expectBuildError(arena, &tmp,
+        \\fn bad(x: i64) void {
+        \\}
+        \\fn main() void {
+        \\    const a: Optional(i64) = .{ .some = 1 }
+        \\    std.io.println(Optional.mapOr(a, 0, bad))
+        \\}
+        \\
+    , "cannot return 'void'");
+}
+
+test "e2e: std.iter find position last and nth" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\fn even(x: i64) bool {
+        \\    return x % 2 == 0
+        \\}
+        \\fn isB(c: u8) bool {
+        \\    return c == 98
+        \\}
+        \\fn showOptI64(o: Optional(i64)) void {
+        \\    switch (o) {
+        \\        .some => |v| std.io.println(v),
+        \\        .none => std.io.println(-1),
+        \\    }
+        \\}
+        \\fn showOptUsize(o: Optional(usize)) void {
+        \\    switch (o) {
+        \\        .some => |v| std.io.println(v),
+        \\        .none => std.io.println(-1),
+        \\    }
+        \\}
+        \\fn showOptU8(o: Optional(u8)) void {
+        \\    switch (o) {
+        \\        .some => |v| std.io.println(v),
+        \\        .none => std.io.println(-1),
+        \\    }
+        \\}
+        \\fn main() void {
+        \\    const arr: [5]i64 = .{ 1, 2, 3, 4, 5 }
+        \\    showOptI64(std.iter.find(arr, even))
+        \\    showOptUsize(std.iter.position(arr, even))
+        \\    showOptI64(std.iter.last(arr))
+        \\    showOptI64(std.iter.nth(arr, 2))
+        \\    showOptI64(std.iter.nth(arr, 9))
+        \\    showOptI64(std.iter.nth(arr, -1))
+        \\    const mapped = std.iter.map(arr, fn(x: i64) i64 { return x * 2 })
+        \\    showOptI64(std.iter.find(mapped, even))
+        \\    const taken = std.iter.take(arr, 2)
+        \\    showOptI64(std.iter.last(taken))
+        \\    showOptU8(std.iter.find("abc", isB))
+        \\    const z: [1]i64 = .{ 0 }
+        \\    const empty = z[0..0]
+        \\    showOptI64(std.iter.last(empty))
+        \\}
+        \\
+    ;
+    try expectRunOutput(arena, &tmp, src,
+        \\2
+        \\1
+        \\5
+        \\3
+        \\-1
+        \\-1
+        \\2
+        \\2
+        \\98
+        \\-1
+        \\
+    );
+
+    try expectBuildError(arena, &tmp,
+        \\fn main() void {
+        \\    const a: [2]i64 = .{ 1, 2 }
+        \\    std.io.println(std.iter.nth(a, "x"))
+        \\}
+        \\
+    , "index must be an integer");
+}
+
+test "e2e: time nanosecond timestamps and task completion" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\const E = error{Bad}
+        \\fn worker(x: i32) Result(i32, E) {
+        \\    std.time.sleep(300)
+        \\    return .{ .ok = x + 1 }
+        \\}
+        \\fn main() void {
+        \\    const nano = std.time.nanoTimestamp()
+        \\    const ms = std.time.millis()
+        \\    const ts = std.time.timestamp()
+        \\    std.io.println(nano > 0)
+        \\    std.io.println(ms > 0)
+        \\    std.io.println(ms / 1000 >= ts - 1)
+        \\    const t = std.task.spawn(worker, .{ 4 })
+        \\    switch (t) {
+        \\        .ok => |h| {
+        \\            std.io.println(h.isDone())
+        \\            std.time.sleep(500)
+        \\            std.io.println(h.isDone())
+        \\            const r = h.join()
+        \\            switch (r) {
+        \\                .ok => |v| std.io.println(v),
+        \\                .err => std.io.println(-1),
+        \\            }
+        \\        },
+        \\        .err => std.io.println(-1),
+        \\    }
+        \\}
+        \\
+    ;
+    try expectRunOutput(arena, &tmp, src,
+        \\true
+        \\true
+        \\true
+        \\false
+        \\true
+        \\5
+        \\
+    );
+
+    try expectBuildError(arena, &tmp, "fn main() void {\n    const x = std.time.millis(1)\n}\n", "expects 0 arguments");
+}

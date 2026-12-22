@@ -371,6 +371,7 @@ pub const CallTarget = union(enum) {
     array_list_shrink: Type,
     array_list_index_of: Type,
     array_list_contains: Type,
+    array_list_reverse: Type,
     array_list_unmanaged_init: Type,
     array_list_unmanaged_append: Type,
     array_list_unmanaged_append_slice: Type,
@@ -387,10 +388,17 @@ pub const CallTarget = union(enum) {
     func_ref: []const u8,
     optional_unwrap_or,
     optional_map,
+    optional_is_some,
+    optional_is_none,
+    optional_map_or,
     result_map,
     result_map_err,
     result_or_else,
     result_context,
+    result_is_ok,
+    result_is_err,
+    result_unwrap_or,
+    result_to_optional,
     iter_zip,
     iter_enumerate,
     iter_filter,
@@ -401,11 +409,20 @@ pub const CallTarget = union(enum) {
     iter_any: struct { iter_ty: Type },
     iter_all: struct { iter_ty: Type },
     iter_count: struct { iter_ty: Type },
+    iter_find: struct { iter_ty: Type },
+    iter_position: struct { iter_ty: Type },
+    iter_last: struct { iter_ty: Type },
+    iter_nth: struct { iter_ty: Type },
     time_timestamp,
     time_sleep,
+    time_nano_timestamp,
+    time_millis,
     string_eql,
     string_starts_with,
     string_ends_with,
+    string_index_of,
+    string_contains,
+    string_trim,
     iter_self,
     iter_next: *const IterInfo,
     thread_spawn,
@@ -413,6 +430,7 @@ pub const CallTarget = union(enum) {
     thread_detach,
     task_spawn,
     task_join,
+    task_is_done,
     mutex_init,
     mutex_lock,
     mutex_unlock,
@@ -4655,7 +4673,11 @@ pub const Sema = struct {
                 if (std.mem.eql(u8, name, "any")) return self.checkIterAnyAll(expr, args, "any", true);
                 if (std.mem.eql(u8, name, "all")) return self.checkIterAnyAll(expr, args, "all", false);
                 if (std.mem.eql(u8, name, "count")) return self.checkIterCount(expr, args);
-                return self.fail(expr.loc, "std.iter has no method '{s}' (supported: zip, enumerate, filter, map, take, skip, fold, any, all, count)", .{name});
+                if (std.mem.eql(u8, name, "find")) return self.checkIterFindPosition(expr, args, "find", true);
+                if (std.mem.eql(u8, name, "position")) return self.checkIterFindPosition(expr, args, "position", false);
+                if (std.mem.eql(u8, name, "last")) return self.checkIterLast(expr, args);
+                if (std.mem.eql(u8, name, "nth")) return self.checkIterNth(expr, args);
+                return self.fail(expr.loc, "std.iter has no method '{s}' (supported: zip, enumerate, filter, map, take, skip, fold, any, all, count, find, position, last, nth)", .{name});
             }
             if (rf.base.kind == .ident and std.mem.eql(u8, rf.base.kind.ident, "std") and std.mem.eql(u8, rf.name, "time")) {
                 if (std.mem.eql(u8, name, "timestamp")) {
@@ -4669,15 +4691,44 @@ pub const Sema = struct {
                     try self.checked.call_targets.put(self.allocator, expr, .time_sleep);
                     return .void;
                 }
-                return self.fail(expr.loc, "std.time has no method '{s}' (supported: timestamp, sleep)", .{name});
+                if (std.mem.eql(u8, name, "nanoTimestamp")) {
+                    if (args.len != 0) return self.fail(expr.loc, "'std.time.nanoTimestamp' expects 0 arguments, found {d}", .{args.len});
+                    try self.checked.call_targets.put(self.allocator, expr, .time_nano_timestamp);
+                    return .{ .int = .{ .signed = true, .bits = 64 } };
+                }
+                if (std.mem.eql(u8, name, "millis")) {
+                    if (args.len != 0) return self.fail(expr.loc, "'std.time.millis' expects 0 arguments, found {d}", .{args.len});
+                    try self.checked.call_targets.put(self.allocator, expr, .time_millis);
+                    return .{ .int = .{ .signed = true, .bits = 64 } };
+                }
+                return self.fail(expr.loc, "std.time has no method '{s}' (supported: timestamp, sleep, nanoTimestamp, millis)", .{name});
             }
             if (rf.base.kind == .ident and std.mem.eql(u8, rf.base.kind.ident, "std") and std.mem.eql(u8, rf.name, "string")) {
+                if (std.mem.eql(u8, name, "trim")) {
+                    if (args.len != 1) return self.fail(expr.loc, "'std.string.trim' expects 1 argument, found {d}", .{args.len});
+                    const at = try self.checkExpr(args[0], null);
+                    const is_str = switch (at) {
+                        .str => true,
+                        .slice => |sl| isU8(sl.elem.*),
+                        else => false,
+                    };
+                    if (!is_str) {
+                        const d = try self.typeDesc(at);
+                        return self.fail(args[0].loc, "'std.string.trim' expects string arguments, found '{s}'", .{d});
+                    }
+                    try self.checked.call_targets.put(self.allocator, expr, .string_trim);
+                    return .str;
+                }
                 const op_kind: ?CallTarget = if (std.mem.eql(u8, name, "eql"))
                     .string_eql
                 else if (std.mem.eql(u8, name, "startsWith"))
                     .string_starts_with
                 else if (std.mem.eql(u8, name, "endsWith"))
                     .string_ends_with
+                else if (std.mem.eql(u8, name, "indexOf"))
+                    .string_index_of
+                else if (std.mem.eql(u8, name, "contains"))
+                    .string_contains
                 else
                     null;
                 if (op_kind) |ct| {
@@ -4696,9 +4747,14 @@ pub const Sema = struct {
                         _ = ai;
                     }
                     try self.checked.call_targets.put(self.allocator, expr, ct);
+                    if (std.mem.eql(u8, name, "indexOf")) {
+                        const info = try self.allocator.create(OptionalInfo);
+                        info.* = .{ .payload = try self.allocType(.{ .int = .{ .signed = false, .bits = 64 } }) };
+                        return .{ .optional_t = info };
+                    }
                     return .bool_t;
                 }
-                return self.fail(expr.loc, "std.string has no method '{s}' (supported: eql, startsWith, endsWith)", .{name});
+                return self.fail(expr.loc, "std.string has no method '{s}' (supported: eql, startsWith, endsWith, indexOf, contains, trim)", .{name});
             }
             if (rf.base.kind == .ident and std.mem.eql(u8, rf.base.kind.ident, "std") and std.mem.eql(u8, rf.name, "io")) {
                 if (std.mem.eql(u8, name, "println") or std.mem.eql(u8, name, "print")) {
@@ -4993,6 +5049,11 @@ pub const Sema = struct {
                 try self.checked.call_targets.put(self.allocator, expr, .thread_detach);
                 return .void;
             }
+            if (is_task and std.mem.eql(u8, name, "isDone")) {
+                if (args.len != 0) return self.fail(expr.loc, "'isDone' expects 0 arguments, found {d}", .{args.len});
+                try self.checked.call_targets.put(self.allocator, expr, .task_is_done);
+                return .bool_t;
+            }
             return self.fail(expr.loc, "{s} has no method '{s}'", .{ if (is_task) "Task" else "Thread", name });
         }
         if (recv_ty == .struct_t) {
@@ -5063,6 +5124,12 @@ pub const Sema = struct {
                 _ = try self.checkExprWith(args[0], usize_ty);
                 try self.checked.call_targets.put(self.allocator, expr, .{ .array_list_get = elem });
                 return elem;
+            }
+            if (std.mem.eql(u8, name, "reverse")) {
+                if (args.len != 0) return self.fail(expr.loc, "'ArrayListUnmanaged.reverse' expects 0 arguments, found {d}", .{args.len});
+                if (!isLValueExpr(receiver)) return self.fail(expr.loc, "'ArrayListUnmanaged.reverse' requires an assignable receiver", .{});
+                try self.checked.call_targets.put(self.allocator, expr, .{ .array_list_reverse = elem });
+                return .void;
             }
             if (std.mem.eql(u8, name, "indexOf") or std.mem.eql(u8, name, "contains")) {
                 if (args.len != 1) return self.fail(expr.loc, "'ArrayListUnmanaged.{s}' expects 1 argument, found {d}", .{ name, args.len });
@@ -5204,6 +5271,12 @@ pub const Sema = struct {
                 _ = try self.checkExprWith(args[0], .{ .int = .{ .signed = false, .bits = 64 } });
                 try self.checked.call_targets.put(self.allocator, expr, .{ .array_list_get = elem });
                 return elem;
+            }
+            if (std.mem.eql(u8, name, "reverse")) {
+                if (args.len != 0) return self.fail(expr.loc, "'ArrayList.reverse' expects 0 arguments, found {d}", .{args.len});
+                if (!isLValueExpr(receiver)) return self.fail(expr.loc, "'ArrayList.reverse' requires an assignable receiver", .{});
+                try self.checked.call_targets.put(self.allocator, expr, .{ .array_list_reverse = elem });
+                return .void;
             }
             if (std.mem.eql(u8, name, "indexOf") or std.mem.eql(u8, name, "contains")) {
                 if (args.len != 1) return self.fail(expr.loc, "'ArrayList.{s}' expects 1 argument, found {d}", .{ name, args.len });
@@ -5424,6 +5497,41 @@ pub const Sema = struct {
             try self.checked.call_targets.put(self.allocator, expr, .optional_unwrap_or);
             return payload;
         }
+        if (std.mem.eql(u8, name, "isSome") or std.mem.eql(u8, name, "isNone")) {
+            if (args.len != 1) return self.fail(expr.loc, "'Optional.{s}' expects 1 argument, found {d}", .{ name, args.len });
+            const ot = try self.checkExpr(args[0], null);
+            if (ot != .optional_t) {
+                const d = try self.typeDesc(ot);
+                return self.fail(args[0].loc, "'Optional.{s}' requires an Optional value, found '{s}'", .{ name, d });
+            }
+            try self.checked.call_targets.put(self.allocator, expr, if (std.mem.eql(u8, name, "isSome")) .optional_is_some else .optional_is_none);
+            return .bool_t;
+        }
+        if (std.mem.eql(u8, name, "mapOr")) {
+            if (args.len != 3) return self.fail(expr.loc, "'Optional.mapOr' expects 3 arguments, found {d}", .{args.len});
+            const ot = try self.checkExpr(args[0], null);
+            if (ot != .optional_t) {
+                const d = try self.typeDesc(ot);
+                return self.fail(args[0].loc, "'Optional.mapOr' requires an Optional value, found '{s}'", .{d});
+            }
+            const payload = ot.optional_t.payload.*;
+            const ft_val = try self.checkExpr(args[2], null);
+            if (ft_val != .func_t) {
+                const d = try self.typeDesc(ft_val);
+                return self.fail(args[2].loc, "'Optional.mapOr' requires a function value, found '{s}'", .{d});
+            }
+            const ft = ft_val.func_t;
+            if (ft.params.len != 1 or !ft.params[0].eql(payload)) {
+                const d1 = try self.typeDesc(payload);
+                return self.fail(args[2].loc, "'Optional.mapOr' function must take exactly one argument of type '{s}'", .{d1});
+            }
+            if (ft.ret == .void) {
+                return self.fail(args[2].loc, "'Optional.mapOr' function cannot return 'void'", .{});
+            }
+            _ = try self.checkExprWith(args[1], ft.ret);
+            try self.checked.call_targets.put(self.allocator, expr, .optional_map_or);
+            return ft.ret;
+        }
         if (std.mem.eql(u8, name, "map")) {
             if (args.len != 2) return self.fail(expr.loc, "'Optional.map' expects 2 arguments, found {d}", .{args.len});
             const ot = try self.checkExpr(args[0], null);
@@ -5450,10 +5558,49 @@ pub const Sema = struct {
             try self.checked.call_targets.put(self.allocator, expr, .optional_map);
             return .{ .optional_t = info };
         }
-        return self.fail(expr.loc, "'Optional' has no static method '{s}' (supported: unwrapOr, map)", .{name});
+        return self.fail(expr.loc, "'Optional' has no static method '{s}' (supported: unwrapOr, map, isSome, isNone, mapOr)", .{name});
     }
 
     fn checkResultStatic(self: *Sema, expr: *const ast.Expr, name: []const u8, args: []const *ast.Expr) error{ Semantic, OutOfMemory }!Type {
+        if (std.mem.eql(u8, name, "isOk") or std.mem.eql(u8, name, "isErr")) {
+            if (args.len != 1) return self.fail(expr.loc, "'Result.{s}' expects 1 argument, found {d}", .{ name, args.len });
+            const rt = try self.checkExpr(args[0], null);
+            if (rt != .result_t) {
+                const d = try self.typeDesc(rt);
+                return self.fail(args[0].loc, "'Result.{s}' requires a Result value, found '{s}'", .{ name, d });
+            }
+            try self.checked.call_targets.put(self.allocator, expr, if (std.mem.eql(u8, name, "isOk")) .result_is_ok else .result_is_err);
+            return .bool_t;
+        }
+        if (std.mem.eql(u8, name, "unwrapOr")) {
+            if (args.len != 2) return self.fail(expr.loc, "'Result.unwrapOr' expects 2 arguments, found {d}", .{args.len});
+            const rt = try self.checkExpr(args[0], null);
+            if (rt != .result_t) {
+                const d = try self.typeDesc(rt);
+                return self.fail(args[0].loc, "'Result.unwrapOr' requires a Result value, found '{s}'", .{d});
+            }
+            const ok_ty = rt.result_t.ok.*;
+            if (ok_ty == .void) {
+                return self.fail(args[0].loc, "'Result.unwrapOr' requires a non-void ok type", .{});
+            }
+            _ = try self.checkExprWith(args[1], ok_ty);
+            try self.checked.call_targets.put(self.allocator, expr, .result_unwrap_or);
+            return ok_ty;
+        }
+        if (std.mem.eql(u8, name, "toOptional")) {
+            if (args.len != 1) return self.fail(expr.loc, "'Result.toOptional' expects 1 argument, found {d}", .{args.len});
+            const rt = try self.checkExpr(args[0], null);
+            if (rt != .result_t) {
+                const d = try self.typeDesc(rt);
+                return self.fail(args[0].loc, "'Result.toOptional' requires a Result value, found '{s}'", .{d});
+            }
+            const ok_ty = rt.result_t.ok.*;
+            if (ok_ty == .void) {
+                return self.fail(args[0].loc, "'Result.toOptional' requires a non-void ok type", .{});
+            }
+            try self.checked.call_targets.put(self.allocator, expr, .result_to_optional);
+            return try self.makeOptionalOf(ok_ty);
+        }
         if (std.mem.eql(u8, name, "map")) {
             if (args.len != 2) return self.fail(expr.loc, "'Result.map' expects 2 arguments, found {d}", .{args.len});
             const rt = try self.checkExpr(args[0], null);
@@ -5559,7 +5706,7 @@ pub const Sema = struct {
             try self.checked.call_targets.put(self.allocator, expr, .result_context);
             return .{ .result_t = info };
         }
-        return self.fail(expr.loc, "'Result' has no static method '{s}' (supported: map, map_err, or_else, context)", .{name});
+        return self.fail(expr.loc, "'Result' has no static method '{s}' (supported: map, map_err, or_else, context, isOk, isErr, unwrapOr, toOptional)", .{name});
     }
 
     fn makeOptionalOf(self: *Sema, payload: Type) error{OutOfMemory}!Type {
@@ -6410,6 +6557,61 @@ pub const Sema = struct {
         const iter_ty = try self.makeIterType(.source, sa, null, null, sa.info.elem.*);
         try self.checked.call_targets.put(self.allocator, expr, .{ .iter_count = .{ .iter_ty = iter_ty } });
         return .{ .int = .{ .signed = false, .bits = 64 } };
+    }
+
+    fn checkIterFindPosition(self: *Sema, expr: *const ast.Expr, args: []const *ast.Expr, name: []const u8, is_find: bool) error{ Semantic, OutOfMemory }!Type {
+        if (args.len != 2) return self.fail(expr.loc, "'std.iter.{s}' expects 2 arguments, found {d}", .{ name, args.len });
+        const sa = (try self.resolveIterSource(args[0])) orelse {
+            const d = try self.typeDesc(self.checked.exprType(args[0]));
+            return self.fail(args[0].loc, "'std.iter.{s}' expects an array, slice, or string argument, found '{s}'", .{ name, d });
+        };
+        const ft_val = try self.checkExpr(args[1], null);
+        if (ft_val != .func_t) {
+            const d = try self.typeDesc(ft_val);
+            return self.fail(args[1].loc, "'std.iter.{s}' requires a function value as second argument, found '{s}'", .{ name, d });
+        }
+        const ft = ft_val.func_t;
+        if (ft.params.len != 1 or !ft.params[0].eql(sa.info.elem.*)) {
+            const d1 = try self.typeDesc(sa.info.elem.*);
+            return self.fail(args[1].loc, "'std.iter.{s}' function must take exactly one argument of type '{s}'", .{ name, d1 });
+        }
+        if (ft.ret != .bool_t) {
+            return self.fail(args[1].loc, "'std.iter.{s}' function must return 'bool'", .{name});
+        }
+        const iter_ty = try self.makeIterType(.source, sa, null, null, sa.info.elem.*);
+        if (is_find) {
+            try self.checked.call_targets.put(self.allocator, expr, .{ .iter_find = .{ .iter_ty = iter_ty } });
+            return try self.makeOptionalOf(sa.info.elem.*);
+        }
+        try self.checked.call_targets.put(self.allocator, expr, .{ .iter_position = .{ .iter_ty = iter_ty } });
+        return try self.makeOptionalOf(.{ .int = .{ .signed = false, .bits = 64 } });
+    }
+
+    fn checkIterLast(self: *Sema, expr: *const ast.Expr, args: []const *ast.Expr) error{ Semantic, OutOfMemory }!Type {
+        if (args.len != 1) return self.fail(expr.loc, "'std.iter.last' expects 1 argument, found {d}", .{args.len});
+        const sa = (try self.resolveIterSource(args[0])) orelse {
+            const d = try self.typeDesc(self.checked.exprType(args[0]));
+            return self.fail(args[0].loc, "'std.iter.last' expects an array, slice, or string argument, found '{s}'", .{d});
+        };
+        const iter_ty = try self.makeIterType(.source, sa, null, null, sa.info.elem.*);
+        try self.checked.call_targets.put(self.allocator, expr, .{ .iter_last = .{ .iter_ty = iter_ty } });
+        return try self.makeOptionalOf(sa.info.elem.*);
+    }
+
+    fn checkIterNth(self: *Sema, expr: *const ast.Expr, args: []const *ast.Expr) error{ Semantic, OutOfMemory }!Type {
+        if (args.len != 2) return self.fail(expr.loc, "'std.iter.nth' expects 2 arguments, found {d}", .{args.len});
+        const sa = (try self.resolveIterSource(args[0])) orelse {
+            const d = try self.typeDesc(self.checked.exprType(args[0]));
+            return self.fail(args[0].loc, "'std.iter.nth' expects an array, slice, or string argument, found '{s}'", .{d});
+        };
+        const n_ty = try self.checkExpr(args[1], null);
+        if (n_ty != .int) {
+            const d = try self.typeDesc(n_ty);
+            return self.fail(args[1].loc, "'std.iter.nth' index must be an integer, found '{s}'", .{d});
+        }
+        const iter_ty = try self.makeIterType(.source, sa, null, null, sa.info.elem.*);
+        try self.checked.call_targets.put(self.allocator, expr, .{ .iter_nth = .{ .iter_ty = iter_ty } });
+        return try self.makeOptionalOf(sa.info.elem.*);
     }
 
     fn checkAllocatorDupe(self: *Sema, expr: *const ast.Expr, args: []const *ast.Expr) error{ Semantic, OutOfMemory }!Type {
