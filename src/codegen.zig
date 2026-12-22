@@ -88,6 +88,7 @@ const Gen = struct {
     lit_counter: usize = 0,
     uses_print_u128: bool = false,
     uses_print_i128: bool = false,
+    uses_print_f128: bool = false,
     uses_bool_puts: bool = false,
     uses_bounds_check: bool = false,
     emitted_err_tags: std.AutoHashMapUnmanaged(i32, void) = .empty,
@@ -1569,7 +1570,19 @@ const Gen = struct {
             },
             .float_lit => |raw| {
                 const ty = self.checked.exprType(expr);
-                const repr = try self.floatConstRepr(raw);
+                var repr = try self.floatConstRepr(raw);
+                if (ty == .float and ty.float.bits == 128) {
+                    var buf: std.ArrayList(u8) = .empty;
+                    for (raw) |c| {
+                        if (c != '_') try buf.append(self.allocator, c);
+                    }
+                    const stripped = try buf.toOwnedSlice(self.allocator);
+                    const v = try std.fmt.parseFloat(f128, stripped);
+                    const bits: u128 = @bitCast(v);
+                    const lo: u64 = @truncate(bits);
+                    const hi: u64 = @truncate(bits >> 64);
+                    repr = try std.fmt.allocPrint(self.allocator, "0xL{x:0>16}{x:0>16}", .{ lo, hi });
+                }
                 return .{ .repr = repr, .ty = ty };
             },
             .bool_lit => |v| {
@@ -5678,6 +5691,18 @@ const Gen = struct {
         }
     }
 
+    fn emitPrintF128(self: *Gen, val: Val, newline: bool) !void {
+        self.uses_print_f128 = true;
+        const slot = try self.newAlloca("fp128");
+        try self.emit("  store fp128 {s}, ptr {s}, align 16\n", .{ val.repr, slot });
+        const lo = try self.newTemp();
+        try self.emit("  {s} = load i64, ptr {s}\n", .{ lo, slot });
+        const hip = try self.newTemp();
+        try self.emit("  {s} = getelementptr i8, ptr {s}, i64 8\n", .{ hip, slot });
+        const hi = try self.newTemp();
+        try self.emit("  {s} = load i64, ptr {s}\n", .{ hi, hip });
+        try self.emit("  call void @klang.print.f128(i64 {s}, i64 {s}, i1 {d})\n", .{ lo, hi, @intFromBool(newline) });
+    }
     fn emitPrintSpecial(self: *Gen, val: Val, ty: Type, newline: bool) !void {
         switch (ty) {
             .pointer => try self.emitPrintPtr("", val.repr, newline),
@@ -5864,6 +5889,11 @@ const Gen = struct {
                 }
             },
             .float => |ft| {
+                if (ft.bits == 128) {
+                    self.uses_print_u128 = true;
+                    try self.emitPrintF128(val, newline);
+                    return;
+                }
                 const fmt_name = if (newline) try self.ensurePrintfGlobal(.float) else try self.ensurePrintfGlobalNoNl(.float);
                 var dbl = val.repr;
                 if (ft.bits == 16) {
@@ -5873,10 +5903,6 @@ const Gen = struct {
                 } else if (ft.bits == 32) {
                     const t = try self.newTemp();
                     try self.emit("  {s} = fpext float {s} to double\n", .{ t, val.repr });
-                    dbl = t;
-                } else if (ft.bits == 128) {
-                    const t = try self.newTemp();
-                    try self.emit("  {s} = fptrunc fp128 {s} to double\n", .{ t, val.repr });
                     dbl = t;
                 }
                 try self.emit("  call i32 (ptr, ...) @printf(ptr {s}, double {s})\n", .{ fmt_name, dbl });
@@ -6051,6 +6077,143 @@ pub fn emit(allocator: std.mem.Allocator, checked: *const sema.Checked, program:
             \\  %at_end = icmp eq ptr %pn, %end
             \\  br i1 %at_end, label %finish, label %print_loop
             \\finish:
+            \\  ret void
+            \\}
+            \\
+            \\
+        );
+    }
+
+    if (gen.uses_print_f128) {
+        try gen.globals.appendSlice(allocator,
+            \\@.fmt.f20 = private unnamed_addr constant [6 x i8] c"%.20f\00", align 1
+            \\@.fmt.f20nl = private unnamed_addr constant [7 x i8] c"%.20f\0A\00", align 1
+            \\
+        );
+        try gen.funcs.appendSlice(allocator,
+            \\define void @klang.print.f128(i64 %lo, i64 %hi, i1 %nl) {
+            \\entry:
+            \\  %hiu = zext i64 %hi to i128
+            \\  %lou = zext i64 %lo to i128
+            \\  %sh = shl i128 %hiu, 64
+            \\  %bits = or i128 %sh, %lou
+            \\  %sign = icmp slt i128 %bits, 0
+            \\  %one = add i128 0, 1
+            \\  %expsh = lshr i128 %bits, 112
+            \\  %expmask = and i128 %expsh, 32767
+            \\  %exp64 = trunc i128 %expmask to i64
+            \\  %isexp = icmp eq i64 %exp64, 32767
+            \\  br i1 %isexp, label %fallback, label %chk_e
+            \\chk_e:
+            \\  %e = sub i64 %exp64, 16495
+            \\  %ge0 = icmp sge i64 %e, 0
+            \\  br i1 %ge0, label %chk_big, label %chk_neg
+            \\chk_big:
+            \\  %small = icmp slt i64 %e, 16
+            \\  br i1 %small, label %int_path, label %fallback
+            \\chk_neg:
+            \\  %d = sub i64 0, %e
+            \\  %okd = icmp sle i64 %d, 123
+            \\  br i1 %okd, label %frac_path, label %fallback
+            \\int_path:
+            \\  %implicit = shl i128 %one, 112
+            \\  %mantmask = sub i128 %implicit, %one
+            \\  %mant = and i128 %bits, %mantmask
+            \\  %sig = or i128 %mant, %implicit
+            \\  br i1 %sign, label %ip_minus, label %ip_print
+            \\ip_minus:
+            \\  %mc = call i32 @putchar(i32 45)
+            \\  br label %ip_print
+            \\ip_print:
+            \\  %e128 = zext i64 %e to i128
+            \\  %ip = shl i128 %sig, %e128
+            \\  call void @klang.print.u128(i128 %ip)
+            \\  %dot1 = call i32 @putchar(i32 46)
+            \\  %fslot1 = alloca i128, align 16
+            \\  %dslot1 = alloca i128, align 16
+            \\  %cslot1 = alloca i32, align 4
+            \\  store i128 0, ptr %fslot1, align 16
+            \\  store i128 0, ptr %dslot1, align 16
+            \\  store i32 0, ptr %cslot1, align 4
+            \\  br label %dloop1
+            \\frac_path:
+            \\  %implicit2 = shl i128 %one, 112
+            \\  %mantmask2 = sub i128 %implicit2, %one
+            \\  %mant2 = and i128 %bits, %mantmask2
+            \\  %sig2 = or i128 %mant2, %implicit2
+            \\  br i1 %sign, label %fp_minus, label %fp_print
+            \\fp_minus:
+            \\  %mc2 = call i32 @putchar(i32 45)
+            \\  br label %fp_print
+            \\fp_print:
+            \\  %d128 = zext i64 %d to i128
+            \\  %ip2 = lshr i128 %sig2, %d128
+            \\  call void @klang.print.u128(i128 %ip2)
+            \\  %dot2 = call i32 @putchar(i32 46)
+            \\  %pow = shl i128 %one, %d128
+            \\  %mask = sub i128 %pow, %one
+            \\  %F0 = and i128 %sig2, %mask
+            \\  %fslot2 = alloca i128, align 16
+            \\  %dslot2 = alloca i128, align 16
+            \\  %cslot2 = alloca i32, align 4
+            \\  store i128 %F0, ptr %fslot2, align 16
+            \\  store i128 %d128, ptr %dslot2, align 16
+            \\  store i32 0, ptr %cslot2, align 4
+            \\  br label %dloop2
+            \\dloop1:
+            \\  %cnt1 = load i32, ptr %cslot1, align 4
+            \\  %more1 = icmp slt i32 %cnt1, 20
+            \\  br i1 %more1, label %dbody1, label %done1
+            \\dbody1:
+            \\  %F1 = load i128, ptr %fslot1, align 16
+            \\  %scaled1 = mul i128 %F1, 10
+            \\  %dsh1 = load i128, ptr %dslot1, align 16
+            \\  %dig128_1 = lshr i128 %scaled1, %dsh1
+            \\  %dig1 = trunc i128 %dig128_1 to i32
+            \\  %ch1 = add i32 %dig1, 48
+            \\  %pc1 = call i32 @putchar(i32 %ch1)
+            \\  %pow1 = shl i128 %one, %dsh1
+            \\  %mask1 = sub i128 %pow1, %one
+            \\  %nf1 = and i128 %scaled1, %mask1
+            \\  store i128 %nf1, ptr %fslot1, align 16
+            \\  %nc1 = add i32 %cnt1, 1
+            \\  store i32 %nc1, ptr %cslot1, align 4
+            \\  br label %dloop1
+            \\done1:
+            \\  br label %finish
+            \\dloop2:
+            \\  %cnt2 = load i32, ptr %cslot2, align 4
+            \\  %more2 = icmp slt i32 %cnt2, 20
+            \\  br i1 %more2, label %dbody2, label %done2
+            \\dbody2:
+            \\  %F2 = load i128, ptr %fslot2, align 16
+            \\  %scaled2 = mul i128 %F2, 10
+            \\  %dsh2 = load i128, ptr %dslot2, align 16
+            \\  %dig128_2 = lshr i128 %scaled2, %dsh2
+            \\  %dig2 = trunc i128 %dig128_2 to i32
+            \\  %ch2 = add i32 %dig2, 48
+            \\  %pc2 = call i32 @putchar(i32 %ch2)
+            \\  %pow2 = shl i128 %one, %dsh2
+            \\  %mask2 = sub i128 %pow2, %one
+            \\  %nf2 = and i128 %scaled2, %mask2
+            \\  store i128 %nf2, ptr %fslot2, align 16
+            \\  %nc2 = add i32 %cnt2, 1
+            \\  store i32 %nc2, ptr %cslot2, align 4
+            \\  br label %dloop2
+            \\done2:
+            \\  br label %finish
+            \\fallback:
+            \\  %fv = bitcast i128 %bits to fp128
+            \\  %dbl = fptrunc fp128 %fv to double
+            \\  %fmt = select i1 %nl, ptr @.fmt.f20nl, ptr @.fmt.f20
+            \\  %pf = call i32 (ptr, ...) @printf(ptr %fmt, double %dbl)
+            \\  ret void
+            \\finish:
+            \\  br i1 %nl, label %newline, label %end
+            \\newline:
+            \\  %nlc = call i32 @putchar(i32 10)
+            \\  br label %end
+            \\end:
             \\  ret void
             \\}
             \\

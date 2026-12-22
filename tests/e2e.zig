@@ -3538,9 +3538,29 @@ test "e2e: run f128 println" {
         \\
     ;
     try expectRunOutput(arena, &tmp, src,
-        \\1.500000
-        \\-2.250000
-        \\0.000000
+        \\1.50000000000000000000
+        \\-2.25000000000000000000
+        \\0.00000000000000000000
+        \\
+    );
+}
+
+test "e2e: run f128 println precision beyond double" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\fn main() void {
+        \\    const d: f128 = 1.0000000000000000001
+        \\    std.io.println(d)
+        \\}
+        \\
+    ;
+    try expectRunOutput(arena, &tmp, src,
+        \\1.00000000000000000010
         \\
     );
 }
