@@ -4245,7 +4245,7 @@ test "e2e: capturing closures recursion and generic function values" {
     try expectRunOutput(arena, &tmp, src,
         \\15
         \\17
-        \\6
+        \\200
         \\8
         \\6
         \\120
@@ -8037,4 +8037,100 @@ test "e2e: generic iterator protocol and tuple destructuring" {
         \\
     ;
     try expectBuildError(arena, &tmp, tuple_count, "tuple destructuring expects");
+}
+
+test "e2e: closures by reference and mutable capture" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\fn makeCounter(start: i32) fn() i32 {
+        \\    var n: i32 = start
+        \\    return fn() i32 {
+        \\        n += 1
+        \\        return n
+        \\    }
+        \\}
+        \\fn main() void {
+        \\    const c = makeCounter(0)
+        \\    std.io.println(c())
+        \\    std.io.println(c())
+        \\    var x: i32 = 0
+        \\    const inc = fn() i32 {
+        \\        x += 1
+        \\        return x
+        \\    }
+        \\    std.io.println(inc())
+        \\    std.io.println(inc())
+        \\    std.io.println(x)
+        \\    var counter: u8 = 0
+        \\    const alloc = fn(ctx: *u8, n: usize) Optional(*u8) {
+        \\        counter += 1
+        \\        const r = std.heap.page_allocator.alloc(u8, n)
+        \\        switch (r) {
+        \\            .ok => |s| return .{ .some = &s[0] },
+        \\            .err => return .{ .none },
+        \\        }
+        \\    }
+        \\    const free = fn(ctx: *u8, p: *u8) void {
+        \\        counter += 10
+        \\        std.heap.page_allocator.free(p)
+        \\    }
+        \\    const realloc = fn(ctx: *u8, p: *u8, n: usize) Optional(*u8) {
+        \\        counter += 100
+        \\        const r = std.heap.page_allocator.alloc(u8, n)
+        \\        switch (r) {
+        \\            .ok => |s| return .{ .some = &s[0] },
+        \\            .err => return .{ .none },
+        \\        }
+        \\    }
+        \\    const a = std.mem.Allocator.init(&counter, alloc, free, realloc)
+        \\    const r = a.alloc(u8, 4)
+        \\    switch (r) {
+        \\        .ok => |buf| {
+        \\            std.io.println(buf.len)
+        \\            a.free(buf)
+        \\        },
+        \\        .err => |e| std.io.println(e),
+        \\    }
+        \\    std.io.println(counter)
+        \\}
+        \\
+    ;
+    try expectRunOutput(arena, &tmp, src, "1\n2\n1\n2\n2\n4\n11\n");
+
+    const captured_const =
+        \\fn main() void {
+        \\    const limit: i32 = 3
+        \\    const f = fn() i32 {
+        \\        limit += 1
+        \\        return limit
+        \\    }
+        \\    std.io.println(f())
+        \\}
+        \\
+    ;
+    try expectBuildError(arena, &tmp, captured_const, "cannot assign to captured constant");
+
+    const bad_callback =
+        \\fn main() void {
+        \\    var counter: u8 = 0
+        \\    const bad = fn(ctx: *u8, n: usize) i32 {
+        \\        counter += 1
+        \\        return 1
+        \\    }
+        \\    const free = fn(ctx: *u8, p: *u8) void {
+        \\    }
+        \\    const realloc = fn(ctx: *u8, p: *u8, n: usize) Optional(*u8) {
+        \\        return .{ .none }
+        \\    }
+        \\    const a = std.mem.Allocator.init(&counter, bad, free, realloc)
+        \\    const r = a.alloc(u8, 4)
+        \\}
+        \\
+    ;
+    try expectBuildError(arena, &tmp, bad_callback, "expected type");
 }

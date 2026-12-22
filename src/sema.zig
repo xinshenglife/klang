@@ -510,6 +510,7 @@ const TypeVis = struct {
 const VarInfo = struct {
     ty: Type,
     mutable: bool,
+    captured: bool = false,
 };
 
 const Scope = struct {
@@ -605,6 +606,7 @@ fn findEvalVar(ctx: *EvalCtx, name: []const u8) ?*EvalVar {
 const LValueInfo = struct {
     ty: Type,
     mutable: bool,
+    captured_const: bool = false,
 };
 
 pub const Sema = struct {
@@ -1714,7 +1716,7 @@ pub const Sema = struct {
                             if (!exists) try frame.captures.append(self.allocator, .{ .name = name, .ty = v.ty });
                         }
                     }
-                    if (captured) return .{ .ty = v.ty, .mutable = false };
+                    if (captured) return .{ .ty = v.ty, .mutable = v.mutable, .captured = true };
                 }
                 return v;
             }
@@ -1847,6 +1849,12 @@ pub const Sema = struct {
                 _ = try self.checkExpr(a.target, null);
                 const lv = try self.lvalueInfo(a.target);
                 if (!lv.mutable) {
+                    if (lv.captured_const) {
+                        switch (a.target.kind) {
+                            .ident => |name| return self.fail(stmt.loc, "cannot assign to captured constant '{s}'", .{name}),
+                            else => return self.fail(stmt.loc, "cannot assign to captured constant", .{}),
+                        }
+                    }
                     switch (a.target.kind) {
                         .ident => |name| return self.fail(stmt.loc, "cannot assign to immutable variable '{s}'", .{name}),
                         else => return self.fail(stmt.loc, "cannot assign to immutable target", .{}),
@@ -2034,6 +2042,12 @@ pub const Sema = struct {
         _ = try self.checkExpr(target, null);
         const lv = try self.lvalueInfo(target);
         if (!lv.mutable) {
+            if (lv.captured_const) {
+                switch (target.kind) {
+                    .ident => |name| return self.fail(target.loc, "cannot assign to captured constant '{s}'", .{name}),
+                    else => return self.fail(target.loc, "cannot assign to captured constant", .{}),
+                }
+            }
             switch (target.kind) {
                 .ident => |name| return self.fail(target.loc, "cannot assign to immutable variable '{s}'", .{name}),
                 else => return self.fail(target.loc, "cannot assign to immutable target", .{}),
@@ -2077,6 +2091,12 @@ pub const Sema = struct {
         _ = try self.checkExpr(target, null);
         const lv = try self.lvalueInfo(target);
         if (!lv.mutable) {
+            if (lv.captured_const) {
+                switch (target.kind) {
+                    .ident => |name| return self.fail(target.loc, "cannot assign to captured constant '{s}'", .{name}),
+                    else => return self.fail(target.loc, "cannot assign to captured constant", .{}),
+                }
+            }
             switch (target.kind) {
                 .ident => |name| return self.fail(target.loc, "cannot assign to immutable variable '{s}'", .{name}),
                 else => return self.fail(target.loc, "cannot assign to immutable target", .{}),
@@ -2100,7 +2120,7 @@ pub const Sema = struct {
                 const v = (try self.lookupVar(name)) orelse {
                     return self.fail(expr.loc, "undefined identifier '{s}'", .{name});
                 };
-                return .{ .ty = v.ty, .mutable = v.mutable };
+                return .{ .ty = v.ty, .mutable = v.mutable, .captured_const = v.captured and !v.mutable };
             },
             .unary => |u| {
                 if (u.op == .deref) {
@@ -2126,7 +2146,7 @@ pub const Sema = struct {
                         return .{ .ty = self.checked.exprType(expr), .mutable = !base_ty.pointer.is_const };
                     }
                     const base_lv = try self.lvalueInfo(f.base);
-                    return .{ .ty = self.checked.exprType(expr), .mutable = base_lv.mutable };
+                    return .{ .ty = self.checked.exprType(expr), .mutable = base_lv.mutable, .captured_const = base_lv.captured_const };
                 }
                 return self.fail(expr.loc, "expression is not assignable", .{});
             },
@@ -2141,7 +2161,7 @@ pub const Sema = struct {
                     .pointer => |p| return .{ .ty = ty, .mutable = !p.is_const },
                     .array, .str => {
                         const base_lv = try self.lvalueInfo(ix.base);
-                        return .{ .ty = ty, .mutable = base_lv.mutable };
+                        return .{ .ty = ty, .mutable = base_lv.mutable, .captured_const = base_lv.captured_const };
                     },
                     else => return self.fail(expr.loc, "expression is not assignable", .{}),
                 }
@@ -6960,7 +6980,7 @@ test "sema rejects function literal with undefined identifier" {
 test "sema rejects assigning to captured outer local" {
     try expectSemaError(
         \\fn main() void {
-        \\    var delta: i32 = 1
+        \\    const delta: i32 = 1
         \\    const f = fn(x: i32) i32 {
         \\        delta = x
         \\        return delta
@@ -6968,7 +6988,7 @@ test "sema rejects assigning to captured outer local" {
         \\    std.io.println(f(1))
         \\}
         \\
-    , "cannot assign to immutable variable 'delta'");
+    , "cannot assign to captured constant 'delta'");
 }
 
 test "sema rejects Optional.map function with wrong parameter type" {

@@ -92,11 +92,11 @@ const Gen = struct {
     uses_bool_puts: bool = false,
     uses_bounds_check: bool = false,
     uses_iface_check: bool = false,
+    uses_allocator_init: bool = false,
     emitted_err_tags: std.AutoHashMapUnmanaged(i32, void) = .empty,
     last_switch_diverged: bool = false,
     trampolines: std.ArrayList([]const u8) = .empty,
     next_tramp_id: usize = 0,
-    self_fn_init: ?struct { name: []const u8, alloca: []const u8 } = null,
     dbg_id: usize = 0,
     lto: bool = false,
     windows: bool = false,
@@ -162,14 +162,15 @@ const Gen = struct {
 
     fn emitStructDefs(self: *Gen) !void {
         try self.globals.appendSlice(self.allocator, "%klang.allocator = type { ptr, ptr, ptr, ptr }\n");
+        try self.globals.appendSlice(self.allocator, "%klang.alloc_ctx = type { ptr, %klang.fn, %klang.fn, %klang.fn }\n");
         try self.globals.appendSlice(self.allocator, "%klang.fn = type { ptr, ptr }\n");
         for (self.checked.funcs) |fi| {
             if (self.checked.func_captures.get(fi.symbol)) |caps| {
                 if (caps.len > 0) {
                     try self.globals.print(self.allocator, "%klang.env.{s} = type {{ ", .{fi.symbol});
-                    for (caps, 0..) |cap, ci| {
+                    for (caps, 0..) |_, ci| {
                         if (ci > 0) try self.globals.appendSlice(self.allocator, ", ");
-                        try self.globals.appendSlice(self.allocator, try self.llvmTypeAlloc(cap.ty));
+                        try self.globals.appendSlice(self.allocator, "ptr");
                     }
                     try self.globals.appendSlice(self.allocator, " }\n");
                 }
@@ -320,6 +321,26 @@ const Gen = struct {
         const name = try std.fmt.allocPrint(self.allocator, "%var.{d}", .{id});
         try self.allocas.print(self.allocator, "  {s} = alloca {s}\n", .{ name, lt });
         return name;
+    }
+
+    fn isCapturedName(self: *Gen, name: []const u8) bool {
+        var it = self.checked.func_captures.valueIterator();
+        while (it.next()) |caps| {
+            for (caps.*) |cap| {
+                if (std.mem.eql(u8, cap.name, name)) return true;
+            }
+        }
+        return false;
+    }
+
+    fn allocHeapCell(self: *Gen, lt: []const u8) ![]const u8 {
+        const size_ptr = try self.newTemp();
+        try self.emit("  {s} = getelementptr {s}, ptr null, i32 1\n", .{ size_ptr, lt });
+        const bytes = try self.newTemp();
+        try self.emit("  {s} = ptrtoint ptr {s} to i64\n", .{ bytes, size_ptr });
+        const mem = try self.newTemp();
+        try self.emit("  {s} = call ptr @malloc(i64 {s})\n", .{ mem, bytes });
+        return mem;
     }
 
     fn loadVal(self: *Gen, lv: LVal) !Val {
@@ -575,18 +596,15 @@ const Gen = struct {
             .var_decl => |d| {
                 const ty = self.checked.decl_types.get(stmt).?;
                 const lt = try self.llvmTypeAlloc(ty);
-                const alloca_name = try self.newAlloca(lt);
+                const alloca_name = if (self.isCapturedName(d.name)) try self.allocHeapCell(lt) else try self.newAlloca(lt);
                 const is_func_lit = d.init.kind == .func_lit;
                 if (is_func_lit) try self.bindVar(d.name, .{ .alloca = alloca_name, .ty = ty });
-                const prev_self = self.self_fn_init;
-                if (is_func_lit) self.self_fn_init = .{ .name = d.name, .alloca = alloca_name };
                 if (d.init.kind == .composite and !(ty == .slice or ty == .str)) {
                     try self.genCompositeInto(d.init, alloca_name);
                 } else {
                     const val = try self.genArgVal(d.init, ty);
                     try self.emit("  store {s} {s}, ptr {s}\n", .{ lt, val.repr, alloca_name });
                 }
-                self.self_fn_init = prev_self;
                 if (!is_func_lit) try self.bindVar(d.name, .{ .alloca = alloca_name, .ty = ty });
                 return false;
             },
@@ -1966,33 +1984,16 @@ const Gen = struct {
                     env_repr = try self.newTemp();
                     try self.emit("  {s} = call ptr @malloc(i64 {s})\n", .{ env_repr, bytes });
                     for (caps, 0..) |cap, ci| {
-                        const is_self = self.self_fn_init != null and std.mem.eql(u8, cap.name, self.self_fn_init.?.name);
-                        if (is_self) continue;
                         const fp = try self.newTemp();
                         try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i32 {d}\n", .{ fp, env_ty, env_repr, ci });
                         const slot = self.lookupVar(cap.name).?;
-                        const clt = try self.llvmTypeAlloc(cap.ty);
-                        const cv = try self.newTemp();
-                        try self.emit("  {s} = load {s}, ptr {s}\n", .{ cv, clt, slot.alloca });
-                        try self.emit("  store {s} {s}, ptr {s}\n", .{ clt, cv, fp });
+                        try self.emit("  store ptr {s}, ptr {s}\n", .{ slot.alloca, fp });
                     }
                 }
                 const t0 = try self.newTemp();
                 try self.emit("  {s} = insertvalue %klang.fn zeroinitializer, ptr @{s}, 0\n", .{ t0, symbol });
                 const t1 = try self.newTemp();
                 try self.emit("  {s} = insertvalue %klang.fn {s}, ptr {s}, 1\n", .{ t1, t0, env_repr });
-                if (caps.len > 0) {
-                    if (self.self_fn_init) |sfi| {
-                        for (caps, 0..) |cap, ci| {
-                            if (std.mem.eql(u8, cap.name, sfi.name)) {
-                                const fp = try self.newTemp();
-                                try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i32 {d}\n", .{ fp, env_ty, env_repr, ci });
-                                try self.emit("  store %klang.fn {s}, ptr {s}\n", .{ t1, fp });
-                                break;
-                            }
-                        }
-                    }
-                }
                 return .{ .repr = t1, .ty = result_ty };
             },
             .tuple_lit => {
@@ -4658,20 +4659,28 @@ const Gen = struct {
                 const alloc_val = try self.genExpr(args[1]);
                 const free_val = try self.genExpr(args[2]);
                 const realloc_val = try self.genExpr(args[3]);
-                const alloc_code = try self.newTemp();
-                try self.emit("  {s} = extractvalue %klang.fn {s}, 0\n", .{ alloc_code, alloc_val.repr });
-                const free_code = try self.newTemp();
-                try self.emit("  {s} = extractvalue %klang.fn {s}, 0\n", .{ free_code, free_val.repr });
-                const realloc_code = try self.newTemp();
-                try self.emit("  {s} = extractvalue %klang.fn {s}, 0\n", .{ realloc_code, realloc_val.repr });
+                self.uses_allocator_init = true;
+                const state = try self.allocHeapCell("%klang.alloc_ctx");
+                const p0 = try self.newTemp();
+                try self.emit("  {s} = getelementptr %klang.alloc_ctx, ptr {s}, i32 0, i32 0\n", .{ p0, state });
+                try self.emit("  store ptr {s}, ptr {s}\n", .{ ctx_val.repr, p0 });
+                const p1 = try self.newTemp();
+                try self.emit("  {s} = getelementptr %klang.alloc_ctx, ptr {s}, i32 0, i32 1\n", .{ p1, state });
+                try self.emit("  store %klang.fn {s}, ptr {s}\n", .{ alloc_val.repr, p1 });
+                const p2 = try self.newTemp();
+                try self.emit("  {s} = getelementptr %klang.alloc_ctx, ptr {s}, i32 0, i32 2\n", .{ p2, state });
+                try self.emit("  store %klang.fn {s}, ptr {s}\n", .{ free_val.repr, p2 });
+                const p3 = try self.newTemp();
+                try self.emit("  {s} = getelementptr %klang.alloc_ctx, ptr {s}, i32 0, i32 3\n", .{ p3, state });
+                try self.emit("  store %klang.fn {s}, ptr {s}\n", .{ realloc_val.repr, p3 });
                 const t0 = try self.newTemp();
-                try self.emit("  {s} = insertvalue %klang.allocator zeroinitializer, ptr {s}, 0\n", .{ t0, ctx_val.repr });
+                try self.emit("  {s} = insertvalue %klang.allocator zeroinitializer, ptr {s}, 0\n", .{ t0, state });
                 const t1 = try self.newTemp();
-                try self.emit("  {s} = insertvalue %klang.allocator {s}, ptr {s}, 1\n", .{ t1, t0, alloc_code });
+                try self.emit("  {s} = insertvalue %klang.allocator {s}, ptr @klang.alloc_adapt, 1\n", .{ t1, t0 });
                 const t2 = try self.newTemp();
-                try self.emit("  {s} = insertvalue %klang.allocator {s}, ptr {s}, 2\n", .{ t2, t1, free_code });
+                try self.emit("  {s} = insertvalue %klang.allocator {s}, ptr @klang.free_adapt, 2\n", .{ t2, t1 });
                 const t3 = try self.newTemp();
-                try self.emit("  {s} = insertvalue %klang.allocator {s}, ptr {s}, 3\n", .{ t3, t2, realloc_code });
+                try self.emit("  {s} = insertvalue %klang.allocator {s}, ptr @klang.realloc_adapt, 3\n", .{ t3, t2 });
                 return .{ .repr = t3, .ty = result_ty };
             },
             .mutex_init => {
@@ -6737,9 +6746,15 @@ const Gen = struct {
 
         for (func.params, 0..) |*param, i| {
             const lt = try self.llvmTypeAlloc(info.params[i]);
-            const alloca_name = try self.newAlloca(lt);
-            try self.allocas.print(self.allocator, "  store {s} %arg.{d}, ptr {s}\n", .{ lt, i, alloca_name });
-            try self.bindVar(param.name, .{ .alloca = alloca_name, .ty = info.params[i] });
+            if (self.isCapturedName(param.name)) {
+                const cell = try self.allocHeapCell(lt);
+                try self.emit("  store {s} %arg.{d}, ptr {s}\n", .{ lt, i, cell });
+                try self.bindVar(param.name, .{ .alloca = cell, .ty = info.params[i] });
+            } else {
+                const alloca_name = try self.newAlloca(lt);
+                try self.allocas.print(self.allocator, "  store {s} %arg.{d}, ptr {s}\n", .{ lt, i, alloca_name });
+                try self.bindVar(param.name, .{ .alloca = alloca_name, .ty = info.params[i] });
+            }
         }
 
         if (!self.is_main and !info.is_extern) {
@@ -6749,12 +6764,9 @@ const Gen = struct {
                     for (caps, 0..) |cap, ci| {
                         const fp = try self.newTemp();
                         try self.emit("  {s} = getelementptr {s}, ptr %env, i32 0, i32 {d}\n", .{ fp, env_ty, ci });
-                        const lt = try self.llvmTypeAlloc(cap.ty);
                         const v = try self.newTemp();
-                        try self.emit("  {s} = load {s}, ptr {s}\n", .{ v, lt, fp });
-                        const slot = try self.newAlloca(lt);
-                        try self.emit("  store {s} {s}, ptr {s}\n", .{ lt, v, slot });
-                        try self.bindVar(cap.name, .{ .alloca = slot, .ty = cap.ty });
+                        try self.emit("  {s} = load ptr, ptr {s}\n", .{ v, fp });
+                        try self.bindVar(cap.name, .{ .alloca = v, .ty = cap.ty });
                     }
                 }
             }
@@ -7077,6 +7089,46 @@ pub fn emit(allocator: std.mem.Allocator, checked: *const sema.Checked, program:
             \\  %r = call i32 @puts(ptr @.iface.msg)
             \\  call void @exit(i32 1)
             \\  unreachable
+            \\}
+            \\
+            \\
+        );
+    }
+
+    if (gen.uses_allocator_init) {
+        try gen.funcs.appendSlice(allocator,
+            \\define { i8, ptr } @klang.alloc_adapt(ptr %unused, ptr %state, i64 %bytes) {
+            \\entry:
+            \\  %userp = getelementptr %klang.alloc_ctx, ptr %state, i32 0, i32 0
+            \\  %user = load ptr, ptr %userp
+            \\  %fnp = getelementptr %klang.alloc_ctx, ptr %state, i32 0, i32 1
+            \\  %fn = load %klang.fn, ptr %fnp
+            \\  %code = extractvalue %klang.fn %fn, 0
+            \\  %env = extractvalue %klang.fn %fn, 1
+            \\  %r = call { i8, ptr } %code(ptr %env, ptr %user, i64 %bytes)
+            \\  ret { i8, ptr } %r
+            \\}
+            \\define void @klang.free_adapt(ptr %unused, ptr %state, ptr %p) {
+            \\entry:
+            \\  %userp = getelementptr %klang.alloc_ctx, ptr %state, i32 0, i32 0
+            \\  %user = load ptr, ptr %userp
+            \\  %fnp = getelementptr %klang.alloc_ctx, ptr %state, i32 0, i32 2
+            \\  %fn = load %klang.fn, ptr %fnp
+            \\  %code = extractvalue %klang.fn %fn, 0
+            \\  %env = extractvalue %klang.fn %fn, 1
+            \\  call void %code(ptr %env, ptr %user, ptr %p)
+            \\  ret void
+            \\}
+            \\define { i8, ptr } @klang.realloc_adapt(ptr %unused, ptr %state, ptr %old, i64 %bytes) {
+            \\entry:
+            \\  %userp = getelementptr %klang.alloc_ctx, ptr %state, i32 0, i32 0
+            \\  %user = load ptr, ptr %userp
+            \\  %fnp = getelementptr %klang.alloc_ctx, ptr %state, i32 0, i32 3
+            \\  %fn = load %klang.fn, ptr %fnp
+            \\  %code = extractvalue %klang.fn %fn, 0
+            \\  %env = extractvalue %klang.fn %fn, 1
+            \\  %r = call { i8, ptr } %code(ptr %env, ptr %user, ptr %old, i64 %bytes)
+            \\  ret { i8, ptr } %r
             \\}
             \\
             \\
