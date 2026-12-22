@@ -553,6 +553,7 @@ const VarInfo = struct {
     ty: Type,
     mutable: bool,
     captured: bool = false,
+    escaped: bool = false,
     const_val: ?ConstVal = null,
 };
 
@@ -1940,15 +1941,17 @@ pub const Sema = struct {
         scope.vars.deinit(self.allocator);
     }
 
-    fn invalidateVarConst(self: *Sema, name: []const u8) void {
+    fn findVarPtr(self: *Sema, name: []const u8) ?*VarInfo {
         var i = self.scopes.items.len;
         while (i > 0) {
             i -= 1;
-            if (self.scopes.items[i].vars.getPtr(name)) |vp| {
-                vp.const_val = null;
-                return;
-            }
+            if (self.scopes.items[i].vars.getPtr(name)) |vp| return vp;
         }
+        return null;
+    }
+
+    fn invalidateVarConst(self: *Sema, name: []const u8) void {
+        if (self.findVarPtr(name)) |vp| vp.const_val = null;
     }
 
     fn invalidateLValueRoot(self: *Sema, expr: *const ast.Expr) void {
@@ -1960,6 +1963,42 @@ pub const Sema = struct {
                 for (tl.elems) |el| self.invalidateLValueRoot(el);
             },
             else => {},
+        }
+    }
+
+    fn escapeLValueRoot(self: *Sema, expr: *const ast.Expr) void {
+        switch (expr.kind) {
+            .ident => |name| {
+                if (self.findVarPtr(name)) |vp| {
+                    vp.escaped = true;
+                    vp.const_val = null;
+                }
+            },
+            .field => |f| self.escapeLValueRoot(f.base),
+            .index => |ix| self.escapeLValueRoot(ix.base),
+            else => {},
+        }
+    }
+
+    fn updateAssignedConst(self: *Sema, target: *const ast.Expr, value: *const ast.Expr) void {
+        if (target.kind != .ident) {
+            self.invalidateLValueRoot(target);
+            return;
+        }
+        const vp = self.findVarPtr(target.kind.ident) orelse return;
+        if (vp.escaped or vp.captured) {
+            vp.const_val = null;
+            return;
+        }
+        const saved_diag = self.diagnostic;
+        var ectx = EvalCtx{};
+        const eval_res = self.evalComptimeExpr(&ectx, value);
+        self.deinitEvalCtx(&ectx);
+        self.diagnostic = saved_diag;
+        if (eval_res) |v| {
+            vp.const_val = v;
+        } else |_| {
+            vp.const_val = null;
         }
     }
 
@@ -1992,7 +2031,10 @@ pub const Sema = struct {
                         }
                     }
                     if (captured) {
-                        if (self.scopes.items[i].vars.getPtr(name)) |vp| vp.const_val = null;
+                        if (self.scopes.items[i].vars.getPtr(name)) |vp| {
+                            vp.const_val = null;
+                            vp.escaped = true;
+                        }
                         return .{ .ty = v.ty, .mutable = v.mutable, .captured = true };
                     }
                 }
@@ -2155,7 +2197,11 @@ pub const Sema = struct {
                     return self.fail(stmt.loc, "compound assignment requires an integer target, found '{s}'", .{d});
                 }
                 _ = try self.checkExprWith(a.value, lv.ty);
-                self.invalidateLValueRoot(a.target);
+                if (a.op == .assign) {
+                    self.updateAssignedConst(a.target, a.value);
+                } else {
+                    self.invalidateLValueRoot(a.target);
+                }
                 return false;
             },
             .expr_stmt => |expr| {
@@ -3232,7 +3278,7 @@ pub const Sema = struct {
                 }
                 _ = try self.checkExpr(operand, null);
                 const lv = try self.lvalueInfo(operand);
-                if (lv.mutable) self.invalidateLValueRoot(operand);
+                if (lv.mutable) self.escapeLValueRoot(operand);
                 return .{ .pointer = .{ .elem = try self.allocType(lv.ty), .is_const = !lv.mutable } };
             },
             .deref => {

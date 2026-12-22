@@ -4883,10 +4883,11 @@ test "e2e: build errors for comptime evaluation" {
         \\fn addN(comptime n: i32, x: i32) i32 {
         \\    return x + n
         \\}
-        \\fn main() void {
-        \\    var k: i32 = 2
-        \\    k = 3
+        \\fn show(k: i32) void {
         \\    std.io.println(addN(k, 1))
+        \\}
+        \\fn main() void {
+        \\    show(2)
         \\}
         \\
     ;
@@ -8655,8 +8656,8 @@ test "e2e: comptime value params in generic types and array lengths" {
 
     const runtime_len =
         \\fn main() void {
-        \\    var n: i32 = 3
-        \\    n = 4
+        \\    var n: i64 = 3
+        \\    n = std.time.timestamp()
         \\    var arr: [n]i32 = undefined
         \\    arr[0] = 1
         \\    std.io.println(arr[0])
@@ -9372,17 +9373,57 @@ test "e2e: comptime local const evaluation" {
         \\    const before = comptime m * 2
         \\    const arr: [m]i32 = .{ 1, 2, 3, 4, 5 }
         \\    m = 6
+        \\    const after = comptime m * 2
+        \\    m = m + 1
+        \\    const after2 = comptime m * 2
         \\    std.io.println(before)
         \\    std.io.println(arr.len)
+        \\    std.io.println(after)
+        \\    std.io.println(after2)
         \\    std.io.println(m)
         \\}
         \\
     ;
-    try expectRunOutput(arena, &tmp, mutable_src, "10\n5\n6\n");
+    try expectRunOutput(arena, &tmp, mutable_src, "10\n5\n12\n14\n7\n");
+
+    try expectBuildError(arena, &tmp,
+        \\fn main() void {
+        \\    var x: i64 = 3
+        \\    x = std.time.timestamp()
+        \\    const y = comptime x + 1
+        \\}
+        \\
+    , "not a compile-time constant");
+}
+
+test "e2e: comptime assignment propagation" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\fn main() void {
+        \\    var x = 3
+        \\    x = 4
+        \\    const a = comptime x * 2
+        \\    x = x + 1
+        \\    const b = comptime x + 1
+        \\    const arr: [x]i32 = .{ 1, 2, 3, 4, 5 }
+        \\    std.io.println(a)
+        \\    std.io.println(b)
+        \\    std.io.println(arr.len)
+        \\    std.io.println(x)
+        \\}
+        \\
+    ;
+    try expectRunOutput(arena, &tmp, src, "8\n6\n5\n5\n");
 
     try expectBuildError(arena, &tmp,
         \\fn main() void {
         \\    var x = 3
+        \\    const p = &x
         \\    x = 4
         \\    const y = comptime x + 1
         \\}
