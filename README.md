@@ -111,7 +111,7 @@ cd ../errors && ../../zig-out/bin/klang run          # 输出 42 / Empty / 5 / 0
 cd ../concurrency && ../../zig-out/bin/klang run     # 输出 42 / 10 / ok
 ```
 
-发布打包：`zig build package` 生成 `dist/klang-0.1.0-dev-<os>-<arch>.tar` 及对应 `.sha256`（归档含 `bin/klang(.exe)`、存在时的 `LLVM-C.dll`、`README.md`、`AGENTS.md`、`docs/spec-v1.1.md`、`examples/` 与 `VERSION`）；`zig build test` 会运行示例端到端测试、跨目标特性矩阵（`x86_64-linux`/`aarch64-linux`/`x86-linux`/`x86_64-windows`）与打包归档单元测试。
+发布打包：`zig build package` 生成 `dist/klang-0.1.0-dev-<os>-<arch>.tar` 及对应 `.sha256`（归档含 `bin/klang(.exe)`、存在时的 `LLVM-C.dll`、`README.md`、`AGENTS.md`、`docs/spec-v1.1.md`、`examples/` 与 `VERSION`）；`zig build test` 会运行示例端到端测试（默认、`-Dlto`、`-Doptimize=ReleaseFast` 三种构建）、跨目标特性矩阵（`x86_64-linux`/`aarch64-linux`/`x86-linux`/`x86_64-windows`）与打包归档单元测试（含缺失二进制失败路径）。
 
 ## 命令
 

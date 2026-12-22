@@ -281,3 +281,13 @@ test "package archive creation and checksum" {
     const checksum_text = try tmp.dir.readFileAlloc(io, res.checksum_path, arena, .limited(1 << 20));
     try std.testing.expect(std.mem.startsWith(u8, checksum_text, digest_hex));
 }
+
+test "package rejects missing binary" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try std.testing.expectError(error.MissingBinary, createPackage(arena, io, tmp.dir, "0.1.0-dev", "zig-out/bin", "dist"));
+}

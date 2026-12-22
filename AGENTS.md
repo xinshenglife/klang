@@ -64,7 +64,7 @@ comptime 解释器对字符串/数组/结构体/`switch`/`for`/`defer` 与运行
 
 - 构建：`zig build`
 - 构建参数示例：`klang build -Doptimize=ReleaseFast`、`klang build -Dtarget=aarch64-linux`、`klang build -Dlto`
-- 全量门禁（单元 + CLI 端到端 + 工具单测）：`zig build test`（含 `examples/{generics,errors,concurrency}` 示例运行、跨目标特性矩阵、`tools/package.zig` 打包归档测试）
+- 全量门禁（单元 + CLI 端到端 + 工具单测）：`zig build test`（含 `examples/{generics,errors,concurrency}` 示例在默认/LTO/ReleaseFast 下运行、跨目标特性矩阵、`tools/package.zig` 打包归档与缺失二进制测试）
 - 发布打包：`zig build package` 生成 `dist/klang-0.1.0-dev-<os>-<arch>.tar` 与 `.sha256`
 - Zig 源码格式检查：`zig fmt --check src tests tools build.zig`
 - 运行示例：在 `examples/hello`、`examples/generics`、`examples/errors`、`examples/concurrency` 下执行 `../../zig-out/bin/klang run`（Windows 为 `..\..\zig-out\bin\klang.exe run`）

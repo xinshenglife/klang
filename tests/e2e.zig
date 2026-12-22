@@ -240,17 +240,32 @@ fn testSigningKey() !std.crypto.sign.Ed25519.KeyPair {
 
 fn startTestServer(
     arena: std.mem.Allocator,
-    port: u16,
+    base_port: u16,
     routes: []const TestRoute,
     expected_requests: usize,
-) !struct { server: *std.Io.net.Server, ctx: *TestServerContext, thread: std.Thread } {
-    const server = try arena.create(std.Io.net.Server);
-    const addr: std.Io.net.IpAddress = .{ .ip4 = std.Io.net.Ip4Address.loopback(port) };
-    server.* = try addr.listen(io, .{ .reuse_address = true });
+) !struct { server: *std.Io.net.Server, ctx: *TestServerContext, thread: std.Thread, port: u16 } {
+    var port = base_port;
+    var attempts: usize = 0;
+    var server_opt: ?*std.Io.net.Server = null;
+    var last_err: anyerror = error.AddressInUse;
+    while (attempts < 20) : ({
+        attempts += 1;
+        port += 1;
+    }) {
+        const candidate = try arena.create(std.Io.net.Server);
+        const addr: std.Io.net.IpAddress = .{ .ip4 = std.Io.net.Ip4Address.loopback(port) };
+        candidate.* = addr.listen(io, .{ .reuse_address = true }) catch |err| {
+            last_err = err;
+            continue;
+        };
+        server_opt = candidate;
+        break;
+    }
+    const server = server_opt orelse return last_err;
     const ctx = try arena.create(TestServerContext);
     ctx.* = .{ .io = io, .routes = routes, .expected_requests = expected_requests };
     const thread = try std.Thread.spawn(.{}, testServerLoop, .{ server, ctx });
-    return .{ .server = server, .ctx = ctx, .thread = thread };
+    return .{ .server = server, .ctx = ctx, .thread = thread, .port = port };
 }
 
 test "e2e: version" {
@@ -5546,7 +5561,7 @@ test "e2e: registry downloads with semver ranges, signatures, and concurrency" {
         .{ .path = "/mod/github.com/user1/beta/@v/v1.2.5.sig", .body = beta_sig, .delay_ms = 120 },
     };
     var srv = try startTestServer(arena, 39171, &routes, 6);
-    const registry_url = "http://127.0.0.1:39171";
+    const registry_url = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}", .{srv.port});
     try writeNested(tmp.dir, "klang.mod",
         \\module github.com/user1/app69
         \\version v1.0.0
@@ -5611,7 +5626,8 @@ test "e2e: registry downloads with semver ranges, signatures, and concurrency" {
         \\}
         \\
     );
-    const bad = try runKlangEnvRegistry(arena, tmp.dir, &.{"get"}, cache_path, "http://127.0.0.1:39172", pubkey_hex);
+    const bad_url = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}", .{bad_srv.port});
+    const bad = try runKlangEnvRegistry(arena, tmp.dir, &.{"get"}, cache_path, bad_url, pubkey_hex);
     defer gpa.free(bad.stdout);
     defer gpa.free(bad.stderr);
     bad_srv.thread.join();
@@ -5650,7 +5666,8 @@ test "e2e: registry downloads with semver ranges, signatures, and concurrency" {
         \\)
         \\
     );
-    const no_match = try runKlangEnvRegistry(arena, tmp.dir, &.{"get"}, cache_path, "http://127.0.0.1:39174", pubkey_hex);
+    const range_url = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}", .{range_srv.port});
+    const no_match = try runKlangEnvRegistry(arena, tmp.dir, &.{"get"}, cache_path, range_url, pubkey_hex);
     defer gpa.free(no_match.stdout);
     defer gpa.free(no_match.stderr);
     range_srv.thread.join();
@@ -5840,6 +5857,20 @@ test "e2e: run repository examples" {
         try expectExit(res, 0);
         try std.testing.expectEqualStrings("", res.stderr);
         try std.testing.expectEqualStrings(ex.expected, try normalizeNewlines(arena, res.stdout));
+
+        const lto_res = try runKlang(arena, tmp.dir, &.{ "run", "-Dlto" });
+        defer gpa.free(lto_res.stdout);
+        defer gpa.free(lto_res.stderr);
+        try expectExit(lto_res, 0);
+        try std.testing.expectEqualStrings("", lto_res.stderr);
+        try std.testing.expectEqualStrings(ex.expected, try normalizeNewlines(arena, lto_res.stdout));
+
+        const opt_res = try runKlang(arena, tmp.dir, &.{ "run", "-Doptimize=ReleaseFast" });
+        defer gpa.free(opt_res.stdout);
+        defer gpa.free(opt_res.stderr);
+        try expectExit(opt_res, 0);
+        try std.testing.expectEqualStrings("", opt_res.stderr);
+        try std.testing.expectEqualStrings(ex.expected, try normalizeNewlines(arena, opt_res.stdout));
     }
 }
 
