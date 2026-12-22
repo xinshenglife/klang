@@ -9,13 +9,14 @@ pub const TypeExpr = union(enum) {
     named: struct { name: []const u8, loc: Loc },
     type_kw: struct { loc: Loc },
     slice: struct { elem: *TypeExpr, is_const: bool, loc: Loc },
-    array: struct { len: []const u8, elem: *TypeExpr, loc: Loc },
+    array: struct { len_expr: *Expr, elem: *TypeExpr, loc: Loc },
     pointer: struct { elem: *TypeExpr, is_const: bool, loc: Loc },
     error_set: struct { tags: []const []const u8, loc: Loc },
     error_union: struct { lhs: *TypeExpr, rhs: *TypeExpr, loc: Loc },
     generic: struct { name: []const u8, args: []const *TypeExpr, loc: Loc },
     fn_type: struct { params: []const *TypeExpr, ret: *TypeExpr, loc: Loc },
     tuple: struct { elems: []const *TypeExpr, loc: Loc },
+    comptime_expr: *Expr,
 };
 
 pub const Param = struct {
@@ -223,10 +224,15 @@ pub const TypeSubst = struct {
 
 pub fn cloneTypeExpr(a: std.mem.Allocator, te: TypeExpr, subst: *const TypeSubst) error{OutOfMemory}!TypeExpr {
     return switch (te) {
-        .named => |n| if (subst.types.get(n.name)) |rep|
-            .{ .named = .{ .name = rep, .loc = n.loc } }
-        else
-            te,
+        .named => |n| blk: {
+            if (subst.values.get(n.name)) |c| {
+                const e = try a.create(Expr);
+                e.* = .{ .loc = n.loc, .kind = .{ .comptime_const = .{ .text = c.text, .ty = c.ty } } };
+                break :blk .{ .comptime_expr = e };
+            }
+            if (subst.types.get(n.name)) |rep| break :blk .{ .named = .{ .name = rep, .loc = n.loc } };
+            break :blk te;
+        },
         .type_kw => te,
         .slice => |s| blk: {
             const elem = try a.create(TypeExpr);
@@ -236,8 +242,8 @@ pub fn cloneTypeExpr(a: std.mem.Allocator, te: TypeExpr, subst: *const TypeSubst
         .array => |ar| blk: {
             const elem = try a.create(TypeExpr);
             elem.* = try cloneTypeExpr(a, ar.elem.*, subst);
-            const len = if (subst.values.get(ar.len)) |c| c.text else ar.len;
-            break :blk .{ .array = .{ .len = len, .elem = elem, .loc = ar.loc } };
+            const len_expr = try cloneExpr(a, ar.len_expr, subst);
+            break :blk .{ .array = .{ .len_expr = len_expr, .elem = elem, .loc = ar.loc } };
         },
         .pointer => |p| blk: {
             const elem = try a.create(TypeExpr);
@@ -281,10 +287,11 @@ pub fn cloneTypeExpr(a: std.mem.Allocator, te: TypeExpr, subst: *const TypeSubst
             }
             break :blk .{ .tuple = .{ .elems = elems, .loc = tp.loc } };
         },
+        .comptime_expr => |e| .{ .comptime_expr = try cloneExpr(a, e, subst) },
     };
 }
 
-pub fn cloneExpr(a: std.mem.Allocator, expr: *const Expr, subst: *const TypeSubst) anyerror!*Expr {
+pub fn cloneExpr(a: std.mem.Allocator, expr: *const Expr, subst: *const TypeSubst) error{OutOfMemory}!*Expr {
     const out = try a.create(Expr);
     out.* = .{ .loc = expr.loc, .kind = undefined };
     out.kind = switch (expr.kind) {
@@ -411,7 +418,7 @@ pub fn cloneExpr(a: std.mem.Allocator, expr: *const Expr, subst: *const TypeSubs
     return out;
 }
 
-pub fn cloneBlock(a: std.mem.Allocator, block: *const Block, subst: *const TypeSubst) anyerror!*Block {
+pub fn cloneBlock(a: std.mem.Allocator, block: *const Block, subst: *const TypeSubst) error{OutOfMemory}!*Block {
     const out = try a.create(Block);
     const stmts = try a.alloc(Stmt, block.stmts.len);
     for (block.stmts, 0..) |stmt, i| {
@@ -460,7 +467,7 @@ pub fn cloneBlock(a: std.mem.Allocator, block: *const Block, subst: *const TypeS
     return out;
 }
 
-fn cloneStmt(a: std.mem.Allocator, stmt: *const Stmt, subst: *const TypeSubst) anyerror!*Stmt {
+fn cloneStmt(a: std.mem.Allocator, stmt: *const Stmt, subst: *const TypeSubst) error{OutOfMemory}!*Stmt {
     const one = try a.alloc(Stmt, 1);
     one[0] = .{ .loc = stmt.loc, .kind = undefined };
     one[0].kind = switch (stmt.kind) {

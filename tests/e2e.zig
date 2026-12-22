@@ -8259,3 +8259,83 @@ test "e2e: C ABI structs extern function values and asm operands" {
     );
     try expectProjectBuildError(arena, &tmp, "not assignable");
 }
+
+test "e2e: comptime value params in generic types and array lengths" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\const Box = struct(comptime T: type, comptime N: i32) {
+        \\    items: [N]T,
+        \\    value: T,
+        \\}
+        \\interface Fixed(comptime N: i32) {
+        \\    fn size(self: *const Self) i32
+        \\    fn first(self: *const Self, data: [N]i32) i32
+        \\}
+        \\const Pair = struct {
+        \\    n: i32,
+        \\}
+        \\fn (self: *const Pair) size() i32 {
+        \\    return 3
+        \\}
+        \\fn (self: *const Pair) first(data: [3]i32) i32 {
+        \\    return data[0]
+        \\}
+        \\fn make(comptime N: i32) [N * 2]i32 {
+        \\    var arr: [N * 2]i32 = undefined
+        \\    for 0..N * 2 as i: i32 {
+        \\        arr[i] = i + 1
+        \\    }
+        \\    return arr
+        \\}
+        \\fn use(comptime T: type where T: Fixed(3), v: *const T) i32 {
+        \\    return v.size()
+        \\}
+        \\fn main() void {
+        \\    const b: Box(i32, 3) = .{ .items = .{ 1, 2, 3 }, .value = 7 }
+        \\    std.io.println(b.value)
+        \\    std.io.println(b.items.len)
+        \\    std.io.println(b.items[1])
+        \\    const b2 = Box(i32, 2){ .items = .{ 4, 5 }, .value = 6 }
+        \\    std.io.println(b2.value)
+        \\    std.io.println(b2.items[1])
+        \\    const a = make(2)
+        \\    std.io.println(a.len)
+        \\    std.io.println(a[3])
+        \\    const p = Pair{ .n = 0 }
+        \\    const f = Fixed(3).from(Pair, &p)
+        \\    std.io.println(f.size())
+        \\    std.io.println(f.first(.{ 9, 8, 7 }))
+        \\    std.io.println(use(Pair, &p))
+        \\}
+        \\
+    ;
+    try expectRunOutput(arena, &tmp, src, "7\n3\n2\n6\n5\n4\n4\n3\n9\n3\n");
+
+    const runtime_len =
+        \\fn main() void {
+        \\    const n: i32 = 3
+        \\    var arr: [n]i32 = undefined
+        \\    arr[0] = 1
+        \\    std.io.println(arr[0])
+        \\}
+        \\
+    ;
+    try expectBuildError(arena, &tmp, runtime_len, "not a compile-time constant");
+
+    const bad_value =
+        \\const Box = struct(comptime T: type, comptime N: i32) {
+        \\    items: [N]T,
+        \\}
+        \\fn main() void {
+        \\    const b: Box(i32, true) = .{ .items = .{ 1, 2, 3 } }
+        \\    std.io.println(b.items[0])
+        \\}
+        \\
+    ;
+    try expectBuildError(arena, &tmp, bad_value, "comptime value is not an integer");
+}

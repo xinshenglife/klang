@@ -488,8 +488,8 @@ pub const Parser = struct {
                         var args: std.ArrayList(*ast.TypeExpr) = .empty;
                         if (self.peek().kind != .r_paren) {
                             while (true) {
-                                const arg = try self.parseType();
-                                try args.append(self.allocator, try self.allocType(arg));
+                                const arg = try self.parseGenericTypeArg();
+                                try args.append(self.allocator, arg);
                                 if (self.peek().kind == .comma) {
                                     _ = self.nextToken();
                                     if (self.peek().kind == .r_paren) break;
@@ -632,14 +632,13 @@ pub const Parser = struct {
                     const elem = try self.parsePrimaryType();
                     return .{ .slice = .{ .elem = try self.allocType(elem), .is_const = is_const, .loc = loc } };
                 }
-                const len_tok = self.peek();
-                if (len_tok.kind != .int_literal and len_tok.kind != .identifier) {
-                    return self.fail(locOf(len_tok), "expected array length or ']' in type");
+                if (self.peek().kind == .r_bracket) {
+                    return self.fail(locOf(self.peek()), "expected array length or ']' in type");
                 }
-                _ = self.nextToken();
+                const len_expr = try self.parseExpr();
                 _ = try self.expect(.r_bracket, "expected ']' in array type");
                 const elem = try self.parsePrimaryType();
-                return .{ .array = .{ .len = len_tok.lexeme, .elem = try self.allocType(elem), .loc = loc } };
+                return .{ .array = .{ .len_expr = len_expr, .elem = try self.allocType(elem), .loc = loc } };
             },
             .keyword_error => {
                 _ = self.nextToken();
@@ -717,8 +716,8 @@ pub const Parser = struct {
                     errdefer args.deinit(self.allocator);
                     if (self.peek().kind != .r_paren) {
                         while (true) {
-                            const arg = try self.parseType();
-                            try args.append(self.allocator, try self.allocType(arg));
+                            const arg = try self.parseGenericTypeArg();
+                            try args.append(self.allocator, arg);
                             if (self.peek().kind == .comma) {
                                 _ = self.nextToken();
                                 if (self.peek().kind == .r_paren) break;
@@ -734,6 +733,21 @@ pub const Parser = struct {
             },
             else => return self.fail(loc, "expected type"),
         }
+    }
+
+    fn parseGenericTypeArg(self: *Parser) error{ Syntax, OutOfMemory }!*ast.TypeExpr {
+        const saved_pos = self.pos;
+        const saved_diag = self.diagnostic;
+        const t_opt: ?ast.TypeExpr = self.parseType() catch null;
+        if (t_opt) |t| {
+            if (self.peek().kind == .comma or self.peek().kind == .r_paren) {
+                return try self.allocType(t);
+            }
+        }
+        self.pos = saved_pos;
+        self.diagnostic = saved_diag;
+        const e = try self.parseExpr();
+        return try self.allocType(.{ .comptime_expr = e });
     }
 
     fn parseType(self: *Parser) error{ Syntax, OutOfMemory }!ast.TypeExpr {
@@ -1345,11 +1359,11 @@ pub const Parser = struct {
                     var ok = true;
                     if (self.peek().kind != .r_paren) {
                         while (true) {
-                            const targ = self.parseType() catch {
+                            const targ = self.parseGenericTypeArg() catch {
                                 ok = false;
                                 break;
                             };
-                            try targs.append(self.allocator, try self.allocType(targ));
+                            try targs.append(self.allocator, targ);
                             if (self.peek().kind == .comma) {
                                 _ = self.nextToken();
                                 continue;

@@ -651,7 +651,10 @@ const Rewriter = struct {
             },
             .type_kw => {},
             .slice => |*s| try self.rewriteType(@constCast(s.elem)),
-            .array => |*a| try self.rewriteType(@constCast(a.elem)),
+            .array => |*a| {
+                try self.rewriteExpr(@constCast(a.len_expr));
+                try self.rewriteType(@constCast(a.elem));
+            },
             .pointer => |*p| try self.rewriteType(@constCast(p.elem)),
             .error_set => {},
             .error_union => |*eu| {
@@ -668,6 +671,7 @@ const Rewriter = struct {
             .tuple => |*tp| {
                 for (tp.elems) |elem| try self.rewriteType(@constCast(elem));
             },
+            .comptime_expr => |e| try self.rewriteExpr(@constCast(e)),
         }
     }
 

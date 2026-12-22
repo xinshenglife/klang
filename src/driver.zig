@@ -1286,7 +1286,9 @@ fn appendDocType(out: *std.ArrayList(u8), arena: std.mem.Allocator, te: ast.Type
             try appendDocType(out, arena, s.elem.*);
         },
         .array => |a| {
-            try out.print(arena, "[{s}]", .{a.len});
+            try out.appendSlice(arena, "[");
+            try appendDocExpr(out, arena, a.len_expr.*);
+            try out.appendSlice(arena, "]");
             try appendDocType(out, arena, a.elem.*);
         },
         .pointer => |p| {
@@ -1333,6 +1335,55 @@ fn appendDocType(out: *std.ArrayList(u8), arena: std.mem.Allocator, te: ast.Type
             }
             try out.appendSlice(arena, ")");
         },
+        .comptime_expr => |e| try appendDocExpr(out, arena, e.*),
+    }
+}
+
+fn appendDocExpr(out: *std.ArrayList(u8), arena: std.mem.Allocator, e: ast.Expr) !void {
+    switch (e.kind) {
+        .int_lit => |s| try out.appendSlice(arena, s),
+        .ident => |s| try out.appendSlice(arena, s),
+        .bool_lit => |b| try out.appendSlice(arena, if (b) "true" else "false"),
+        .string_lit => |s| try out.appendSlice(arena, s),
+        .comptime_const => |c| try out.appendSlice(arena, c.text),
+        .unary => |u| {
+            try out.appendSlice(arena, if (u.op == .neg) "-" else "!");
+            try appendDocExpr(out, arena, u.operand.*);
+        },
+        .binary => |b| {
+            try out.appendSlice(arena, "(");
+            try appendDocExpr(out, arena, b.lhs.*);
+            try out.appendSlice(arena, " ");
+            const op_text = switch (b.op) {
+                .add => "+",
+                .sub => "-",
+                .mul => "*",
+                .div => "/",
+                .mod => "%",
+                .eq => "==",
+                .ne => "!=",
+                .lt => "<",
+                .le => "<=",
+                .gt => ">",
+                .ge => ">=",
+                .and_op => "&&",
+                .or_op => "||",
+            };
+            try out.appendSlice(arena, op_text);
+            try out.appendSlice(arena, " ");
+            try appendDocExpr(out, arena, b.rhs.*);
+            try out.appendSlice(arena, ")");
+        },
+        .call => |c| {
+            try out.appendSlice(arena, c.callee);
+            try out.appendSlice(arena, "(");
+            for (c.args, 0..) |arg, i| {
+                if (i > 0) try out.appendSlice(arena, ", ");
+                try appendDocExpr(out, arena, arg.*);
+            }
+            try out.appendSlice(arena, ")");
+        },
+        else => try out.appendSlice(arena, "_"),
     }
 }
 
