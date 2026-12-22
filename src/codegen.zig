@@ -97,6 +97,7 @@ const Gen = struct {
     next_tramp_id: usize = 0,
     self_fn_init: ?struct { name: []const u8, alloca: []const u8 } = null,
     dbg_id: usize = 0,
+    lto: bool = false,
 
     fn newTemp(self: *Gen) ![]const u8 {
         const id = self.val_counter;
@@ -6489,7 +6490,8 @@ const Gen = struct {
             try self.funcs.print(self.allocator, "define i32 @main() !dbg !{d} {{\nentry:\n", .{self.dbg_id});
         } else {
             const rt = try self.llvmTypeAlloc(info.ret);
-            try self.funcs.print(self.allocator, "define {s} @{s}({s}) !dbg !{d} {{\nentry:\n", .{ rt, info.symbol, sig.items, self.dbg_id });
+            const linkage: []const u8 = if (self.lto and !info.is_pub and !info.is_extern) "internal " else "";
+            try self.funcs.print(self.allocator, "define {s}{s} @{s}({s}) !dbg !{d} {{\nentry:\n", .{ linkage, rt, info.symbol, sig.items, self.dbg_id });
         }
         try self.funcs.appendSlice(self.allocator, self.allocas.items);
         if (self.dbg_id != 0) {
@@ -6527,9 +6529,9 @@ fn isBuiltinRuntimeSymbol(name: []const u8) bool {
     return false;
 }
 
-pub fn emit(allocator: std.mem.Allocator, checked: *const sema.Checked, program: *const ast.Program, source_name: []const u8) ![]u8 {
+pub fn emit(allocator: std.mem.Allocator, checked: *const sema.Checked, program: *const ast.Program, source_name: []const u8, lto: bool) ![]u8 {
     _ = program;
-    var gen = Gen{ .allocator = allocator, .checked = checked };
+    var gen = Gen{ .allocator = allocator, .checked = checked, .lto = lto };
     try gen.emitStructDefs();
     try gen.emitInterfaceSupport();
     for (checked.funcs) |f| {

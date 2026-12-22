@@ -19,11 +19,11 @@ const usage =
     \\usage: klang <command> [args]
     \\commands:
     \\  version                 print klang version
-    \\  build [-Dtarget=...] [-Doptimize=...]
+    \\  build [-Dtarget=...] [-Doptimize=...] [-Dlto]
     \\                          build current project
-    \\  run [-Dtarget=...] [-Doptimize=...]
+    \\  run [-Dtarget=...] [-Doptimize=...] [-Dlto]
     \\                          build and run current project
-    \\  test [-Dtarget=...] [-Doptimize=...]
+    \\  test [-Dtarget=...] [-Doptimize=...] [-Dlto]
     \\                          discover and run test files
     \\  get [<module>@<version> [as <alias>]]
     \\                          validate local cache and update klang.lock or add dependency
@@ -46,6 +46,20 @@ fn parseBuildOptions(args: []const []const u8, stderr: *Io.Writer) !?driver.Buil
                 return null;
             }
             opts.target = val;
+        } else if (std.mem.eql(u8, arg, "-Dlto") or std.mem.startsWith(u8, arg, "-Dlto=")) {
+            if (std.mem.eql(u8, arg, "-Dlto")) {
+                opts.lto = true;
+            } else {
+                const val = arg["-Dlto=".len..];
+                if (std.mem.eql(u8, val, "true")) {
+                    opts.lto = true;
+                } else if (std.mem.eql(u8, val, "false")) {
+                    opts.lto = false;
+                } else {
+                    try stderr.print("error: invalid lto value '{s}' (expected true or false)\n", .{val});
+                    return null;
+                }
+            }
         } else if (std.mem.startsWith(u8, arg, "-Doptimize=")) {
             const val = arg["-Doptimize=".len..];
             if (std.mem.eql(u8, val, "Debug")) {

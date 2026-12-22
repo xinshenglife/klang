@@ -4,9 +4,9 @@
 
 ## 目标
 
-按 `docs/spec-v1.1.md` 实现 klang 语言编译器与工具链。当前处于里程碑 67：Zig 0.17.1 实现，进程内 LLVM-C API 完成 IR 解析/验证/优化/目标文件生成，`zig cc` 负责链接；在里程碑 66 基础上支持 DWARF 调试信息生成。
+按 `docs/spec-v1.1.md` 实现 klang 语言编译器与工具链。当前处于里程碑 68：Zig 0.17.1 实现，进程内 LLVM-C API 完成 IR 解析/验证/优化/目标文件生成，`zig cc` 负责链接；在里程碑 67 基础上支持增量编译缓存与 LTO 全程序优化。
 
-## 边界（里程碑 67 已实现）
+## 边界（里程碑 68 已实现）
 
 - 类型：`void`、`bool`、`i8/i16/i32/i64/i128`、`u8/u16/u32/u64/u128`、`usize`(=u64)、`isize`(=i64)、`f16/f32/f64/f128`、`[]const u8`（字符串/字节切片）、`[N]T`、`[]T`/`[]const T`、`*T`/`*const T`、函数类型 `fn(T1, T2) R`、元组类型 `(T1, T2)`、命名结构体、错误集 `error{...}` 与并集 `A | B`、`Result(T, E)`、`Optional(T)`、`interface` 类型。
 - 顶层声明：`const Name = struct { field: Type, ... }`、`const Name = struct(comptime T: type) { ... }`、`const Name = error{Tag, ...}`、`interface Name { fn method(self: *Self, ...) Ret ... }`、`interface Name(comptime T: type) { ... }`、函数；接收者方法语法 `fn (self: T) name(...) Ret { ... }` 等价于首参 `self: T` 的普通函数；同名方法可按接收者类型区分。
@@ -50,6 +50,7 @@
 - 产物目录 `.klang/out/`：可执行项目生成 `<name>.ll`、`<name>.obj`、`<name>.exe`；仅含 `lib.klang` 且无 `main.klang` 时 `klang build` 生成 `<name>.ll`、`<name>.obj` 与静态库 `<name>.lib`（Windows）或 `<name>.a`（其他平台，`zig ar rcs`），不要求 `main` 函数（模块路径最后一段为 `<name>`）；`klang run` 仍要求 `main.klang`。
 - 调试信息：`src/codegen.zig` 为每个模块生成 LLVM 调试元数据（`!llvm.dbg.cu`、`!llvm.module.flags` 的 `Dwarf Version`/`Debug Info Version`、`DICompileUnit`/`DIFile`/`DISubroutineType`/`DISubprogram`/`DILocation`），函数定义与调用指令附带 `!dbg` 位置；目标文件（如 ELF 目标）包含 `.debug_info` 等 DWARF 段。
 - 后端：`src/codegen.zig` 生成 LLVM IR 文本（结构体命名类型、切片 `{ptr,i64}`、`Result`/`Optional` 标签结构、接口 `%klang.iface.*`/`%klang.vtable.*`、vtable 全局与 thunk、`switch` 分支链、`for` 循环与 defer 清理、整数转换范围检查），`src/llvm_c.zig` 通过 LLVM-C API 解析、验证、运行优化 pass 并生成目标文件，`src/driver.zig` 调用 `zig cc` 链接。
+- 增量编译与 LTO：`build`/`run`/`test` 在 `.klang/out/<name>.cache` 记录源文件内容、依赖模块、产物名、优化级别、目标、LTO 开关与链接库内容/路径的 SHA-256 指纹；产物（`.ll`/`.obj`/可执行文件或库，LTO 时含 `.bc`）齐全且指纹一致时跳过解析、语义检查、LLVM 代码生成与链接（`klang run` 仍运行已构建可执行文件），源文件/选项/链接库变化或产物缺失时重建；`-Dlto`/`-Dlto=true|false` 启用 LTO 模式（非 `pub` 非 `extern` 函数生成 `internal` 链接，使用 `default<O2>,globaldce` 或 `default<O3>,globaldce` 全程序优化删除未使用函数，并写出 `.klang/out/<name>.bc` LLVM bitcode；非法值报错）。
 - 构建参数：`build`/`run`/`test` 支持 `-Doptimize=Debug|ReleaseSafe|ReleaseFast|ReleaseSmall`（默认 `Debug`，分别使用 LLVM codegen 级别 0/2/3/2 与 pass 串 `mem2reg,instcombine<no-verify-fixpoint>,simplifycfg`/`default<O2>`/`default<O3>`/`default<O2>`）与 `-Dtarget=<arch>-<os>[-<abi>]`（支持 `x86_64`/`x86`/`aarch64`/`arm`/`riscv64`/`wasm32`；`linux`/`windows`/`macos`/`freestanding`；`gnu`/`musl`/`none`/`msvc`）；显式目标通过 LLVM-C 初始化 X86/AArch64/ARM/RISCV/WebAssembly 目标并用 `zig cc -target <target>` 链接；非法参数或未知目标报错。
 - 工具链命令：`klang vet` 对当前项目（含依赖）执行解析与语义检查但不写产物；`klang doc [pkg]` 输出当前项目、子包或依赖包的声明签名；`klang list` 输出模块版本、`require` 与 `alias` 映射；`klang mod download` 校验本地依赖缓存并更新 `klang.lock`（不联网）；`klang mod tidy` 扫描项目（含测试文件）`import`，删除未使用的 `require`/`alias`，规范化重写 `klang.mod` 并校验缓存刷新 `klang.lock`（不联网补齐缺失依赖）。
 
@@ -86,7 +87,7 @@ comptime 解释器对字符串/数组/结构体/`switch`/`for`/`defer` 与运行
 - `src/main.zig`：CLI 参数解析、`KLANG_PATH` 环境解析与退出码。
 - `src/sema.zig`：类型检查、作用域、结构体/错误集/接口/`Result`/`Optional` 类型解析、接口满足检查与 vtable 记录、泛型模板注册/约束检查/单态化、跨文件 `pub` 可见性检查、自定义迭代器协议检查与 `for` 展开记录、整数转换语义、左值与可变性、穷尽性检查、返回路径、调用解析（记录到 `Checked`）。
 - `src/codegen.zig`：LLVM IR 文本生成（结构体/数组/切片/指针、`Result`/`Optional` 标签结构、接口值/vtable/thunk/动态调用、泛型特化函数、整数转换、`switch`/`for`/`if` 表达式控制流、自定义迭代器循环、defer、`printf`/`puts` 降级）。
-- `src/llvm_c.zig`：LLVM-C API 绑定：解析 IR、验证、优化、生成目标文件。
+- `src/llvm_c.zig`：LLVM-C API 绑定：解析 IR、验证、优化、生成目标文件与 LLVM bitcode。
 - `src/fmt.zig`：规范化格式化与行级 LCS diff（支持 `pub`、`import` 与分组导入、分组导入路径字典序排序、既有语法）。
 - `src/driver.zig`：`build`/`run`/`test`/`get`/`fmt` 工具链流程；递归收集根目录与子包文件、加载本地缓存依赖与传递依赖、生成/校验 `klang.lock`、按文件报告诊断、`klang test` 链接同模块库文件、子包与外部依赖文件。
 - `src/main.zig`：CLI 参数解析、`KLANG_PATH` 环境解析与退出码。

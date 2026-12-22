@@ -24,6 +24,7 @@ pub const BuildOptions = struct {
     target: ?[]const u8 = null,
     optimize: OptimizeMode = .debug,
     optimize_explicit: bool = false,
+    lto: bool = false,
     link_libs: []const []const u8 = &.{},
 };
 
@@ -43,6 +44,13 @@ fn optimizeConfig(mode: OptimizeMode) OptimizeConfig {
         .release_safe => .{ .level = 2, .passes = "default<O2>" },
         .release_fast => .{ .level = 3, .passes = "default<O3>" },
         .release_small => .{ .level = 2, .passes = "default<O2>" },
+    };
+}
+
+fn ltoConfig(mode: OptimizeMode) OptimizeConfig {
+    return switch (mode) {
+        .debug, .release_safe, .release_small => .{ .level = 2, .passes = "default<O2>,globaldce" },
+        .release_fast => .{ .level = 3, .passes = "default<O3>,globaldce" },
     };
 }
 
@@ -166,7 +174,7 @@ fn parseModule(
     };
 }
 
-fn compileParsed(arena: std.mem.Allocator, stderr: *Io.Writer, parsed: *const ParsedModule, require_main: bool) !?[]const u8 {
+fn compileParsed(arena: std.mem.Allocator, stderr: *Io.Writer, parsed: *const ParsedModule, require_main: bool, lto: bool) !?[]const u8 {
     var s = sema.Sema{ .allocator = arena, .require_main = require_main };
     s.check(&parsed.program) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -177,7 +185,7 @@ fn compileParsed(arena: std.mem.Allocator, stderr: *Io.Writer, parsed: *const Pa
             return null;
         },
     };
-    return codegen.emit(arena, &s.checked, &parsed.program, parsed.file_names[0]) catch |err| switch (err) {
+    return codegen.emit(arena, &s.checked, &parsed.program, parsed.file_names[0], lto) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {
             try stderr.print("module: error: internal codegen failure: {s}\n", .{@errorName(err)});
@@ -256,6 +264,96 @@ fn loadManifest(arena: std.mem.Allocator, io: Io, cwd_dir: Io.Dir, stderr: *Io.W
     };
 }
 
+fn optimizeName(mode: OptimizeMode) []const u8 {
+    return switch (mode) {
+        .debug => "Debug",
+        .release_safe => "ReleaseSafe",
+        .release_fast => "ReleaseFast",
+        .release_small => "ReleaseSmall",
+    };
+}
+
+fn fileExists(io: Io, cwd_dir: Io.Dir, path: []const u8) bool {
+    _ = cwd_dir.statFile(io, path, .{}) catch return false;
+    return true;
+}
+
+fn computeBuildFingerprint(
+    arena: std.mem.Allocator,
+    io: Io,
+    cwd_dir: Io.Dir,
+    files: []const SourceFile,
+    modules: []const packages.ModuleSpec,
+    base_name: []const u8,
+    options: BuildOptions,
+    resolved_target: ?ResolvedTarget,
+    is_library: bool,
+) ![]const u8 {
+    var sha = std.crypto.hash.sha2.Sha256.init(.{});
+    sha.update("klang-cache-v1\n");
+    sha.update(if (is_library) "lib\n" else "exe\n");
+    sha.update(base_name);
+    sha.update("\n");
+    sha.update(optimizeName(options.optimize));
+    sha.update("\n");
+    sha.update(if (options.lto) "lto=1\n" else "lto=0\n");
+    if (resolved_target) |rt| {
+        sha.update("target=");
+        sha.update(rt.zig_target);
+        sha.update("\n");
+        sha.update(rt.llvm_triple);
+        sha.update("\n");
+    } else {
+        sha.update("target=default\n");
+    }
+    for (options.link_libs) |lib_path| {
+        sha.update("link-lib:");
+        sha.update(lib_path);
+        sha.update("\n");
+        if (try readFile(io, cwd_dir, lib_path, arena)) |data| {
+            sha.update(data);
+        }
+        sha.update("\n");
+    }
+    for (modules) |m| {
+        sha.update("module:");
+        sha.update(m.path);
+        sha.update("\n");
+        sha.update(m.version);
+        sha.update("\n");
+    }
+    for (files) |f| {
+        sha.update("file:");
+        sha.update(f.name);
+        sha.update("\n");
+        var len_bytes: [8]u8 = undefined;
+        std.mem.writeInt(u64, &len_bytes, f.source.len, .little);
+        sha.update(&len_bytes);
+        sha.update(f.source);
+        sha.update("\n");
+    }
+    var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+    sha.final(&digest);
+    return try std.fmt.allocPrint(arena, "{s}", .{std.fmt.bytesToHex(digest, .lower)});
+}
+
+fn cacheHit(io: Io, cwd_dir: Io.Dir, arena: std.mem.Allocator, cache_rel: []const u8, fingerprint: []const u8, artifacts: []const []const u8) !bool {
+    const cached = (try readFile(io, cwd_dir, cache_rel, arena)) orelse return false;
+    const trimmed = std.mem.trim(u8, cached, " \t\r\n");
+    if (!std.mem.eql(u8, trimmed, fingerprint)) return false;
+    for (artifacts) |path| {
+        if (!fileExists(io, cwd_dir, path)) return false;
+    }
+    return true;
+}
+
+fn writeCacheFile(io: Io, cwd_dir: Io.Dir, stderr: *Io.Writer, cache_rel: []const u8, fingerprint: []const u8) !void {
+    cwd_dir.writeFile(io, .{ .sub_path = cache_rel, .data = fingerprint }) catch |err| {
+        try stderr.print("error: cannot write '{s}': {s}\n", .{ cache_rel, @errorName(err) });
+        return error.Reported;
+    };
+}
+
 fn compileAndLink(
     arena: std.mem.Allocator,
     io: Io,
@@ -267,19 +365,30 @@ fn compileAndLink(
     options: BuildOptions,
 ) !Artifacts {
     const resolved_target: ?ResolvedTarget = if (options.target) |t| ((try resolveTarget(arena, stderr, t)) orelse return error.Reported) else null;
-    const opt_cfg = optimizeConfig(options.optimize);
+    const opt_cfg = if (options.lto) ltoConfig(options.optimize) else optimizeConfig(options.optimize);
+
+    const ir_rel = try std.fmt.allocPrint(arena, "{s}/{s}.ll", .{ out_dir, base_name });
+    const obj_rel = try std.fmt.allocPrint(arena, "{s}/{s}.obj", .{ out_dir, base_name });
+    const bc_rel = try std.fmt.allocPrint(arena, "{s}/{s}.bc", .{ out_dir, base_name });
+    const cache_rel = try std.fmt.allocPrint(arena, "{s}/{s}.cache", .{ out_dir, base_name });
+    const exe_suffix = if (builtin.os.tag == .windows) ".exe" else "";
+    const exe_rel = try std.fmt.allocPrint(arena, "{s}/{s}{s}", .{ out_dir, base_name, exe_suffix });
+    const cwd_path = try std.process.currentPathAlloc(io, arena);
+    const exe_abs = try std.fs.path.join(arena, &.{ cwd_path, exe_rel });
+
+    const fingerprint = try computeBuildFingerprint(arena, io, cwd_dir, files, modules, base_name, options, resolved_target, false);
+    const artifacts: []const []const u8 = if (options.lto) &.{ ir_rel, obj_rel, bc_rel, exe_rel } else &.{ ir_rel, obj_rel, exe_rel };
+    if (try cacheHit(io, cwd_dir, arena, cache_rel, fingerprint, artifacts)) {
+        return .{ .exe_abs = exe_abs };
+    }
+
     const parsed = (try parseModule(arena, stderr, files, modules)) orelse return error.Reported;
-    const ir = (try compileParsed(arena, stderr, &parsed, true)) orelse return error.Reported;
+    const ir = (try compileParsed(arena, stderr, &parsed, true, options.lto)) orelse return error.Reported;
 
     cwd_dir.createDirPath(io, out_dir) catch |err| {
         try stderr.print("error: cannot create output directory '{s}': {s}\n", .{ out_dir, @errorName(err) });
         return error.Reported;
     };
-
-    const ir_rel = try std.fmt.allocPrint(arena, "{s}/{s}.ll", .{ out_dir, base_name });
-    const obj_rel = try std.fmt.allocPrint(arena, "{s}/{s}.obj", .{ out_dir, base_name });
-    const exe_suffix = if (builtin.os.tag == .windows) ".exe" else "";
-    const exe_rel = try std.fmt.allocPrint(arena, "{s}/{s}{s}", .{ out_dir, base_name, exe_suffix });
 
     cwd_dir.writeFile(io, .{ .sub_path = ir_rel, .data = ir }) catch |err| {
         try stderr.print("error: cannot write '{s}': {s}\n", .{ ir_rel, @errorName(err) });
@@ -291,6 +400,12 @@ fn compileAndLink(
     if (!llvm_c.emitObject(arena, ir, obj_rel, llvm_triple, opt_cfg.level, opt_cfg.passes, &llvm_err)) {
         try stderr.print("error: {s}\n", .{llvm_err});
         return error.Reported;
+    }
+    if (options.lto) {
+        if (!llvm_c.emitBitcode(arena, ir, bc_rel, llvm_triple, opt_cfg.level, opt_cfg.passes, &llvm_err)) {
+            try stderr.print("error: {s}\n", .{llvm_err});
+            return error.Reported;
+        }
     }
 
     var cc_argv: std.ArrayList([]const u8) = .empty;
@@ -318,8 +433,7 @@ fn compileAndLink(
         return error.Reported;
     }
 
-    const cwd_path = try std.process.currentPathAlloc(io, arena);
-    const exe_abs = try std.fs.path.join(arena, &.{ cwd_path, exe_rel });
+    try writeCacheFile(io, cwd_dir, stderr, cache_rel, fingerprint);
     return .{ .exe_abs = exe_abs };
 }
 
@@ -334,18 +448,26 @@ fn compileLibrary(
     options: BuildOptions,
 ) !void {
     const resolved_target: ?ResolvedTarget = if (options.target) |t| ((try resolveTarget(arena, stderr, t)) orelse return error.Reported) else null;
-    const opt_cfg = optimizeConfig(options.optimize);
+    const opt_cfg = if (options.lto) ltoConfig(options.optimize) else optimizeConfig(options.optimize);
+
+    const ir_rel = try std.fmt.allocPrint(arena, "{s}/{s}.ll", .{ out_dir, base_name });
+    const obj_rel = try std.fmt.allocPrint(arena, "{s}/{s}.obj", .{ out_dir, base_name });
+    const bc_rel = try std.fmt.allocPrint(arena, "{s}/{s}.bc", .{ out_dir, base_name });
+    const cache_rel = try std.fmt.allocPrint(arena, "{s}/{s}.cache", .{ out_dir, base_name });
+    const lib_suffix = if (builtin.os.tag == .windows) ".lib" else ".a";
+    const lib_rel = try std.fmt.allocPrint(arena, "{s}/{s}{s}", .{ out_dir, base_name, lib_suffix });
+
+    const fingerprint = try computeBuildFingerprint(arena, io, cwd_dir, files, modules, base_name, options, resolved_target, true);
+    const artifacts: []const []const u8 = if (options.lto) &.{ ir_rel, obj_rel, bc_rel, lib_rel } else &.{ ir_rel, obj_rel, lib_rel };
+    if (try cacheHit(io, cwd_dir, arena, cache_rel, fingerprint, artifacts)) return;
+
     const parsed = (try parseModule(arena, stderr, files, modules)) orelse return error.Reported;
-    const ir = (try compileParsed(arena, stderr, &parsed, false)) orelse return error.Reported;
+    const ir = (try compileParsed(arena, stderr, &parsed, false, options.lto)) orelse return error.Reported;
 
     cwd_dir.createDirPath(io, out_dir) catch |err| {
         try stderr.print("error: cannot create output directory '{s}': {s}\n", .{ out_dir, @errorName(err) });
         return error.Reported;
     };
-    const ir_rel = try std.fmt.allocPrint(arena, "{s}/{s}.ll", .{ out_dir, base_name });
-    const obj_rel = try std.fmt.allocPrint(arena, "{s}/{s}.obj", .{ out_dir, base_name });
-    const lib_suffix = if (builtin.os.tag == .windows) ".lib" else ".a";
-    const lib_rel = try std.fmt.allocPrint(arena, "{s}/{s}{s}", .{ out_dir, base_name, lib_suffix });
 
     cwd_dir.writeFile(io, .{ .sub_path = ir_rel, .data = ir }) catch |err| {
         try stderr.print("error: cannot write '{s}': {s}\n", .{ ir_rel, @errorName(err) });
@@ -356,6 +478,12 @@ fn compileLibrary(
     if (!llvm_c.emitObject(arena, ir, obj_rel, llvm_triple, opt_cfg.level, opt_cfg.passes, &llvm_err)) {
         try stderr.print("error: {s}\n", .{llvm_err});
         return error.Reported;
+    }
+    if (options.lto) {
+        if (!llvm_c.emitBitcode(arena, ir, bc_rel, llvm_triple, opt_cfg.level, opt_cfg.passes, &llvm_err)) {
+            try stderr.print("error: {s}\n", .{llvm_err});
+            return error.Reported;
+        }
     }
 
     const result = std.process.run(arena, io, .{
@@ -371,6 +499,7 @@ fn compileLibrary(
         try stderr.print("error: 'zig ar' failed\n{s}", .{result.stderr});
         return error.Reported;
     }
+    try writeCacheFile(io, cwd_dir, stderr, cache_rel, fingerprint);
 }
 
 fn runExecutable(io: Io, cwd_dir: Io.Dir, exe_abs: []const u8) !?u8 {
@@ -913,7 +1042,7 @@ pub fn vet(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, stderr: *Io.Wri
     const sources = (try loadBuildSources(arena, io, cwd_dir, stderr)) orelse return 1;
     const files = try appendExternalFiles(arena, sources.files, deps.files);
     const parsed = (try parseModule(arena, stderr, files, deps.modules)) orelse return 1;
-    _ = (try compileParsed(arena, stderr, &parsed, !sources.is_library)) orelse return 1;
+    _ = (try compileParsed(arena, stderr, &parsed, !sources.is_library, false)) orelse return 1;
     return 0;
 }
 

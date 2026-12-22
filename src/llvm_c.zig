@@ -31,6 +31,7 @@ extern fn LLVMCreatePassBuilderOptions() PassBuilderOptionsRef;
 extern fn LLVMDisposePassBuilderOptions(options: PassBuilderOptionsRef) void;
 extern fn LLVMRunPasses(m: ModuleRef, passes: [*:0]const u8, tm: TargetMachineRef, options: PassBuilderOptionsRef) ?ErrorRef;
 extern fn LLVMTargetMachineEmitToFile(t: TargetMachineRef, m: ModuleRef, filename: [*:0]const u8, codegen: c_int, error_message: *?[*:0]u8) c_int;
+extern fn LLVMWriteBitcodeToFile(m: ModuleRef, filename: [*:0]const u8) c_int;
 
 extern fn LLVMInitializeX86Target() void;
 extern fn LLVMInitializeX86TargetInfo() void;
@@ -63,6 +64,8 @@ fn setErr(allocator: std.mem.Allocator, err_out: *[]const u8, comptime fmt: []co
     return false;
 }
 
+const EmitKind = enum { object, bitcode };
+
 pub fn emitObject(
     allocator: std.mem.Allocator,
     ir: []const u8,
@@ -70,6 +73,31 @@ pub fn emitObject(
     target_triple: ?[]const u8,
     opt_level: c_int,
     passes: []const u8,
+    err_out: *[]const u8,
+) bool {
+    return emitWithKind(allocator, ir, obj_path, target_triple, opt_level, passes, .object, err_out);
+}
+
+pub fn emitBitcode(
+    allocator: std.mem.Allocator,
+    ir: []const u8,
+    bc_path: []const u8,
+    target_triple: ?[]const u8,
+    opt_level: c_int,
+    passes: []const u8,
+    err_out: *[]const u8,
+) bool {
+    return emitWithKind(allocator, ir, bc_path, target_triple, opt_level, passes, .bitcode, err_out);
+}
+
+fn emitWithKind(
+    allocator: std.mem.Allocator,
+    ir: []const u8,
+    out_path: []const u8,
+    target_triple: ?[]const u8,
+    opt_level: c_int,
+    passes: []const u8,
+    kind: EmitKind,
     err_out: *[]const u8,
 ) bool {
     const default_triple: [*:0]const u8 = switch (builtin.os.tag) {
@@ -175,15 +203,22 @@ pub fn emitObject(
         return ok;
     }
 
-    const obj_z = allocator.allocSentinel(u8, obj_path.len, 0) catch {
+    const out_z = allocator.allocSentinel(u8, out_path.len, 0) catch {
         err_out.* = "out of memory";
         return false;
     };
-    defer allocator.free(obj_z);
-    @memcpy(obj_z[0..obj_path.len], obj_path);
+    defer allocator.free(out_z);
+    @memcpy(out_z[0..out_path.len], out_path);
+
+    if (kind == .bitcode) {
+        if (LLVMWriteBitcodeToFile(mod, out_z.ptr) != 0) {
+            return setErr(allocator, err_out, "LLVM bitcode write failed", .{});
+        }
+        return true;
+    }
 
     var emit_msg: ?[*:0]u8 = null;
-    if (LLVMTargetMachineEmitToFile(tm, mod, obj_z.ptr, 1, &emit_msg) != 0) {
+    if (LLVMTargetMachineEmitToFile(tm, mod, out_z.ptr, 1, &emit_msg) != 0) {
         const text: []const u8 = if (emit_msg) |m| std.mem.span(m) else "unknown codegen error";
         const ok = setErr(allocator, err_out, "LLVM codegen failed: {s}", .{text});
         LLVMDisposeMessage(emit_msg);
