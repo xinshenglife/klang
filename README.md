@@ -93,7 +93,7 @@ klang 是一门底层系统语言：显式优先，隐式付费。完整语言�
 | 72 | 闭包与函数值增强 | 按引用捕获与可变捕获、捕获型闭包作为 `Allocator.init` 回调 | 待补 | 待完成 |
 | 73 | 类型与接口边界 | 泛型实参推断、关联类型/嵌套 Self 动态分发、泛型函数体 `Self.Item`、泛型/comptime 静态方法、赋值与参数元组解构、迭代器协议泛型集成 | 待补 | 待完成 |
 | 74 | C 互操作与底层能力 | extern 可变参数/结构体 C ABI/函数值/方法、内联汇编操作数、内部函数跨模块 ABI、完整 DWARF 调试信息 | 待补 | 待完成 |
-| 75 | 标准库与运行时增强 | `std.iter` 组合子扩展、容器/字符串/IO/时间/网络、线程任务异步增强、wasm/freestanding 限制 | 待补 | 待完成 |
+| 75 | 标准库与运行时增强 | `std.iter` 组合子扩展、容器/字符串/IO/时间/网络、线程任务异步增强、wasm/freestanding 限制 | `e2e: std.iter map take and skip`（75a 已覆盖 map/take/skip） | 进行中 |
 
 ## 怎么跑
 
@@ -215,7 +215,7 @@ fn main() void {
 
 - 类型：`void`、`bool`、`i8..i128`、`u8..u128`、`usize`、`isize`、`f16/f32/f64/f128`、`[]const u8`、`[N]T`、`[]T`/`[]const T`、`*T`/`*const T`、函数类型 `fn(T1, T2) R`、元组类型 `(T1, T2)`、命名结构体、错误集 `error{...}` / `A | B`、`Result(T, E)`、`Optional(T)`、`interface` 类型。
 - 函数值：函数字面量 `fn(x: T) R { ... }` 与具名函数名可赋给变量、作为参数/返回值并通过变量或参数调用；函数字面量可按值捕获外层局部变量，支持嵌套闭包、逃逸返回与通过变量名自递归；泛型函数可用显式类型实参 `f(T)` 生成函数值；`Optional.unwrapOr`/`Optional.map`、`Result.map`/`Result.map_err`/`Result.or_else`/`Result.context` 组合子（`or_else` 接受 `fn(E) Result(T, F)`，`context` 以给定错误值替换错误）。
-- 迭代器组合：`std.iter.zip(a, b)` 产出 `(A, B)` 元组（长度取较短者），`std.iter.enumerate(src)` 产出 `(usize, T)` 元组，`std.iter.filter(src, pred)` 按 `fn(T) bool` 过滤；源支持数组、切片、字符串、整数范围 `a..b`、带 `iterate`/`next` 协议的自定义迭代器与组合子结果，结果可存入变量或直接用于 `for`，元组用 `.0`/`.1` 访问。
+- 迭代器组合：`std.iter.zip(a, b)` 产出 `(A, B)` 元组（长度取较短者），`std.iter.enumerate(src)` 产出 `(usize, T)` 元组，`std.iter.filter(src, pred)` 按 `fn(T) bool` 过滤，`std.iter.map(src, f)` 映射为 `fn(T) U`（`U` 非 `void`），`std.iter.take(src, n)` 取前 `n` 个元素，`std.iter.skip(src, n)` 跳过前 `n` 个元素；源支持数组、切片、字符串、整数范围 `a..b`、带 `iterate`/`next` 协议的自定义迭代器与组合子结果，结果可存入变量或直接用于 `for`，元组用 `.0`/`.1` 访问。
 - 元组：类型 `(T1, T2)` 与字面量 `(e1, e2, ...)` / 位置复合字面量 `. { e1, e2, ... }`；在期望元组类型位置逐元素检查字段类型，支持赋值、传参、返回、嵌套与 `.0`/`.1` 访问。
 - 线程与任务：`std.thread.spawn(worker, args)` 通过函数值启动 OS 线程并返回 `Result(Thread, ThreadError)`，`Thread.join()` 等待结束并返回 `Result(void, ThreadError)`；`std.task.spawn` 接受返回 `Result(T, E)` 的 worker，`Task.join()` 返回 `Result(T, TaskError)`（`TaskError = error{SpawnFailed}`）并传播 worker 成功值；具名函数可直接作为函数值传入。
 - 同步：`std.sync.Mutex` 支持 `std.sync.Mutex.init()`、`lock()`、`unlock()`、`tryLock()`（非阻塞返回 `bool`）、`deinit()`，可作为 `std.sync.Mutex`/`*std.sync.Mutex` 参数类型在多个线程间共享；`std.sync.Atomic(T)`（整数位宽 ≤128 或 f16/f32/f64，128 位经全局自旋锁）支持 `init`、`load`、`store`、`fetchAdd`、`fetchSub`、`swap`、`fetchAnd`、`fetchOr`、`fetchXor`、`cmpxchg`（返回 `(bool, T)`），可跨线程共享。

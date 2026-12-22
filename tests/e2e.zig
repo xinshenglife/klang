@@ -7642,3 +7642,48 @@ test "e2e: comptime control flow and generic calls" {
     try std.testing.expectEqualStrings("", res.stderr);
     try std.testing.expectEqualStrings("10\n20\n20\n30\n10\n", try normalizeNewlines(arena, res.stdout));
 }
+
+test "e2e: std.iter map take and skip" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\fn double(n: i32) i32 {
+        \\    return n * 2
+        \\}
+        \\fn even(n: i32) bool {
+        \\    return n % 2 == 0
+        \\}
+        \\fn main() void {
+        \\    const arr: [5]i32 = .{ 1, 2, 3, 4, 5 }
+        \\    var total: i32 = 0
+        \\    for std.iter.map(arr, double) as v: i32 {
+        \\        total += v
+        \\    }
+        \\    std.io.println(total)
+        \\    for std.iter.take(arr, 3) as v: i32 {
+        \\        std.io.println(v)
+        \\    }
+        \\    for std.iter.skip(arr, 3) as v: i32 {
+        \\        std.io.println(v)
+        \\    }
+        \\    for std.iter.map(std.iter.filter(arr, even), double) as v: i32 {
+        \\        std.io.println(v)
+        \\    }
+        \\    for std.iter.take(std.iter.skip(arr, 1), 2) as v: i32 {
+        \\        std.io.println(v)
+        \\    }
+        \\}
+        \\
+    ;
+    try writeProject(&tmp, src);
+    const res = try runKlang(arena, tmp.dir, &.{"run"});
+    defer gpa.free(res.stdout);
+    defer gpa.free(res.stderr);
+    try expectExit(res, 0);
+    try std.testing.expectEqualStrings("", res.stderr);
+    try std.testing.expectEqualStrings("30\n1\n2\n3\n4\n5\n4\n8\n2\n3\n", try normalizeNewlines(arena, res.stdout));
+}

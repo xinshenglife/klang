@@ -49,7 +49,7 @@ pub const FuncType = struct {
     ret: Type,
 };
 
-pub const IterKind = enum { zip, enumerate, filter };
+pub const IterKind = enum { zip, enumerate, filter, map, take, skip };
 
 pub const IterSourceKind = enum { slice, range, custom };
 
@@ -369,6 +369,9 @@ pub const CallTarget = union(enum) {
     iter_zip,
     iter_enumerate,
     iter_filter,
+    iter_map,
+    iter_take,
+    iter_skip,
     iter_self,
     iter_next: *const IterInfo,
     thread_spawn,
@@ -3677,7 +3680,10 @@ pub const Sema = struct {
                 if (std.mem.eql(u8, name, "zip")) return self.checkIterZip(expr, args);
                 if (std.mem.eql(u8, name, "enumerate")) return self.checkIterEnumerate(expr, args);
                 if (std.mem.eql(u8, name, "filter")) return self.checkIterFilter(expr, args);
-                return self.fail(expr.loc, "std.iter has no method '{s}' (supported: zip, enumerate, filter)", .{name});
+                if (std.mem.eql(u8, name, "map")) return self.checkIterMap(expr, args);
+                if (std.mem.eql(u8, name, "take")) return self.checkIterTake(expr, args);
+                if (std.mem.eql(u8, name, "skip")) return self.checkIterSkip(expr, args);
+                return self.fail(expr.loc, "std.iter has no method '{s}' (supported: zip, enumerate, filter, map, take, skip)", .{name});
             }
             if (rf.base.kind == .ident and std.mem.eql(u8, rf.base.kind.ident, "std") and std.mem.eql(u8, rf.name, "io")) {
                 if (std.mem.eql(u8, name, "println") or std.mem.eql(u8, name, "print")) {
@@ -4801,9 +4807,13 @@ pub const Sema = struct {
         if (kind == .enumerate) {
             extra_field = fields.items.len;
             try fields.append(self.allocator, .{ .name = "pos", .ty = try self.allocType(usize_ty) });
-        } else if (kind == .filter) {
+        } else if (kind == .filter or kind == .map) {
             extra_field = fields.items.len;
-            try fields.append(self.allocator, .{ .name = "pred", .ty = try self.allocType(pred_ty.?) });
+            try fields.append(self.allocator, .{ .name = if (kind == .filter) "pred" else "map_fn", .ty = try self.allocType(pred_ty.?) });
+        } else if (kind == .take or kind == .skip) {
+            extra_field = fields.items.len;
+            const i64_ty = Type{ .int = .{ .signed = true, .bits = 64 } };
+            try fields.append(self.allocator, .{ .name = "remaining", .ty = try self.allocType(i64_ty) });
         }
         const info = try self.allocator.create(StructInfo);
         info.* = .{ .name = name, .fields = try fields.toOwnedSlice(self.allocator), .loc = .{ .line = 1, .col = 1 }, .file_id = 0, .is_pub = true };
@@ -5218,6 +5228,54 @@ pub const Sema = struct {
         const iter_ty = try self.makeIterType(.filter, sa, null, ft_val, sa.info.elem.*);
         try self.checked.call_targets.put(self.allocator, expr, .iter_filter);
         return iter_ty;
+    }
+
+    fn checkIterMap(self: *Sema, expr: *const ast.Expr, args: []const *ast.Expr) error{ Semantic, OutOfMemory }!Type {
+        if (args.len != 2) return self.fail(expr.loc, "'std.iter.map' expects 2 arguments, found {d}", .{args.len});
+        const sa = (try self.resolveIterSource(args[0])) orelse {
+            const d = try self.typeDesc(self.checked.exprType(args[0]));
+            return self.fail(args[0].loc, "'std.iter.map' expects an array, slice, or string argument, found '{s}'", .{d});
+        };
+        const ft_val = try self.checkExpr(args[1], null);
+        if (ft_val != .func_t) {
+            const d = try self.typeDesc(ft_val);
+            return self.fail(args[1].loc, "'std.iter.map' requires a function value as second argument, found '{s}'", .{d});
+        }
+        const ft = ft_val.func_t;
+        if (ft.params.len != 1 or !ft.params[0].eql(sa.info.elem.*)) {
+            const d1 = try self.typeDesc(sa.info.elem.*);
+            return self.fail(args[1].loc, "'std.iter.map' function must take exactly one argument of type '{s}'", .{d1});
+        }
+        if (ft.ret == .void) {
+            return self.fail(args[1].loc, "'std.iter.map' function must not return 'void'", .{});
+        }
+        const iter_ty = try self.makeIterType(.map, sa, null, ft_val, ft.ret);
+        try self.checked.call_targets.put(self.allocator, expr, .iter_map);
+        return iter_ty;
+    }
+
+    fn checkIterCountOp(self: *Sema, expr: *const ast.Expr, args: []const *ast.Expr, name: []const u8, kind: IterKind) error{ Semantic, OutOfMemory }!Type {
+        if (args.len != 2) return self.fail(expr.loc, "'std.iter.{s}' expects 2 arguments, found {d}", .{ name, args.len });
+        const sa = (try self.resolveIterSource(args[0])) orelse {
+            const d = try self.typeDesc(self.checked.exprType(args[0]));
+            return self.fail(args[0].loc, "'std.iter.{s}' expects an array, slice, or string argument, found '{s}'", .{ name, d });
+        };
+        const count_ty = try self.checkExpr(args[1], null);
+        if (count_ty != .int) {
+            const d = try self.typeDesc(count_ty);
+            return self.fail(args[1].loc, "'std.iter.{s}' count must be an integer, found '{s}'", .{ name, d });
+        }
+        const iter_ty = try self.makeIterType(kind, sa, null, null, sa.info.elem.*);
+        try self.checked.call_targets.put(self.allocator, expr, if (kind == .take) .iter_take else .iter_skip);
+        return iter_ty;
+    }
+
+    fn checkIterTake(self: *Sema, expr: *const ast.Expr, args: []const *ast.Expr) error{ Semantic, OutOfMemory }!Type {
+        return self.checkIterCountOp(expr, args, "take", .take);
+    }
+
+    fn checkIterSkip(self: *Sema, expr: *const ast.Expr, args: []const *ast.Expr) error{ Semantic, OutOfMemory }!Type {
+        return self.checkIterCountOp(expr, args, "skip", .skip);
     }
 
     fn checkAllocatorDupe(self: *Sema, expr: *const ast.Expr, args: []const *ast.Expr) error{ Semantic, OutOfMemory }!Type {
