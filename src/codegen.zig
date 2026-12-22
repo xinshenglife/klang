@@ -99,6 +99,13 @@ const Gen = struct {
     next_tramp_id: usize = 0,
     iface_tramp_counter: usize = 0,
     dbg_id: usize = 0,
+    file_names: []const []const u8 = &.{},
+    cur_file_id: u32 = 0,
+    dbg_locs: std.ArrayList(DbgLoc) = .empty,
+    dbg_loc_map: std.AutoHashMapUnmanaged(u64, usize) = .empty,
+    dbg_vars: std.ArrayList(DbgVar) = .empty,
+    dbg_types: std.ArrayList(DbgType) = .empty,
+    dbg_declares: std.ArrayList(u8) = .empty,
     lto: bool = false,
     windows: bool = false,
     ptr_bits: u8 = @bitSizeOf(usize),
@@ -117,6 +124,63 @@ const Gen = struct {
 
     fn emit(self: *Gen, comptime fmt: []const u8, args: anytype) !void {
         try self.body.print(self.allocator, fmt, args);
+    }
+
+    const DbgLoc = struct { line: u32, col: u32, file_id: u32, scope_id: usize };
+    const DbgVar = struct { name: []const u8, scope_id: usize, file_id: u32, line: u32, col: u32, type_id: usize, id: usize };
+    const DbgType = struct { name: []const u8, bits: u32, encoding: u32, id: usize };
+
+    fn getDebugLocId(self: *Gen, scope_id: usize, file_id: u32, loc: ast.Loc) !usize {
+        const key: u64 = (@as(u64, @intCast(scope_id)) << 40) | (@as(u64, file_id & 0xff) << 32) | (@as(u64, loc.line & 0xffff) << 16) | @as(u64, loc.col & 0xffff);
+        if (self.dbg_loc_map.get(key)) |idx| return 5000 + idx;
+        const idx = self.dbg_locs.items.len;
+        try self.dbg_locs.append(self.allocator, .{ .line = loc.line, .col = loc.col, .file_id = file_id, .scope_id = scope_id });
+        try self.dbg_loc_map.put(self.allocator, key, idx);
+        return 5000 + idx;
+    }
+
+    fn markDebugLoc(self: *Gen, loc: ast.Loc) !void {
+        if (self.dbg_id == 0) return;
+        const id = try self.getDebugLocId(self.dbg_id, self.cur_file_id, loc);
+        try self.body.print(self.allocator, "; __klang_dbg {d}\n", .{id});
+    }
+
+    fn getDebugTypeId(self: *Gen, ty: Type) !usize {
+        const lt = try self.llvmTypeAlloc(ty);
+        const bits: u32 = switch (ty) {
+            .int => |it| it.bits,
+            .bool_t => 1,
+            .float => |ft| ft.bits,
+            .slice, .str => @as(u32, self.ptr_bits) * 2,
+            .pointer, .func_t, .interface_t => self.ptr_bits,
+            else => 64,
+        };
+        const enc: u32 = switch (ty) {
+            .int => |it| if (it.signed) 5 else 7,
+            .bool_t => 2,
+            .float => 4,
+            else => 7,
+        };
+        const id = 4000 + self.dbg_types.items.len;
+        try self.dbg_types.append(self.allocator, .{ .name = lt, .bits = bits, .encoding = enc, .id = id });
+        return id;
+    }
+
+    fn addDebugVar(self: *Gen, name: []const u8, ty: Type, alloca_name: []const u8, loc: ast.Loc) !void {
+        if (self.dbg_id == 0) return;
+        const type_id = try self.getDebugTypeId(ty);
+        const id = 6000 + self.dbg_vars.items.len;
+        try self.dbg_vars.append(self.allocator, .{
+            .name = name,
+            .scope_id = self.dbg_id,
+            .file_id = self.cur_file_id,
+            .line = loc.line,
+            .col = loc.col,
+            .type_id = type_id,
+            .id = id,
+        });
+        const loc_id = try self.getDebugLocId(self.dbg_id, self.cur_file_id, loc);
+        try self.dbg_declares.print(self.allocator, "  call void @llvm.dbg.declare(metadata ptr {s}, metadata !{d}, metadata !DIExpression()), !dbg !{d}\n", .{ alloca_name, id, loc_id });
     }
 
     fn emitGlobal(self: *Gen, comptime fmt: []const u8, args: anytype) !void {
@@ -918,6 +982,7 @@ const Gen = struct {
     }
 
     fn genStmt(self: *Gen, stmt: *const ast.Stmt) anyerror!bool {
+        try self.markDebugLoc(stmt.loc);
         switch (stmt.kind) {
             .var_decl => |d| {
                 const ty = self.checked.decl_types.get(stmt).?;
@@ -932,6 +997,7 @@ const Gen = struct {
                     try self.emit("  store {s} {s}, ptr {s}\n", .{ lt, val.repr, alloca_name });
                 }
                 if (!is_func_lit) try self.bindVar(d.name, .{ .alloca = alloca_name, .ty = ty });
+                if (!self.isCapturedName(d.name)) try self.addDebugVar(d.name, ty, alloca_name, stmt.loc);
                 return false;
             },
             .assign => |a| {
@@ -2155,6 +2221,7 @@ const Gen = struct {
     }
 
     fn genExpr(self: *Gen, expr: *const ast.Expr) anyerror!Val {
+        try self.markDebugLoc(expr.loc);
         switch (expr.kind) {
             .int_lit => |raw| {
                 const ty = self.checked.exprType(expr);
@@ -3188,7 +3255,7 @@ const Gen = struct {
     }
 
     fn emitUserCall(self: *Gen, f: *const sema.FuncInfo, arg_str: []const u8) !Val {
-        const full = if (f.is_extern or std.mem.eql(u8, f.name, "main"))
+        const full = if ((f.is_extern and !f.is_extern_klang) or std.mem.eql(u8, f.name, "main"))
             arg_str
         else if (arg_str.len == 0)
             "ptr null"
@@ -7093,6 +7160,9 @@ const Gen = struct {
         self.val_counter = 0;
         self.label_counter = 0;
         self.current_label = "entry";
+        self.cur_file_id = func.file_id;
+        self.dbg_declares.clearRetainingCapacity();
+        try self.markDebugLoc(func.loc);
         self.is_main = std.mem.eql(u8, func.name, "main");
         self.current_ret = info.ret;
         self.last_switch_diverged = false;
@@ -7117,6 +7187,7 @@ const Gen = struct {
                 const alloca_name = try self.newAlloca(lt);
                 try self.allocas.print(self.allocator, "  store {s} %arg.{d}, ptr {s}\n", .{ lt, i, alloca_name });
                 try self.bindVar(param.name, .{ .alloca = alloca_name, .ty = info.params[i] });
+                try self.addDebugVar(param.name, info.params[i], alloca_name, param.loc);
             }
         }
 
@@ -7168,19 +7239,27 @@ const Gen = struct {
         }
         try self.funcs.appendSlice(self.allocator, self.allocas.items);
         if (self.dbg_id != 0) {
+            try self.funcs.appendSlice(self.allocator, self.dbg_declares.items);
             var patched: std.ArrayList(u8) = .empty;
             const text = self.body.items;
             var start: usize = 0;
+            var cur_loc_id: usize = 5000;
             while (start < text.len) {
                 const end = std.mem.indexOfScalarPos(u8, text, start, '\n') orelse text.len;
                 const line = text[start..end];
-                const is_call = std.mem.indexOf(u8, line, "call ") != null and
+                if (std.mem.startsWith(u8, line, "; __klang_dbg ")) {
+                    cur_loc_id = std.fmt.parseInt(usize, line[14..], 10) catch cur_loc_id;
+                    start = end + 1;
+                    continue;
+                }
+                const is_inst = std.mem.startsWith(u8, line, "  ") and
+                    line.len > 0 and
+                    !std.mem.endsWith(u8, line, ":") and
                     std.mem.indexOf(u8, line, "!dbg") == null and
-                    std.mem.indexOf(u8, line, "asm ") == null and
                     !std.mem.startsWith(u8, line, ";");
-                if (is_call) {
-                    try patched.print(self.allocator, "{s}, !dbg !{d}", .{ line, 1000 + self.dbg_id });
-                } else {
+                if (is_inst) {
+                    try patched.print(self.allocator, "{s}, !dbg !{d}", .{ line, cur_loc_id });
+                } else if (!std.mem.startsWith(u8, line, ";")) {
                     try patched.appendSlice(self.allocator, line);
                 }
                 if (end < text.len) try patched.append(self.allocator, '\n');
@@ -7202,8 +7281,9 @@ const Gen = struct {
         }
         try self.funcs.appendSlice(self.allocator, ") {\nentry:\n");
         var call_args: std.ArrayList(u8) = .empty;
+        if (f.is_extern_klang) try call_args.appendSlice(self.allocator, "ptr %env");
         for (f.params, 0..) |_, pi| {
-            if (pi > 0) try call_args.appendSlice(self.allocator, ", ");
+            if (call_args.items.len > 0) try call_args.appendSlice(self.allocator, ", ");
             const plt = try self.llvmTypeAlloc(f.params[pi]);
             try call_args.print(self.allocator, "{s} %arg.{d}", .{ plt, pi });
         }
@@ -7223,17 +7303,22 @@ fn isBuiltinRuntimeSymbol(name: []const u8) bool {
     return false;
 }
 
-pub fn emit(allocator: std.mem.Allocator, checked: *const sema.Checked, program: *const ast.Program, source_name: []const u8, lto: bool, windows: bool, ptr_bits: u8) ![]u8 {
+pub fn emit(allocator: std.mem.Allocator, checked: *const sema.Checked, program: *const ast.Program, source_name: []const u8, lto: bool, windows: bool, ptr_bits: u8, file_names: []const []const u8) ![]u8 {
     _ = program;
-    var gen = Gen{ .allocator = allocator, .checked = checked, .lto = lto, .windows = windows, .ptr_bits = ptr_bits };
+    var gen = Gen{ .allocator = allocator, .checked = checked, .lto = lto, .windows = windows, .ptr_bits = ptr_bits, .file_names = file_names };
     try gen.emitStructDefs();
     try gen.emitInterfaceSupport();
     for (checked.funcs) |f| {
         if (f.is_extern and !f.is_extern_export and !isBuiltinRuntimeSymbol(f.symbol)) {
             const rt = try gen.llvmTypeAlloc(f.ret);
             try gen.funcs.print(allocator, "declare {s} @{s}(", .{ rt, f.symbol });
+            var first_param = true;
+            if (f.is_extern_klang) {
+                try gen.funcs.appendSlice(allocator, "ptr");
+                first_param = false;
+            }
             for (f.params, 0..) |pt, pi| {
-                if (pi > 0) try gen.funcs.appendSlice(allocator, ", ");
+                if (!first_param or pi > 0) try gen.funcs.appendSlice(allocator, ", ");
                 const plt = try gen.llvmTypeAlloc(pt);
                 try gen.funcs.print(allocator, "{s}", .{plt});
             }
@@ -7705,7 +7790,7 @@ pub fn emit(allocator: std.mem.Allocator, checked: *const sema.Checked, program:
     try out.print(allocator, "; Generated by klang 0.1.0-dev\nsource_filename = \"{s}\"\n\n", .{source_name});
     try out.appendSlice(allocator, "%klang.str = type { ptr, i64 }\n%klang.slice = type { ptr, i64 }\n\n");
     try out.appendSlice(allocator, gen.globals.items);
-    try out.appendSlice(allocator, "\ndeclare i32 @printf(ptr, ...)\ndeclare i32 @puts(ptr)\ndeclare i32 @putchar(i32)\ndeclare void @exit(i32)\ndeclare ptr @malloc(i64)\ndeclare ptr @realloc(ptr, i64)\ndeclare void @free(ptr)\ndeclare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)\ndeclare void @llvm.memmove.p0.p0.i64(ptr, ptr, i64, i1)\ndeclare i32 @pthread_create(ptr, ptr, ptr, ptr)\n");
+    try out.appendSlice(allocator, "\ndeclare i32 @printf(ptr, ...)\ndeclare i32 @puts(ptr)\ndeclare i32 @putchar(i32)\ndeclare void @exit(i32)\ndeclare ptr @malloc(i64)\ndeclare ptr @realloc(ptr, i64)\ndeclare void @free(ptr)\ndeclare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)\ndeclare void @llvm.memmove.p0.p0.i64(ptr, ptr, i64, i1)\ndeclare void @llvm.dbg.declare(metadata, metadata, metadata)\ndeclare i32 @pthread_create(ptr, ptr, ptr, ptr)\n");
     try out.print(allocator, "declare i32 @pthread_join({s}, ptr)\n", .{gen.pthreadType()});
     try out.appendSlice(allocator, "declare i32 @pthread_mutex_init(ptr, ptr)\ndeclare i32 @pthread_mutex_lock(ptr)\ndeclare i32 @pthread_mutex_unlock(ptr)\ndeclare i32 @pthread_mutex_destroy(ptr)\ndeclare i32 @pthread_mutex_trylock(ptr)\ndeclare i32 @pthread_cond_init(ptr, ptr)\ndeclare i32 @pthread_cond_wait(ptr, ptr)\ndeclare i32 @pthread_cond_signal(ptr)\ndeclare i32 @pthread_cond_broadcast(ptr)\ndeclare i32 @pthread_cond_destroy(ptr)\ndeclare ptr @calloc(i64, i64)\n");
     if (gen.windows) {
@@ -7724,10 +7809,25 @@ pub fn emit(allocator: std.mem.Allocator, checked: *const sema.Checked, program:
         \\!4 = !{i32 2, !"Debug Info Version", i32 3}
         \\
     );
+    for (gen.file_names, 0..) |fname, fi| {
+        if (fi == 0) continue;
+        try out.print(allocator, "!{d} = !DIFile(filename: \"{s}\", directory: \".\")\n", .{ 20000 + fi, fname });
+    }
     for (checked.func_asts, 0..) |func, i| {
         if (checked.funcs[i].is_extern and !checked.funcs[i].is_extern_export) continue;
-        try out.print(allocator, "!{d} = distinct !DISubprogram(name: \"{s}\", scope: !1, file: !0, line: 1, type: !2, scopeLine: 1, spFlags: DISPFlagDefinition, unit: !1, retainedNodes: !{{}})\n", .{ 10 + i, func.name });
-        try out.print(allocator, "!{d} = !DILocation(line: 1, column: 1, scope: !{d})\n", .{ 1000 + 10 + i, 10 + i });
+        const fid: usize = if (func.file_id == 0) 0 else 20000 + func.file_id;
+        const line: u32 = if (func.loc.line > 0) func.loc.line else 1;
+        try out.print(allocator, "!{d} = distinct !DISubprogram(name: \"{s}\", scope: !1, file: !{d}, line: {d}, type: !2, scopeLine: {d}, spFlags: DISPFlagDefinition, unit: !1, retainedNodes: !{{}})\n", .{ 10 + i, func.name, fid, line, line });
+    }
+    for (gen.dbg_types.items) |dt| {
+        try out.print(allocator, "!{d} = !DIBasicType(name: \"{s}\", size: {d}, encoding: {d})\n", .{ dt.id, dt.name, dt.bits, dt.encoding });
+    }
+    for (gen.dbg_locs.items, 0..) |dl, di| {
+        try out.print(allocator, "!{d} = !DILocation(line: {d}, column: {d}, scope: !{d})\n", .{ 5000 + di, dl.line, dl.col, dl.scope_id });
+    }
+    for (gen.dbg_vars.items) |dv| {
+        const fid: usize = if (dv.file_id == 0) 0 else 20000 + dv.file_id;
+        try out.print(allocator, "!{d} = !DILocalVariable(name: \"{s}\", scope: !{d}, file: !{d}, line: {d}, type: !{d})\n", .{ dv.id, dv.name, dv.scope_id, fid, dv.line, dv.type_id });
     }
     return out.toOwnedSlice(allocator);
 }

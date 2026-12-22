@@ -454,6 +454,7 @@ pub const FuncInfo = struct {
     is_pub: bool = false,
     is_extern: bool = false,
     is_extern_export: bool = false,
+    is_extern_klang: bool = false,
     is_varargs: bool = false,
 };
 
@@ -1576,7 +1577,14 @@ pub const Sema = struct {
                 if (func.is_comptime or func.static_owner != null) {
                     return self.fail(func.loc, "invalid extern function declaration '{s}'", .{func.name});
                 }
-                if (func.is_varargs) {
+                if (func.is_extern_klang) {
+                    if (func.is_varargs) {
+                        return self.fail(func.loc, "extern klang function '{s}' cannot be variadic", .{func.name});
+                    }
+                    if (func.is_extern_export) {
+                        return self.fail(func.loc, "extern klang function '{s}' cannot have a body", .{func.name});
+                    }
+                } else if (func.is_varargs) {
                     if (func.is_extern_export) {
                         return self.fail(func.loc, "variadic extern function '{s}' cannot have a body", .{func.name});
                     }
@@ -1621,6 +1629,7 @@ pub const Sema = struct {
                     .is_pub = func.is_pub,
                     .is_extern = true,
                     .is_extern_export = func.is_extern_export,
+                    .is_extern_klang = func.is_extern_klang,
                     .is_varargs = func.is_varargs,
                 });
                 try self.func_asts.append(self.allocator, func);

@@ -154,6 +154,7 @@ pub const Func = struct {
     static_owner: ?[]const u8 = null,
     is_extern: bool = false,
     is_extern_export: bool = false,
+    is_extern_klang: bool = false,
     is_varargs: bool = false,
 };
 

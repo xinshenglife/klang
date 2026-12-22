@@ -5399,10 +5399,12 @@ test "e2e: DWARF debug info generation" {
 
     try writeProject(&tmp,
         \\fn add(a: i32, b: i32) i32 {
-        \\    return a + b
+        \\    const sum: i32 = a + b
+        \\    return sum
         \\}
         \\fn main() void {
-        \\    std.io.println(add(2, 3))
+        \\    const result: i32 = add(2, 3)
+        \\    std.io.println(result)
         \\}
         \\
     );
@@ -5418,6 +5420,13 @@ test "e2e: DWARF debug info generation" {
     try expectContains(ir, "DICompileUnit(language: DW_LANG_C99");
     try expectContains(ir, "DISubprogram(name: \"main\"");
     try expectContains(ir, "define i32 @main() !dbg !");
+    try expectContains(ir, "!DILocalVariable(name: \"a\"");
+    try expectContains(ir, "!DILocalVariable(name: \"sum\"");
+    try expectContains(ir, "!DILocalVariable(name: \"result\"");
+    try expectContains(ir, "llvm.dbg.declare(metadata ptr");
+    try expectContains(ir, "!DILocation(line: 2, column:");
+    try expectContains(ir, "!DILocation(line: 6, column:");
+    try expectContains(ir, "DIBasicType(name: \"i32\"");
 
     const linux_res = try runKlang(arena, tmp.dir, &.{ "build", "-Dtarget=x86_64-linux" });
     defer gpa.free(linux_res.stdout);
@@ -8571,4 +8580,69 @@ test "e2e: generic inference static methods and nested Self dispatch" {
         \\
     ;
     try expectBuildError(arena, &tmp, unbound_assoc, "associated type 'Self.Item' is not determined");
+}
+
+test "e2e: internal klang function ABI across modules" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try writeNested(tmp.dir, "klang.mod", "module example.com/klib74\nversion v1.0.0\n");
+    try writeNested(tmp.dir, "lib.klang",
+        \\pub fn klang_add(a: i32, b: i32) i32 {
+        \\    return a + b
+        \\}
+        \\
+    );
+    const lib_res = try runKlang(arena, tmp.dir, &.{"build"});
+    defer gpa.free(lib_res.stdout);
+    defer gpa.free(lib_res.stderr);
+    try expectExit(lib_res, 0);
+    const lib_ir = try tmp.dir.readFileAlloc(io, ".klang/out/klib74.ll", arena, .limited(1 << 20));
+    try expectContains(lib_ir, "define i32 @klang_add(ptr %env, i32 %arg.0, i32 %arg.1)");
+
+    const lib_suffix = if (builtin.os.tag == .windows) ".lib" else ".a";
+    try tmp.dir.deleteFile(io, "lib.klang");
+    tmp.dir.deleteFile(io, "klang.lock") catch {};
+    try writeNested(tmp.dir, "klang.mod", "module example.com/kapp74\nversion v1.0.0\n");
+    try writeNested(tmp.dir, "build.klang", try std.fmt.allocPrint(arena,
+        \\fn main() void {{
+        \\    std.io.println("link-lib .klang/out/klib74{s}")
+        \\}}
+        \\
+    , .{lib_suffix}));
+    try writeNested(tmp.dir, "main.klang",
+        \\extern klang fn klang_add(a: i32, b: i32) i32
+        \\fn main() void {
+        \\    std.io.println(klang_add(3, 4))
+        \\    const f = klang_add
+        \\    std.io.println(f(5, 6))
+        \\}
+        \\
+    );
+    const app_res = try runKlang(arena, tmp.dir, &.{"run"});
+    defer gpa.free(app_res.stdout);
+    defer gpa.free(app_res.stderr);
+    try expectExit(app_res, 0);
+    try std.testing.expectEqualStrings("7\n11\n", try normalizeNewlines(arena, app_res.stdout));
+    const app_ir = try tmp.dir.readFileAlloc(io, ".klang/out/kapp74.ll", arena, .limited(1 << 20));
+    try expectContains(app_ir, "declare i32 @klang_add(ptr, i32, i32)");
+    try expectContains(app_ir, "call i32 @klang_add(ptr null, i32 3, i32 4)");
+
+    try writeNested(tmp.dir, "main.klang",
+        \\extern klang fn bad(a: i32) i32 {
+        \\    return a
+        \\}
+        \\fn main() void {
+        \\    std.io.println(bad(1))
+        \\}
+        \\
+    );
+    const bad_res = try runKlang(arena, tmp.dir, &.{"build"});
+    defer gpa.free(bad_res.stdout);
+    defer gpa.free(bad_res.stderr);
+    try expectExit(bad_res, 1);
+    try expectContains(bad_res.stderr, "cannot have a body");
 }

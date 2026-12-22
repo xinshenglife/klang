@@ -92,7 +92,7 @@ klang 是一门底层系统语言：显式优先，隐式付费。完整语言�
 | 71 | comptime 完整化 | 解释器支持 for/switch/defer/字符串/数组/结构体、comptime 调用泛型函数、comptime 值参数用于泛型类型、任意 comptime 数组长度 | `e2e: comptime control flow and generic calls`、`e2e: comptime strings and value params`、`e2e: comptime arrays and structs`、`e2e: comptime defer cleanup` | 已完成 |
 | 72 | 闭包与函数值增强 | 按引用捕获与可变捕获、捕获型闭包作为 `Allocator.init` 回调 | `e2e: closures by reference and mutable capture`（78 已完成实现） | 已完成 |
 | 73 | 类型与接口边界 | 泛型实参推断、关联类型/嵌套 Self 动态分发、泛型函数体 `Self.Item`、泛型/comptime 静态方法、赋值与参数元组解构、迭代器协议泛型集成 | `e2e: generic inference static methods and nested Self dispatch`、`e2e: generic interface constraints and associated type dispatch`、`e2e: generic iterator protocol and tuple destructuring` | 已完成 |
-| 74 | C 互操作与底层能力 | extern 可变参数/结构体 C ABI/函数值/方法、内联汇编操作数、内部函数跨模块 ABI、完整 DWARF 调试信息 | `e2e: extern variadic functions`（74a 已覆盖 extern 可变参数） | 进行中 |
+| 74 | C 互操作与底层能力 | extern 可变参数/结构体 C ABI/函数值/方法、内联汇编操作数、内部函数跨模块 ABI、完整 DWARF 调试信息 | `e2e: extern variadic functions`、`e2e: C ABI structs extern function values and asm operands`、`e2e: internal klang function ABI across modules`、`e2e: DWARF debug info generation` | 已完成 |
 | 75 | 标准库与运行时增强 | `std.iter` 组合子扩展、容器/字符串/IO/时间/网络、线程任务异步增强、wasm/freestanding 限制 | `e2e: std.iter map take and skip`（75a 已覆盖 map/take/skip） | 进行中 |
 | 76 | 泛型接口约束与关联类型动态分发 | `where T: GenericIface(args)` 泛型接口约束；接口关联类型 `Self.Item` 动态分发；动态接口值运行时具体类型/vtable 校验 | `e2e: generic interface constraints and associated type dispatch` | 已完成 |
 | 77 | 迭代器协议泛型化与元组解构扩展 | 泛型接口/关联类型参与 `for` 检查；赋值位置与函数参数位置元组解构（嵌套、`_`、可选类型注解） | `e2e: generic iterator protocol and tuple destructuring` | 已完成 |
@@ -144,7 +144,7 @@ cd ../concurrency && ../../zig-out/bin/klang run     # 输出 42 / 10 / ok
 
 增量编译与 LTO：`.klang/out/<name>.cache` 保存输入指纹（源文件、依赖模块、产物名、优化级别、目标、LTO 开关与链接库），产物齐全且未变化时跳过重编译与重链接；`-Dlto`/`-Dlto=true|false` 启用 LTO（非 `pub` 非 `extern` 函数 `internal` 链接、`default<O2/O3>,globaldce` 删除未使用函数并生成 `.klang/out/<name>.bc` bitcode）。
 
-调试信息：IR 输出包含 `!llvm.dbg.cu`、`!llvm.module.flags`（`Dwarf Version 4`、`Debug Info Version 3`）、`DICompileUnit`/`DIFile`/`DISubroutineType`/`DISubprogram` 与调用指令 `!dbg` 位置；ELF 目标（如 `-Dtarget=x86_64-linux`）的 `.obj` 包含 `.debug_info` 等 DWARF 段。
+调试信息：IR 输出包含 `!llvm.dbg.cu`、`!llvm.module.flags`（`Dwarf Version 4`、`Debug Info Version 3`）、`DICompileUnit`、按源文件生成的 `DIFile`、`DISubroutineType`、带实际文件/起始行号的 `DISubprogram`、按语句/表达式位置生成的 `DILocation`、`DIBasicType`、`DILocalVariable` 与 `llvm.dbg.declare` 局部变量声明；函数定义与指令附带 `!dbg` 位置；ELF 目标（如 `-Dtarget=x86_64-linux`）的 `.obj` 包含 `.debug_info` 等 DWARF 段。内部 klang 函数跨模块 ABI 支持库项目 `pub fn` 导出与消费项目 `extern klang fn` 声明调用（直接调用传 `ptr null` env，也可作函数值）。
 
 C 互操作与 ABI：`extern fn name(params) Ret` 声明 C ABI 外部函数（无隐藏 `env` 参数，支持基础类型与指针，支持末尾 `...` 可变参数并按 C 默认提升传递整数/浮点/指针实参，不可作函数值/方法/comptime/泛型）；`extern fn name(params) Ret { ... }` 导出 C ABI 函数供静态库跨模块链接消费；`asm("...")` 生成无操作数内联汇编；库产物 `.klang/out/<name>.lib`/`.a` 可通过其他项目 `build.klang` 的 `link-lib` 与 `extern fn` 声明链接调用。
 

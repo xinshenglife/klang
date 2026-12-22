@@ -204,7 +204,7 @@ fn compileParsed(arena: std.mem.Allocator, stderr: *Io.Writer, parsed: *const Pa
             return null;
         },
     };
-    return codegen.emit(arena, &s.checked, &parsed.program, parsed.file_names[0], lto, windows, ptr_bits) catch |err| switch (err) {
+    return codegen.emit(arena, &s.checked, &parsed.program, parsed.file_names[0], lto, windows, ptr_bits, parsed.file_names) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {
             try stderr.print("module: error: internal codegen failure: {s}\n", .{@errorName(err)});

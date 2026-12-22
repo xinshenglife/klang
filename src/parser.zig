@@ -194,10 +194,17 @@ pub const Parser = struct {
             }
             if (decl_tok.kind == .keyword_extern) {
                 _ = self.nextToken();
+                var extern_klang = false;
+                if (self.peek().kind == .identifier and std.mem.eql(u8, self.peek().lexeme, "klang")) {
+                    _ = self.nextToken();
+                    extern_klang = true;
+                }
                 if (self.peek().kind != .keyword_fn) {
                     return self.fail(locOf(self.peek()), "'extern' at top level must precede 'fn'");
                 }
-                try funcs.append(self.allocator, try self.parseFunc(is_pub, false, true));
+                var f = try self.parseFunc(is_pub, false, true);
+                f.is_extern_klang = extern_klang;
+                try funcs.append(self.allocator, f);
                 continue;
             }
             if (decl_tok.kind == .keyword_interface) {
