@@ -95,6 +95,7 @@ const Gen = struct {
     last_switch_diverged: bool = false,
     trampolines: std.ArrayList([]const u8) = .empty,
     next_tramp_id: usize = 0,
+    self_fn_init: ?struct { name: []const u8, alloca: []const u8 } = null,
 
     fn newTemp(self: *Gen) ![]const u8 {
         const id = self.val_counter;
@@ -147,7 +148,7 @@ const Gen = struct {
             .result_t => |r| try std.fmt.allocPrint(self.allocator, "{{ i8, {s}, {s} }}", .{ try self.payloadType(r.ok.*), try self.payloadType(r.err.*) }),
             .optional_t => |o| try std.fmt.allocPrint(self.allocator, "{{ i8, {s} }}", .{try self.payloadType(o.payload.*)}),
             .interface_t => |i| try std.fmt.allocPrint(self.allocator, "%klang.iface.{s}", .{i.name}),
-            .func_t => "ptr",
+            .func_t => "%klang.fn",
             .allocator => "%klang.allocator",
             .self_t => unreachable,
         };
@@ -155,6 +156,19 @@ const Gen = struct {
 
     fn emitStructDefs(self: *Gen) !void {
         try self.globals.appendSlice(self.allocator, "%klang.allocator = type { ptr, ptr, ptr, ptr }\n");
+        try self.globals.appendSlice(self.allocator, "%klang.fn = type { ptr, ptr }\n");
+        for (self.checked.funcs) |fi| {
+            if (self.checked.func_captures.get(fi.symbol)) |caps| {
+                if (caps.len > 0) {
+                    try self.globals.print(self.allocator, "%klang.env.{s} = type {{ ", .{fi.symbol});
+                    for (caps, 0..) |cap, ci| {
+                        if (ci > 0) try self.globals.appendSlice(self.allocator, ", ");
+                        try self.globals.appendSlice(self.allocator, try self.llvmTypeAlloc(cap.ty));
+                    }
+                    try self.globals.appendSlice(self.allocator, " }\n");
+                }
+            }
+        }
         for (self.checked.structs) |si| {
             if (si.fields.len == 0) {
                 try self.globals.print(self.allocator, "%struct.{s} = type {{}}\n", .{si.name});
@@ -202,12 +216,13 @@ const Gen = struct {
                 }
                 try self.funcs.appendSlice(self.allocator, ") {\nentry:\n");
                 var call_args: std.ArrayList(u8) = .empty;
+                try call_args.appendSlice(self.allocator, "ptr null");
                 switch (m.recv_kind) {
-                    .ptr, .ptr_const => try call_args.appendSlice(self.allocator, "ptr %data"),
+                    .ptr, .ptr_const => try call_args.appendSlice(self.allocator, ", ptr %data"),
                     .value => {
                         const clt = try self.llvmTypeAlloc(vt.concrete);
                         try self.funcs.print(self.allocator, "  %self = load {s}, ptr %data\n", .{clt});
-                        try call_args.print(self.allocator, "{s} %self", .{clt});
+                        try call_args.print(self.allocator, ", {s} %self", .{clt});
                     },
                 }
                 for (m.params, 0..) |pt, pi| {
@@ -482,13 +497,18 @@ const Gen = struct {
                 const ty = self.checked.decl_types.get(stmt).?;
                 const lt = try self.llvmTypeAlloc(ty);
                 const alloca_name = try self.newAlloca(lt);
+                const is_func_lit = d.init.kind == .func_lit;
+                if (is_func_lit) try self.bindVar(d.name, .{ .alloca = alloca_name, .ty = ty });
+                const prev_self = self.self_fn_init;
+                if (is_func_lit) self.self_fn_init = .{ .name = d.name, .alloca = alloca_name };
                 if (d.init.kind == .composite and !(ty == .slice or ty == .str)) {
                     try self.genCompositeInto(d.init, alloca_name);
                 } else {
                     const val = try self.genArgVal(d.init, ty);
                     try self.emit("  store {s} {s}, ptr {s}\n", .{ lt, val.repr, alloca_name });
                 }
-                try self.bindVar(d.name, .{ .alloca = alloca_name, .ty = ty });
+                self.self_fn_init = prev_self;
+                if (!is_func_lit) try self.bindVar(d.name, .{ .alloca = alloca_name, .ty = ty });
                 return false;
             },
             .assign => |a| {
@@ -908,7 +928,7 @@ const Gen = struct {
                     }
                     const ret_lt = try self.llvmTypeAlloc(src.iter_ty);
                     const t = try self.newTemp();
-                    try self.emit("  {s} = call {s} @{s}({s} {s})\n", .{ t, ret_lt, src.iterate_symbol, param_lt, recv_repr });
+                    try self.emit("  {s} = call {s} @{s}(ptr null, {s} {s})\n", .{ t, ret_lt, src.iterate_symbol, param_lt, recv_repr });
                     it_val = .{ .repr = t, .ty = src.iter_ty };
                 } else {
                     it_val = try self.genExpr(arg);
@@ -952,7 +972,7 @@ const Gen = struct {
                     },
                 }
                 const res = try self.newTemp();
-                try self.emit("  {s} = call {s} @{s}({s} {s})\n", .{ res, opt_lt, src.next_symbol, param_lt, recv_repr });
+                try self.emit("  {s} = call {s} @{s}(ptr null, {s} {s})\n", .{ res, opt_lt, src.next_symbol, param_lt, recv_repr });
                 return .{ .repr = res, .ty = opt_ty };
             },
             .slice => {
@@ -1159,11 +1179,10 @@ const Gen = struct {
                 const predp = try self.newTemp();
                 try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i32 {d}\n", .{ predp, struct_lt, base_ptr, ii.extra_field });
                 const pred = try self.newTemp();
-                try self.emit("  {s} = load ptr, ptr {s}\n", .{ pred, predp });
+                try self.emit("  {s} = load %klang.fn, ptr {s}\n", .{ pred, predp });
                 const a_elem_lt = try self.payloadType(ii.a.elem.*);
-                const keep = try self.newTemp();
-                try self.emit("  {s} = call i1 {s}({s} {s})\n", .{ keep, pred, a_elem_lt, a_val });
-                try self.emit("  br i1 {s}, label %{s}, label %{s}\n", .{ keep, some_lbl, loop_lbl });
+                const keep_val = try self.invokeFnValue(pred, try std.fmt.allocPrint(self.allocator, "{s} {s}", .{ a_elem_lt, a_val }), .bool_t);
+                try self.emit("  br i1 {s}, label %{s}, label %{s}\n", .{ keep_val.repr, some_lbl, loop_lbl });
                 self.startBlock(some_lbl);
                 const r0 = try self.newTemp();
                 try self.emit("  {s} = insertvalue {s} zeroinitializer, i8 1, 0\n", .{ r0, out_lt });
@@ -1283,13 +1302,15 @@ const Gen = struct {
         const out_lt = try self.llvmTypeAlloc(out_elem);
         const fv = try self.genExpr(args[1]);
         const state = try self.emitAsyncStateInit();
-        const ctx_lt = try std.fmt.allocPrint(self.allocator, "{{ ptr, {s}, ptr }}", .{recv_lt});
+        const ctx_lt = try std.fmt.allocPrint(self.allocator, "{{ %klang.fn, {s}, ptr }}", .{recv_lt});
         const tramp_name = try std.fmt.allocPrint(self.allocator, "__klang.async.tramp.{d}", .{self.next_tramp_id});
         self.next_tramp_id += 1;
         var tr: std.ArrayList(u8) = .empty;
         try tr.print(self.allocator, "define ptr @{s}(ptr %ctx) {{\nentry:\n", .{tramp_name});
         try tr.print(self.allocator, "  %fnp = getelementptr {s}, ptr %ctx, i32 0, i32 0\n", .{ctx_lt});
-        try tr.appendSlice(self.allocator, "  %fn = load ptr, ptr %fnp\n");
+        try tr.appendSlice(self.allocator, "  %fnv = load %klang.fn, ptr %fnp\n");
+        try tr.appendSlice(self.allocator, "  %fn = extractvalue %klang.fn %fnv, 0\n");
+        try tr.appendSlice(self.allocator, "  %env = extractvalue %klang.fn %fnv, 1\n");
         try tr.print(self.allocator, "  %futp = getelementptr {s}, ptr %ctx, i32 0, i32 1\n", .{ctx_lt});
         try tr.print(self.allocator, "  %fut = load {s}, ptr %futp\n", .{recv_lt});
         try tr.print(self.allocator, "  %stp = getelementptr {s}, ptr %ctx, i32 0, i32 2\n", .{ctx_lt});
@@ -1309,7 +1330,7 @@ const Gen = struct {
         try tr.appendSlice(self.allocator, "  %newcell = call ptr @malloc(i64 %bytes)\n");
         try tr.appendSlice(self.allocator, "  %isok = icmp eq i8 %tag, 0\n");
         try tr.appendSlice(self.allocator, "  br i1 %isok, label %ok, label %err\nok:\n");
-        try tr.print(self.allocator, "  %mapped = call {s} %fn({s} %val)\n", .{ out_lt, in_lt });
+        try tr.print(self.allocator, "  %mapped = call {s} %fn(ptr %env, {s} %val)\n", .{ out_lt, in_lt });
         try tr.print(self.allocator, "  %nf0 = getelementptr {s}, ptr %newcell, i32 0, i32 0\n", .{out_cell_lt});
         try tr.appendSlice(self.allocator, "  store i8 0, ptr %nf0\n");
         try tr.print(self.allocator, "  %nf1 = getelementptr {s}, ptr %newcell, i32 0, i32 1\n", .{out_cell_lt});
@@ -1330,7 +1351,7 @@ const Gen = struct {
         try self.emit("  {s} = call ptr @malloc(i64 {s})\n", .{ ctx, bytes });
         const fp = try self.newTemp();
         try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i32 0\n", .{ fp, ctx_lt, ctx });
-        try self.emit("  store ptr {s}, ptr {s}\n", .{ fv.repr, fp });
+        try self.emit("  store %klang.fn {s}, ptr {s}\n", .{ fv.repr, fp });
         const futp = try self.newTemp();
         try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i32 1\n", .{ futp, ctx_lt, ctx });
         try self.emit("  store {s} {s}, ptr {s}\n", .{ recv_lt, recv_val.repr, futp });
@@ -1353,13 +1374,15 @@ const Gen = struct {
         const fv = try self.genExpr(args[1]);
         const f_ret_lt = try self.llvmTypeAlloc(self.checked.exprType(args[1]).func_t.ret);
         const state = try self.emitAsyncStateInit();
-        const ctx_lt = try std.fmt.allocPrint(self.allocator, "{{ ptr, {s}, ptr }}", .{recv_lt});
+        const ctx_lt = try std.fmt.allocPrint(self.allocator, "{{ %klang.fn, {s}, ptr }}", .{recv_lt});
         const tramp_name = try std.fmt.allocPrint(self.allocator, "__klang.async.tramp.{d}", .{self.next_tramp_id});
         self.next_tramp_id += 1;
         var tr: std.ArrayList(u8) = .empty;
         try tr.print(self.allocator, "define ptr @{s}(ptr %ctx) {{\nentry:\n", .{tramp_name});
         try tr.print(self.allocator, "  %fnp = getelementptr {s}, ptr %ctx, i32 0, i32 0\n", .{ctx_lt});
-        try tr.appendSlice(self.allocator, "  %fn = load ptr, ptr %fnp\n");
+        try tr.appendSlice(self.allocator, "  %fnv = load %klang.fn, ptr %fnp\n");
+        try tr.appendSlice(self.allocator, "  %fn = extractvalue %klang.fn %fnv, 0\n");
+        try tr.appendSlice(self.allocator, "  %env = extractvalue %klang.fn %fnv, 1\n");
         try tr.print(self.allocator, "  %futp = getelementptr {s}, ptr %ctx, i32 0, i32 1\n", .{ctx_lt});
         try tr.print(self.allocator, "  %fut = load {s}, ptr %futp\n", .{recv_lt});
         try tr.print(self.allocator, "  %stp = getelementptr {s}, ptr %ctx, i32 0, i32 2\n", .{ctx_lt});
@@ -1376,7 +1399,7 @@ const Gen = struct {
         try tr.print(self.allocator, "  %val = load {s}, ptr %c1\n", .{in_lt});
         try tr.appendSlice(self.allocator, "  %isok = icmp eq i8 %tag, 0\n");
         try tr.appendSlice(self.allocator, "  br i1 %isok, label %ok, label %err\nok:\n");
-        try tr.print(self.allocator, "  %inner = call {s} %fn({s} %val)\n", .{ f_ret_lt, in_lt });
+        try tr.print(self.allocator, "  %inner = call {s} %fn(ptr %env, {s} %val)\n", .{ f_ret_lt, in_lt });
         try tr.print(self.allocator, "  %ic = extractvalue {s} %inner, 0\n", .{f_ret_lt});
         try tr.print(self.allocator, "  %is2 = extractvalue {s} %inner, 2\n", .{f_ret_lt});
         try tr.appendSlice(self.allocator, "  %icell = call ptr @klang.async.resolve(ptr %ic, ptr %is2)\n");
@@ -1401,7 +1424,7 @@ const Gen = struct {
         try self.emit("  {s} = call ptr @malloc(i64 {s})\n", .{ ctx, bytes });
         const fp = try self.newTemp();
         try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i32 0\n", .{ fp, ctx_lt, ctx });
-        try self.emit("  store ptr {s}, ptr {s}\n", .{ fv.repr, fp });
+        try self.emit("  store %klang.fn {s}, ptr {s}\n", .{ fv.repr, fp });
         const futp = try self.newTemp();
         try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i32 1\n", .{ futp, ctx_lt, ctx });
         try self.emit("  store {s} {s}, ptr {s}\n", .{ recv_lt, recv_val.repr, futp });
@@ -1615,10 +1638,11 @@ const Gen = struct {
                 }
                 if (self.checked.lookupFunc(name)) |f| {
                     if (!f.is_method) {
-                        return .{
-                            .repr = try std.fmt.allocPrint(self.allocator, "@{s}", .{f.symbol}),
-                            .ty = self.checked.exprType(expr),
-                        };
+                        const t0 = try self.newTemp();
+                        try self.emit("  {s} = insertvalue %klang.fn zeroinitializer, ptr @{s}, 0\n", .{ t0, f.symbol });
+                        const t1 = try self.newTemp();
+                        try self.emit("  {s} = insertvalue %klang.fn {s}, ptr null, 1\n", .{ t1, t0 });
+                        return .{ .repr = t1, .ty = self.checked.exprType(expr) };
                     }
                 }
                 unreachable;
@@ -1693,10 +1717,47 @@ const Gen = struct {
             .if_expr => return self.genIfExpr(expr),
             .func_lit => {
                 const symbol = self.checked.func_lit_symbols.get(expr).?;
-                return .{
-                    .repr = try std.fmt.allocPrint(self.allocator, "@{s}", .{symbol}),
-                    .ty = self.checked.exprType(expr),
-                };
+                const result_ty = self.checked.exprType(expr);
+                const caps = self.checked.func_captures.get(symbol) orelse &[_]sema.Capture{};
+                var env_repr: []const u8 = "null";
+                var env_ty: []const u8 = "";
+                if (caps.len > 0) {
+                    env_ty = try std.fmt.allocPrint(self.allocator, "%klang.env.{s}", .{symbol});
+                    const size_ptr = try self.newTemp();
+                    try self.emit("  {s} = getelementptr {s}, ptr null, i32 1\n", .{ size_ptr, env_ty });
+                    const bytes = try self.newTemp();
+                    try self.emit("  {s} = ptrtoint ptr {s} to i64\n", .{ bytes, size_ptr });
+                    env_repr = try self.newTemp();
+                    try self.emit("  {s} = call ptr @malloc(i64 {s})\n", .{ env_repr, bytes });
+                    for (caps, 0..) |cap, ci| {
+                        const is_self = self.self_fn_init != null and std.mem.eql(u8, cap.name, self.self_fn_init.?.name);
+                        if (is_self) continue;
+                        const fp = try self.newTemp();
+                        try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i32 {d}\n", .{ fp, env_ty, env_repr, ci });
+                        const slot = self.lookupVar(cap.name).?;
+                        const clt = try self.llvmTypeAlloc(cap.ty);
+                        const cv = try self.newTemp();
+                        try self.emit("  {s} = load {s}, ptr {s}\n", .{ cv, clt, slot.alloca });
+                        try self.emit("  store {s} {s}, ptr {s}\n", .{ clt, cv, fp });
+                    }
+                }
+                const t0 = try self.newTemp();
+                try self.emit("  {s} = insertvalue %klang.fn zeroinitializer, ptr @{s}, 0\n", .{ t0, symbol });
+                const t1 = try self.newTemp();
+                try self.emit("  {s} = insertvalue %klang.fn {s}, ptr {s}, 1\n", .{ t1, t0, env_repr });
+                if (caps.len > 0) {
+                    if (self.self_fn_init) |sfi| {
+                        for (caps, 0..) |cap, ci| {
+                            if (std.mem.eql(u8, cap.name, sfi.name)) {
+                                const fp = try self.newTemp();
+                                try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i32 {d}\n", .{ fp, env_ty, env_repr, ci });
+                                try self.emit("  store %klang.fn {s}, ptr {s}\n", .{ t1, fp });
+                                break;
+                            }
+                        }
+                    }
+                }
+                return .{ .repr = t1, .ty = result_ty };
             },
             .tuple_lit => {
                 const ty = self.checked.exprType(expr);
@@ -2275,7 +2336,7 @@ const Gen = struct {
         self.startBlock(cu);
         const ctx = try self.allocatorField(alloc_repr, 0);
         const r = try self.newTemp();
-        try self.emit("  {s} = call {{ i8, ptr }} {s}(ptr {s}, i64 {s})\n", .{ r, fn_ptr, ctx, bytes });
+        try self.emit("  {s} = call {{ i8, ptr }} {s}(ptr null, ptr {s}, i64 {s})\n", .{ r, fn_ptr, ctx, bytes });
         const tag = try self.newTemp();
         try self.emit("  {s} = extractvalue {{ i8, ptr }} {s}, 0\n", .{ tag, r });
         const pay = try self.newTemp();
@@ -2309,7 +2370,7 @@ const Gen = struct {
         self.startBlock(cu);
         const ctx = try self.allocatorField(alloc_repr, 0);
         const r = try self.newTemp();
-        try self.emit("  {s} = call {{ i8, ptr }} {s}(ptr {s}, ptr {s}, i64 {s})\n", .{ r, fn_ptr, ctx, old_ptr, bytes });
+        try self.emit("  {s} = call {{ i8, ptr }} {s}(ptr null, ptr {s}, ptr {s}, i64 {s})\n", .{ r, fn_ptr, ctx, old_ptr, bytes });
         const tag = try self.newTemp();
         try self.emit("  {s} = extractvalue {{ i8, ptr }} {s}, 0\n", .{ tag, r });
         const pay = try self.newTemp();
@@ -2339,7 +2400,7 @@ const Gen = struct {
         try self.emit("  br label %{s}\n", .{done});
         self.startBlock(cu);
         const ctx = try self.allocatorField(alloc_repr, 0);
-        try self.emit("  call void {s}(ptr {s}, ptr {s})\n", .{ fn_ptr, ctx, ptr });
+        try self.emit("  call void {s}(ptr null, ptr {s}, ptr {s})\n", .{ fn_ptr, ctx, ptr });
         try self.emit("  br label %{s}\n", .{done});
         self.startBlock(done);
     }
@@ -2422,8 +2483,8 @@ const Gen = struct {
             },
             .func_value => |ft| {
                 const slot = self.lookupVar(callee).?;
-                const fptr = try self.newTemp();
-                try self.emit("  {s} = load ptr, ptr {s}\n", .{ fptr, slot.alloca });
+                const fv = try self.newTemp();
+                try self.emit("  {s} = load %klang.fn, ptr {s}\n", .{ fv, slot.alloca });
                 var buf: std.ArrayList(u8) = .empty;
                 for (args, 0..) |arg, i| {
                     if (i > 0) try buf.appendSlice(self.allocator, ", ");
@@ -2431,28 +2492,54 @@ const Gen = struct {
                     const lt = try self.llvmTypeAlloc(ft.params[i]);
                     try buf.print(self.allocator, "{s} {s}", .{ lt, val.repr });
                 }
-                if (ft.ret == .void) {
-                    try self.emit("  call void {s}({s})\n", .{ fptr, buf.items });
-                    return .{ .repr = "", .ty = .void };
-                }
-                const rt = try self.llvmTypeAlloc(ft.ret);
-                const t = try self.newTemp();
-                try self.emit("  {s} = call {s} {s}({s})\n", .{ t, rt, fptr, buf.items });
-                return .{ .repr = t, .ty = ft.ret };
+                return try self.invokeFnValue(fv, buf.items, ft.ret);
+            },
+            .func_ref => |symbol| {
+                const result_ty = self.checked.exprType(expr);
+                const t0 = try self.newTemp();
+                try self.emit("  {s} = insertvalue %klang.fn zeroinitializer, ptr @{s}, 0\n", .{ t0, symbol });
+                const t1 = try self.newTemp();
+                try self.emit("  {s} = insertvalue %klang.fn {s}, ptr null, 1\n", .{ t1, t0 });
+                return .{ .repr = t1, .ty = result_ty };
             },
             else => unreachable,
         }
     }
 
     fn emitUserCall(self: *Gen, f: *const sema.FuncInfo, arg_str: []const u8) !Val {
+        const full = if (std.mem.eql(u8, f.name, "main"))
+            arg_str
+        else if (arg_str.len == 0)
+            "ptr null"
+        else
+            try std.fmt.allocPrint(self.allocator, "ptr null, {s}", .{arg_str});
         if (f.ret == .void) {
-            try self.emit("  call void @{s}({s})\n", .{ f.symbol, arg_str });
+            try self.emit("  call void @{s}({s})\n", .{ f.symbol, full });
             return .{ .repr = "", .ty = .void };
         }
         const rt = try self.llvmTypeAlloc(f.ret);
         const t = try self.newTemp();
-        try self.emit("  {s} = call {s} @{s}({s})\n", .{ t, rt, f.symbol, arg_str });
+        try self.emit("  {s} = call {s} @{s}({s})\n", .{ t, rt, f.symbol, full });
         return .{ .repr = t, .ty = f.ret };
+    }
+
+    fn invokeFnValue(self: *Gen, fv_repr: []const u8, args_str: []const u8, ret_ty: Type) !Val {
+        const code = try self.newTemp();
+        try self.emit("  {s} = extractvalue %klang.fn {s}, 0\n", .{ code, fv_repr });
+        const env = try self.newTemp();
+        try self.emit("  {s} = extractvalue %klang.fn {s}, 1\n", .{ env, fv_repr });
+        const full = if (args_str.len == 0)
+            try std.fmt.allocPrint(self.allocator, "ptr {s}", .{env})
+        else
+            try std.fmt.allocPrint(self.allocator, "ptr {s}, {s}", .{ env, args_str });
+        if (ret_ty == .void) {
+            try self.emit("  call void {s}({s})\n", .{ code, full });
+            return .{ .repr = "", .ty = .void };
+        }
+        const rt = try self.llvmTypeAlloc(ret_ty);
+        const t = try self.newTemp();
+        try self.emit("  {s} = call {s} {s}({s})\n", .{ t, rt, code, full });
+        return .{ .repr = t, .ty = ret_ty };
     }
 
     fn genChannelInner(self: *Gen, receiver: *const ast.Expr) anyerror![]const u8 {
@@ -2600,12 +2687,11 @@ const Gen = struct {
                 const merge_lbl = try self.newLabel();
                 try self.emit("  br i1 {s}, label %{s}, label %{s}\n", .{ is_some, some_lbl, none_lbl });
                 self.startBlock(some_lbl);
-                const mapped = try self.newTemp();
-                try self.emit("  {s} = call {s} {s}({s} {s})\n", .{ mapped, ret_lt, fv.repr, plt, some_val });
+                const mapped_val = try self.invokeFnValue(fv.repr, try std.fmt.allocPrint(self.allocator, "{s} {s}", .{ plt, some_val }), ret_ty);
                 const r0 = try self.newTemp();
                 try self.emit("  {s} = insertvalue {s} zeroinitializer, i8 1, 0\n", .{ r0, rlt });
                 const r1 = try self.newTemp();
-                try self.emit("  {s} = insertvalue {s} {s}, {s} {s}, 1\n", .{ r1, rlt, r0, ret_lt, mapped });
+                try self.emit("  {s} = insertvalue {s} {s}, {s} {s}, 1\n", .{ r1, rlt, r0, ret_lt, mapped_val.repr });
                 try self.emit("  store {s} {s}, ptr {s}\n", .{ rlt, r1, res_ptr });
                 try self.emit("  br label %{s}\n", .{merge_lbl});
                 self.startBlock(none_lbl);
@@ -2643,12 +2729,11 @@ const Gen = struct {
                 const merge_lbl = try self.newLabel();
                 try self.emit("  br i1 {s}, label %{s}, label %{s}\n", .{ is_ok, ok_lbl, err_lbl });
                 self.startBlock(ok_lbl);
-                const mapped = try self.newTemp();
-                try self.emit("  {s} = call {s} {s}({s} {s})\n", .{ mapped, ret_lt, fv.repr, ok_lt, ok_val });
+                const mapped_val = try self.invokeFnValue(fv.repr, try std.fmt.allocPrint(self.allocator, "{s} {s}", .{ ok_lt, ok_val }), ret_ty);
                 const r0 = try self.newTemp();
                 try self.emit("  {s} = insertvalue {s} zeroinitializer, i8 0, 0\n", .{ r0, rlt });
                 const r1 = try self.newTemp();
-                try self.emit("  {s} = insertvalue {s} {s}, {s} {s}, 1\n", .{ r1, rlt, r0, ret_lt, mapped });
+                try self.emit("  {s} = insertvalue {s} {s}, {s} {s}, 1\n", .{ r1, rlt, r0, ret_lt, mapped_val.repr });
                 try self.emit("  store {s} {s}, ptr {s}\n", .{ rlt, r1, res_ptr });
                 try self.emit("  br label %{s}\n", .{merge_lbl});
                 self.startBlock(err_lbl);
@@ -2697,12 +2782,11 @@ const Gen = struct {
                 try self.emit("  store {s} {s}, ptr {s}\n", .{ rlt, o1, res_ptr });
                 try self.emit("  br label %{s}\n", .{merge_lbl});
                 self.startBlock(err_lbl);
-                const mapped = try self.newTemp();
-                try self.emit("  {s} = call {s} {s}({s} {s})\n", .{ mapped, ret_lt, fv.repr, err_lt, err_val });
+                const mapped_val = try self.invokeFnValue(fv.repr, try std.fmt.allocPrint(self.allocator, "{s} {s}", .{ err_lt, err_val }), ret_ty);
                 const e0 = try self.newTemp();
                 try self.emit("  {s} = insertvalue {s} zeroinitializer, i8 1, 0\n", .{ e0, rlt });
                 const e1 = try self.newTemp();
-                try self.emit("  {s} = insertvalue {s} {s}, {s} {s}, 2\n", .{ e1, rlt, e0, ret_lt, mapped });
+                try self.emit("  {s} = insertvalue {s} {s}, {s} {s}, 2\n", .{ e1, rlt, e0, ret_lt, mapped_val.repr });
                 try self.emit("  store {s} {s}, ptr {s}\n", .{ rlt, e1, res_ptr });
                 try self.emit("  br label %{s}\n", .{merge_lbl});
                 self.startBlock(merge_lbl);
@@ -2745,14 +2829,13 @@ const Gen = struct {
                 try self.emit("  store {s} {s}, ptr {s}\n", .{ rlt, o1, res_ptr });
                 try self.emit("  br label %{s}\n", .{merge_lbl});
                 self.startBlock(err_lbl);
-                const fv_ret = try self.newTemp();
-                try self.emit("  {s} = call {s} {s}({s} {s})\n", .{ fv_ret, f_ret_lt, fv.repr, err_lt, err_val });
+                const fv_ret = try self.invokeFnValue(fv.repr, try std.fmt.allocPrint(self.allocator, "{s} {s}", .{ err_lt, err_val }), f_ret_ty);
                 const ftag = try self.newTemp();
-                try self.emit("  {s} = extractvalue {s} {s}, 0\n", .{ ftag, f_ret_lt, fv_ret });
+                try self.emit("  {s} = extractvalue {s} {s}, 0\n", .{ ftag, f_ret_lt, fv_ret.repr });
                 const fok = try self.newTemp();
-                try self.emit("  {s} = extractvalue {s} {s}, 1\n", .{ fok, f_ret_lt, fv_ret });
+                try self.emit("  {s} = extractvalue {s} {s}, 1\n", .{ fok, f_ret_lt, fv_ret.repr });
                 const ferr = try self.newTemp();
-                try self.emit("  {s} = extractvalue {s} {s}, 2\n", .{ ferr, f_ret_lt, fv_ret });
+                try self.emit("  {s} = extractvalue {s} {s}, 2\n", .{ ferr, f_ret_lt, fv_ret.repr });
                 const t0 = try self.newTemp();
                 try self.emit("  {s} = insertvalue {s} zeroinitializer, i8 {s}, 0\n", .{ t0, rlt, ftag });
                 const t1 = try self.newTemp();
@@ -2846,7 +2929,7 @@ const Gen = struct {
                 const pred_val = try self.genExpr(args[1]);
                 const pred_ptr = try self.newTemp();
                 try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i32 {d}\n", .{ pred_ptr, struct_lt, ptr, info.extra_field });
-                try self.emit("  store ptr {s}, ptr {s}\n", .{ pred_val.repr, pred_ptr });
+                try self.emit("  store %klang.fn {s}, ptr {s}\n", .{ pred_val.repr, pred_ptr });
                 const out = try self.newTemp();
                 try self.emit("  {s} = load {s}, ptr {s}\n", .{ out, lt, ptr });
                 return .{ .repr = out, .ty = result_ty };
@@ -2879,26 +2962,30 @@ const Gen = struct {
                 var tr: std.ArrayList(u8) = .empty;
                 try tr.print(self.allocator, "define ptr @{s}(ptr %ctx) {{\nentry:\n", .{tramp_name});
                 if (is_task) {
-                    try tr.appendSlice(self.allocator, "  %fnp = getelementptr { ptr, ptr, ptr, ptr }, ptr %ctx, i32 0, i32 1\n");
-                    try tr.appendSlice(self.allocator, "  %fn = load ptr, ptr %fnp\n");
-                    try tr.appendSlice(self.allocator, "  %app = getelementptr { ptr, ptr, ptr, ptr }, ptr %ctx, i32 0, i32 2\n");
+                    try tr.appendSlice(self.allocator, "  %fnp = getelementptr { ptr, %klang.fn, ptr, ptr }, ptr %ctx, i32 0, i32 1\n");
+                    try tr.appendSlice(self.allocator, "  %fnv = load %klang.fn, ptr %fnp\n");
+                    try tr.appendSlice(self.allocator, "  %fn = extractvalue %klang.fn %fnv, 0\n");
+                    try tr.appendSlice(self.allocator, "  %env = extractvalue %klang.fn %fnv, 1\n");
+                    try tr.appendSlice(self.allocator, "  %app = getelementptr { ptr, %klang.fn, ptr, ptr }, ptr %ctx, i32 0, i32 2\n");
                     try tr.appendSlice(self.allocator, "  %aptr = load ptr, ptr %app\n");
                     try tr.print(self.allocator, "  %args = load {s}, ptr %aptr\n", .{tuple_lt});
                     try tr.appendSlice(self.allocator, "  call void @free(ptr %aptr)\n");
                 } else {
-                    try tr.print(self.allocator, "  %fnp = getelementptr {{ ptr, {s} }}, ptr %ctx, i32 0, i32 0\n", .{tuple_lt});
-                    try tr.appendSlice(self.allocator, "  %fn = load ptr, ptr %fnp\n");
-                    try tr.print(self.allocator, "  %argp = getelementptr {{ ptr, {s} }}, ptr %ctx, i32 0, i32 1\n", .{tuple_lt});
+                    try tr.print(self.allocator, "  %fnp = getelementptr {{ %klang.fn, {s} }}, ptr %ctx, i32 0, i32 0\n", .{tuple_lt});
+                    try tr.appendSlice(self.allocator, "  %fnv = load %klang.fn, ptr %fnp\n");
+                    try tr.appendSlice(self.allocator, "  %fn = extractvalue %klang.fn %fnv, 0\n");
+                    try tr.appendSlice(self.allocator, "  %env = extractvalue %klang.fn %fnv, 1\n");
+                    try tr.print(self.allocator, "  %argp = getelementptr {{ %klang.fn, {s} }}, ptr %ctx, i32 0, i32 1\n", .{tuple_lt});
                     try tr.print(self.allocator, "  %args = load {s}, ptr %argp\n", .{tuple_lt});
                 }
                 for (0..ft.params.len) |i| {
                     try tr.print(self.allocator, "  %a{d} = extractvalue {s} %args, {d}\n", .{ i, tuple_lt, i });
                 }
                 var arg_buf: std.ArrayList(u8) = .empty;
+                try arg_buf.appendSlice(self.allocator, "ptr %env");
                 for (ft.params, 0..) |pty, i| {
-                    if (i > 0) try arg_buf.appendSlice(self.allocator, ", ");
                     const plt = try self.llvmTypeAlloc(pty);
-                    try arg_buf.print(self.allocator, "{s} %a{d}", .{ plt, i });
+                    try arg_buf.print(self.allocator, ", {s} %a{d}", .{ plt, i });
                 }
                 if (ft.ret == .void) {
                     try tr.print(self.allocator, "  call void %fn({s})\n", .{arg_buf.items});
@@ -2916,7 +3003,7 @@ const Gen = struct {
                         try tr.appendSlice(self.allocator, "  store i8 %rtag, ptr %c0\n");
                         try tr.print(self.allocator, "  %c1 = getelementptr {s}, ptr %cell, i32 0, i32 1\n", .{cell_lt});
                         try tr.print(self.allocator, "  store {s} %rpay, ptr %c1\n", .{elem_lt});
-                        try tr.appendSlice(self.allocator, "  %stp = getelementptr { ptr, ptr, ptr, ptr }, ptr %ctx, i32 0, i32 3\n");
+                        try tr.appendSlice(self.allocator, "  %stp = getelementptr { ptr, %klang.fn, ptr, ptr }, ptr %ctx, i32 0, i32 3\n");
                         try tr.appendSlice(self.allocator, "  %state = load ptr, ptr %stp\n");
                         try tr.appendSlice(self.allocator, "  %mptr = getelementptr i8, ptr %state, i64 0\n");
                         try tr.appendSlice(self.allocator, "  %lrc = call i32 @pthread_mutex_lock(ptr %mptr)\n");
@@ -2933,7 +3020,7 @@ const Gen = struct {
                 try self.trampolines.append(self.allocator, try tr.toOwnedSlice(self.allocator));
 
                 if (is_task) self.uses_task_pool = true;
-                const ctx_lt = if (is_task) "{ ptr, ptr, ptr, ptr }" else try std.fmt.allocPrint(self.allocator, "{{ ptr, {s} }}", .{tuple_lt});
+                const ctx_lt = if (is_task) "{ ptr, %klang.fn, ptr, ptr }" else try std.fmt.allocPrint(self.allocator, "{{ %klang.fn, {s} }}", .{tuple_lt});
                 const size_ptr = try self.newTemp();
                 try self.emit("  {s} = getelementptr {s}, ptr null, i64 1\n", .{ size_ptr, ctx_lt });
                 const bytes = try self.newTemp();
@@ -2958,7 +3045,7 @@ const Gen = struct {
                     try self.emit("  store ptr @{s}, ptr {s}\n", .{ tramp_name, tp });
                     const fnp = try self.newTemp();
                     try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i32 1\n", .{ fnp, ctx_lt, ctx });
-                    try self.emit("  store ptr {s}, ptr {s}\n", .{ fv.repr, fnp });
+                    try self.emit("  store %klang.fn {s}, ptr {s}\n", .{ fv.repr, fnp });
                     const asize = try self.newTemp();
                     try self.emit("  {s} = getelementptr {s}, ptr null, i64 1\n", .{ asize, tuple_lt });
                     const abytes = try self.newTemp();
@@ -2981,7 +3068,7 @@ const Gen = struct {
                 } else {
                     const fnp = try self.newTemp();
                     try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i32 0\n", .{ fnp, ctx_lt, ctx });
-                    try self.emit("  store ptr {s}, ptr {s}\n", .{ fv.repr, fnp });
+                    try self.emit("  store %klang.fn {s}, ptr {s}\n", .{ fv.repr, fnp });
                     const argp = try self.newTemp();
                     try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i32 1\n", .{ argp, ctx_lt, ctx });
                     try self.emit("  store {s} {s}, ptr {s}\n", .{ tuple_lt, args_val.repr, argp });
@@ -3525,13 +3612,15 @@ const Gen = struct {
                 const args_val = try self.genExpr(args[1]);
                 const cell_lt = try std.fmt.allocPrint(self.allocator, "{{ i8, {s} }}", .{elem_lt});
                 const ret_lt = try self.llvmTypeAlloc(ft.ret);
-                const ctx_lt = try std.fmt.allocPrint(self.allocator, "{{ ptr, {s}, ptr }}", .{tuple_lt});
+                const ctx_lt = try std.fmt.allocPrint(self.allocator, "{{ %klang.fn, {s}, ptr }}", .{tuple_lt});
                 const tramp_name = try std.fmt.allocPrint(self.allocator, "__klang.async.tramp.{d}", .{self.next_tramp_id});
                 self.next_tramp_id += 1;
                 var tr: std.ArrayList(u8) = .empty;
                 try tr.print(self.allocator, "define ptr @{s}(ptr %ctx) {{\nentry:\n", .{tramp_name});
                 try tr.print(self.allocator, "  %fnp = getelementptr {s}, ptr %ctx, i32 0, i32 0\n", .{ctx_lt});
-                try tr.appendSlice(self.allocator, "  %fn = load ptr, ptr %fnp\n");
+                try tr.appendSlice(self.allocator, "  %fnv = load %klang.fn, ptr %fnp\n");
+                try tr.appendSlice(self.allocator, "  %fn = extractvalue %klang.fn %fnv, 0\n");
+                try tr.appendSlice(self.allocator, "  %env = extractvalue %klang.fn %fnv, 1\n");
                 try tr.print(self.allocator, "  %argp = getelementptr {s}, ptr %ctx, i32 0, i32 1\n", .{ctx_lt});
                 try tr.print(self.allocator, "  %args = load {s}, ptr %argp\n", .{tuple_lt});
                 try tr.print(self.allocator, "  %stp = getelementptr {s}, ptr %ctx, i32 0, i32 2\n", .{ctx_lt});
@@ -3541,10 +3630,10 @@ const Gen = struct {
                     try tr.print(self.allocator, "  %a{d} = extractvalue {s} %args, {d}\n", .{ i, tuple_lt, i });
                 }
                 var arg_buf: std.ArrayList(u8) = .empty;
+                try arg_buf.appendSlice(self.allocator, "ptr %env");
                 for (ft.params, 0..) |pty, i| {
-                    if (i > 0) try arg_buf.appendSlice(self.allocator, ", ");
                     const plt = try self.llvmTypeAlloc(pty);
-                    try arg_buf.print(self.allocator, "{s} %a{d}", .{ plt, i });
+                    try arg_buf.print(self.allocator, ", {s} %a{d}", .{ plt, i });
                 }
                 try tr.print(self.allocator, "  %res = call {s} %fn({s})\n", .{ ret_lt, arg_buf.items });
                 try tr.print(self.allocator, "  %tag = extractvalue {s} %res, 0\n", .{ret_lt});
@@ -3586,7 +3675,7 @@ const Gen = struct {
                 try self.emit("  {s} = call ptr @malloc(i64 {s})\n", .{ ctx, bytes });
                 const fnp = try self.newTemp();
                 try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i32 0\n", .{ fnp, ctx_lt, ctx });
-                try self.emit("  store ptr {s}, ptr {s}\n", .{ fv.repr, fnp });
+                try self.emit("  store %klang.fn {s}, ptr {s}\n", .{ fv.repr, fnp });
                 const argp = try self.newTemp();
                 try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i32 1\n", .{ argp, ctx_lt, ctx });
                 try self.emit("  store {s} {s}, ptr {s}\n", .{ tuple_lt, args_val.repr, argp });
@@ -3677,7 +3766,6 @@ const Gen = struct {
                 try self.emit("  {s} = call ptr @malloc(i64 {s})\n", .{ new_cell, bytes });
                 const fv = try self.genExpr(args[1]);
                 const ft = self.checked.exprType(args[1]).func_t;
-                const pred_ret_lt = try self.llvmTypeAlloc(ft.ret);
                 const ok_lbl = try self.newLabel();
                 const err_lbl = try self.newLabel();
                 const merge_lbl = try self.newLabel();
@@ -3685,14 +3773,13 @@ const Gen = struct {
                 try self.emit("  {s} = icmp eq i8 {s}, 0\n", .{ is_ok, tag });
                 try self.emit("  br i1 {s}, label %{s}, label %{s}\n", .{ is_ok, ok_lbl, err_lbl });
                 self.startBlock(ok_lbl);
-                const mapped = try self.newTemp();
-                try self.emit("  {s} = call {s} {s}({s} {s})\n", .{ mapped, pred_ret_lt, fv.repr, in_lt, val });
+                const mapped_val = try self.invokeFnValue(fv.repr, try std.fmt.allocPrint(self.allocator, "{s} {s}", .{ in_lt, val }), ft.ret);
                 const nf0 = try self.newTemp();
                 try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i32 0\n", .{ nf0, new_cell_lt, new_cell });
                 try self.emit("  store i8 0, ptr {s}\n", .{nf0});
                 const nf1 = try self.newTemp();
                 try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i32 1\n", .{ nf1, new_cell_lt, new_cell });
-                try self.emit("  store {s} {s}, ptr {s}\n", .{ out_lt, mapped, nf1 });
+                try self.emit("  store {s} {s}, ptr {s}\n", .{ out_lt, mapped_val.repr, nf1 });
                 try self.emit("  br label %{s}\n", .{merge_lbl});
                 self.startBlock(err_lbl);
                 const ef0 = try self.newTemp();
@@ -3776,7 +3863,8 @@ const Gen = struct {
                 const val = try self.newTemp();
                 try self.emit("  {s} = load {s}, ptr {s}\n", .{ val, in_lt, c1 });
                 const fv = try self.genExpr(args[1]);
-                const f_ret_lt = try self.llvmTypeAlloc(self.checked.exprType(args[1]).func_t.ret);
+                const f_ret_ty = self.checked.exprType(args[1]).func_t.ret;
+                const f_ret_lt = try self.llvmTypeAlloc(f_ret_ty);
                 const cell_slot = try self.newAlloca("ptr");
                 const state_slot = try self.newAlloca("ptr");
                 const ok_lbl = try self.newLabel();
@@ -3786,13 +3874,12 @@ const Gen = struct {
                 try self.emit("  {s} = icmp eq i8 {s}, 0\n", .{ is_ok, tag });
                 try self.emit("  br i1 {s}, label %{s}, label %{s}\n", .{ is_ok, ok_lbl, err_lbl });
                 self.startBlock(ok_lbl);
-                const fv_ret = try self.newTemp();
-                try self.emit("  {s} = call {s} {s}({s} {s})\n", .{ fv_ret, f_ret_lt, fv.repr, in_lt, val });
+                const fv_ret = try self.invokeFnValue(fv.repr, try std.fmt.allocPrint(self.allocator, "{s} {s}", .{ in_lt, val }), f_ret_ty);
                 const fcell = try self.newTemp();
-                try self.emit("  {s} = extractvalue {s} {s}, 0\n", .{ fcell, f_ret_lt, fv_ret });
+                try self.emit("  {s} = extractvalue {s} {s}, 0\n", .{ fcell, f_ret_lt, fv_ret.repr });
                 try self.emit("  store ptr {s}, ptr {s}\n", .{ fcell, cell_slot });
                 const fstate = try self.newTemp();
-                try self.emit("  {s} = extractvalue {s} {s}, 2\n", .{ fstate, f_ret_lt, fv_ret });
+                try self.emit("  {s} = extractvalue {s} {s}, 2\n", .{ fstate, f_ret_lt, fv_ret.repr });
                 try self.emit("  store ptr {s}, ptr {s}\n", .{ fstate, state_slot });
                 try self.emit("  br label %{s}\n", .{merge_lbl});
                 self.startBlock(err_lbl);
@@ -4204,14 +4291,20 @@ const Gen = struct {
                 const alloc_val = try self.genExpr(args[1]);
                 const free_val = try self.genExpr(args[2]);
                 const realloc_val = try self.genExpr(args[3]);
+                const alloc_code = try self.newTemp();
+                try self.emit("  {s} = extractvalue %klang.fn {s}, 0\n", .{ alloc_code, alloc_val.repr });
+                const free_code = try self.newTemp();
+                try self.emit("  {s} = extractvalue %klang.fn {s}, 0\n", .{ free_code, free_val.repr });
+                const realloc_code = try self.newTemp();
+                try self.emit("  {s} = extractvalue %klang.fn {s}, 0\n", .{ realloc_code, realloc_val.repr });
                 const t0 = try self.newTemp();
                 try self.emit("  {s} = insertvalue %klang.allocator zeroinitializer, ptr {s}, 0\n", .{ t0, ctx_val.repr });
                 const t1 = try self.newTemp();
-                try self.emit("  {s} = insertvalue %klang.allocator {s}, ptr {s}, 1\n", .{ t1, t0, alloc_val.repr });
+                try self.emit("  {s} = insertvalue %klang.allocator {s}, ptr {s}, 1\n", .{ t1, t0, alloc_code });
                 const t2 = try self.newTemp();
-                try self.emit("  {s} = insertvalue %klang.allocator {s}, ptr {s}, 2\n", .{ t2, t1, free_val.repr });
+                try self.emit("  {s} = insertvalue %klang.allocator {s}, ptr {s}, 2\n", .{ t2, t1, free_code });
                 const t3 = try self.newTemp();
-                try self.emit("  {s} = insertvalue %klang.allocator {s}, ptr {s}, 3\n", .{ t3, t2, realloc_val.repr });
+                try self.emit("  {s} = insertvalue %klang.allocator {s}, ptr {s}, 3\n", .{ t3, t2, realloc_code });
                 return .{ .repr = t3, .ty = result_ty };
             },
             .mutex_init => {
@@ -4523,7 +4616,7 @@ const Gen = struct {
                 const rlt = try self.llvmTypeAlloc(result_ty);
                 if (is_task) {
                     const sp = try self.newTemp();
-                    try self.emit("  {s} = getelementptr {{ ptr, ptr, ptr, ptr }}, ptr {s}, i32 0, i32 3\n", .{ sp, ctx });
+                    try self.emit("  {s} = getelementptr {{ ptr, %klang.fn, ptr, ptr }}, ptr {s}, i32 0, i32 3\n", .{ sp, ctx });
                     const state = try self.newTemp();
                     try self.emit("  {s} = load ptr, ptr {s}\n", .{ state, sp });
                     const mptr = try self.newTemp();
@@ -4616,6 +4709,7 @@ const Gen = struct {
                 return .{ .repr = r1, .ty = result_ty };
             },
             .func_value => unreachable,
+            .func_ref => unreachable,
             .builtin_println, .builtin_print => {
                 const arg = args[0];
                 const arg_ty = self.checked.exprType(arg);
@@ -5971,7 +6065,11 @@ const Gen = struct {
     fn emitPrintSpecial(self: *Gen, val: Val, ty: Type, newline: bool) !void {
         switch (ty) {
             .pointer => try self.emitPrintPtr("", val.repr, newline),
-            .func_t => try self.emitPrintPtr("fn@", val.repr, newline),
+            .func_t => {
+                const code = try self.newTemp();
+                try self.emit("  {s} = extractvalue %klang.fn {s}, 0\n", .{ code, val.repr });
+                try self.emitPrintPtr("fn@", code, newline);
+            },
             .interface_t => |iface| {
                 const lt = try self.llvmTypeAlloc(ty);
                 const data = try self.newTemp();
@@ -6231,8 +6329,9 @@ const Gen = struct {
         try self.pushScope();
 
         var sig: std.ArrayList(u8) = .empty;
+        if (!self.is_main) try sig.appendSlice(self.allocator, "ptr %env");
         for (func.params, 0..) |_, i| {
-            if (i > 0) try sig.appendSlice(self.allocator, ", ");
+            if (sig.items.len > 0) try sig.appendSlice(self.allocator, ", ");
             const lt = try self.llvmTypeAlloc(info.params[i]);
             try sig.print(self.allocator, "{s} %arg.{d}", .{ lt, i });
         }
@@ -6242,6 +6341,24 @@ const Gen = struct {
             const alloca_name = try self.newAlloca(lt);
             try self.allocas.print(self.allocator, "  store {s} %arg.{d}, ptr {s}\n", .{ lt, i, alloca_name });
             try self.bindVar(param.name, .{ .alloca = alloca_name, .ty = info.params[i] });
+        }
+
+        if (!self.is_main) {
+            if (self.checked.func_captures.get(info.symbol)) |caps| {
+                if (caps.len > 0) {
+                    const env_ty = try std.fmt.allocPrint(self.allocator, "%klang.env.{s}", .{info.symbol});
+                    for (caps, 0..) |cap, ci| {
+                        const fp = try self.newTemp();
+                        try self.emit("  {s} = getelementptr {s}, ptr %env, i32 0, i32 {d}\n", .{ fp, env_ty, ci });
+                        const lt = try self.llvmTypeAlloc(cap.ty);
+                        const v = try self.newTemp();
+                        try self.emit("  {s} = load {s}, ptr {s}\n", .{ v, lt, fp });
+                        const slot = try self.newAlloca(lt);
+                        try self.emit("  store {s} {s}, ptr {s}\n", .{ lt, v, slot });
+                        try self.bindVar(cap.name, .{ .alloca = slot, .ty = cap.ty });
+                    }
+                }
+            }
         }
 
         var terminated = false;

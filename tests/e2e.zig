@@ -3160,7 +3160,7 @@ test "e2e: build library from lib.klang" {
     try std.testing.expectEqualStrings("", res.stderr);
 
     const ll = try tmp.dir.readFileAlloc(io, ".klang/out/myapp.ll", arena, .limited(1 << 20));
-    try expectContains(ll, "define i32 @add(i32 %arg.0, i32 %arg.1)");
+    try expectContains(ll, "define i32 @add(ptr %env, i32 %arg.0, i32 %arg.1)");
     const lib_suffix = if (builtin.os.tag == .windows) ".lib" else ".a";
     const lib_path = try std.fmt.allocPrint(arena, ".klang/out/myapp{s}", .{lib_suffix});
     const archive = try tmp.dir.readFileAlloc(io, lib_path, arena, .limited(1 << 20));
@@ -4023,6 +4023,76 @@ test "e2e: run ArrayList resize and capacity helpers" {
         \\cap-ok
         \\AB
         \\ABC
+        \\
+    );
+}
+
+test "e2e: capturing closures recursion and generic function values" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\fn id(comptime T: type, x: T) T {
+        \\    return x
+        \\}
+        \\fn apply(f: fn(i32) i32, v: i32) i32 {
+        \\    return f(v)
+        \\}
+        \\fn makeAdder(base: i32) fn(i32) i32 {
+        \\    return fn(x: i32) i32 {
+        \\        return base + x
+        \\    }
+        \\}
+        \\fn main() void {
+        \\    const x: i32 = 10
+        \\    const f = fn(y: i32) i32 {
+        \\        return x + y
+        \\    }
+        \\    std.io.println(f(5))
+        \\    std.io.println(apply(f, 7))
+        \\    var n: i32 = 3
+        \\    const g = fn() i32 {
+        \\        return n * 2
+        \\    }
+        \\    n = 100
+        \\    std.io.println(g())
+        \\    const add5 = makeAdder(5)
+        \\    std.io.println(add5(3))
+        \\    const a: i32 = 2
+        \\    const nested = fn(b: i32) i32 {
+        \\        const inner = fn(c: i32) i32 {
+        \\            return a + b + c
+        \\        }
+        \\        return inner(1)
+        \\    }
+        \\    std.io.println(nested(3))
+        \\    const fact = fn(k: i32) i32 {
+        \\        if (k <= 1) {
+        \\            return 1
+        \\        }
+        \\        return k * fact(k - 1)
+        \\    }
+        \\    std.io.println(fact(5))
+        \\    const gid: fn(i32) i32 = id(i32)
+        \\    std.io.println(gid(9))
+        \\    const opt: Optional(i32) = .{ .some = 4 }
+        \\    const mapped = Optional.map(opt, id(i32))
+        \\    std.io.println(mapped)
+        \\}
+        \\
+    ;
+    try expectRunOutput(arena, &tmp, src,
+        \\15
+        \\17
+        \\6
+        \\8
+        \\6
+        \\120
+        \\9
+        \\some(4)
         \\
     );
 }

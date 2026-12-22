@@ -325,6 +325,7 @@ pub const CallTarget = union(enum) {
     array_list_unmanaged_resize: Type,
     array_list_unmanaged_shrink: Type,
     func_value: *const FuncType,
+    func_ref: []const u8,
     optional_unwrap_or,
     optional_map,
     result_map,
@@ -393,10 +394,16 @@ pub const FuncInfo = struct {
     is_pub: bool = false,
 };
 
+pub const Capture = struct {
+    name: []const u8,
+    ty: Type,
+};
+
 pub const Checked = struct {
     expr_types: std.AutoHashMapUnmanaged(*const ast.Expr, Type) = .empty,
     call_targets: std.AutoHashMapUnmanaged(*const ast.Expr, CallTarget) = .empty,
     func_lit_symbols: std.AutoHashMapUnmanaged(*const ast.Expr, []const u8) = .empty,
+    func_captures: std.StringHashMapUnmanaged([]const Capture) = .empty,
     decl_types: std.AutoHashMapUnmanaged(*const ast.Stmt, Type) = .empty,
     param_types: std.AutoHashMapUnmanaged(*const ast.Param, Type) = .empty,
     for_item_types: std.AutoHashMapUnmanaged(*const ast.Stmt, Type) = .empty,
@@ -456,6 +463,11 @@ const Scope = struct {
     vars: std.StringHashMapUnmanaged(VarInfo) = .empty,
 };
 
+const CaptureFrame = struct {
+    base_depth: usize,
+    captures: std.ArrayList(Capture) = .empty,
+};
+
 const LValueInfo = struct {
     ty: Type,
     mutable: bool,
@@ -467,6 +479,10 @@ pub const Sema = struct {
     checked: Checked = .{},
     funcs: std.ArrayList(FuncInfo) = .empty,
     scopes: std.ArrayList(Scope) = .empty,
+    capture_frames: std.ArrayList(CaptureFrame) = .empty,
+    lit_bind_name: ?[]const u8 = null,
+    lit_bind_mutable: bool = false,
+    lit_bind_defined: bool = false,
     current_ret: Type = .void,
     types: std.StringHashMapUnmanaged(Type) = .empty,
     type_vis: std.StringHashMapUnmanaged(TypeVis) = .empty,
@@ -1148,11 +1164,30 @@ pub const Sema = struct {
         try scope.vars.put(self.allocator, name, info);
     }
 
-    fn lookupVar(self: *Sema, name: []const u8) ?VarInfo {
+    fn lookupVar(self: *Sema, name: []const u8) error{OutOfMemory}!?VarInfo {
         var i = self.scopes.items.len;
         while (i > 0) {
             i -= 1;
-            if (self.scopes.items[i].vars.get(name)) |v| return v;
+            if (self.scopes.items[i].vars.get(name)) |v| {
+                if (self.capture_frames.items.len > 0) {
+                    var captured = false;
+                    for (self.capture_frames.items) |*frame| {
+                        if (i < frame.base_depth) {
+                            captured = true;
+                            var exists = false;
+                            for (frame.captures.items) |c| {
+                                if (std.mem.eql(u8, c.name, name)) {
+                                    exists = true;
+                                    break;
+                                }
+                            }
+                            if (!exists) try frame.captures.append(self.allocator, .{ .name = name, .ty = v.ty });
+                        }
+                    }
+                    if (captured) return .{ .ty = v.ty, .mutable = false };
+                }
+                return v;
+            }
         }
         return null;
     }
@@ -1195,6 +1230,15 @@ pub const Sema = struct {
     fn checkStmt(self: *Sema, stmt: *const ast.Stmt) error{ Semantic, OutOfMemory }!bool {
         switch (stmt.kind) {
             .var_decl => |d| {
+                const is_func_lit = d.init.kind == .func_lit;
+                const prev_lit_name = self.lit_bind_name;
+                const prev_lit_mutable = self.lit_bind_mutable;
+                const prev_lit_defined = self.lit_bind_defined;
+                if (is_func_lit) {
+                    self.lit_bind_name = d.name;
+                    self.lit_bind_mutable = !d.is_const;
+                    self.lit_bind_defined = false;
+                }
                 var ty: Type = undefined;
                 if (d.ty) |te| {
                     ty = try self.resolveType(te);
@@ -1204,7 +1248,15 @@ pub const Sema = struct {
                     ty = try self.checkExpr(d.init, null);
                     if (ty == .void) return self.fail(stmt.loc, "variable initializer cannot be void", .{});
                 }
-                try self.defineVar(stmt.loc, d.name, .{ .ty = ty, .mutable = !d.is_const });
+                if (is_func_lit) {
+                    const was_defined = self.lit_bind_defined;
+                    self.lit_bind_name = prev_lit_name;
+                    self.lit_bind_mutable = prev_lit_mutable;
+                    self.lit_bind_defined = prev_lit_defined;
+                    if (!was_defined) try self.defineVar(stmt.loc, d.name, .{ .ty = ty, .mutable = !d.is_const });
+                } else {
+                    try self.defineVar(stmt.loc, d.name, .{ .ty = ty, .mutable = !d.is_const });
+                }
                 try self.checked.decl_types.put(self.allocator, stmt, ty);
                 return false;
             },
@@ -1422,7 +1474,7 @@ pub const Sema = struct {
     fn lvalueInfo(self: *Sema, expr: *const ast.Expr) error{ Semantic, OutOfMemory }!LValueInfo {
         switch (expr.kind) {
             .ident => |name| {
-                const v = self.lookupVar(name) orelse {
+                const v = (try self.lookupVar(name)) orelse {
                     return self.fail(expr.loc, "undefined identifier '{s}'", .{name});
                 };
                 return .{ .ty = v.ty, .mutable = v.mutable };
@@ -1544,7 +1596,7 @@ pub const Sema = struct {
                 break :blk .str;
             },
             .ident => |name| blk: {
-                if (self.lookupVar(name)) |v| break :blk v.ty;
+                if (try self.lookupVar(name)) |v| break :blk v.ty;
                 if (self.lookupFuncInfo(name)) |fi| {
                     const info = try self.allocator.create(FuncType);
                     info.* = .{ .params = fi.params, .ret = fi.ret };
@@ -1639,9 +1691,44 @@ pub const Sema = struct {
                     .is_pub = false,
                 });
                 try self.func_asts.append(self.allocator, fn_ast);
-                try self.pending_specs.append(self.allocator, idx);
+                _ = idx;
                 try self.checked.func_lit_symbols.put(self.allocator, expr, symbol);
-                break :blk Type{ .func_t = ft_info };
+                const ft = Type{ .func_t = ft_info };
+                if (self.lit_bind_name) |nm| {
+                    if (!self.lit_bind_defined) {
+                        try self.defineVar(expr.loc, nm, .{ .ty = ft, .mutable = self.lit_bind_mutable });
+                        self.lit_bind_defined = true;
+                    }
+                    self.lit_bind_name = null;
+                }
+                const prev_ret = self.current_ret;
+                const prev_loop = self.loop_depth;
+                const prev_file = self.current_file_id;
+                self.current_ret = ret;
+                self.loop_depth = 0;
+                self.current_file_id = fn_ast.file_id;
+                const outer_depth = self.scopes.items.len;
+                try self.pushScope();
+                for (fl.params, 0..) |*param, pi| {
+                    try self.defineVar(param.loc, param.name, .{ .ty = param_types[pi], .mutable = false });
+                }
+                try self.capture_frames.append(self.allocator, .{ .base_depth = outer_depth });
+                const lit_terminates = try self.checkStmts(fl.body.stmts);
+                var frame = self.capture_frames.pop().?;
+                self.popScope();
+                self.current_ret = prev_ret;
+                self.loop_depth = prev_loop;
+                self.current_file_id = prev_file;
+                if (frame.captures.items.len > 0) {
+                    const caps = try frame.captures.toOwnedSlice(self.allocator);
+                    try self.checked.func_captures.put(self.allocator, symbol, caps);
+                } else {
+                    frame.captures.deinit(self.allocator);
+                }
+                if (ret != .void and !lit_terminates) {
+                    return self.fail(fn_ast.loc, "missing return in function '{s}'", .{fn_ast.name});
+                }
+                break :blk ft;
             },
             .tuple_lit => |tl| blk: {
                 var elems = try self.allocator.alloc(Type, tl.elems.len);
@@ -2201,7 +2288,7 @@ pub const Sema = struct {
     }
 
     fn checkCall(self: *Sema, expr: *const ast.Expr, callee: []const u8, args: []const *ast.Expr) error{ Semantic, OutOfMemory }!Type {
-        if (self.lookupVar(callee)) |v| {
+        if (try self.lookupVar(callee)) |v| {
             if (v.ty == .func_t) {
                 const ft = v.ty.func_t;
                 if (args.len != ft.params.len) {
@@ -2273,7 +2360,8 @@ pub const Sema = struct {
         if (args.len < type_arg_count) {
             return self.fail(expr.loc, "generic function '{s}' expects {d} type argument(s), found {d}", .{ g.name, type_arg_count, args.len });
         }
-        if (args.len - type_arg_count != g.runtime_param_count) {
+        const is_func_value = args.len == type_arg_count and g.runtime_param_count > 0;
+        if (!is_func_value and args.len - type_arg_count != g.runtime_param_count) {
             return self.fail(expr.loc, "generic function '{s}' expects {d} argument(s), found {d}", .{ g.name, g.runtime_param_count, args.len - type_arg_count });
         }
         var type_args = try self.allocator.alloc(Type, type_arg_count);
@@ -2342,6 +2430,12 @@ pub const Sema = struct {
             func_index = idx;
         }
         const f = self.funcs.items[func_index.?];
+        if (is_func_value) {
+            const ft_info = try self.allocator.create(FuncType);
+            ft_info.* = .{ .params = f.params, .ret = f.ret };
+            try self.checked.call_targets.put(self.allocator, expr, .{ .func_ref = f.symbol });
+            return .{ .func_t = ft_info };
+        }
         try self.checkArgs(expr.loc, &f, args[type_arg_count..]);
         try self.checked.call_targets.put(self.allocator, expr, .{ .user = f.symbol });
         return f.ret;
@@ -2541,7 +2635,7 @@ pub const Sema = struct {
             }
         }
 
-        if (receiver.kind == .ident and self.lookupVar(receiver.kind.ident) == null) {
+        if (receiver.kind == .ident and (try self.lookupVar(receiver.kind.ident)) == null) {
             const rname = receiver.kind.ident;
             if (std.mem.eql(u8, rname, "Optional")) return self.checkOptionalStatic(expr, name, args);
             if (std.mem.eql(u8, rname, "Result")) return self.checkResultStatic(expr, name, args);
@@ -5132,15 +5226,41 @@ test "sema accepts function values and Optional Result combinators" {
     try std.testing.expect(ts.sema.diagnostic == null);
 }
 
-test "sema rejects function literal capturing outer local" {
-    try expectSemaError(
+test "sema accepts function literal capturing outer local" {
+    var ts = try TestSema.run(std.testing.allocator,
         \\fn main() void {
         \\    const delta: i32 = 1
         \\    const f = fn(x: i32) i32 { return x + delta }
         \\    std.io.println(f(1))
         \\}
         \\
-    , "undefined identifier 'delta'");
+    );
+    defer ts.deinit();
+    try std.testing.expect(ts.sema.diagnostic == null);
+}
+
+test "sema rejects function literal with undefined identifier" {
+    try expectSemaError(
+        \\fn main() void {
+        \\    const f = fn(x: i32) i32 { return x + missing }
+        \\    std.io.println(f(1))
+        \\}
+        \\
+    , "undefined identifier 'missing'");
+}
+
+test "sema rejects assigning to captured outer local" {
+    try expectSemaError(
+        \\fn main() void {
+        \\    var delta: i32 = 1
+        \\    const f = fn(x: i32) i32 {
+        \\        delta = x
+        \\        return delta
+        \\    }
+        \\    std.io.println(f(1))
+        \\}
+        \\
+    , "cannot assign to immutable variable 'delta'");
 }
 
 test "sema rejects Optional.map function with wrong parameter type" {
