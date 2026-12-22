@@ -316,6 +316,13 @@ pub const CallTarget = union(enum) {
     array_list_unmanaged_append_slice: Type,
     array_list_unmanaged_deinit: Type,
     array_list_unmanaged_to_owned: Type,
+    array_list_unmanaged_insert: Type,
+    array_list_unmanaged_ordered_remove: Type,
+    array_list_unmanaged_swap_remove: Type,
+    array_list_unmanaged_ensure_total: Type,
+    array_list_unmanaged_ensure_unused: Type,
+    array_list_unmanaged_resize: Type,
+    array_list_unmanaged_shrink: Type,
     func_value: *const FuncType,
     optional_unwrap_or,
     optional_map,
@@ -2847,6 +2854,64 @@ pub const Sema = struct {
                 const info = try self.allocator.create(OptionalInfo);
                 info.* = .{ .payload = try self.allocType(elem) };
                 return .{ .optional_t = info };
+            }
+            if (std.mem.eql(u8, name, "insert")) {
+                if (args.len != 3) return self.fail(expr.loc, "'ArrayListUnmanaged.insert' expects 3 arguments, found {d}", .{args.len});
+                if (!isLValueExpr(receiver)) return self.fail(expr.loc, "'ArrayListUnmanaged.insert' requires an assignable receiver", .{});
+                _ = try self.checkExprWith(args[0], .allocator);
+                _ = try self.checkExprWith(args[1], usize_ty);
+                _ = try self.checkExprWith(args[2], elem);
+                try self.checked.call_targets.put(self.allocator, expr, .{ .array_list_unmanaged_insert = elem });
+                return self.makeAllocVoidResult();
+            }
+            if (std.mem.eql(u8, name, "orderedRemove")) {
+                if (args.len != 2) return self.fail(expr.loc, "'ArrayListUnmanaged.orderedRemove' expects 2 arguments, found {d}", .{args.len});
+                if (!isLValueExpr(receiver)) return self.fail(expr.loc, "'ArrayListUnmanaged.orderedRemove' requires an assignable receiver", .{});
+                _ = try self.checkExprWith(args[0], .allocator);
+                _ = try self.checkExprWith(args[1], usize_ty);
+                try self.checked.call_targets.put(self.allocator, expr, .{ .array_list_unmanaged_ordered_remove = elem });
+                return elem;
+            }
+            if (std.mem.eql(u8, name, "swapRemove")) {
+                if (args.len != 2) return self.fail(expr.loc, "'ArrayListUnmanaged.swapRemove' expects 2 arguments, found {d}", .{args.len});
+                if (!isLValueExpr(receiver)) return self.fail(expr.loc, "'ArrayListUnmanaged.swapRemove' requires an assignable receiver", .{});
+                _ = try self.checkExprWith(args[0], .allocator);
+                _ = try self.checkExprWith(args[1], usize_ty);
+                try self.checked.call_targets.put(self.allocator, expr, .{ .array_list_unmanaged_swap_remove = elem });
+                return elem;
+            }
+            if (std.mem.eql(u8, name, "ensureTotalCapacity")) {
+                if (args.len != 2) return self.fail(expr.loc, "'ArrayListUnmanaged.ensureTotalCapacity' expects 2 arguments, found {d}", .{args.len});
+                if (!isLValueExpr(receiver)) return self.fail(expr.loc, "'ArrayListUnmanaged.ensureTotalCapacity' requires an assignable receiver", .{});
+                _ = try self.checkExprWith(args[0], .allocator);
+                _ = try self.checkExprWith(args[1], usize_ty);
+                try self.checked.call_targets.put(self.allocator, expr, .{ .array_list_unmanaged_ensure_total = elem });
+                return self.makeAllocVoidResult();
+            }
+            if (std.mem.eql(u8, name, "ensureUnusedCapacity")) {
+                if (args.len != 2) return self.fail(expr.loc, "'ArrayListUnmanaged.ensureUnusedCapacity' expects 2 arguments, found {d}", .{args.len});
+                if (!isLValueExpr(receiver)) return self.fail(expr.loc, "'ArrayListUnmanaged.ensureUnusedCapacity' requires an assignable receiver", .{});
+                _ = try self.checkExprWith(args[0], .allocator);
+                _ = try self.checkExprWith(args[1], usize_ty);
+                try self.checked.call_targets.put(self.allocator, expr, .{ .array_list_unmanaged_ensure_unused = elem });
+                return self.makeAllocVoidResult();
+            }
+            if (std.mem.eql(u8, name, "resize")) {
+                if (args.len != 3) return self.fail(expr.loc, "'ArrayListUnmanaged.resize' expects 3 arguments, found {d}", .{args.len});
+                if (!isLValueExpr(receiver)) return self.fail(expr.loc, "'ArrayListUnmanaged.resize' requires an assignable receiver", .{});
+                _ = try self.checkExprWith(args[0], .allocator);
+                _ = try self.checkExprWith(args[1], usize_ty);
+                _ = try self.checkExprWith(args[2], elem);
+                try self.checked.call_targets.put(self.allocator, expr, .{ .array_list_unmanaged_resize = elem });
+                return self.makeAllocVoidResult();
+            }
+            if (std.mem.eql(u8, name, "shrinkRetainingCapacity")) {
+                if (args.len != 2) return self.fail(expr.loc, "'ArrayListUnmanaged.shrinkRetainingCapacity' expects 2 arguments, found {d}", .{args.len});
+                if (!isLValueExpr(receiver)) return self.fail(expr.loc, "'ArrayListUnmanaged.shrinkRetainingCapacity' requires an assignable receiver", .{});
+                _ = try self.checkExprWith(args[0], .allocator);
+                _ = try self.checkExprWith(args[1], usize_ty);
+                try self.checked.call_targets.put(self.allocator, expr, .{ .array_list_unmanaged_shrink = elem });
+                return .void;
             }
             return self.fail(expr.loc, "'ArrayListUnmanaged' has no method '{s}'", .{name});
         }

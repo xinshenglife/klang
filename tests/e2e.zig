@@ -4450,6 +4450,46 @@ test "e2e: ArrayListUnmanaged init append pop toOwnedSlice" {
     );
 }
 
+test "e2e: ArrayListUnmanaged insert remove ensure resize shrink" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\fn main() void {
+        \\    const a = std.heap.page_allocator
+        \\    var list = std.ArrayListUnmanaged(i32).init()
+        \\    list.ensureTotalCapacity(a, 4)
+        \\    list.ensureUnusedCapacity(a, 2)
+        \\    list.append(a, 1)
+        \\    list.append(a, 2)
+        \\    list.append(a, 3)
+        \\    list.insert(a, 1, 9)
+        \\    std.io.println(list.get(1))
+        \\    std.io.println(list.orderedRemove(a, 1))
+        \\    std.io.println(list.swapRemove(a, 0))
+        \\    std.io.println(list.get(0))
+        \\    list.resize(a, 4, 7)
+        \\    list.shrinkRetainingCapacity(a, 2)
+        \\    std.io.println(list.len)
+        \\    std.io.println(list.get(1))
+        \\    list.deinit(a)
+        \\}
+        \\
+    ;
+    try expectRunOutput(arena, &tmp, src,
+        \\9
+        \\9
+        \\1
+        \\3
+        \\2
+        \\2
+        \\
+    );
+}
+
 test "e2e: ArrayList get set first last" {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();

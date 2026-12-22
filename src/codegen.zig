@@ -2397,6 +2397,34 @@ const Gen = struct {
             },
             .array_list_unmanaged_deinit => |elem| target = .{ .array_list_deinit = elem },
             .array_list_unmanaged_to_owned => |elem| target = .{ .array_list_to_owned = elem },
+            .array_list_unmanaged_insert => |elem| {
+                target = .{ .array_list_insert = elem };
+                args = args[1..];
+            },
+            .array_list_unmanaged_ordered_remove => |elem| {
+                target = .{ .array_list_ordered_remove = elem };
+                args = args[1..];
+            },
+            .array_list_unmanaged_swap_remove => |elem| {
+                target = .{ .array_list_swap_remove = elem };
+                args = args[1..];
+            },
+            .array_list_unmanaged_ensure_total => |elem| {
+                target = .{ .array_list_ensure_total_capacity = elem };
+                args = args[1..];
+            },
+            .array_list_unmanaged_ensure_unused => |elem| {
+                target = .{ .array_list_ensure_unused_capacity = elem };
+                args = args[1..];
+            },
+            .array_list_unmanaged_resize => |elem| {
+                target = .{ .array_list_resize = elem };
+                args = args[1..];
+            },
+            .array_list_unmanaged_shrink => |elem| {
+                target = .{ .array_list_shrink = elem };
+                args = args[1..];
+            },
             else => {},
         }
         switch (target) {
@@ -2407,7 +2435,7 @@ const Gen = struct {
             else => {},
         }
         switch (target) {
-            .array_list_unmanaged_init, .array_list_unmanaged_append, .array_list_unmanaged_append_slice, .array_list_unmanaged_deinit, .array_list_unmanaged_to_owned => unreachable,
+            .array_list_unmanaged_init, .array_list_unmanaged_append, .array_list_unmanaged_append_slice, .array_list_unmanaged_deinit, .array_list_unmanaged_to_owned, .array_list_unmanaged_insert, .array_list_unmanaged_ordered_remove, .array_list_unmanaged_swap_remove, .array_list_unmanaged_ensure_total, .array_list_unmanaged_ensure_unused, .array_list_unmanaged_resize, .array_list_unmanaged_shrink => unreachable,
             .optional_unwrap_or => {
                 const opt_val = try self.genExpr(args[0]);
                 const ot = self.checked.exprType(args[0]);
