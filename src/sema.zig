@@ -1940,6 +1940,29 @@ pub const Sema = struct {
         scope.vars.deinit(self.allocator);
     }
 
+    fn invalidateVarConst(self: *Sema, name: []const u8) void {
+        var i = self.scopes.items.len;
+        while (i > 0) {
+            i -= 1;
+            if (self.scopes.items[i].vars.getPtr(name)) |vp| {
+                vp.const_val = null;
+                return;
+            }
+        }
+    }
+
+    fn invalidateLValueRoot(self: *Sema, expr: *const ast.Expr) void {
+        switch (expr.kind) {
+            .ident => |name| self.invalidateVarConst(name),
+            .field => |f| self.invalidateLValueRoot(f.base),
+            .index => |ix| self.invalidateLValueRoot(ix.base),
+            .tuple_lit => |tl| {
+                for (tl.elems) |el| self.invalidateLValueRoot(el);
+            },
+            else => {},
+        }
+    }
+
     fn defineVar(self: *Sema, loc: ast.Loc, name: []const u8, info: VarInfo) error{ Semantic, OutOfMemory }!void {
         const scope = &self.scopes.items[self.scopes.items.len - 1];
         if (scope.vars.contains(name)) {
@@ -1968,7 +1991,10 @@ pub const Sema = struct {
                             if (!exists) try frame.captures.append(self.allocator, .{ .name = name, .ty = v.ty });
                         }
                     }
-                    if (captured) return .{ .ty = v.ty, .mutable = v.mutable, .captured = true };
+                    if (captured) {
+                        if (self.scopes.items[i].vars.getPtr(name)) |vp| vp.const_val = null;
+                        return .{ .ty = v.ty, .mutable = v.mutable, .captured = true };
+                    }
                 }
                 return v;
             }
@@ -2038,7 +2064,7 @@ pub const Sema = struct {
                     if (ty == .void) return self.fail(stmt.loc, "variable initializer cannot be void", .{});
                 }
                 var const_val: ?ConstVal = null;
-                if (d.is_const and !is_func_lit) {
+                if (!is_func_lit) {
                     const saved_diag = self.diagnostic;
                     var ectx = EvalCtx{};
                     const eval_res = self.evalComptimeExpr(&ectx, d.init);
@@ -2055,7 +2081,7 @@ pub const Sema = struct {
                     self.lit_bind_defined = prev_lit_defined;
                     if (!was_defined) try self.defineVar(stmt.loc, d.name, .{ .ty = ty, .mutable = !d.is_const });
                 } else {
-                    try self.defineVar(stmt.loc, d.name, .{ .ty = ty, .mutable = !d.is_const, .const_val = if (d.is_const) const_val else null });
+                    try self.defineVar(stmt.loc, d.name, .{ .ty = ty, .mutable = !d.is_const, .const_val = const_val });
                 }
                 try self.checked.decl_types.put(self.allocator, stmt, ty);
                 return false;
@@ -2107,6 +2133,7 @@ pub const Sema = struct {
                 if (a.target.kind == .tuple_lit) {
                     if (a.op != .assign) return self.fail(stmt.loc, "tuple destructuring assignment requires '='", .{});
                     _ = try self.checkTupleAssignPair(a.target, a.value, null);
+                    self.invalidateLValueRoot(a.target);
                     return false;
                 }
                 _ = try self.checkExpr(a.target, null);
@@ -2128,6 +2155,7 @@ pub const Sema = struct {
                     return self.fail(stmt.loc, "compound assignment requires an integer target, found '{s}'", .{d});
                 }
                 _ = try self.checkExprWith(a.value, lv.ty);
+                self.invalidateLValueRoot(a.target);
                 return false;
             },
             .expr_stmt => |expr| {
@@ -3204,6 +3232,7 @@ pub const Sema = struct {
                 }
                 _ = try self.checkExpr(operand, null);
                 const lv = try self.lvalueInfo(operand);
+                if (lv.mutable) self.invalidateLValueRoot(operand);
                 return .{ .pointer = .{ .elem = try self.allocType(lv.ty), .is_const = !lv.mutable } };
             },
             .deref => {

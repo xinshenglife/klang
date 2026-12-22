@@ -4885,6 +4885,7 @@ test "e2e: build errors for comptime evaluation" {
         \\}
         \\fn main() void {
         \\    var k: i32 = 2
+        \\    k = 3
         \\    std.io.println(addN(k, 1))
         \\}
         \\
@@ -8655,6 +8656,7 @@ test "e2e: comptime value params in generic types and array lengths" {
     const runtime_len =
         \\fn main() void {
         \\    var n: i32 = 3
+        \\    n = 4
         \\    var arr: [n]i32 = undefined
         \\    arr[0] = 1
         \\    std.io.println(arr[0])
@@ -9364,9 +9366,24 @@ test "e2e: comptime local const evaluation" {
         \\
     );
 
+    const mutable_src =
+        \\fn main() void {
+        \\    var m = 5
+        \\    const before = comptime m * 2
+        \\    const arr: [m]i32 = .{ 1, 2, 3, 4, 5 }
+        \\    m = 6
+        \\    std.io.println(before)
+        \\    std.io.println(arr.len)
+        \\    std.io.println(m)
+        \\}
+        \\
+    ;
+    try expectRunOutput(arena, &tmp, mutable_src, "10\n5\n6\n");
+
     try expectBuildError(arena, &tmp,
         \\fn main() void {
         \\    var x = 3
+        \\    x = 4
         \\    const y = comptime x + 1
         \\}
         \\
