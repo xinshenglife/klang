@@ -1980,38 +1980,92 @@ pub const Sema = struct {
         }
     }
 
+    const ConstPathStep = union(enum) {
+        field: []const u8,
+        index: usize,
+    };
+
+    fn collectConstPath(self: *Sema, expr: *const ast.Expr, steps: *std.ArrayList(ConstPathStep)) !?[]const u8 {
+        switch (expr.kind) {
+            .ident => |name| return name,
+            .field => |f| {
+                const root = (try self.collectConstPath(f.base, steps)) orelse return null;
+                try steps.append(self.allocator, .{ .field = f.name });
+                return root;
+            },
+            .index => |ix| {
+                const root = (try self.collectConstPath(ix.base, steps)) orelse return null;
+                var ectx = EvalCtx{};
+                const iv_res = self.evalComptimeExpr(&ectx, ix.index);
+                self.deinitEvalCtx(&ectx);
+                const iv = try iv_res;
+                const idx = switch (iv) {
+                    .int => |x| x,
+                    else => return error.Semantic,
+                };
+                if (idx < 0) return error.Semantic;
+                try steps.append(self.allocator, .{ .index = @intCast(idx) });
+                return root;
+            },
+            else => return null,
+        }
+    }
+
+    fn replaceConstAt(self: *Sema, val: ConstVal, steps: []const ConstPathStep, new_val: ConstVal) !?ConstVal {
+        if (steps.len == 0) return new_val;
+        switch (steps[0]) {
+            .field => |name| {
+                if (val != .struct_val) return null;
+                var field_idx: ?usize = null;
+                for (val.struct_val, 0..) |field, i| {
+                    if (std.mem.eql(u8, field.name, name)) {
+                        field_idx = i;
+                        break;
+                    }
+                }
+                const fi = field_idx orelse return null;
+                const child = (try self.replaceConstAt(val.struct_val[fi].value, steps[1..], new_val)) orelse return null;
+                const new_fields = try self.allocator.dupe(StructConstField, val.struct_val);
+                new_fields[fi].value = child;
+                return .{ .struct_val = new_fields };
+            },
+            .index => |idx| {
+                if (val != .array) return null;
+                if (idx >= val.array.len) return null;
+                const child = (try self.replaceConstAt(val.array[idx], steps[1..], new_val)) orelse return null;
+                const new_arr = try self.allocator.dupe(ConstVal, val.array);
+                new_arr[idx] = child;
+                return .{ .array = new_arr };
+            },
+        }
+    }
+
+    fn applyConstTarget(self: *Sema, target: *const ast.Expr, new_val: ConstVal) !bool {
+        var steps: std.ArrayList(ConstPathStep) = .empty;
+        const root = (try self.collectConstPath(target, &steps)) orelse return false;
+        const vp = self.findVarPtr(root) orelse return false;
+        if (vp.escaped or vp.captured) return false;
+        const old_root = vp.const_val orelse return false;
+        const updated = (try self.replaceConstAt(old_root, steps.items, new_val)) orelse return false;
+        vp.const_val = updated;
+        return true;
+    }
+
     fn updateAssignedConst(self: *Sema, target: *const ast.Expr, value: *const ast.Expr) void {
-        if (target.kind != .ident) {
-            self.invalidateLValueRoot(target);
-            return;
-        }
-        const vp = self.findVarPtr(target.kind.ident) orelse return;
-        if (vp.escaped or vp.captured) {
-            vp.const_val = null;
-            return;
-        }
         const saved_diag = self.diagnostic;
         var ectx = EvalCtx{};
         const eval_res = self.evalComptimeExpr(&ectx, value);
         self.deinitEvalCtx(&ectx);
-        self.diagnostic = saved_diag;
         if (eval_res) |v| {
-            vp.const_val = v;
+            const ok = self.applyConstTarget(target, v) catch false;
+            if (!ok) self.invalidateLValueRoot(target);
         } else |_| {
-            vp.const_val = null;
+            self.invalidateLValueRoot(target);
         }
+        self.diagnostic = saved_diag;
     }
 
     fn updateCompoundAssignedConst(self: *Sema, target: *const ast.Expr, value: *const ast.Expr, op: ast.AssignOp, loc: ast.Loc) void {
-        if (target.kind != .ident) {
-            self.invalidateLValueRoot(target);
-            return;
-        }
-        const vp = self.findVarPtr(target.kind.ident) orelse return;
-        if (vp.escaped or vp.captured or vp.const_val == null) {
-            vp.const_val = null;
-            return;
-        }
         const bin_op: ast.BinaryOp = switch (op) {
             .add => .add,
             .sub => .sub,
@@ -2022,16 +2076,22 @@ pub const Sema = struct {
         };
         const saved_diag = self.diagnostic;
         var ectx = EvalCtx{};
+        const old_res = self.evalComptimeExpr(&ectx, target);
         const rhs_res = self.evalComptimeExpr(&ectx, value);
         self.deinitEvalCtx(&ectx);
-        if (rhs_res) |rv| {
-            if (self.applyComptimeBinary(vp.const_val.?, rv, bin_op, loc)) |combined| {
-                vp.const_val = combined;
+        if (old_res) |old| {
+            if (rhs_res) |rv| {
+                if (self.applyComptimeBinary(old, rv, bin_op, loc)) |combined| {
+                    const ok = self.applyConstTarget(target, combined) catch false;
+                    if (!ok) self.invalidateLValueRoot(target);
+                } else |_| {
+                    self.invalidateLValueRoot(target);
+                }
             } else |_| {
-                vp.const_val = null;
+                self.invalidateLValueRoot(target);
             }
         } else |_| {
-            vp.const_val = null;
+            self.invalidateLValueRoot(target);
         }
         self.diagnostic = saved_diag;
     }

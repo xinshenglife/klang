@@ -9396,6 +9396,46 @@ test "e2e: comptime local const evaluation" {
     , "not a compile-time constant");
 }
 
+test "e2e: comptime aggregate field index propagation" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\const Pair = struct { x: i32, y: i32 }
+        \\fn main() void {
+        \\    var p = Pair{ .x = 1, .y = 2 }
+        \\    p.x = 5
+        \\    p.x += 3
+        \\    const a = comptime p.x * 2
+        \\    var arr: [3]i32 = .{ 1, 2, 3 }
+        \\    arr[1] = 9
+        \\    arr[1] *= 2
+        \\    const b = comptime arr[1] + 1
+        \\    const big: [p.x]i32 = .{ 1, 2, 3, 4, 5, 6, 7, 8 }
+        \\    std.io.println(a)
+        \\    std.io.println(b)
+        \\    std.io.println(p.y)
+        \\    std.io.println(arr[0])
+        \\    std.io.println(big.len)
+        \\}
+        \\
+    ;
+    try expectRunOutput(arena, &tmp, src, "16\n19\n2\n1\n8\n");
+
+    try expectBuildError(arena, &tmp,
+        \\const Box = struct { v: i64 }
+        \\fn main() void {
+        \\    var b = Box{ .v = 1 }
+        \\    b.v = std.time.timestamp()
+        \\    const y = comptime b.v + 1
+        \\}
+        \\
+    , "not a compile-time constant");
+}
+
 test "e2e: comptime compound assignment propagation" {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
