@@ -1981,6 +1981,20 @@ const Gen = struct {
                 }
                 return .{ .repr = repr, .ty = ty };
             },
+            .str => {
+                const decoded = text;
+                const id = self.str_counter;
+                self.str_counter += 1;
+                const gname = try std.fmt.allocPrint(self.allocator, "@.str.{d}", .{id});
+                try self.emitGlobal("{s} = private unnamed_addr constant [{d} x i8] c\"", .{ gname, decoded.len + 1 });
+                try appendIrBytes(self.allocator, &self.globals, decoded);
+                try self.globals.appendSlice(self.allocator, "\\00\", align 1\n");
+                const t1 = try self.newTemp();
+                try self.emit("  {s} = insertvalue %klang.str {{ ptr null, i64 0 }}, ptr {s}, 0\n", .{ t1, gname });
+                const t2 = try self.newTemp();
+                try self.emit("  {s} = insertvalue %klang.str {s}, i64 {d}, 1\n", .{ t2, t1, decoded.len });
+                return .{ .repr = t2, .ty = .str };
+            },
             else => unreachable,
         }
     }

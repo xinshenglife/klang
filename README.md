@@ -89,7 +89,7 @@ klang 是一门底层系统语言：显式优先，隐式付费。完整语言�
 | 68 | 编译优化 | 增量编译与 LTO | `e2e: incremental compilation and LTO` | 已完成 |
 | 69 | 依赖网络能力 | `klang get`/`mod tidy` 联网、语义化版本范围、Git 依赖、签名校验、并发下载 | `e2e: registry downloads with semver ranges, signatures, and concurrency`、`e2e: git dependency fetch via klang get`、`semver parse compare and ranges` | 已完成 |
 | 70 | 跨目标与平台 | 跨目标运行线程/任务、Windows 输出行尾统一 | `e2e: cross-target threads/tasks and Windows newline normalization` | 已完成 |
-| 71 | comptime 完整化 | 解释器支持 for/switch/defer/字符串/数组/结构体、comptime 调用泛型函数、comptime 值参数用于泛型类型、任意 comptime 数组长度 | `e2e: comptime control flow and generic calls`（71a 已覆盖 for/switch/泛型调用） | 进行中 |
+| 71 | comptime 完整化 | 解释器支持 for/switch/defer/字符串/数组/结构体、comptime 调用泛型函数、comptime 值参数用于泛型类型、任意 comptime 数组长度 | `e2e: comptime control flow and generic calls`、`e2e: comptime strings and value params`（71a/71b 已完成） | 进行中 |
 | 72 | 闭包与函数值增强 | 按引用捕获与可变捕获、捕获型闭包作为 `Allocator.init` 回调 | 待补 | 待完成 |
 | 73 | 类型与接口边界 | 泛型实参推断、关联类型/嵌套 Self 动态分发、泛型函数体 `Self.Item`、泛型/comptime 静态方法、赋值与参数元组解构、迭代器协议泛型集成 | 待补 | 待完成 |
 | 74 | C 互操作与底层能力 | extern 可变参数/结构体 C ABI/函数值/方法、内联汇编操作数、内部函数跨模块 ABI、完整 DWARF 调试信息 | 待补 | 待完成 |

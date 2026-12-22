@@ -7687,3 +7687,52 @@ test "e2e: std.iter map take and skip" {
     try std.testing.expectEqualStrings("", res.stderr);
     try std.testing.expectEqualStrings("30\n1\n2\n3\n4\n5\n4\n8\n2\n3\n", try normalizeNewlines(arena, res.stdout));
 }
+
+test "e2e: comptime strings and value params" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\fn greeting(comptime who: []const u8) []const u8 {
+        \\    return who
+        \\}
+        \\fn len_of(comptime s: []const u8) i64 {
+        \\    return s.len
+        \\}
+        \\fn count_chars(comptime s: []const u8) i64 {
+        \\    var n: i64 = 0
+        \\    for s as ch: i64, idx: usize {
+        \\        n += 1
+        \\        if (idx == 0) {
+        \\            continue
+        \\        }
+        \\    }
+        \\    return n
+        \\}
+        \\fn show(comptime s: []const u8) void {
+        \\    std.io.println(s)
+        \\}
+        \\fn main() void {
+        \\    const g: []const u8 = comptime greeting("hello")
+        \\    std.io.println(g)
+        \\    const ok: bool = comptime greeting("abc") == "abc"
+        \\    std.io.println(ok)
+        \\    const n: i64 = comptime count_chars("klang")
+        \\    std.io.println(n)
+        \\    const l: i64 = comptime len_of("abcd")
+        \\    std.io.println(l)
+        \\    show("generic-string")
+        \\}
+        \\
+    ;
+    try writeProject(&tmp, src);
+    const res = try runKlang(arena, tmp.dir, &.{"run"});
+    defer gpa.free(res.stdout);
+    defer gpa.free(res.stderr);
+    try expectExit(res, 0);
+    try std.testing.expectEqualStrings("", res.stderr);
+    try std.testing.expectEqualStrings("hello\ntrue\n5\n4\ngeneric-string\n", try normalizeNewlines(arena, res.stdout));
+}

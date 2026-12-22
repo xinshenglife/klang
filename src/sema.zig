@@ -517,6 +517,7 @@ pub const ConstVal = union(enum) {
     int: i128,
     bool_t: bool,
     float: f64,
+    str: []const u8,
 };
 
 const EvalVar = struct {
@@ -2056,6 +2057,7 @@ pub const Sema = struct {
             },
             .bool_lit => .bool_t,
             .comptime_const => |c| blk: {
+                if (std.mem.eql(u8, c.ty, "str")) break :blk .str;
                 const ty = self.lookupTypeByName(c.ty) orelse return self.fail(expr.loc, "unknown type '{s}'", .{c.ty});
                 switch (ty) {
                     .int => |it| {
@@ -2086,6 +2088,7 @@ pub const Sema = struct {
                     .int => Type{ .int = .{ .signed = true, .bits = 64 } },
                     .bool_t => .bool_t,
                     .float => Type{ .float = .{ .bits = 64 } },
+                    .str => .str,
                     .void_val => .void,
                 };
                 const cc = try self.coerceComptimeConst(val, target, expr.loc);
@@ -3073,6 +3076,13 @@ pub const Sema = struct {
                 const text = try std.fmt.allocPrint(self.allocator, "{d}", .{f});
                 return .{ .text = text, .ty = try comptimeTypeName(self.allocator, ty) };
             },
+            .str => {
+                const s = switch (val) {
+                    .str => |x| x,
+                    else => return self.fail(loc, "comptime value is not a string", .{}),
+                };
+                return .{ .text = s, .ty = "str" };
+            },
             else => {
                 const d = try self.typeDesc(ty);
                 return self.fail(loc, "type '{s}' cannot be used for a comptime value", .{d});
@@ -3096,12 +3106,17 @@ pub const Sema = struct {
                 return .{ .float = f };
             },
             .bool_lit => |b| return .{ .bool_t = b },
+            .string_lit => |raw| {
+                const decoded = lexer.decodeString(self.allocator, raw) catch return self.fail(expr.loc, "invalid string literal in comptime expression", .{});
+                return .{ .str = decoded };
+            },
             .ident => |name| {
                 if (findEvalVar(ctx, name)) |v| return v.value;
                 return self.fail(expr.loc, "identifier '{s}' is not a compile-time constant", .{name});
             },
             .comptime_expr => |inner| return self.evalComptimeExpr(ctx, inner),
             .comptime_const => |c| {
+                if (std.mem.eql(u8, c.ty, "str")) return .{ .str = c.text };
                 const ty = self.lookupTypeByName(c.ty) orelse return self.fail(expr.loc, "unknown type '{s}'", .{c.ty});
                 return switch (ty) {
                     .int => blk: {
@@ -3163,6 +3178,28 @@ pub const Sema = struct {
                 };
                 return self.evalComptimeExpr(ctx, if (cb) ie.then_expr else ie.else_expr);
             },
+            .field => |f| {
+                const base = try self.evalComptimeExpr(ctx, f.base);
+                if (base == .str and std.mem.eql(u8, f.name, "len")) {
+                    return .{ .int = @intCast(base.str.len) };
+                }
+                return self.fail(expr.loc, "unsupported field access in comptime expression", .{});
+            },
+            .index => |ix| {
+                const base = try self.evalComptimeExpr(ctx, ix.base);
+                if (base == .str) {
+                    const idx_val = try self.evalComptimeExpr(ctx, ix.index);
+                    const idx = switch (idx_val) {
+                        .int => |x| x,
+                        else => return self.fail(ix.index.loc, "comptime string index must be an integer", .{}),
+                    };
+                    if (idx < 0 or idx >= @as(i128, @intCast(base.str.len))) {
+                        return self.fail(expr.loc, "comptime string index out of bounds", .{});
+                    }
+                    return .{ .int = @intCast(base.str[@intCast(idx)]) };
+                }
+                return self.fail(expr.loc, "unsupported index expression in comptime context", .{});
+            },
             .call => |c| return self.evalComptimeCall(ctx, c.callee, c.args, expr.loc),
             .switch_expr => |sw| {
                 const sv = try self.evalComptimeExpr(ctx, sw.scrutinee);
@@ -3210,6 +3247,13 @@ pub const Sema = struct {
     }
 
     fn applyComptimeBinary(self: *Sema, lhs: ConstVal, rhs: ConstVal, op: ast.BinaryOp, loc: ast.Loc) error{ Semantic, OutOfMemory }!ConstVal {
+        if (lhs == .str and rhs == .str) {
+            switch (op) {
+                .eq => return .{ .bool_t = std.mem.eql(u8, lhs.str, rhs.str) },
+                .ne => return .{ .bool_t = !std.mem.eql(u8, lhs.str, rhs.str) },
+                else => return self.fail(loc, "unsupported string operator in comptime expression", .{}),
+            }
+        }
         if (lhs == .bool_t and rhs == .bool_t) {
             switch (op) {
                 .eq => return .{ .bool_t = lhs.bool_t == rhs.bool_t },
@@ -3439,46 +3483,73 @@ pub const Sema = struct {
             .break_stmt => return .brk,
             .continue_stmt => return .cont,
             .for_stmt => |fs| {
-                const r = switch (fs.iterable.kind) {
-                    .range => |range| range,
-                    else => return self.fail(stmt.loc, "comptime for currently supports integer ranges only", .{}),
-                };
-                const start_expr = r.start orelse return self.fail(stmt.loc, "comptime range requires a start", .{});
-                const end_expr = r.end orelse return self.fail(stmt.loc, "comptime range requires an end", .{});
-                const start_val = try self.evalComptimeExpr(ctx, start_expr);
-                const end_val = try self.evalComptimeExpr(ctx, end_expr);
-                const start = switch (start_val) {
-                    .int => |x| x,
-                    else => return self.fail(stmt.loc, "comptime range bounds must be integers", .{}),
-                };
-                const end = switch (end_val) {
-                    .int => |x| x,
-                    else => return self.fail(stmt.loc, "comptime range bounds must be integers", .{}),
-                };
-                var i = start;
-                var index: i128 = 0;
-                while (i < end) : ({
-                    i += 1;
-                    index += 1;
-                }) {
-                    if (index > 100000) return self.fail(stmt.loc, "comptime loop iteration limit exceeded", .{});
-                    {
-                        try self.pushEvalScope(ctx);
-                        defer self.popEvalScope(ctx);
-                        try self.defineEvalVar(ctx, fs.item_name, .{ .int = i }, true);
-                        if (fs.index_name) |index_name| {
-                            try self.defineEvalVar(ctx, index_name, .{ .int = index }, true);
-                        }
-                        const flow = try self.evalComptimeBlock(ctx, fs.body);
-                        switch (flow) {
-                            .normal => {},
-                            .cont => continue,
-                            .brk => break,
-                            .ret => return flow,
+                if (fs.iterable.kind == .range) {
+                    const r = fs.iterable.kind.range;
+                    const start_expr = r.start orelse return self.fail(stmt.loc, "comptime range requires a start", .{});
+                    const end_expr = r.end orelse return self.fail(stmt.loc, "comptime range requires an end", .{});
+                    const start_val = try self.evalComptimeExpr(ctx, start_expr);
+                    const end_val = try self.evalComptimeExpr(ctx, end_expr);
+                    const start = switch (start_val) {
+                        .int => |x| x,
+                        else => return self.fail(stmt.loc, "comptime range bounds must be integers", .{}),
+                    };
+                    const end = switch (end_val) {
+                        .int => |x| x,
+                        else => return self.fail(stmt.loc, "comptime range bounds must be integers", .{}),
+                    };
+                    var i = start;
+                    var index: i128 = 0;
+                    while (i < end) : ({
+                        i += 1;
+                        index += 1;
+                    }) {
+                        if (index > 100000) return self.fail(stmt.loc, "comptime loop iteration limit exceeded", .{});
+                        {
+                            try self.pushEvalScope(ctx);
+                            defer self.popEvalScope(ctx);
+                            try self.defineEvalVar(ctx, fs.item_name, .{ .int = i }, true);
+                            if (fs.index_name) |index_name| {
+                                try self.defineEvalVar(ctx, index_name, .{ .int = index }, true);
+                            }
+                            const flow = try self.evalComptimeBlock(ctx, fs.body);
+                            switch (flow) {
+                                .normal => {},
+                                .cont => continue,
+                                .brk => break,
+                                .ret => return flow,
+                            }
                         }
                     }
+                    return .{ .normal = .void_val };
                 }
-                return .{ .normal = .void_val };
+                const iter_val = try self.evalComptimeExpr(ctx, fs.iterable);
+                if (iter_val == .str) {
+                    var index: i128 = 0;
+                    for (iter_val.str) |byte| {
+                        if (index > 100000) return self.fail(stmt.loc, "comptime loop iteration limit exceeded", .{});
+                        {
+                            try self.pushEvalScope(ctx);
+                            defer self.popEvalScope(ctx);
+                            try self.defineEvalVar(ctx, fs.item_name, .{ .int = @intCast(byte) }, true);
+                            if (fs.index_name) |index_name| {
+                                try self.defineEvalVar(ctx, index_name, .{ .int = index }, true);
+                            }
+                            const flow = try self.evalComptimeBlock(ctx, fs.body);
+                            switch (flow) {
+                                .normal => {},
+                                .cont => {
+                                    index += 1;
+                                    continue;
+                                },
+                                .brk => break,
+                                .ret => return flow,
+                            }
+                        }
+                        index += 1;
+                    }
+                    return .{ .normal = .void_val };
+                }
+                return self.fail(stmt.loc, "comptime for supports integer ranges and strings only", .{});
             },
             .defer_stmt => return self.fail(stmt.loc, "unsupported statement in comptime function", .{}),
         }
