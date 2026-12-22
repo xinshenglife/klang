@@ -2002,6 +2002,40 @@ pub const Sema = struct {
         }
     }
 
+    fn updateCompoundAssignedConst(self: *Sema, target: *const ast.Expr, value: *const ast.Expr, op: ast.AssignOp, loc: ast.Loc) void {
+        if (target.kind != .ident) {
+            self.invalidateLValueRoot(target);
+            return;
+        }
+        const vp = self.findVarPtr(target.kind.ident) orelse return;
+        if (vp.escaped or vp.captured or vp.const_val == null) {
+            vp.const_val = null;
+            return;
+        }
+        const bin_op: ast.BinaryOp = switch (op) {
+            .add => .add,
+            .sub => .sub,
+            .mul => .mul,
+            .div => .div,
+            .mod => .mod,
+            .assign => unreachable,
+        };
+        const saved_diag = self.diagnostic;
+        var ectx = EvalCtx{};
+        const rhs_res = self.evalComptimeExpr(&ectx, value);
+        self.deinitEvalCtx(&ectx);
+        if (rhs_res) |rv| {
+            if (self.applyComptimeBinary(vp.const_val.?, rv, bin_op, loc)) |combined| {
+                vp.const_val = combined;
+            } else |_| {
+                vp.const_val = null;
+            }
+        } else |_| {
+            vp.const_val = null;
+        }
+        self.diagnostic = saved_diag;
+    }
+
     fn defineVar(self: *Sema, loc: ast.Loc, name: []const u8, info: VarInfo) error{ Semantic, OutOfMemory }!void {
         const scope = &self.scopes.items[self.scopes.items.len - 1];
         if (scope.vars.contains(name)) {
@@ -2200,7 +2234,7 @@ pub const Sema = struct {
                 if (a.op == .assign) {
                     self.updateAssignedConst(a.target, a.value);
                 } else {
-                    self.invalidateLValueRoot(a.target);
+                    self.updateCompoundAssignedConst(a.target, a.value, a.op, stmt.loc);
                 }
                 return false;
             },

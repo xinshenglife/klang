@@ -110,6 +110,7 @@ klang 是一门底层系统语言：显式优先，隐式付费。完整语言�
 | 89 | 传递依赖版本冲突求解与最小版本选择 | 合并传递依赖对同一模块的版本约束：精确版本与范围共同满足时合并，多范围取满足全部约束的最低版本，无共同版本报 `dependency conflict`；根项目显式多版本隔离保留 | `e2e: transitive dependency version conflict`、`e2e: dependency conflict resolution minimal version` | 已完成 |
 | 90 | comptime 可变局部变量常量传播 | 局部 `var` 初始化值编译期可求值时可用于 comptime 表达式/数组长度，赋值、取可变地址或被闭包捕获后失效并报 `not a compile-time constant` | `e2e: comptime local const evaluation` | 已完成 |
 | 91 | comptime 赋值常量传播 | 简单赋值右值编译期可求值且变量未被取址/捕获时更新常量值（支持 `x = x + 1` 链式传播）；运行时赋值使常量失效；取址/捕获后失效 | `e2e: comptime assignment propagation` | 已完成 |
+| 92 | comptime 复合赋值常量传播 | `+=`/`-=`/`*=`/`/=`/`%=` 在变量常量值有效且右值编译期可求值时计算结果并更新常量值；运行时右值使常量失效 | `e2e: comptime compound assignment propagation` | 已完成 |
 
 ## 怎么跑
 

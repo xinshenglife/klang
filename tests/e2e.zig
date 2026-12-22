@@ -9396,6 +9396,46 @@ test "e2e: comptime local const evaluation" {
     , "not a compile-time constant");
 }
 
+test "e2e: comptime compound assignment propagation" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\fn main() void {
+        \\    var x = 3
+        \\    x += 2
+        \\    const a = comptime x * 2
+        \\    x *= 3
+        \\    const b = comptime x + 1
+        \\    x -= 4
+        \\    const c = comptime x
+        \\    x /= 2
+        \\    const d = comptime x
+        \\    x %= 3
+        \\    const e = comptime x
+        \\    std.io.println(a)
+        \\    std.io.println(b)
+        \\    std.io.println(c)
+        \\    std.io.println(d)
+        \\    std.io.println(e)
+        \\}
+        \\
+    ;
+    try expectRunOutput(arena, &tmp, src, "10\n16\n11\n5\n2\n");
+
+    try expectBuildError(arena, &tmp,
+        \\fn main() void {
+        \\    var x: i64 = 3
+        \\    x += std.time.timestamp()
+        \\    const y = comptime x + 1
+        \\}
+        \\
+    , "not a compile-time constant");
+}
+
 test "e2e: comptime assignment propagation" {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
