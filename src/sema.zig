@@ -553,6 +553,7 @@ const VarInfo = struct {
     ty: Type,
     mutable: bool,
     captured: bool = false,
+    const_val: ?ConstVal = null,
 };
 
 const Scope = struct {
@@ -2036,6 +2037,17 @@ pub const Sema = struct {
                     ty = try self.checkExpr(d.init, null);
                     if (ty == .void) return self.fail(stmt.loc, "variable initializer cannot be void", .{});
                 }
+                var const_val: ?ConstVal = null;
+                if (d.is_const and !is_func_lit) {
+                    const saved_diag = self.diagnostic;
+                    var ectx = EvalCtx{};
+                    const eval_res = self.evalComptimeExpr(&ectx, d.init);
+                    self.deinitEvalCtx(&ectx);
+                    self.diagnostic = saved_diag;
+                    if (eval_res) |v| {
+                        const_val = v;
+                    } else |_| {}
+                }
                 if (is_func_lit) {
                     const was_defined = self.lit_bind_defined;
                     self.lit_bind_name = prev_lit_name;
@@ -2043,7 +2055,7 @@ pub const Sema = struct {
                     self.lit_bind_defined = prev_lit_defined;
                     if (!was_defined) try self.defineVar(stmt.loc, d.name, .{ .ty = ty, .mutable = !d.is_const });
                 } else {
-                    try self.defineVar(stmt.loc, d.name, .{ .ty = ty, .mutable = !d.is_const });
+                    try self.defineVar(stmt.loc, d.name, .{ .ty = ty, .mutable = !d.is_const, .const_val = if (d.is_const) const_val else null });
                 }
                 try self.checked.decl_types.put(self.allocator, stmt, ty);
                 return false;
@@ -3914,6 +3926,9 @@ pub const Sema = struct {
             },
             .ident => |name| {
                 if (findEvalVar(ctx, name)) |v| return v.value;
+                if (try self.lookupVar(name)) |vi| {
+                    if (vi.const_val) |cv| return cv;
+                }
                 return self.fail(expr.loc, "identifier '{s}' is not a compile-time constant", .{name});
             },
             .comptime_expr => |inner| return self.evalComptimeExpr(ctx, inner),

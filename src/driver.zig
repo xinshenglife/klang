@@ -698,6 +698,23 @@ fn fetchRegistryVersions(
         try stderr.print("error: cannot fetch versions for '{s}': {s}\n", .{ module, err_text });
         return null;
     };
+    const pubkey = registry_pubkey orelse {
+        try stderr.writeAll("error: KLANG_REGISTRY_PUBKEY must be set to verify registry downloads\n");
+        return null;
+    };
+    if (pubkey.len == 0) {
+        try stderr.writeAll("error: KLANG_REGISTRY_PUBKEY must be set to verify registry downloads\n");
+        return null;
+    }
+    const sig_url = try registry.versionsSigUrl(arena, base, module);
+    const sig_text = registry.httpGet(arena, io, sig_url, &err_text) orelse {
+        try stderr.print("error: cannot fetch versions signature for '{s}': {s}\n", .{ module, err_text });
+        return null;
+    };
+    if (!registry.verifySignature(text, sig_text, pubkey)) {
+        try stderr.print("error: signature verification failed for versions list of '{s}'\n", .{module});
+        return null;
+    }
     var versions: std.ArrayList([]const u8) = .empty;
     var it = std.mem.splitScalar(u8, text, '\n');
     while (it.next()) |raw| {

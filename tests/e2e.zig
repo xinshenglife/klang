@@ -5561,15 +5561,21 @@ test "e2e: registry downloads with semver ranges, signatures, and concurrency" {
     });
     const beta_sig = try hexLower(arena, &(try kp.sign(beta_bundle, null)).toBytes());
 
+    const alpha_versions = "v1.0.0\nv1.3.0\nv2.0.0\n";
+    const beta_versions = "v1.2.0\nv1.2.5\nv1.3.0\n";
+    const alpha_versions_sig = try hexLower(arena, &(try kp.sign(alpha_versions, null)).toBytes());
+    const beta_versions_sig = try hexLower(arena, &(try kp.sign(beta_versions, null)).toBytes());
     const routes = [_]TestRoute{
-        .{ .path = "/mod/github.com/user1/alpha/versions", .body = "v1.0.0\nv1.3.0\nv2.0.0\n" },
-        .{ .path = "/mod/github.com/user1/beta/versions", .body = "v1.2.0\nv1.2.5\nv1.3.0\n" },
+        .{ .path = "/mod/github.com/user1/alpha/versions", .body = alpha_versions },
+        .{ .path = "/mod/github.com/user1/alpha/versions.sig", .body = alpha_versions_sig },
+        .{ .path = "/mod/github.com/user1/beta/versions", .body = beta_versions },
+        .{ .path = "/mod/github.com/user1/beta/versions.sig", .body = beta_versions_sig },
         .{ .path = "/mod/github.com/user1/alpha/@v/v1.3.0.klpkg", .body = alpha_bundle, .delay_ms = 120 },
         .{ .path = "/mod/github.com/user1/alpha/@v/v1.3.0.sig", .body = alpha_sig, .delay_ms = 120 },
         .{ .path = "/mod/github.com/user1/beta/@v/v1.2.5.klpkg", .body = beta_bundle, .delay_ms = 120 },
         .{ .path = "/mod/github.com/user1/beta/@v/v1.2.5.sig", .body = beta_sig, .delay_ms = 120 },
     };
-    var srv = try startTestServer(arena, 39171, &routes, 6);
+    var srv = try startTestServer(arena, 39171, &routes, 8);
     const registry_url = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}", .{srv.port});
     try writeNested(tmp.dir, "klang.mod",
         \\module github.com/user1/app69
@@ -5663,10 +5669,13 @@ test "e2e: registry downloads with semver ranges, signatures, and concurrency" {
     try expectExit(no_key, 1);
     try expectContains(no_key.stderr, "KLANG_REGISTRY_PUBKEY must be set");
 
+    const range_versions = "v1.0.0\nv1.3.0\nv2.0.0\n";
+    const range_versions_sig = try hexLower(arena, &(try kp.sign(range_versions, null)).toBytes());
     const range_routes = [_]TestRoute{
-        .{ .path = "/mod/github.com/user1/alpha/versions", .body = "v1.0.0\nv1.3.0\nv2.0.0\n" },
+        .{ .path = "/mod/github.com/user1/alpha/versions", .body = range_versions },
+        .{ .path = "/mod/github.com/user1/alpha/versions.sig", .body = range_versions_sig },
     };
-    var range_srv = try startTestServer(arena, 39174, &range_routes, 1);
+    var range_srv = try startTestServer(arena, 39174, &range_routes, 2);
     try writeNested(tmp.dir, "klang.mod",
         \\module github.com/user1/app69
         \\version v1.0.0
@@ -5683,6 +5692,29 @@ test "e2e: registry downloads with semver ranges, signatures, and concurrency" {
     range_srv.server.deinit(io);
     try expectExit(no_match, 1);
     try expectContains(no_match.stderr, "no version of 'github.com/user1/alpha' satisfies '^9.0.0'");
+
+    const bad_versions_sig = try hexLower(arena, &(try kp.sign("tampered", null)).toBytes());
+    const bad_version_routes = [_]TestRoute{
+        .{ .path = "/mod/github.com/user1/alpha/versions", .body = range_versions },
+        .{ .path = "/mod/github.com/user1/alpha/versions.sig", .body = bad_versions_sig },
+    };
+    var bad_version_srv = try startTestServer(arena, 39176, &bad_version_routes, 2);
+    try writeNested(tmp.dir, "klang.mod",
+        \\module github.com/user1/app69
+        \\version v1.0.0
+        \\require (
+        \\    github.com/user1/alpha ^1.0.0
+        \\)
+        \\
+    );
+    const bad_version_url = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}", .{bad_version_srv.port});
+    const bad_versions = try runKlangEnvRegistry(arena, tmp.dir, &.{"get"}, cache_path, bad_version_url, pubkey_hex);
+    defer gpa.free(bad_versions.stdout);
+    defer gpa.free(bad_versions.stderr);
+    bad_version_srv.thread.join();
+    bad_version_srv.server.deinit(io);
+    try expectExit(bad_versions, 1);
+    try expectContains(bad_versions.stderr, "signature verification failed for versions list of 'github.com/user1/alpha'");
 }
 
 test "e2e: transitive dependency version ranges" {
@@ -5711,14 +5743,17 @@ test "e2e: transitive dependency version ranges" {
         .{ .path = "src/lib.klang", .content = "pub fn value() i32 {\n    return 25\n}\n" },
     });
     const beta_sig = try hexLower(arena, &(try kp.sign(beta_bundle, null)).toBytes());
+    const beta_versions = "v1.0.0\nv1.2.5\nv2.0.0\n";
+    const beta_versions_sig = try hexLower(arena, &(try kp.sign(beta_versions, null)).toBytes());
     const routes = [_]TestRoute{
         .{ .path = "/mod/github.com/user1/alpha/@v/v1.0.0.klpkg", .body = alpha_bundle },
         .{ .path = "/mod/github.com/user1/alpha/@v/v1.0.0.sig", .body = alpha_sig },
-        .{ .path = "/mod/github.com/user1/beta/versions", .body = "v1.0.0\nv1.2.5\nv2.0.0\n" },
+        .{ .path = "/mod/github.com/user1/beta/versions", .body = beta_versions },
+        .{ .path = "/mod/github.com/user1/beta/versions.sig", .body = beta_versions_sig },
         .{ .path = "/mod/github.com/user1/beta/@v/v1.2.5.klpkg", .body = beta_bundle },
         .{ .path = "/mod/github.com/user1/beta/@v/v1.2.5.sig", .body = beta_sig },
     };
-    var srv = try startTestServer(arena, 39175, &routes, 5);
+    var srv = try startTestServer(arena, 39175, &routes, 6);
     const registry_url = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}", .{srv.port});
     try writeNested(tmp.dir, "klang.mod",
         \\module github.com/user1/app86
@@ -8482,7 +8517,7 @@ test "e2e: comptime value params in generic types and array lengths" {
 
     const runtime_len =
         \\fn main() void {
-        \\    const n: i32 = 3
+        \\    var n: i32 = 3
         \\    var arr: [n]i32 = undefined
         \\    arr[0] = 1
         \\    std.io.println(arr[0])
@@ -9160,4 +9195,43 @@ test "e2e: time nanosecond timestamps and task completion" {
     );
 
     try expectBuildError(arena, &tmp, "fn main() void {\n    const x = std.time.millis(1)\n}\n", "expects 0 arguments");
+}
+
+test "e2e: comptime local const evaluation" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\fn main() void {
+        \\    const n = 4
+        \\    const doubled = comptime n * 2
+        \\    const label = "ok"
+        \\    const same = comptime label
+        \\    const arr: [n]i32 = .{ 1, 2, 3, 4 }
+        \\    const elem = comptime arr[2]
+        \\    std.io.println(doubled)
+        \\    std.io.println(same)
+        \\    std.io.println(arr.len)
+        \\    std.io.println(elem)
+        \\}
+        \\
+    ;
+    try expectRunOutput(arena, &tmp, src,
+        \\8
+        \\ok
+        \\4
+        \\3
+        \\
+    );
+
+    try expectBuildError(arena, &tmp,
+        \\fn main() void {
+        \\    var x = 3
+        \\    const y = comptime x + 1
+        \\}
+        \\
+    , "not a compile-time constant");
 }

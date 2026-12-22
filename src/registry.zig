@@ -21,6 +21,10 @@ pub fn versionsUrl(alloc: std.mem.Allocator, base: []const u8, module: []const u
     return std.fmt.allocPrint(alloc, "{s}/mod/{s}/versions", .{ trimUrl(base), module });
 }
 
+pub fn versionsSigUrl(alloc: std.mem.Allocator, base: []const u8, module: []const u8) ![]const u8 {
+    return std.fmt.allocPrint(alloc, "{s}/mod/{s}/versions.sig", .{ trimUrl(base), module });
+}
+
 pub fn httpGet(alloc: std.mem.Allocator, io: Io, url: []const u8, err_out: *[]const u8) ?[]u8 {
     var client = std.http.Client{ .allocator = alloc, .io = io };
     defer client.deinit();
