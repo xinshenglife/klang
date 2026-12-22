@@ -68,7 +68,7 @@ comptime 解释器对字符串/数组/结构体/`switch`/`for`/`defer` 与运行
 - 发布打包：`zig build package` 生成 `dist/klang-0.1.0-dev-<os>-<arch>.tar` 与 `.sha256`
 - Zig 源码格式检查：`zig fmt --check src tests tools build.zig`
 - 运行示例：在 `examples/hello`、`examples/generics`、`examples/errors`、`examples/concurrency` 下执行 `../../zig-out/bin/klang run`（Windows 为 `..\..\zig-out\bin\klang.exe run`）
-- LLVM 依赖：读取环境变量 `LLVM_LIB_DIR`（未设置时回退 `C:\Users\hello\scoop\apps\llvm\current\lib`）；构建会链接 `LLVM-C.lib` 并把 `LLVM-C.dll` 安装到 `zig-out/bin/`。
+- LLVM 依赖：读取环境变量 `LLVM_LIB_DIR`（Windows 未设置时回退 `C:\Users\hello\scoop\apps\llvm\current\lib` 并链接 `LLVM-C.lib`、安装 `LLVM-C.dll`；Linux 未设置时回退 `/usr/lib/x86_64-linux-gnu`，默认链接 `libLLVM-C.so`，macOS 默认 `libLLVM-C.dylib`）；非 Windows 可用 `LLVM_C_LIB` 覆盖库文件名或绝对路径，并链接 libc 与写入 rpath；全量 `zig build test` 已在 Windows 与 Linux（WSL，`LLVM_C_LIB=libLLVM.so.22.1`）验证通过。
 - 门禁全绿后允许本地提交：`git add -A && git commit -m "..."`；**禁止 `git push`**。
 
 ## 禁忌

@@ -92,10 +92,10 @@ klang 是一门底层系统语言：显式优先，隐式付费。完整语言�
 
 ## 怎么跑
 
-前置：Zig 0.17.1 在 `PATH` 中（提供 `zig build` 与 `zig cc`）；LLVM 开发文件可用（`LLVM_LIB_DIR` 指向含 `LLVM-C.lib` 的目录，默认 `C:\Users\hello\scoop\apps\llvm\current\lib`）。
+前置：Zig 0.17.1 在 `PATH` 中（提供 `zig build` 与 `zig cc`）；LLVM 开发文件可用（`LLVM_LIB_DIR` 指向含 LLVM-C 库的目录；Windows 默认 `C:\Users\hello\scoop\apps\llvm\current\lib` 并链接 `LLVM-C.lib`、安装 `LLVM-C.dll`；Linux 默认 `/usr/lib/x86_64-linux-gnu`、macOS 默认 `libLLVM-C.dylib`，可用 `LLVM_C_LIB` 指定库文件名或绝对路径，如 `LLVM_LIB_DIR=/usr/lib/x86_64-linux-gnu LLVM_C_LIB=libLLVM.so.22.1 zig build test`）。
 
 ```bash
-zig build                 # 构建并安装 zig-out/bin/klang 与 LLVM-C.dll
+zig build                 # 构建并安装 zig-out/bin/klang（Windows 同时安装 LLVM-C.dll）
 zig build test            # 运行单元测试 + CLI 端到端测试 + 工具单测（示例、跨目标矩阵、打包）
 zig build package         # 生成 dist/klang-0.1.0-dev-<os>-<arch>.tar 与 .sha256
 zig fmt --check src tests tools build.zig

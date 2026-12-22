@@ -36,11 +36,7 @@ fn runKlangEnvRegistry(
     try argv.appendSlice(arena, args);
     var env_map: ?std.process.Environ.Map = null;
     if (klang_path != null or registry_url != null or registry_pubkey != null) {
-        if (builtin.os.tag == .windows) {
-            env_map = try std.process.Environ.createMap(.{ .block = .global }, gpa);
-        } else {
-            env_map = std.process.Environ.Map.init(gpa);
-        }
+        env_map = try std.testing.environ.createMap(gpa);
         if (klang_path) |kp| try env_map.?.put("KLANG_PATH", kp);
         if (registry_url) |r| try env_map.?.put("KLANG_REGISTRY", r);
         if (registry_pubkey) |p| try env_map.?.put("KLANG_REGISTRY_PUBKEY", p);
@@ -5350,12 +5346,12 @@ test "e2e: extern functions, inline asm, and static library consumption" {
     try tmp.dir.deleteFile(io, "lib.klang");
     tmp.dir.deleteFile(io, "klang.lock") catch {};
     try writeNested(tmp.dir, "klang.mod", "module github.com/user1/app66\nversion v1.0.0\n");
-    try writeNested(tmp.dir, "build.klang",
-        \\fn main() void {
-        \\    std.io.println("link-lib .klang/out/liba.lib")
-        \\}
+    try writeNested(tmp.dir, "build.klang", try std.fmt.allocPrint(arena,
+        \\fn main() void {{
+        \\    std.io.println("link-lib .klang/out/liba{s}")
+        \\}}
         \\
-    );
+    , .{lib_suffix}));
     try writeNested(tmp.dir, "main.klang",
         \\extern fn lib_add(a: i32, b: i32) i32
         \\extern fn lib_mul(a: i32, b: i32) i32

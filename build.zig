@@ -4,10 +4,17 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
+    const builtin = @import("builtin");
+    const is_windows = builtin.os.tag == .windows;
     const llvm_lib_dir = b.graph.environ_map.get("LLVM_LIB_DIR") orelse
-        "C:\\Users\\hello\\scoop\\apps\\llvm\\current\\lib";
+        (if (is_windows) "C:\\Users\\hello\\scoop\\apps\\llvm\\current\\lib" else "/usr/lib/x86_64-linux-gnu");
     const llvm_root = std.fs.path.dirname(llvm_lib_dir) orelse llvm_lib_dir;
-    const llvm_lib = std.fs.path.join(b.allocator, &.{ llvm_lib_dir, "LLVM-C.lib" }) catch @panic("oom");
+    const llvm_lib_name = b.graph.environ_map.get("LLVM_C_LIB") orelse
+        (if (is_windows) "LLVM-C.lib" else if (builtin.os.tag == .macos) "libLLVM-C.dylib" else "libLLVM-C.so");
+    const llvm_lib = if (std.fs.path.isAbsolute(llvm_lib_name))
+        llvm_lib_name
+    else
+        std.fs.path.join(b.allocator, &.{ llvm_lib_dir, llvm_lib_name }) catch @panic("oom");
     const llvm_dll = std.fs.path.join(b.allocator, &.{ llvm_root, "bin", "LLVM-C.dll" }) catch @panic("oom");
     const llvm_bin = std.fs.path.join(b.allocator, &.{ llvm_root, "bin" }) catch @panic("oom");
 
@@ -20,13 +27,20 @@ pub fn build(b: *std.Build) void {
         }),
     });
     exe.root_module.addObjectFile(b.graph.cwdRelativePath(llvm_lib));
+    if (!is_windows) {
+        exe.root_module.link_libc = true;
+        exe.root_module.addRPath(b.graph.cwdRelativePath(llvm_lib_dir));
+    }
     b.installArtifact(exe);
 
-    const install_dll = b.addInstallFileWithDir(b.graph.cwdRelativePath(llvm_dll), .bin, "LLVM-C.dll");
-    b.getInstallStep().dependOn(&install_dll.step);
+    if (is_windows) {
+        const install_dll = b.addInstallFileWithDir(b.graph.cwdRelativePath(llvm_dll), .bin, "LLVM-C.dll");
+        b.getInstallStep().dependOn(&install_dll.step);
+    }
 
+    const path_sep = if (is_windows) ";" else ":";
     const test_path = if (b.graph.environ_map.get("PATH")) |p|
-        std.fmt.allocPrint(b.allocator, "{s};{s}", .{ llvm_bin, p }) catch @panic("oom")
+        std.fmt.allocPrint(b.allocator, "{s}{s}{s}", .{ llvm_bin, path_sep, p }) catch @panic("oom")
     else
         llvm_bin;
 
