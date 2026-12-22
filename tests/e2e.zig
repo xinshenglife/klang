@@ -3423,6 +3423,157 @@ test "e2e: run allocator alloc and free" {
     );
 }
 
+test "e2e: custom allocator callbacks" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\fn trackAlloc(ctx: *u8, n: usize) Optional(*u8) {
+        \\    *ctx += 1
+        \\    const r = std.heap.page_allocator.alloc(u8, n)
+        \\    switch (r) {
+        \\        .ok => |s| return .{ .some = &s[0] },
+        \\        .err => return .{ .none },
+        \\    }
+        \\}
+        \\fn trackFree(ctx: *u8, p: *u8) void {
+        \\    *ctx += 10
+        \\    std.heap.page_allocator.free(p)
+        \\}
+        \\fn trackRealloc(ctx: *u8, p: *u8, n: usize) Optional(*u8) {
+        \\    *ctx += 100
+        \\    const r = std.heap.page_allocator.alloc(u8, n)
+        \\    switch (r) {
+        \\        .ok => |s| return .{ .some = &s[0] },
+        \\        .err => return .{ .none },
+        \\    }
+        \\}
+        \\fn main() void {
+        \\    var counter: u8 = 0
+        \\    const a = std.mem.Allocator.init(&counter, trackAlloc, trackFree, trackRealloc)
+        \\    const r = a.alloc(u8, 4)
+        \\    switch (r) {
+        \\        .ok => |buf| {
+        \\            buf[0] = 65
+        \\            buf[1] = 66
+        \\            std.io.println(buf[0..2])
+        \\            const d = a.dupe(u8, buf[0..2])
+        \\            switch (d) {
+        \\                .ok => |copy| {
+        \\                    std.io.println(copy[0..2])
+        \\                    a.free(copy)
+        \\                },
+        \\                .err => |e| std.io.println(e),
+        \\            }
+        \\            const rr = a.realloc(buf, 2)
+        \\            switch (rr) {
+        \\                .ok => |nb| {
+        \\                    std.io.println(nb.len)
+        \\                    a.free(nb)
+        \\                },
+        \\                .err => |e| std.io.println(e),
+        \\            }
+        \\        },
+        \\        .err => |e| std.io.println(e),
+        \\    }
+        \\    std.io.println(counter)
+        \\}
+        \\
+    ;
+    try expectRunOutput(arena, &tmp, src,
+        \\AB
+        \\AB
+        \\2
+        \\122
+        \\
+    );
+}
+
+test "e2e: custom allocator with ArrayList" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\fn trackAlloc(ctx: *u8, n: usize) Optional(*u8) {
+        \\    *ctx += 1
+        \\    const r = std.heap.page_allocator.alloc(u8, n)
+        \\    switch (r) {
+        \\        .ok => |s| return .{ .some = &s[0] },
+        \\        .err => return .{ .none },
+        \\    }
+        \\}
+        \\fn trackFree(ctx: *u8, p: *u8) void {
+        \\    *ctx += 10
+        \\    std.heap.page_allocator.free(p)
+        \\}
+        \\fn trackRealloc(ctx: *u8, p: *u8, n: usize) Optional(*u8) {
+        \\    *ctx += 100
+        \\    const r = std.heap.page_allocator.alloc(u8, n)
+        \\    switch (r) {
+        \\        .ok => |s| return .{ .some = &s[0] },
+        \\        .err => return .{ .none },
+        \\    }
+        \\}
+        \\fn main() void {
+        \\    var counter: u8 = 0
+        \\    const a = std.mem.Allocator.init(&counter, trackAlloc, trackFree, trackRealloc)
+        \\    var list = std.ArrayList(i32).init(a)
+        \\    const r = list.append(7)
+        \\    switch (r) {
+        \\        .ok => std.io.println("ok"),
+        \\        .err => |e| std.io.println(e),
+        \\    }
+        \\    std.io.println(list.get(0))
+        \\    list.deinit()
+        \\    var ul = std.ArrayListUnmanaged(i32).init()
+        \\    const ru = ul.append(a, 9)
+        \\    switch (ru) {
+        \\        .ok => std.io.println("uok"),
+        \\        .err => |e| std.io.println(e),
+        \\    }
+        \\    std.io.println(ul.get(0))
+        \\    ul.deinit(a)
+        \\    std.io.println(counter)
+        \\}
+        \\
+    ;
+    try expectRunOutput(arena, &tmp, src,
+        \\ok
+        \\7
+        \\uok
+        \\9
+        \\220
+        \\
+    );
+}
+
+test "e2e: build errors for Allocator.init" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\fn trackAlloc(ctx: *u8, n: usize) Optional(*u8) {
+        \\    return .{ .none }
+        \\}
+        \\fn main() void {
+        \\    var counter: u8 = 0
+        \\    const a = std.mem.Allocator.init(&counter, trackAlloc)
+        \\    std.io.println(a)
+        \\}
+        \\
+    ;
+    try expectBuildError(arena, &tmp, src, "'std.mem.Allocator.init' expects 4 arguments, found 2");
+}
+
 test "e2e: run undefined initializer" {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();

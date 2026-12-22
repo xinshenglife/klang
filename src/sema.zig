@@ -289,6 +289,7 @@ pub const CallTarget = union(enum) {
     interface_from: usize,
     interface_method: struct { iface: *const InterfaceInfo, method_index: usize },
     int_conv: struct { op: IntConvOp, target: Type, source: Type },
+    allocator_init,
     allocator_alloc: Type,
     allocator_dupe: Type,
     allocator_realloc: Type,
@@ -2493,6 +2494,10 @@ pub const Sema = struct {
                 }
                 return self.fail(expr.loc, "std.sync.Condvar has no static method '{s}' (supported: init)", .{name});
             }
+            if (rf.base.kind == .field and rf.base.kind.field.base.kind == .ident and std.mem.eql(u8, rf.base.kind.field.base.kind.ident, "std") and std.mem.eql(u8, rf.base.kind.field.name, "mem") and std.mem.eql(u8, rf.name, "Allocator")) {
+                if (std.mem.eql(u8, name, "init")) return self.checkAllocatorInit(expr, args);
+                return self.fail(expr.loc, "std.mem.Allocator has no static method '{s}' (supported: init)", .{name});
+            }
             if (rf.base.kind == .ident and std.mem.eql(u8, rf.base.kind.ident, "std") and std.mem.eql(u8, rf.name, "async")) {
                 if (std.mem.eql(u8, name, "start")) return self.checkAsyncStart(expr, args);
                 if (std.mem.eql(u8, name, "map")) return self.checkAsyncMap(expr, args);
@@ -3294,6 +3299,39 @@ pub const Sema = struct {
             return .{ .result_t = info };
         }
         return self.fail(expr.loc, "'Result' has no static method '{s}' (supported: map, map_err, or_else, context)", .{name});
+    }
+
+    fn makeOptionalOf(self: *Sema, payload: Type) error{OutOfMemory}!Type {
+        const info = try self.allocator.create(OptionalInfo);
+        info.* = .{ .payload = try self.allocType(payload) };
+        return .{ .optional_t = info };
+    }
+
+    fn makeFuncTypeOf(self: *Sema, params: []const Type, ret: Type) error{OutOfMemory}!Type {
+        const info = try self.allocator.create(FuncType);
+        const ps = try self.allocator.alloc(Type, params.len);
+        for (params, 0..) |p, i| ps[i] = p;
+        info.* = .{ .params = ps, .ret = ret };
+        return .{ .func_t = info };
+    }
+
+    fn checkAllocatorInit(self: *Sema, expr: *const ast.Expr, args: []const *ast.Expr) error{ Semantic, OutOfMemory }!Type {
+        if (args.len != 4) {
+            return self.fail(expr.loc, "'std.mem.Allocator.init' expects 4 arguments, found {d}", .{args.len});
+        }
+        const u8_ty = Type{ .int = .{ .signed = false, .bits = 8 } };
+        const u8_ptr = Type{ .pointer = .{ .elem = try self.allocType(u8_ty), .is_const = false } };
+        const usize_ty = Type{ .int = .{ .signed = false, .bits = 64 } };
+        const opt_ptr = try self.makeOptionalOf(u8_ptr);
+        _ = try self.checkExprWith(args[0], u8_ptr);
+        const alloc_ft = try self.makeFuncTypeOf(&.{ u8_ptr, usize_ty }, opt_ptr);
+        _ = try self.checkExprWith(args[1], alloc_ft);
+        const free_ft = try self.makeFuncTypeOf(&.{ u8_ptr, u8_ptr }, .void);
+        _ = try self.checkExprWith(args[2], free_ft);
+        const realloc_ft = try self.makeFuncTypeOf(&.{ u8_ptr, u8_ptr, usize_ty }, opt_ptr);
+        _ = try self.checkExprWith(args[3], realloc_ft);
+        try self.checked.call_targets.put(self.allocator, expr, .allocator_init);
+        return .allocator;
     }
 
     fn checkAllocatorAlloc(self: *Sema, expr: *const ast.Expr, args: []const *ast.Expr) error{ Semantic, OutOfMemory }!Type {

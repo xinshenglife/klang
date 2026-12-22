@@ -148,12 +148,13 @@ const Gen = struct {
             .optional_t => |o| try std.fmt.allocPrint(self.allocator, "{{ i8, {s} }}", .{try self.payloadType(o.payload.*)}),
             .interface_t => |i| try std.fmt.allocPrint(self.allocator, "%klang.iface.{s}", .{i.name}),
             .func_t => "ptr",
-            .allocator => "i8",
+            .allocator => "%klang.allocator",
             .self_t => unreachable,
         };
     }
 
     fn emitStructDefs(self: *Gen) !void {
+        try self.globals.appendSlice(self.allocator, "%klang.allocator = type { ptr, ptr, ptr, ptr }\n");
         for (self.checked.structs) |si| {
             if (si.fields.len == 0) {
                 try self.globals.print(self.allocator, "%struct.{s} = type {{}}\n", .{si.name});
@@ -1652,7 +1653,9 @@ const Gen = struct {
                 if (std.mem.eql(u8, f.name, "page_allocator") and f.base.kind == .field) {
                     const inner = f.base.kind.field;
                     if (inner.base.kind == .ident and std.mem.eql(u8, inner.base.kind.ident, "std") and std.mem.eql(u8, inner.name, "heap")) {
-                        return .{ .repr = "0", .ty = .allocator };
+                        const t0 = try self.newTemp();
+                        try self.emit("  {s} = insertvalue %klang.allocator zeroinitializer, ptr null, 0\n", .{t0});
+                        return .{ .repr = t0, .ty = .allocator };
                     }
                 }
                 const bt = self.checked.exprType(f.base);
@@ -2242,6 +2245,105 @@ const Gen = struct {
         return p;
     }
 
+    fn loadListAllocator(self: *Gen, list_lt: []const u8, base_ptr: []const u8) ![]const u8 {
+        const field_ptr = try self.listFieldPtr(list_lt, base_ptr, 3);
+        const t = try self.newTemp();
+        try self.emit("  {s} = load %klang.allocator, ptr {s}\n", .{ t, field_ptr });
+        return t;
+    }
+
+    fn allocatorField(self: *Gen, alloc_repr: []const u8, idx: u32) ![]const u8 {
+        const t = try self.newTemp();
+        try self.emit("  {s} = extractvalue %klang.allocator {s}, {d}\n", .{ t, alloc_repr, idx });
+        return t;
+    }
+
+    fn emitAllocBytes(self: *Gen, alloc_repr: []const u8, bytes: []const u8) ![]const u8 {
+        const fn_ptr = try self.allocatorField(alloc_repr, 1);
+        const is_null = try self.newTemp();
+        try self.emit("  {s} = icmp eq ptr {s}, null\n", .{ is_null, fn_ptr });
+        const fb = try self.newLabel();
+        const cu = try self.newLabel();
+        const done = try self.newLabel();
+        const slot = try self.newAlloca("ptr");
+        try self.emit("  br i1 {s}, label %{s}, label %{s}\n", .{ is_null, fb, cu });
+        self.startBlock(fb);
+        const m = try self.newTemp();
+        try self.emit("  {s} = call ptr @malloc(i64 {s})\n", .{ m, bytes });
+        try self.emit("  store ptr {s}, ptr {s}\n", .{ m, slot });
+        try self.emit("  br label %{s}\n", .{done});
+        self.startBlock(cu);
+        const ctx = try self.allocatorField(alloc_repr, 0);
+        const r = try self.newTemp();
+        try self.emit("  {s} = call {{ i8, ptr }} {s}(ptr {s}, i64 {s})\n", .{ r, fn_ptr, ctx, bytes });
+        const tag = try self.newTemp();
+        try self.emit("  {s} = extractvalue {{ i8, ptr }} {s}, 0\n", .{ tag, r });
+        const pay = try self.newTemp();
+        try self.emit("  {s} = extractvalue {{ i8, ptr }} {s}, 1\n", .{ pay, r });
+        const some = try self.newTemp();
+        try self.emit("  {s} = icmp eq i8 {s}, 1\n", .{ some, tag });
+        const p = try self.newTemp();
+        try self.emit("  {s} = select i1 {s}, ptr {s}, ptr null\n", .{ p, some, pay });
+        try self.emit("  store ptr {s}, ptr {s}\n", .{ p, slot });
+        try self.emit("  br label %{s}\n", .{done});
+        self.startBlock(done);
+        const out = try self.newTemp();
+        try self.emit("  {s} = load ptr, ptr {s}\n", .{ out, slot });
+        return out;
+    }
+
+    fn emitReallocBytes(self: *Gen, alloc_repr: []const u8, old_ptr: []const u8, bytes: []const u8) ![]const u8 {
+        const fn_ptr = try self.allocatorField(alloc_repr, 3);
+        const is_null = try self.newTemp();
+        try self.emit("  {s} = icmp eq ptr {s}, null\n", .{ is_null, fn_ptr });
+        const fb = try self.newLabel();
+        const cu = try self.newLabel();
+        const done = try self.newLabel();
+        const slot = try self.newAlloca("ptr");
+        try self.emit("  br i1 {s}, label %{s}, label %{s}\n", .{ is_null, fb, cu });
+        self.startBlock(fb);
+        const m = try self.newTemp();
+        try self.emit("  {s} = call ptr @realloc(ptr {s}, i64 {s})\n", .{ m, old_ptr, bytes });
+        try self.emit("  store ptr {s}, ptr {s}\n", .{ m, slot });
+        try self.emit("  br label %{s}\n", .{done});
+        self.startBlock(cu);
+        const ctx = try self.allocatorField(alloc_repr, 0);
+        const r = try self.newTemp();
+        try self.emit("  {s} = call {{ i8, ptr }} {s}(ptr {s}, ptr {s}, i64 {s})\n", .{ r, fn_ptr, ctx, old_ptr, bytes });
+        const tag = try self.newTemp();
+        try self.emit("  {s} = extractvalue {{ i8, ptr }} {s}, 0\n", .{ tag, r });
+        const pay = try self.newTemp();
+        try self.emit("  {s} = extractvalue {{ i8, ptr }} {s}, 1\n", .{ pay, r });
+        const some = try self.newTemp();
+        try self.emit("  {s} = icmp eq i8 {s}, 1\n", .{ some, tag });
+        const p = try self.newTemp();
+        try self.emit("  {s} = select i1 {s}, ptr {s}, ptr null\n", .{ p, some, pay });
+        try self.emit("  store ptr {s}, ptr {s}\n", .{ p, slot });
+        try self.emit("  br label %{s}\n", .{done});
+        self.startBlock(done);
+        const out = try self.newTemp();
+        try self.emit("  {s} = load ptr, ptr {s}\n", .{ out, slot });
+        return out;
+    }
+
+    fn emitFreePtr(self: *Gen, alloc_repr: []const u8, ptr: []const u8) !void {
+        const fn_ptr = try self.allocatorField(alloc_repr, 2);
+        const is_null = try self.newTemp();
+        try self.emit("  {s} = icmp eq ptr {s}, null\n", .{ is_null, fn_ptr });
+        const fb = try self.newLabel();
+        const cu = try self.newLabel();
+        const done = try self.newLabel();
+        try self.emit("  br i1 {s}, label %{s}, label %{s}\n", .{ is_null, fb, cu });
+        self.startBlock(fb);
+        try self.emit("  call void @free(ptr {s})\n", .{ptr});
+        try self.emit("  br label %{s}\n", .{done});
+        self.startBlock(cu);
+        const ctx = try self.allocatorField(alloc_repr, 0);
+        try self.emit("  call void {s}(ptr {s}, ptr {s})\n", .{ fn_ptr, ctx, ptr });
+        try self.emit("  br label %{s}\n", .{done});
+        self.startBlock(done);
+    }
+
     fn emitAllocResult(self: *Gen, expr: *const ast.Expr, tag: []const u8, ok_repr: []const u8, ok_ty: Type) !Val {
         const result_ty = self.checked.exprType(expr);
         const rlt = try self.llvmTypeAlloc(result_ty);
@@ -2376,6 +2478,7 @@ const Gen = struct {
         _ = name;
         var target = self.checked.call_targets.get(expr).?;
         var args = raw_args;
+        var unmanaged_alloc: ?[]const u8 = null;
         switch (target) {
             .array_list_unmanaged_init => |elem| {
                 _ = elem;
@@ -2388,16 +2491,22 @@ const Gen = struct {
                 return .{ .repr = t, .ty = list_ty };
             },
             .array_list_unmanaged_append => |elem| {
+                unmanaged_alloc = (try self.genExpr(args[0])).repr;
                 target = .{ .array_list_append = elem };
                 args = args[1..];
             },
             .array_list_unmanaged_append_slice => |elem| {
+                unmanaged_alloc = (try self.genExpr(args[0])).repr;
                 target = .{ .array_list_append_slice = elem };
                 args = args[1..];
             },
-            .array_list_unmanaged_deinit => |elem| target = .{ .array_list_deinit = elem },
+            .array_list_unmanaged_deinit => |elem| {
+                unmanaged_alloc = (try self.genExpr(args[0])).repr;
+                target = .{ .array_list_deinit = elem };
+            },
             .array_list_unmanaged_to_owned => |elem| target = .{ .array_list_to_owned = elem },
             .array_list_unmanaged_insert => |elem| {
+                unmanaged_alloc = (try self.genExpr(args[0])).repr;
                 target = .{ .array_list_insert = elem };
                 args = args[1..];
             },
@@ -2410,14 +2519,17 @@ const Gen = struct {
                 args = args[1..];
             },
             .array_list_unmanaged_ensure_total => |elem| {
+                unmanaged_alloc = (try self.genExpr(args[0])).repr;
                 target = .{ .array_list_ensure_total_capacity = elem };
                 args = args[1..];
             },
             .array_list_unmanaged_ensure_unused => |elem| {
+                unmanaged_alloc = (try self.genExpr(args[0])).repr;
                 target = .{ .array_list_ensure_unused_capacity = elem };
                 args = args[1..];
             },
             .array_list_unmanaged_resize => |elem| {
+                unmanaged_alloc = (try self.genExpr(args[0])).repr;
                 target = .{ .array_list_resize = elem };
                 args = args[1..];
             },
@@ -4086,6 +4198,22 @@ const Gen = struct {
                     else => unreachable,
                 }
             },
+            .allocator_init => {
+                const result_ty = self.checked.exprType(expr);
+                const ctx_val = try self.genExpr(args[0]);
+                const alloc_val = try self.genExpr(args[1]);
+                const free_val = try self.genExpr(args[2]);
+                const realloc_val = try self.genExpr(args[3]);
+                const t0 = try self.newTemp();
+                try self.emit("  {s} = insertvalue %klang.allocator zeroinitializer, ptr {s}, 0\n", .{ t0, ctx_val.repr });
+                const t1 = try self.newTemp();
+                try self.emit("  {s} = insertvalue %klang.allocator {s}, ptr {s}, 1\n", .{ t1, t0, alloc_val.repr });
+                const t2 = try self.newTemp();
+                try self.emit("  {s} = insertvalue %klang.allocator {s}, ptr {s}, 2\n", .{ t2, t1, free_val.repr });
+                const t3 = try self.newTemp();
+                try self.emit("  {s} = insertvalue %klang.allocator {s}, ptr {s}, 3\n", .{ t3, t2, realloc_val.repr });
+                return .{ .repr = t3, .ty = result_ty };
+            },
             .mutex_init => {
                 const result_ty = self.checked.exprType(expr);
                 const lt = try self.llvmTypeAlloc(result_ty);
@@ -4508,7 +4636,7 @@ const Gen = struct {
                 const list_ty = self.checked.exprType(expr);
                 const lt = try self.llvmTypeAlloc(list_ty);
                 const t = try self.newTemp();
-                try self.emit("  {s} = insertvalue {s} zeroinitializer, i8 {s}, 3\n", .{ t, lt, alloc_val.repr });
+                try self.emit("  {s} = insertvalue {s} zeroinitializer, %klang.allocator {s}, 3\n", .{ t, lt, alloc_val.repr });
                 _ = elem;
                 return .{ .repr = t, .ty = list_ty };
             },
@@ -4545,8 +4673,8 @@ const Gen = struct {
                 try self.emit("  {s} = icmp eq i64 {s}, 0\n", .{ is_zero, bytes });
                 const alloc_bytes = try self.newTemp();
                 try self.emit("  {s} = select i1 {s}, i64 1, i64 {s}\n", .{ alloc_bytes, is_zero, bytes });
-                const raw = try self.newTemp();
-                try self.emit("  {s} = call ptr @realloc(ptr {s}, i64 {s})\n", .{ raw, old_ptr, alloc_bytes });
+                const alloc_val = unmanaged_alloc orelse try self.loadListAllocator(list_lt, base);
+                const raw = try self.emitReallocBytes(alloc_val, old_ptr, alloc_bytes);
                 const failed = try self.newTemp();
                 try self.emit("  {s} = icmp eq ptr {s}, null\n", .{ failed, raw });
                 const new_ptr = try self.newTemp();
@@ -4622,8 +4750,8 @@ const Gen = struct {
                 try self.emit("  {s} = icmp eq i64 {s}, 0\n", .{ is_zero, bytes });
                 const alloc_bytes = try self.newTemp();
                 try self.emit("  {s} = select i1 {s}, i64 1, i64 {s}\n", .{ alloc_bytes, is_zero, bytes });
-                const raw = try self.newTemp();
-                try self.emit("  {s} = call ptr @realloc(ptr {s}, i64 {s})\n", .{ raw, old_ptr, alloc_bytes });
+                const alloc_val = unmanaged_alloc orelse try self.loadListAllocator(list_lt, base);
+                const raw = try self.emitReallocBytes(alloc_val, old_ptr, alloc_bytes);
                 const failed = try self.newTemp();
                 try self.emit("  {s} = icmp eq ptr {s}, null\n", .{ failed, raw });
                 const new_ptr = try self.newTemp();
@@ -4663,7 +4791,8 @@ const Gen = struct {
                 const cap_field = try self.listFieldPtr(list_lt, lv.ptr, 2);
                 const old_ptr = try self.newTemp();
                 try self.emit("  {s} = load ptr, ptr {s}\n", .{ old_ptr, ptr_field });
-                try self.emit("  call void @free(ptr {s})\n", .{old_ptr});
+                const alloc_val = unmanaged_alloc orelse try self.loadListAllocator(list_lt, lv.ptr);
+                try self.emitFreePtr(alloc_val, old_ptr);
                 try self.emit("  store ptr null, ptr {s}\n", .{ptr_field});
                 try self.emit("  store i64 0, ptr {s}\n", .{len_field});
                 try self.emit("  store i64 0, ptr {s}\n", .{cap_field});
@@ -4850,8 +4979,8 @@ const Gen = struct {
                 try self.emit("  {s} = icmp eq i64 {s}, 0\n", .{ is_zero, bytes });
                 const alloc_bytes = try self.newTemp();
                 try self.emit("  {s} = select i1 {s}, i64 1, i64 {s}\n", .{ alloc_bytes, is_zero, bytes });
-                const raw = try self.newTemp();
-                try self.emit("  {s} = call ptr @realloc(ptr {s}, i64 {s})\n", .{ raw, old_ptr, alloc_bytes });
+                const alloc_val = unmanaged_alloc orelse try self.loadListAllocator(list_lt, lv.ptr);
+                const raw = try self.emitReallocBytes(alloc_val, old_ptr, alloc_bytes);
                 const failed = try self.newTemp();
                 try self.emit("  {s} = icmp eq ptr {s}, null\n", .{ failed, raw });
                 const new_ptr = try self.newTemp();
@@ -4968,8 +5097,8 @@ const Gen = struct {
                 try self.emit("  {s} = icmp eq i64 {s}, 0\n", .{ is_zero, bytes });
                 const alloc_bytes = try self.newTemp();
                 try self.emit("  {s} = select i1 {s}, i64 1, i64 {s}\n", .{ alloc_bytes, is_zero, bytes });
-                const raw = try self.newTemp();
-                try self.emit("  {s} = call ptr @realloc(ptr {s}, i64 {s})\n", .{ raw, old_ptr, alloc_bytes });
+                const alloc_val = unmanaged_alloc orelse try self.loadListAllocator(list_lt, lv.ptr);
+                const raw = try self.emitReallocBytes(alloc_val, old_ptr, alloc_bytes);
                 const failed = try self.newTemp();
                 try self.emit("  {s} = icmp eq ptr {s}, null\n", .{ failed, raw });
                 const new_ptr = try self.newTemp();
@@ -5016,8 +5145,8 @@ const Gen = struct {
                 try self.emit("  {s} = icmp eq i64 {s}, 0\n", .{ is_zero, bytes });
                 const alloc_bytes = try self.newTemp();
                 try self.emit("  {s} = select i1 {s}, i64 1, i64 {s}\n", .{ alloc_bytes, is_zero, bytes });
-                const raw = try self.newTemp();
-                try self.emit("  {s} = call ptr @realloc(ptr {s}, i64 {s})\n", .{ raw, old_ptr, alloc_bytes });
+                const alloc_val = unmanaged_alloc orelse try self.loadListAllocator(list_lt, lv.ptr);
+                const raw = try self.emitReallocBytes(alloc_val, old_ptr, alloc_bytes);
                 const failed = try self.newTemp();
                 try self.emit("  {s} = icmp eq ptr {s}, null\n", .{ failed, raw });
                 const new_ptr = try self.newTemp();
@@ -5076,8 +5205,8 @@ const Gen = struct {
                 try self.emit("  {s} = icmp eq i64 {s}, 0\n", .{ is_zero, bytes });
                 const alloc_bytes = try self.newTemp();
                 try self.emit("  {s} = select i1 {s}, i64 1, i64 {s}\n", .{ alloc_bytes, is_zero, bytes });
-                const raw = try self.newTemp();
-                try self.emit("  {s} = call ptr @realloc(ptr {s}, i64 {s})\n", .{ raw, old_ptr, alloc_bytes });
+                const alloc_val = unmanaged_alloc orelse try self.loadListAllocator(list_lt, lv.ptr);
+                const raw = try self.emitReallocBytes(alloc_val, old_ptr, alloc_bytes);
                 const failed = try self.newTemp();
                 try self.emit("  {s} = icmp eq ptr {s}, null\n", .{ failed, raw });
                 const new_ptr = try self.newTemp();
@@ -5128,6 +5257,7 @@ const Gen = struct {
                 return self.emitAllocResult(expr, tag, "", .void);
             },
             .allocator_alloc => |elem| {
+                const alloc_val = try self.genExpr(receiver);
                 const len_val = try self.genExpr(args[1]);
                 const len_i64 = try self.toI64(len_val);
                 const elem_lt = try self.llvmTypeAlloc(elem);
@@ -5139,8 +5269,7 @@ const Gen = struct {
                 try self.emit("  {s} = icmp eq i64 {s}, 0\n", .{ is_zero, bytes });
                 const alloc_bytes = try self.newTemp();
                 try self.emit("  {s} = select i1 {s}, i64 1, i64 {s}\n", .{ alloc_bytes, is_zero, bytes });
-                const raw = try self.newTemp();
-                try self.emit("  {s} = call ptr @malloc(i64 {s})\n", .{ raw, alloc_bytes });
+                const raw = try self.emitAllocBytes(alloc_val.repr, alloc_bytes);
                 const failed = try self.newTemp();
                 try self.emit("  {s} = icmp eq ptr {s}, null\n", .{ failed, raw });
                 const tag = try self.newTemp();
@@ -5163,6 +5292,7 @@ const Gen = struct {
                 return .{ .repr = res2, .ty = result_ty };
             },
             .allocator_dupe => |elem| {
+                const alloc_val = try self.genExpr(receiver);
                 const src_val = try self.genExpr(args[1]);
                 const src_lt = try self.llvmTypeAlloc(src_val.ty);
                 const src_ptr = try self.newTemp();
@@ -5178,8 +5308,7 @@ const Gen = struct {
                 try self.emit("  {s} = icmp eq i64 {s}, 0\n", .{ is_zero, bytes });
                 const alloc_bytes = try self.newTemp();
                 try self.emit("  {s} = select i1 {s}, i64 1, i64 {s}\n", .{ alloc_bytes, is_zero, bytes });
-                const raw = try self.newTemp();
-                try self.emit("  {s} = call ptr @malloc(i64 {s})\n", .{ raw, alloc_bytes });
+                const raw = try self.emitAllocBytes(alloc_val.repr, alloc_bytes);
                 const failed = try self.newTemp();
                 try self.emit("  {s} = icmp eq ptr {s}, null\n", .{ failed, raw });
                 const copy_lbl = try self.newLabel();
@@ -5209,6 +5338,7 @@ const Gen = struct {
                 return .{ .repr = res2, .ty = result_ty };
             },
             .allocator_realloc => |elem| {
+                const alloc_val = try self.genExpr(receiver);
                 const old_val = try self.genExpr(args[0]);
                 const old_lt = try self.llvmTypeAlloc(old_val.ty);
                 const old_ptr = try self.newTemp();
@@ -5224,8 +5354,7 @@ const Gen = struct {
                 try self.emit("  {s} = icmp eq i64 {s}, 0\n", .{ is_zero, bytes });
                 const alloc_bytes = try self.newTemp();
                 try self.emit("  {s} = select i1 {s}, i64 1, i64 {s}\n", .{ alloc_bytes, is_zero, bytes });
-                const raw = try self.newTemp();
-                try self.emit("  {s} = call ptr @realloc(ptr {s}, i64 {s})\n", .{ raw, old_ptr, alloc_bytes });
+                const raw = try self.emitReallocBytes(alloc_val.repr, old_ptr, alloc_bytes);
                 const failed = try self.newTemp();
                 try self.emit("  {s} = icmp eq ptr {s}, null\n", .{ failed, raw });
                 const tag = try self.newTemp();
@@ -5248,6 +5377,7 @@ const Gen = struct {
                 return .{ .repr = res2, .ty = result_ty };
             },
             .allocator_free => {
+                const alloc_val = try self.genExpr(receiver);
                 const v = try self.genExpr(args[0]);
                 var ptr_repr = v.repr;
                 if (v.ty == .slice or v.ty == .str) {
@@ -5256,7 +5386,7 @@ const Gen = struct {
                     try self.emit("  {s} = extractvalue {s} {s}, 0\n", .{ p, lt, v.repr });
                     ptr_repr = p;
                 }
-                try self.emit("  call void @free(ptr {s})\n", .{ptr_repr});
+                try self.emitFreePtr(alloc_val.repr, ptr_repr);
                 return .{ .repr = "", .ty = .void };
             },
             .user => |symbol| {
