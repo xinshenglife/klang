@@ -7905,3 +7905,136 @@ test "e2e: generic interface constraints and associated type dispatch" {
     ;
     try expectBuildError(arena, &tmp, assoc_mismatch, "associated type");
 }
+
+test "e2e: generic iterator protocol and tuple destructuring" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\interface Iterable(comptime Tag: type) {
+        \\    type Iter
+        \\    fn iterate(self: *const Self) Self.Iter
+        \\}
+        \\const RangeIter = struct {
+        \\    n: i32,
+        \\}
+        \\fn (self: *RangeIter) next() Optional(i32) {
+        \\    self.n += 1
+        \\    if (self.n > 3) {
+        \\        return .{ .none }
+        \\    }
+        \\    return .{ .some = self.n }
+        \\}
+        \\const Range = struct {
+        \\    n: i32,
+        \\}
+        \\fn (self: *const Range) iterate() RangeIter {
+        \\    return RangeIter{ .n = 0 }
+        \\}
+        \\fn sum((x, y): (i32, i32)) i32 {
+        \\    return x + y
+        \\}
+        \\fn main() void {
+        \\    const r = Range{ .n = 0 }
+        \\    const it: Iterable(i32) = Iterable(i32).from(Range, &r)
+        \\    for it as x: i32 {
+        \\        std.io.println(x)
+        \\    }
+        \\    var a: i32 = 0
+        \\    var b: i32 = 0
+        \\    var c: i32 = 0
+        \\    ((a, b), c) = ((4, 5), 0)
+        \\    (a, _) = (4, 9)
+        \\    std.io.println(sum((a, b)))
+        \\    (a, b) = (4, 6)
+        \\    std.io.println(a + b)
+        \\}
+        \\
+    ;
+    try expectRunOutput(arena, &tmp, src, "1\n2\n3\n9\n10\n");
+
+    const missing_iterate =
+        \\interface Empty(comptime T: type) {
+        \\    fn ping(self: *const Self) T
+        \\}
+        \\const E = struct {
+        \\    n: i32,
+        \\}
+        \\fn (self: *const E) ping() i32 {
+        \\    return self.n
+        \\}
+        \\fn main() void {
+        \\    const e = E{ .n = 1 }
+        \\    const it = Empty(i32).from(E, &e)
+        \\    for it as x: i32 {
+        \\        std.io.println(x)
+        \\    }
+        \\}
+        \\
+    ;
+    try expectBuildError(arena, &tmp, missing_iterate, "missing method 'iterate'");
+
+    const missing_next =
+        \\interface Iterable(comptime Iter: type) {
+        \\    fn iterate(self: *const Self) Iter
+        \\}
+        \\const BadIter = struct {
+        \\    n: i32,
+        \\}
+        \\const Range = struct {
+        \\    n: i32,
+        \\}
+        \\fn (self: *const Range) iterate() BadIter {
+        \\    return BadIter{ .n = 0 }
+        \\}
+        \\fn main() void {
+        \\    const r = Range{ .n = 0 }
+        \\    const it: Iterable(BadIter) = Iterable(BadIter).from(Range, &r)
+        \\    for it as x: i32 {
+        \\        std.io.println(x)
+        \\    }
+        \\}
+        \\
+    ;
+    try expectBuildError(arena, &tmp, missing_next, "missing method 'next'");
+
+    const item_mismatch =
+        \\interface Iterable(comptime Iter: type) {
+        \\    fn iterate(self: *const Self) Iter
+        \\}
+        \\const RangeIter = struct {
+        \\    n: i32,
+        \\}
+        \\fn (self: *RangeIter) next() Optional(i32) {
+        \\    return .{ .some = self.n }
+        \\}
+        \\const Range = struct {
+        \\    n: i32,
+        \\}
+        \\fn (self: *const Range) iterate() RangeIter {
+        \\    return RangeIter{ .n = 0 }
+        \\}
+        \\fn main() void {
+        \\    const r = Range{ .n = 0 }
+        \\    const it: Iterable(RangeIter) = Iterable(RangeIter).from(Range, &r)
+        \\    for it as x: i64 {
+        \\        std.io.println(x)
+        \\    }
+        \\}
+        \\
+    ;
+    try expectBuildError(arena, &tmp, item_mismatch, "does not match element type");
+
+    const tuple_count =
+        \\fn main() void {
+        \\    var a: i32 = 0
+        \\    var b: i32 = 0
+        \\    (a, b) = (1, 2, 3)
+        \\}
+        \\
+    ;
+    try expectBuildError(arena, &tmp, tuple_count, "tuple destructuring expects");
+}

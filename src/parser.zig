@@ -13,6 +13,11 @@ const PatNode = struct {
     },
 };
 
+const DestructuredParam = struct {
+    synthetic_name: []const u8,
+    pattern: *PatNode,
+};
+
 pub const Parser = struct {
     allocator: std.mem.Allocator,
     source: []const u8,
@@ -22,6 +27,7 @@ pub const Parser = struct {
     file_id: u32 = 0,
     diagnostic: ?Diagnostic = null,
     pending_stmts: std.ArrayList(*ast.Stmt) = .empty,
+    destructured_params: std.ArrayList(DestructuredParam) = .empty,
     temp_counter: usize = 0,
 
     pub fn init(allocator: std.mem.Allocator, source: []const u8) Parser {
@@ -263,7 +269,7 @@ pub const Parser = struct {
         var type_params: std.ArrayList(ast.Param) = .empty;
         if (self.peek().kind == .l_paren) {
             var unused_varargs = false;
-            try self.parseParamList(&type_params, false, &unused_varargs);
+            try self.parseParamList(&type_params, false, &unused_varargs, false);
         }
         _ = try self.expect(.l_brace, "expected '{' after interface name");
         var methods: std.ArrayList(ast.InterfaceMethod) = .empty;
@@ -307,11 +313,11 @@ pub const Parser = struct {
                 });
                 method_name = try self.expect(.identifier, "expected method name");
                 var unused_varargs = false;
-                try self.parseParamList(&params, false, &unused_varargs);
+                try self.parseParamList(&params, false, &unused_varargs, false);
             } else {
                 method_name = try self.expect(.identifier, "expected method name");
                 var unused_varargs = false;
-                try self.parseParamList(&params, false, &unused_varargs);
+                try self.parseParamList(&params, false, &unused_varargs, false);
             }
             const ret_ty = try self.parseType();
             if (self.peek().kind == .l_brace) {
@@ -344,7 +350,7 @@ pub const Parser = struct {
         var type_params: std.ArrayList(ast.Param) = .empty;
         if (self.peek().kind == .l_paren) {
             var unused_varargs = false;
-            try self.parseParamList(&type_params, false, &unused_varargs);
+            try self.parseParamList(&type_params, false, &unused_varargs, false);
         }
         _ = try self.expect(.l_brace, "expected '{' after 'struct'");
         var fields: std.ArrayList(ast.FieldDecl) = .empty;
@@ -418,7 +424,7 @@ pub const Parser = struct {
         };
     }
 
-    fn parseParamList(self: *Parser, params: *std.ArrayList(ast.Param), allow_varargs: bool, is_varargs: *bool) error{ Syntax, OutOfMemory }!void {
+    fn parseParamList(self: *Parser, params: *std.ArrayList(ast.Param), allow_varargs: bool, is_varargs: *bool, allow_patterns: bool) error{ Syntax, OutOfMemory }!void {
         _ = try self.expect(.l_paren, "expected '(' before parameters");
         if (self.peek().kind != .r_paren) {
             while (true) {
@@ -434,6 +440,31 @@ pub const Parser = struct {
                 if (self.peek().kind == .keyword_comptime) {
                     _ = self.nextToken();
                     is_comptime = true;
+                }
+                if (self.peek().kind == .l_paren) {
+                    if (!allow_patterns) {
+                        return self.fail(locOf(self.peek()), "tuple destructuring is not allowed in this parameter list");
+                    }
+                    if (is_comptime) {
+                        return self.fail(locOf(self.peek()), "comptime parameters cannot use tuple destructuring");
+                    }
+                    const pat = try self.parseTuplePattern();
+                    _ = try self.expect(.colon, "expected ':' after tuple parameter pattern");
+                    const pat_ty = try self.parseType();
+                    const synthetic = try std.fmt.allocPrint(self.allocator, "__klang_pat_{d}", .{self.temp_counter});
+                    self.temp_counter += 1;
+                    try self.destructured_params.append(self.allocator, .{ .synthetic_name = synthetic, .pattern = pat });
+                    try params.append(self.allocator, .{
+                        .name = synthetic,
+                        .ty = pat_ty,
+                        .loc = pat.loc,
+                    });
+                    if (self.peek().kind == .comma) {
+                        _ = self.nextToken();
+                        if (self.peek().kind == .r_paren) break;
+                        continue;
+                    }
+                    break;
                 }
                 const p_name = try self.expect(.identifier, "expected parameter name");
                 _ = try self.expect(.colon, "expected ':' after parameter name");
@@ -494,6 +525,7 @@ pub const Parser = struct {
         const fn_tok = try self.expect(.keyword_fn, "expected 'fn'");
         var params: std.ArrayList(ast.Param) = .empty;
         errdefer params.deinit(self.allocator);
+        const destructured_start = self.destructured_params.items.len;
 
         var name_tok: lexer.Token = undefined;
         var is_method = false;
@@ -514,7 +546,7 @@ pub const Parser = struct {
             });
             name_tok = try self.expect(.identifier, "expected method name");
             var unused_varargs = false;
-            try self.parseParamList(&params, false, &unused_varargs);
+            try self.parseParamList(&params, false, &unused_varargs, !is_extern);
         } else {
             var parts: std.ArrayList([]const u8) = .empty;
             const first = try self.expect(.identifier, "expected function name");
@@ -535,7 +567,7 @@ pub const Parser = struct {
                 static_owner = try owner_buf.toOwnedSlice(self.allocator);
             }
             var is_varargs = false;
-            try self.parseParamList(&params, is_extern, &is_varargs);
+            try self.parseParamList(&params, is_extern, &is_varargs, !is_extern);
             if (is_varargs and params.items.len == 0) {
                 return self.fail(locOf(fn_tok), "variadic extern function requires at least one fixed parameter");
             }
@@ -555,6 +587,7 @@ pub const Parser = struct {
             }
         } else {
             body = try self.parseBlock();
+            try self.prependDestructuredParams(body, destructured_start);
         }
         return .{
             .name = name_tok.lexeme,
@@ -783,6 +816,45 @@ pub const Parser = struct {
         const base = try self.makeExpr(loc, .{ .ident = temp_name });
         try self.emitPatternBindings(pat, base, is_const);
         return temp_stmt;
+    }
+
+    fn emitParamPatternBindings(self: *Parser, out: *std.ArrayList(ast.Stmt), pat: *const PatNode, base: *ast.Expr) error{OutOfMemory}!void {
+        switch (pat.kind) {
+            .ignore => {},
+            .ident => |name| {
+                const stmt = try self.makeStmt(pat.loc, .{ .var_decl = .{
+                    .is_const = true,
+                    .name = name,
+                    .ty = null,
+                    .init = base,
+                } });
+                try out.append(self.allocator, stmt.*);
+            },
+            .tuple => |elems| {
+                for (elems, 0..) |el, i| {
+                    const seg = try std.fmt.allocPrint(self.allocator, "{d}", .{i});
+                    const field_expr = try self.makeExpr(el.loc, .{ .field = .{ .base = base, .name = seg } });
+                    try self.emitParamPatternBindings(out, el, field_expr);
+                }
+            },
+        }
+    }
+
+    fn prependDestructuredParams(self: *Parser, body: *ast.Block, start_len: usize) error{OutOfMemory}!void {
+        if (self.destructured_params.items.len <= start_len) return;
+        const patterns = self.destructured_params.items[start_len..];
+        var prefix: std.ArrayList(ast.Stmt) = .empty;
+        for (patterns) |dp| {
+            const base = try self.makeExpr(dp.pattern.loc, .{ .ident = dp.synthetic_name });
+            try self.emitParamPatternBindings(&prefix, dp.pattern, base);
+        }
+        if (prefix.items.len > 0) {
+            const stmts = try self.allocator.alloc(ast.Stmt, prefix.items.len + body.stmts.len);
+            for (prefix.items, 0..) |s, i| stmts[i] = s;
+            for (body.stmts, 0..) |s, i| stmts[prefix.items.len + i] = s;
+            body.stmts = stmts;
+        }
+        self.destructured_params.shrinkRetainingCapacity(start_len);
     }
 
     fn parseBlock(self: *Parser) error{ Syntax, OutOfMemory }!*ast.Block {
@@ -1465,10 +1537,12 @@ pub const Parser = struct {
         const fn_tok = try self.expect(.keyword_fn, "expected 'fn'");
         var params: std.ArrayList(ast.Param) = .empty;
         errdefer params.deinit(self.allocator);
+        const destructured_start = self.destructured_params.items.len;
         var unused_varargs = false;
-        try self.parseParamList(&params, false, &unused_varargs);
+        try self.parseParamList(&params, false, &unused_varargs, true);
         const ret_ty = try self.parseType();
         const body = try self.parseBlock();
+        try self.prependDestructuredParams(body, destructured_start);
         return self.makeExpr(locOf(fn_tok), .{ .func_lit = .{
             .params = try params.toOwnedSlice(self.allocator),
             .return_type = ret_ty,

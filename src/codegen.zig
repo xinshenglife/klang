@@ -549,6 +549,27 @@ const Gen = struct {
         }
     }
 
+    fn genTupleAssignFrom(self: *Gen, target: *const ast.Expr, base_ptr: []const u8, base_ty: Type) anyerror!void {
+        const tl = target.kind.tuple_lit;
+        const si = base_ty.struct_t;
+        const base_lt = try self.llvmTypeAlloc(base_ty);
+        for (tl.elems, 0..) |el, i| {
+            const fty = si.fields[i].ty.*;
+            const fptr = try self.newTemp();
+            try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i32 {d}\n", .{ fptr, base_lt, base_ptr, i });
+            if (el.kind == .tuple_lit) {
+                try self.genTupleAssignFrom(el, fptr, fty);
+                continue;
+            }
+            if (el.kind == .ident and std.mem.eql(u8, el.kind.ident, "_")) continue;
+            const lv = try self.genLVal(el);
+            const flt = try self.llvmTypeAlloc(fty);
+            const v = try self.newTemp();
+            try self.emit("  {s} = load {s}, ptr {s}\n", .{ v, flt, fptr });
+            try self.emit("  store {s} {s}, ptr {s}\n", .{ flt, v, lv.ptr });
+        }
+    }
+
     fn genStmt(self: *Gen, stmt: *const ast.Stmt) anyerror!bool {
         switch (stmt.kind) {
             .var_decl => |d| {
@@ -570,6 +591,15 @@ const Gen = struct {
                 return false;
             },
             .assign => |a| {
+                if (a.target.kind == .tuple_lit) {
+                    const val = try self.genExpr(a.value);
+                    const vt = self.checked.exprType(a.value);
+                    const lt = try self.llvmTypeAlloc(vt);
+                    const tmp = try self.newAlloca(lt);
+                    try self.emit("  store {s} {s}, ptr {s}\n", .{ lt, val.repr, tmp });
+                    try self.genTupleAssignFrom(a.target, tmp, vt);
+                    return false;
+                }
                 const lv = try self.genLVal(a.target);
                 const lt = try self.llvmTypeAlloc(lv.ty);
                 const val = if (a.op == .assign) try self.genArgVal(a.value, lv.ty) else try self.genExpr(a.value);

@@ -1839,6 +1839,11 @@ pub const Sema = struct {
             },
             .block => |b| return self.checkBlock(b),
             .assign => |a| {
+                if (a.target.kind == .tuple_lit) {
+                    if (a.op != .assign) return self.fail(stmt.loc, "tuple destructuring assignment requires '='", .{});
+                    _ = try self.checkTupleAssignPair(a.target, a.value, null);
+                    return false;
+                }
                 _ = try self.checkExpr(a.target, null);
                 const lv = try self.lvalueInfo(a.target);
                 if (!lv.mutable) {
@@ -1927,7 +1932,8 @@ pub const Sema = struct {
                         error.Semantic => {
                             const d = self.diagnostic.?;
                             if (std.mem.indexOf(u8, d.message, "undefined function 'iterate'") != null or
-                                std.mem.indexOf(u8, d.message, "has no receiver parameter") != null)
+                                std.mem.indexOf(u8, d.message, "has no receiver parameter") != null or
+                                std.mem.indexOf(u8, d.message, "has no method 'iterate'") != null)
                             {
                                 return self.fail(f.iterable.loc, "type '{s}' is not iterable: missing method 'iterate'", .{src_desc});
                             }
@@ -1949,7 +1955,8 @@ pub const Sema = struct {
                             self.popScope();
                             const d = self.diagnostic.?;
                             if (std.mem.indexOf(u8, d.message, "undefined function 'next'") != null or
-                                std.mem.indexOf(u8, d.message, "has no receiver parameter") != null)
+                                std.mem.indexOf(u8, d.message, "has no receiver parameter") != null or
+                                std.mem.indexOf(u8, d.message, "has no method 'next'") != null)
                             {
                                 const iter_desc = try self.typeDesc(iter_ty);
                                 return self.fail(f.iterable.loc, "iterator type '{s}' is missing method 'next'", .{iter_desc});
@@ -2004,6 +2011,87 @@ pub const Sema = struct {
         self.loop_depth -= 1;
         self.popScope();
         return false;
+    }
+
+    fn verifyTupleTargetPattern(self: *Sema, target: *const ast.Expr, expected: Type) error{ Semantic, OutOfMemory }!void {
+        if (target.kind == .tuple_lit) {
+            const tl = target.kind.tuple_lit;
+            if (expected != .struct_t or !std.mem.startsWith(u8, expected.struct_t.name, "__klang.tuple.")) {
+                const d = try self.typeDesc(expected);
+                return self.fail(target.loc, "tuple destructuring requires a tuple value, found '{s}'", .{d});
+            }
+            if (expected.struct_t.fields.len != tl.elems.len) {
+                return self.fail(target.loc, "tuple destructuring expects {d} element(s), found {d}", .{ tl.elems.len, expected.struct_t.fields.len });
+            }
+            for (tl.elems, 0..) |el, i| {
+                try self.verifyTupleTargetPattern(el, expected.struct_t.fields[i].ty.*);
+            }
+            return;
+        }
+        if (target.kind == .ident) {
+            if (std.mem.eql(u8, target.kind.ident, "_")) return;
+        }
+        _ = try self.checkExpr(target, null);
+        const lv = try self.lvalueInfo(target);
+        if (!lv.mutable) {
+            switch (target.kind) {
+                .ident => |name| return self.fail(target.loc, "cannot assign to immutable variable '{s}'", .{name}),
+                else => return self.fail(target.loc, "cannot assign to immutable target", .{}),
+            }
+        }
+        if (!lv.ty.isAssignableFrom(expected)) {
+            const d1 = try self.typeDesc(lv.ty);
+            const d2 = try self.typeDesc(expected);
+            return self.fail(target.loc, "expected type '{s}', found '{s}'", .{ d1, d2 });
+        }
+    }
+
+    fn checkTupleAssignPair(self: *Sema, target: *const ast.Expr, value: *const ast.Expr, expected: ?Type) error{ Semantic, OutOfMemory }!Type {
+        if (target.kind == .tuple_lit) {
+            const tl = target.kind.tuple_lit;
+            if (expected) |exp| {
+                const actual = try self.checkExprWith(value, exp);
+                try self.verifyTupleTargetPattern(target, actual);
+                return actual;
+            }
+            if (value.kind == .tuple_lit) {
+                const vl = value.kind.tuple_lit;
+                if (tl.elems.len != vl.elems.len) {
+                    return self.fail(value.loc, "tuple destructuring expects {d} element(s), found {d}", .{ tl.elems.len, vl.elems.len });
+                }
+                const elems = try self.allocator.alloc(Type, tl.elems.len);
+                for (tl.elems, vl.elems, 0..) |te, ve, i| {
+                    elems[i] = try self.checkTupleAssignPair(te, ve, null);
+                }
+                const tuple_ty = try self.makeTupleType(elems);
+                try self.checked.expr_types.put(self.allocator, value, tuple_ty);
+                return tuple_ty;
+            }
+            const actual = try self.checkExpr(value, null);
+            try self.verifyTupleTargetPattern(target, actual);
+            return actual;
+        }
+        if (target.kind == .ident and std.mem.eql(u8, target.kind.ident, "_")) {
+            return try self.checkExpr(value, null);
+        }
+        _ = try self.checkExpr(target, null);
+        const lv = try self.lvalueInfo(target);
+        if (!lv.mutable) {
+            switch (target.kind) {
+                .ident => |name| return self.fail(target.loc, "cannot assign to immutable variable '{s}'", .{name}),
+                else => return self.fail(target.loc, "cannot assign to immutable target", .{}),
+            }
+        }
+        if (expected) |exp| {
+            const actual = try self.checkExprWith(value, exp);
+            if (!lv.ty.isAssignableFrom(actual)) {
+                const d1 = try self.typeDesc(lv.ty);
+                const d2 = try self.typeDesc(actual);
+                return self.fail(target.loc, "expected type '{s}', found '{s}'", .{ d1, d2 });
+            }
+            return actual;
+        }
+        return try self.checkExprWith(value, lv.ty);
     }
 
     fn lvalueInfo(self: *Sema, expr: *const ast.Expr) error{ Semantic, OutOfMemory }!LValueInfo {
