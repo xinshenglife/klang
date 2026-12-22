@@ -4342,6 +4342,74 @@ test "e2e: run tuple literals" {
     );
 }
 
+test "e2e: tuple destructuring and chained field access" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\fn pair() (i32, i32) {
+        \\    return (7, 9)
+        \\}
+        \\fn main() void {
+        \\    const t: ((i32, i32), i32) = ((1, 2), 3)
+        \\    std.io.println(t.0.1)
+        \\    std.io.println(t.1)
+        \\    const u: (i32, (i32, i32)) = .{ 4, .{ 5, 6 } }
+        \\    std.io.println(u.1.0)
+        \\    const (a, b) = pair()
+        \\    std.io.println(a + b)
+        \\    const ((x, y), z) = t
+        \\    std.io.println(x)
+        \\    std.io.println(y)
+        \\    std.io.println(z)
+        \\    var (m, n) = (10, 20)
+        \\    m = m + 1
+        \\    std.io.println(m)
+        \\    std.io.println(n)
+        \\    const (_, keep) = pair()
+        \\    std.io.println(keep)
+        \\    const (p, q): (i32, i32) = .{ 11, 12 }
+        \\    std.io.println(p * q)
+        \\}
+        \\
+    ;
+    try expectRunOutput(arena, &tmp, src,
+        \\2
+        \\3
+        \\5
+        \\16
+        \\1
+        \\2
+        \\3
+        \\11
+        \\20
+        \\9
+        \\132
+        \\
+    );
+}
+
+test "e2e: build errors for tuple destructuring" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\fn main() void {
+        \\    const (a, b) = 5
+        \\    std.io.println(a)
+        \\    std.io.println(b)
+        \\}
+        \\
+    ;
+    try expectBuildError(arena, &tmp, src, "type 'i64' has no field '0'");
+}
+
 test "e2e: run std.thread spawn and join" {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();

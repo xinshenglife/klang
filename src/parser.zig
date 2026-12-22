@@ -4,6 +4,15 @@ const ast = @import("ast.zig");
 
 pub const Diagnostic = lexer.Diagnostic;
 
+const PatNode = struct {
+    loc: ast.Loc,
+    kind: union(enum) {
+        ident: []const u8,
+        ignore,
+        tuple: []const *PatNode,
+    },
+};
+
 pub const Parser = struct {
     allocator: std.mem.Allocator,
     source: []const u8,
@@ -12,6 +21,8 @@ pub const Parser = struct {
     nesting: usize = 0,
     file_id: u32 = 0,
     diagnostic: ?Diagnostic = null,
+    pending_stmts: std.ArrayList(*ast.Stmt) = .empty,
+    temp_counter: usize = 0,
 
     pub fn init(allocator: std.mem.Allocator, source: []const u8) Parser {
         return .{ .allocator = allocator, .source = source };
@@ -586,6 +597,72 @@ pub const Parser = struct {
         return base;
     }
 
+    fn parseTuplePattern(self: *Parser) error{ Syntax, OutOfMemory }!*PatNode {
+        const open = try self.expect(.l_paren, "expected '(' in tuple pattern");
+        var elems: std.ArrayList(*PatNode) = .empty;
+        while (self.peek().kind != .r_paren) {
+            try elems.append(self.allocator, try self.parsePatternAtom());
+            if (self.peek().kind == .comma) {
+                _ = self.nextToken();
+                continue;
+            }
+            break;
+        }
+        _ = try self.expect(.r_paren, "expected ')' after tuple pattern");
+        if (elems.items.len < 2) return self.fail(locOf(open), "tuple pattern requires at least 2 elements");
+        const node = try self.allocator.create(PatNode);
+        node.* = .{ .loc = locOf(open), .kind = .{ .tuple = try elems.toOwnedSlice(self.allocator) } };
+        return node;
+    }
+
+    fn parsePatternAtom(self: *Parser) error{ Syntax, OutOfMemory }!*PatNode {
+        if (self.peek().kind == .l_paren) return self.parseTuplePattern();
+        const id = try self.expect(.identifier, "expected binding name in tuple pattern");
+        const node = try self.allocator.create(PatNode);
+        if (std.mem.eql(u8, id.lexeme, "_")) {
+            node.* = .{ .loc = locOf(id), .kind = .ignore };
+        } else {
+            node.* = .{ .loc = locOf(id), .kind = .{ .ident = id.lexeme } };
+        }
+        return node;
+    }
+
+    fn emitPatternBindings(self: *Parser, pat: *const PatNode, base: *ast.Expr, is_const: bool) error{OutOfMemory}!void {
+        switch (pat.kind) {
+            .ignore => {},
+            .ident => |name| {
+                const stmt = try self.makeStmt(pat.loc, .{ .var_decl = .{
+                    .is_const = is_const,
+                    .name = name,
+                    .ty = null,
+                    .init = base,
+                } });
+                try self.pending_stmts.append(self.allocator, stmt);
+            },
+            .tuple => |elems| {
+                for (elems, 0..) |el, i| {
+                    const seg = try std.fmt.allocPrint(self.allocator, "{d}", .{i});
+                    const field_expr = try self.makeExpr(el.loc, .{ .field = .{ .base = base, .name = seg } });
+                    try self.emitPatternBindings(el, field_expr, is_const);
+                }
+            },
+        }
+    }
+
+    fn desugarTupleDecl(self: *Parser, loc: ast.Loc, is_const: bool, pat: *const PatNode, ty: ?ast.TypeExpr, init_expr: *ast.Expr) error{OutOfMemory}!*ast.Stmt {
+        const temp_name = try std.fmt.allocPrint(self.allocator, "__klang_tup_{d}", .{self.temp_counter});
+        self.temp_counter += 1;
+        const temp_stmt = try self.makeStmt(loc, .{ .var_decl = .{
+            .is_const = true,
+            .name = temp_name,
+            .ty = ty,
+            .init = init_expr,
+        } });
+        const base = try self.makeExpr(loc, .{ .ident = temp_name });
+        try self.emitPatternBindings(pat, base, is_const);
+        return temp_stmt;
+    }
+
     fn parseBlock(self: *Parser) error{ Syntax, OutOfMemory }!*ast.Block {
         const open = try self.expect(.l_brace, "expected '{'");
         var stmts: std.ArrayList(ast.Stmt) = .empty;
@@ -600,6 +677,10 @@ pub const Parser = struct {
                 return self.fail(locOf(open), "unterminated block: expected '}'");
             }
             try stmts.append(self.allocator, (try self.parseStmt()).*);
+            while (self.pending_stmts.items.len > 0) {
+                const extra = self.pending_stmts.orderedRemove(0);
+                try stmts.append(self.allocator, extra.*);
+            }
         }
         const block = try self.allocator.create(ast.Block);
         block.* = .{
@@ -654,6 +735,18 @@ pub const Parser = struct {
             .keyword_var, .keyword_const => {
                 const is_const = tok.kind == .keyword_const;
                 _ = self.nextToken();
+                if (self.peek().kind == .l_paren) {
+                    const pat = try self.parseTuplePattern();
+                    var ty: ?ast.TypeExpr = null;
+                    if (self.peek().kind == .colon) {
+                        _ = self.nextToken();
+                        ty = try self.parseType();
+                    }
+                    _ = try self.expect(.eq, "expected '=' in declaration");
+                    const init_expr = try self.parseExpr();
+                    try self.checkNoSemicolon();
+                    return try self.desugarTupleDecl(loc, is_const, pat, ty, init_expr);
+                }
                 const name_tok = try self.expect(.identifier, "expected variable name");
                 var ty: ?ast.TypeExpr = null;
                 if (self.peek().kind == .colon) {
@@ -1066,6 +1159,21 @@ pub const Parser = struct {
                 expr = try self.makeExpr(expr.loc, .{ .index = .{ .base = expr, .index = index } });
             } else if (tok.kind == .dot) {
                 _ = self.nextToken();
+                if (self.peek().kind == .float_literal) {
+                    const ftok = self.nextToken();
+                    var segs = std.mem.splitScalar(u8, ftok.lexeme, '.');
+                    var any = false;
+                    while (segs.next()) |seg| {
+                        if (seg.len == 0) return self.fail(locOf(ftok), "expected identifier after '.'");
+                        for (seg) |ch| {
+                            if (!(ch >= '0' and ch <= '9')) return self.fail(locOf(ftok), "expected identifier after '.'");
+                        }
+                        expr = try self.makeExpr(expr.loc, .{ .field = .{ .base = expr, .name = seg } });
+                        any = true;
+                    }
+                    if (!any) return self.fail(locOf(ftok), "expected identifier after '.'");
+                    continue;
+                }
                 const name_tok = if (self.peek().kind == .int_literal)
                     self.nextToken()
                 else
@@ -1553,6 +1661,36 @@ test "parse tuple type and numeric field access" {
     try std.testing.expectEqual(@as(usize, 2), pty.tuple.elems.len);
     const ret = program.funcs[0].body.stmts[0].kind.return_stmt.?;
     try std.testing.expectEqualStrings("0", ret.kind.field.name);
+}
+
+test "parse chained numeric tuple field and tuple destructuring" {
+    const allocator = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const src =
+        \\fn main() void {
+        \\    const t: ((i32, i32), i32) = ((1, 2), 3)
+        \\    const v = t.0.1
+        \\    const (a, (b, c)) = t
+        \\}
+        \\
+    ;
+    var p = Parser.init(a, src);
+    const program = try p.parse();
+    const stmts = program.funcs[0].body.stmts;
+    const v_decl = stmts[1].kind.var_decl;
+    const outer_field = v_decl.init.kind.field;
+    try std.testing.expectEqualStrings("1", outer_field.name);
+    const inner_field = outer_field.base.kind.field;
+    try std.testing.expectEqualStrings("0", inner_field.name);
+    try std.testing.expectEqualStrings("t", inner_field.base.kind.ident);
+    try std.testing.expectEqual(@as(usize, 6), stmts.len);
+    try std.testing.expectEqualStrings("__klang_tup_0", stmts[2].kind.var_decl.name);
+    try std.testing.expectEqualStrings("a", stmts[3].kind.var_decl.name);
+    try std.testing.expectEqualStrings("b", stmts[4].kind.var_decl.name);
+    try std.testing.expectEqualStrings("c", stmts[5].kind.var_decl.name);
 }
 
 test "parse tuple literal" {
