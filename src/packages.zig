@@ -750,6 +750,12 @@ const Rewriter = struct {
                     if (entry.value) |v| try self.rewriteExpr(@constCast(v));
                 }
             },
+            .generic_composite => {
+                const gc = &expr.kind.generic_composite;
+                for (gc.entries) |*entry| {
+                    if (entry.value) |v| try self.rewriteExpr(@constCast(v));
+                }
+            },
             .unary => try self.rewriteExpr(@constCast(expr.kind.unary.operand)),
             .binary => {
                 const b = &expr.kind.binary;

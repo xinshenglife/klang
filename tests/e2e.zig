@@ -4410,6 +4410,200 @@ test "e2e: build errors for tuple destructuring" {
     try expectBuildError(arena, &tmp, src, "type 'i64' has no field '0'");
 }
 
+test "e2e: generic structs, generic interfaces, and associated types" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\const Box = struct(comptime T: type) {
+        \\    value: T,
+        \\}
+        \\fn (self: Box(i32)) get() i32 {
+        \\    return self.value
+        \\}
+        \\const Pair = struct(comptime A: type, comptime B: type) {
+        \\    first: A,
+        \\    second: B,
+        \\}
+        \\const Node = struct(comptime T: type) {
+        \\    value: T,
+        \\    next: Optional(*Node(T)),
+        \\}
+        \\interface Mapper(comptime T: type) {
+        \\    fn map(self: *Self, x: T) T
+        \\}
+        \\const AddOne = struct {
+        \\    n: i32,
+        \\}
+        \\fn (self: *AddOne) map(x: i32) i32 {
+        \\    return x + self.n
+        \\}
+        \\interface Source {
+        \\    type Item
+        \\    fn next(self: *Self) Optional(Self.Item)
+        \\}
+        \\const Counter = struct {
+        \\    n: i32,
+        \\}
+        \\fn (self: *Counter) next() Optional(i32) {
+        \\    self.n += 1
+        \\    if (self.n > 2) {
+        \\        return .{ .none }
+        \\    }
+        \\    return .{ .some = self.n }
+        \\}
+        \\fn take(comptime S: type where S: Source, s: *S) i32 {
+        \\    var sum: i32 = 0
+        \\    while (true) {
+        \\        const v = s.next()
+        \\        switch (v) {
+        \\            .some => |x| {
+        \\                sum += x
+        \\            },
+        \\            .none => {
+        \\                break
+        \\            },
+        \\        }
+        \\    }
+        \\    return sum
+        \\}
+        \\fn main() void {
+        \\    const b: Box(i32) = .{ .value = 5 }
+        \\    std.io.println(b.value)
+        \\    std.io.println(b.get())
+        \\    const b2 = Box(i32){ .value = 7 }
+        \\    std.io.println(b2.value)
+        \\    const p: Pair(i32, []const u8) = .{ .first = 3, .second = "hi" }
+        \\    std.io.println(p.first)
+        \\    std.io.println(p.second)
+        \\    const bb: Box(Box(i32)) = .{ .value = .{ .value = 9 } }
+        \\    std.io.println(bb.value.value)
+        \\    var add = AddOne{ .n = 10 }
+        \\    const mi: Mapper(i32) = Mapper(i32).from(AddOne, &add)
+        \\    std.io.println(mi.map(5))
+        \\    var c = Counter{ .n = 0 }
+        \\    std.io.println(take(Counter, &c))
+        \\    const nd = Node(i32){ .value = 1, .next = .{ .none } }
+        \\    std.io.println(nd.value)
+        \\    std.io.println(b)
+        \\}
+        \\
+    ;
+    try expectRunOutput(arena, &tmp, src,
+        \\5
+        \\5
+        \\7
+        \\3
+        \\hi
+        \\9
+        \\15
+        \\3
+        \\1
+        \\Box{ .value = 5 }
+        \\
+    );
+}
+
+test "e2e: build errors for generic types and associated types" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const missing_args =
+        \\const Box = struct(comptime T: type) {
+        \\    value: T,
+        \\}
+        \\fn main() void {
+        \\    const b: Box = .{ .value = 1 }
+        \\    std.io.println(b.value)
+        \\}
+        \\
+    ;
+    try expectBuildError(arena, &tmp, missing_args, "generic type 'Box' requires type arguments");
+
+    const wrong_arity =
+        \\const Pair = struct(comptime A: type, comptime B: type) {
+        \\    first: A,
+        \\    second: B,
+        \\}
+        \\fn main() void {
+        \\    const p: Pair(i32) = .{ .first = 1, .second = 2 }
+        \\    std.io.println(p.first)
+        \\}
+        \\
+    ;
+    try expectBuildError(arena, &tmp, wrong_arity, "generic type 'Pair' expects 2 type argument(s), found 1");
+
+    const constraint_fail =
+        \\interface Show {
+        \\    fn show(self: *Self) i32
+        \\}
+        \\const Wrap = struct(comptime T: type where T: Show) {
+        \\    value: T,
+        \\}
+        \\const Plain = struct {
+        \\    n: i32,
+        \\}
+        \\fn main() void {
+        \\    const w: Wrap(Plain) = .{ .value = .{ .n = 1 } }
+        \\    std.io.println(w.value.n)
+        \\}
+        \\
+    ;
+    try expectBuildError(arena, &tmp, constraint_fail, "does not satisfy interface 'Show'");
+
+    const dynamic_assoc =
+        \\interface Source {
+        \\    type Item
+        \\    fn next(self: *Self) Optional(Self.Item)
+        \\}
+        \\const Counter = struct {
+        \\    n: i32,
+        \\}
+        \\fn (self: *Counter) next() Optional(i32) {
+        \\    return .{ .some = self.n }
+        \\}
+        \\fn main() void {
+        \\    var c = Counter{ .n = 1 }
+        \\    const s: Source = Source.from(Counter, &c)
+        \\    std.io.println(c.n)
+        \\}
+        \\
+    ;
+    try expectBuildError(arena, &tmp, dynamic_assoc, "only supports static dispatch");
+
+    const assoc_mismatch =
+        \\interface Source {
+        \\    type Item
+        \\    fn first(self: *Self) Optional(Self.Item)
+        \\    fn second(self: *Self) Optional(Self.Item)
+        \\}
+        \\const Bad = struct {
+        \\    n: i32,
+        \\}
+        \\fn (self: *Bad) first() Optional(i32) {
+        \\    return .{ .some = 1 }
+        \\}
+        \\fn (self: *Bad) second() Optional(i64) {
+        \\    return .{ .some = 2 }
+        \\}
+        \\fn take(comptime S: type where S: Source, s: *S) void {
+        \\    std.io.println(s.n)
+        \\}
+        \\fn main() void {
+        \\    var b = Bad{ .n = 0 }
+        \\    take(Bad, &b)
+        \\}
+        \\
+    ;
+    try expectBuildError(arena, &tmp, assoc_mismatch, "does not satisfy interface 'Source'");
+}
+
 test "e2e: run std.thread spawn and join" {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();

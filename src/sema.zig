@@ -22,6 +22,8 @@ pub const StructInfo = struct {
     loc: ast.Loc = .{ .line = 1, .col = 1 },
     file_id: u32 = 0,
     is_pub: bool = false,
+    display_name: ?[]const u8 = null,
+    generic_desc: ?[]const u8 = null,
 };
 
 pub const ErrorSetInfo = struct {
@@ -106,6 +108,13 @@ pub const InterfaceInfo = struct {
     loc: ast.Loc = .{ .line = 1, .col = 1 },
     file_id: u32 = 0,
     is_pub: bool = false,
+    display_name: ?[]const u8 = null,
+    assoc_types: []const []const u8 = &.{},
+};
+
+pub const AssocType = struct {
+    iface: *const InterfaceInfo,
+    name: []const u8,
 };
 
 pub const IfaceVtable = struct {
@@ -154,6 +163,7 @@ pub const Type = union(enum) {
     func_t: *const FuncType,
     allocator,
     self_t,
+    assoc_t: AssocType,
 
     pub fn eql(a: Type, b: Type) bool {
         return switch (a) {
@@ -212,6 +222,10 @@ pub const Type = union(enum) {
             },
             .allocator => b == .allocator,
             .self_t => b == .self_t,
+            .assoc_t => |aa| switch (b) {
+                .assoc_t => |bb| aa.iface == bb.iface and std.mem.eql(u8, aa.name, bb.name),
+                else => false,
+            },
         };
     }
 
@@ -468,6 +482,10 @@ const CaptureFrame = struct {
     captures: std.ArrayList(Capture) = .empty,
 };
 
+const TypeSubstFrame = struct {
+    map: std.StringHashMapUnmanaged(Type) = .empty,
+};
+
 const LValueInfo = struct {
     ty: Type,
     mutable: bool,
@@ -519,6 +537,14 @@ pub const Sema = struct {
     channel_cache: std.StringHashMapUnmanaged(Type) = .empty,
     next_future_id: usize = 0,
     next_channel_id: usize = 0,
+    generic_structs: std.StringHashMapUnmanaged(*const ast.StructDecl) = .empty,
+    generic_struct_instances: std.StringHashMapUnmanaged(Type) = .empty,
+    generic_interfaces: std.StringHashMapUnmanaged(*const ast.InterfaceDecl) = .empty,
+    generic_iface_instances: std.StringHashMapUnmanaged(Type) = .empty,
+    type_subst_frames: std.ArrayList(TypeSubstFrame) = .empty,
+    next_gstruct_id: usize = 0,
+    next_giface_id: usize = 0,
+    current_iface: ?*const InterfaceInfo = null,
 
     fn fail(self: *Sema, loc: ast.Loc, comptime fmt: []const u8, args: anytype) error{ Semantic, OutOfMemory } {
         const msg = try std.fmt.allocPrint(self.allocator, fmt, args);
@@ -552,6 +578,7 @@ pub const Sema = struct {
             .slice => |s| try std.fmt.allocPrint(self.allocator, "[]{s}{s}", .{ if (s.is_const) "const " else "", try self.typeDesc(s.elem.*) }),
             .pointer => |p| try std.fmt.allocPrint(self.allocator, "*{s}{s}", .{ if (p.is_const) "const " else "", try self.typeDesc(p.elem.*) }),
             .struct_t => |s| blk: {
+                if (s.generic_desc) |gd| break :blk gd;
                 if (std.mem.startsWith(u8, s.name, "__klang.tuple.")) {
                     var out: std.ArrayList(u8) = .empty;
                     try out.appendSlice(self.allocator, "(");
@@ -607,7 +634,7 @@ pub const Sema = struct {
             },
             .result_t => |r| try std.fmt.allocPrint(self.allocator, "Result({s}, {s})", .{ try self.typeDesc(r.ok.*), try self.typeDesc(r.err.*) }),
             .optional_t => |o| try std.fmt.allocPrint(self.allocator, "Optional({s})", .{try self.typeDesc(o.payload.*)}),
-            .interface_t => |i| i.name,
+            .interface_t => |i| i.display_name orelse i.name,
             .func_t => |ft| blk: {
                 var out: std.ArrayList(u8) = .empty;
                 try out.appendSlice(self.allocator, "fn(");
@@ -621,6 +648,7 @@ pub const Sema = struct {
             },
             .allocator => "std.mem.Allocator",
             .self_t => "Self",
+            .assoc_t => |a| try std.fmt.allocPrint(self.allocator, "Self.{s}", .{a.name}),
         };
     }
 
@@ -642,7 +670,7 @@ pub const Sema = struct {
     }
 
     fn typeNameTaken(self: *Sema, name: []const u8) bool {
-        return self.types.contains(name) or isBuiltinTypeName(name);
+        return self.types.contains(name) or self.generic_structs.contains(name) or self.generic_interfaces.contains(name) or isBuiltinTypeName(name);
     }
 
     fn makeErrorSet(self: *Sema, name: ?[]const u8, tags_in: []const []const u8, loc: ast.Loc) error{ Semantic, OutOfMemory }!Type {
@@ -681,9 +709,24 @@ pub const Sema = struct {
         switch (te) {
             .named => |n| {
                 const name = n.name;
+                var si = self.type_subst_frames.items.len;
+                while (si > 0) {
+                    si -= 1;
+                    if (self.type_subst_frames.items[si].map.get(name)) |t| return t;
+                }
                 if (std.mem.eql(u8, name, "Self")) {
                     if (self.allow_self_type) return .self_t;
                     return self.fail(n.loc, "unknown type '{s}'", .{name});
+                }
+                if (self.allow_self_type and std.mem.startsWith(u8, name, "Self.")) {
+                    const assoc_name = name[5..];
+                    const iface = self.current_iface orelse return self.fail(n.loc, "unknown type '{s}'", .{name});
+                    for (iface.assoc_types) |at| {
+                        if (std.mem.eql(u8, at, assoc_name)) {
+                            return .{ .assoc_t = .{ .iface = iface, .name = at } };
+                        }
+                    }
+                    return self.fail(n.loc, "interface '{s}' has no associated type '{s}'", .{ iface.name, assoc_name });
                 }
                 if (std.mem.eql(u8, name, "void")) return .void;
                 if (std.mem.eql(u8, name, "bool")) return .bool_t;
@@ -712,6 +755,9 @@ pub const Sema = struct {
                         return self.fail(n.loc, "recursive struct '{s}' must contain a pointer", .{name});
                     }
                     return t;
+                }
+                if (self.generic_structs.contains(name) or self.generic_interfaces.contains(name)) {
+                    return self.fail(n.loc, "generic type '{s}' requires type arguments", .{name});
                 }
                 return self.fail(n.loc, "unknown type '{s}'", .{name});
             },
@@ -828,6 +874,26 @@ pub const Sema = struct {
                     const elem = try self.resolveType(g.args[0].*);
                     return self.makeChannelType(elem, g.loc);
                 }
+                if (self.generic_structs.get(g.name) != null) {
+                    if (!self.typeVisible(g.name)) {
+                        return self.fail(g.loc, "type '{s}' is private to its file", .{g.name});
+                    }
+                    const args = try self.allocator.alloc(Type, g.args.len);
+                    for (g.args, 0..) |arg, i| {
+                        args[i] = try self.resolveType(arg.*);
+                    }
+                    return self.instantiateGenericStruct(g.name, args, g.loc);
+                }
+                if (self.generic_interfaces.get(g.name) != null) {
+                    if (!self.typeVisible(g.name)) {
+                        return self.fail(g.loc, "type '{s}' is private to its file", .{g.name});
+                    }
+                    const args = try self.allocator.alloc(Type, g.args.len);
+                    for (g.args, 0..) |arg, i| {
+                        args[i] = try self.resolveType(arg.*);
+                    }
+                    return self.instantiateGenericInterface(g.name, args, g.loc);
+                }
                 return self.fail(g.loc, "unknown generic type '{s}'", .{g.name});
             },
         }
@@ -860,6 +926,157 @@ pub const Sema = struct {
             .optional_t => |o| try self.visitTypeEdges(o.payload.*, state),
             else => {},
         }
+    }
+
+    fn popTypeSubst(self: *Sema) void {
+        var f = self.type_subst_frames.pop().?;
+        f.map.deinit(self.allocator);
+    }
+
+    fn pushTypeSubstForParams(self: *Sema, params: []const ast.Param, args: []const Type) error{OutOfMemory}!void {
+        var frame = TypeSubstFrame{};
+        for (params, 0..) |p, i| {
+            try frame.map.put(self.allocator, p.name, args[i]);
+        }
+        try self.type_subst_frames.append(self.allocator, frame);
+    }
+
+    fn genericInstanceKey(self: *Sema, name: []const u8, args: []const Type) error{OutOfMemory}![]const u8 {
+        var out: std.ArrayList(u8) = .empty;
+        try out.print(self.allocator, "{s}(", .{name});
+        for (args, 0..) |a, i| {
+            if (i > 0) try out.appendSlice(self.allocator, ", ");
+            try out.appendSlice(self.allocator, try self.typeDesc(a));
+        }
+        try out.append(self.allocator, ')');
+        return out.toOwnedSlice(self.allocator);
+    }
+
+    fn checkGenericConstraints(self: *Sema, params: []const ast.Param, args: []const Type) error{ Semantic, OutOfMemory }!void {
+        for (params, 0..) |p, i| {
+            if (p.constraint) |cname| {
+                const ct = self.types.get(cname) orelse return self.fail(p.loc, "unknown interface '{s}' in constraint", .{cname});
+                if (ct != .interface_t) return self.fail(p.loc, "constraint '{s}' is not an interface", .{cname});
+                const ad = try self.typeDesc(args[i]);
+                try self.checkTypeSatisfiesInterface(args[i], ct.interface_t, p.loc, ad);
+            }
+        }
+    }
+
+    fn resolveInterfaceMethods(self: *Sema, id: *const ast.InterfaceDecl, info: *InterfaceInfo) error{ Semantic, OutOfMemory }!void {
+        info.assoc_types = id.assoc_types;
+        const prev_iface = self.current_iface;
+        self.current_iface = info;
+        defer self.current_iface = prev_iface;
+        const prev_allow = self.allow_self_type;
+        self.allow_self_type = true;
+        defer self.allow_self_type = prev_allow;
+        var methods: std.ArrayList(InterfaceMethodInfo) = .empty;
+        for (id.methods) |*m| {
+            for (methods.items) |existing| {
+                if (std.mem.eql(u8, existing.name, m.name)) {
+                    return self.fail(m.loc, "duplicate interface method '{s}' in interface '{s}'", .{ m.name, id.name });
+                }
+            }
+            if (m.params.len == 0) {
+                return self.fail(m.loc, "interface method '{s}' requires a receiver parameter", .{m.name});
+            }
+            const recv_kind: InterfaceRecvKind = switch (m.params[0].ty) {
+                .pointer => |p| blk: {
+                    const is_self = switch (p.elem.*) {
+                        .named => |n| std.mem.eql(u8, n.name, "Self"),
+                        else => false,
+                    };
+                    if (!is_self) {
+                        return self.fail(m.params[0].loc, "interface method '{s}' receiver must be *Self, *const Self, or Self", .{m.name});
+                    }
+                    break :blk if (p.is_const) .ptr_const else .ptr;
+                },
+                .named => |n| blk: {
+                    if (!std.mem.eql(u8, n.name, "Self")) {
+                        return self.fail(m.params[0].loc, "interface method '{s}' receiver must be *Self, *const Self, or Self", .{m.name});
+                    }
+                    break :blk .value;
+                },
+                else => return self.fail(m.params[0].loc, "interface method '{s}' receiver must be *Self, *const Self, or Self", .{m.name}),
+            };
+            const params = try self.allocator.alloc(Type, m.params.len - 1);
+            for (m.params[1..], 0..) |*param, pi| {
+                const pty = try self.resolveType(param.ty);
+                if (pty == .void) {
+                    return self.fail(param.loc, "parameter '{s}' cannot have type 'void'", .{param.name});
+                }
+                params[pi] = pty;
+                try self.checked.param_types.put(self.allocator, param, pty);
+            }
+            const ret = try self.resolveType(m.return_type);
+            try methods.append(self.allocator, .{
+                .name = m.name,
+                .recv_kind = recv_kind,
+                .params = params,
+                .ret = ret,
+            });
+        }
+        info.methods = try methods.toOwnedSlice(self.allocator);
+    }
+
+    fn instantiateGenericStruct(self: *Sema, name: []const u8, args: []const Type, loc: ast.Loc) error{ Semantic, OutOfMemory }!Type {
+        const decl = self.generic_structs.get(name) orelse return self.fail(loc, "unknown generic type '{s}'", .{name});
+        if (args.len != decl.type_params.len) {
+            return self.fail(loc, "generic type '{s}' expects {d} type argument(s), found {d}", .{ name, decl.type_params.len, args.len });
+        }
+        const key = try self.genericInstanceKey(name, args);
+        if (self.generic_struct_instances.get(key)) |t| return t;
+        try self.checkGenericConstraints(decl.type_params, args);
+        const mangled = try std.fmt.allocPrint(self.allocator, "__klang.gstruct.{d}", .{self.next_gstruct_id});
+        self.next_gstruct_id += 1;
+        const info = try self.allocator.create(StructInfo);
+        info.* = .{ .name = mangled, .loc = loc, .file_id = decl.file_id, .is_pub = decl.is_pub, .display_name = name, .generic_desc = key };
+        try self.struct_infos.append(self.allocator, info);
+        const ty = Type{ .struct_t = info };
+        try self.generic_struct_instances.put(self.allocator, key, ty);
+        try self.pushTypeSubstForParams(decl.type_params, args);
+        const prev_file = self.current_file_id;
+        self.current_file_id = decl.file_id;
+        var fields: std.ArrayList(StructField) = .empty;
+        for (decl.fields) |*fd| {
+            if (fieldIndexByName(fields.items, fd.name) != null) {
+                return self.fail(fd.loc, "duplicate field '{s}' in struct '{s}'", .{ fd.name, name });
+            }
+            const fty = try self.resolveType(fd.ty);
+            if (fty == .void) return self.fail(fd.loc, "struct field '{s}' cannot have type 'void'", .{fd.name});
+            try fields.append(self.allocator, .{ .name = fd.name, .ty = try self.allocType(fty) });
+        }
+        self.current_file_id = prev_file;
+        self.popTypeSubst();
+        info.fields = try fields.toOwnedSlice(self.allocator);
+        var cycle_state: std.StringHashMapUnmanaged(u8) = .empty;
+        try self.visitStructCycle(info, &cycle_state);
+        return ty;
+    }
+
+    fn instantiateGenericInterface(self: *Sema, name: []const u8, args: []const Type, loc: ast.Loc) error{ Semantic, OutOfMemory }!Type {
+        const decl = self.generic_interfaces.get(name) orelse return self.fail(loc, "unknown generic interface '{s}'", .{name});
+        if (args.len != decl.type_params.len) {
+            return self.fail(loc, "generic interface '{s}' expects {d} type argument(s), found {d}", .{ name, decl.type_params.len, args.len });
+        }
+        const key = try self.genericInstanceKey(name, args);
+        if (self.generic_iface_instances.get(key)) |t| return t;
+        try self.checkGenericConstraints(decl.type_params, args);
+        const mangled = try std.fmt.allocPrint(self.allocator, "__klang.giface.{d}", .{self.next_giface_id});
+        self.next_giface_id += 1;
+        const info = try self.allocator.create(InterfaceInfo);
+        info.* = .{ .name = mangled, .loc = loc, .file_id = decl.file_id, .is_pub = decl.is_pub, .display_name = key, .assoc_types = decl.assoc_types };
+        try self.iface_infos.append(self.allocator, info);
+        const ty = Type{ .interface_t = info };
+        try self.generic_iface_instances.put(self.allocator, key, ty);
+        try self.pushTypeSubstForParams(decl.type_params, args);
+        const prev_file = self.current_file_id;
+        self.current_file_id = decl.file_id;
+        try self.resolveInterfaceMethods(decl, info);
+        self.current_file_id = prev_file;
+        self.popTypeSubst();
+        return ty;
     }
 
     pub fn check(self: *Sema, program: *const ast.Program) error{ Semantic, OutOfMemory }!void {
@@ -901,15 +1118,28 @@ pub const Sema = struct {
             if (self.typeNameTaken(sd.name)) {
                 return self.fail(sd.loc, "duplicate type '{s}'", .{sd.name});
             }
+            if (sd.type_params.len > 0) {
+                for (sd.type_params) |p| {
+                    if (p.ty != .type_kw) {
+                        return self.fail(p.loc, "generic struct type parameter '{s}' must have type 'type'", .{p.name});
+                    }
+                }
+                try self.generic_structs.put(self.allocator, sd.name, sd);
+                try self.type_vis.put(self.allocator, sd.name, .{ .file_id = sd.file_id, .is_pub = sd.is_pub });
+                continue;
+            }
             const info = try self.allocator.create(StructInfo);
             info.* = .{ .name = sd.name, .loc = sd.loc, .file_id = sd.file_id, .is_pub = sd.is_pub };
             try self.struct_infos.append(self.allocator, info);
             try self.types.put(self.allocator, sd.name, .{ .struct_t = info });
             try self.type_vis.put(self.allocator, sd.name, .{ .file_id = sd.file_id, .is_pub = sd.is_pub });
         }
-        for (program.structs, 0..) |*sd, i| {
+        var struct_info_idx: usize = 0;
+        for (program.structs) |*sd| {
+            if (sd.type_params.len > 0) continue;
             self.current_file_id = sd.file_id;
-            const info = self.struct_infos.items[i];
+            const info = self.struct_infos.items[struct_info_idx];
+            struct_info_idx += 1;
             try self.resolving_types.put(self.allocator, sd.name, {});
             var fields: std.ArrayList(StructField) = .empty;
             for (sd.fields) |*fd| {
@@ -935,64 +1165,29 @@ pub const Sema = struct {
             if (self.typeNameTaken(id.name)) {
                 return self.fail(id.loc, "duplicate type '{s}'", .{id.name});
             }
+            if (id.type_params.len > 0) {
+                for (id.type_params) |p| {
+                    if (p.ty != .type_kw) {
+                        return self.fail(p.loc, "generic interface type parameter '{s}' must have type 'type'", .{p.name});
+                    }
+                }
+                try self.generic_interfaces.put(self.allocator, id.name, id);
+                try self.type_vis.put(self.allocator, id.name, .{ .file_id = id.file_id, .is_pub = id.is_pub });
+                continue;
+            }
             const info = try self.allocator.create(InterfaceInfo);
             info.* = .{ .name = id.name, .loc = id.loc, .file_id = id.file_id, .is_pub = id.is_pub };
             try self.iface_infos.append(self.allocator, info);
             try self.types.put(self.allocator, id.name, .{ .interface_t = info });
             try self.type_vis.put(self.allocator, id.name, .{ .file_id = id.file_id, .is_pub = id.is_pub });
         }
-        for (program.interfaces, 0..) |*id, i| {
+        var iface_info_idx: usize = 0;
+        for (program.interfaces) |*id| {
+            if (id.type_params.len > 0) continue;
             self.current_file_id = id.file_id;
-            const info = self.iface_infos.items[i];
-            var methods: std.ArrayList(InterfaceMethodInfo) = .empty;
-            for (id.methods) |*m| {
-                for (methods.items) |existing| {
-                    if (std.mem.eql(u8, existing.name, m.name)) {
-                        return self.fail(m.loc, "duplicate interface method '{s}' in interface '{s}'", .{ m.name, id.name });
-                    }
-                }
-                if (m.params.len == 0) {
-                    return self.fail(m.loc, "interface method '{s}' requires a receiver parameter", .{m.name});
-                }
-                const recv_kind: InterfaceRecvKind = switch (m.params[0].ty) {
-                    .pointer => |p| blk: {
-                        const is_self = switch (p.elem.*) {
-                            .named => |n| std.mem.eql(u8, n.name, "Self"),
-                            else => false,
-                        };
-                        if (!is_self) {
-                            return self.fail(m.params[0].loc, "interface method '{s}' receiver must be *Self, *const Self, or Self", .{m.name});
-                        }
-                        break :blk if (p.is_const) .ptr_const else .ptr;
-                    },
-                    .named => |n| blk: {
-                        if (!std.mem.eql(u8, n.name, "Self")) {
-                            return self.fail(m.params[0].loc, "interface method '{s}' receiver must be *Self, *const Self, or Self", .{m.name});
-                        }
-                        break :blk .value;
-                    },
-                    else => return self.fail(m.params[0].loc, "interface method '{s}' receiver must be *Self, *const Self, or Self", .{m.name}),
-                };
-                var params = try self.allocator.alloc(Type, m.params.len - 1);
-                self.allow_self_type = true;
-                defer self.allow_self_type = false;
-                for (m.params[1..], 0..) |*param, pi| {
-                    const pty = try self.resolveType(param.ty);
-                    if (pty == .void) {
-                        return self.fail(param.loc, "parameter '{s}' cannot have type 'void'", .{param.name});
-                    }
-                    params[pi] = pty;
-                    try self.checked.param_types.put(self.allocator, param, pty);
-                }
-                const ret = try self.resolveType(m.return_type);
-                try methods.append(self.allocator, .{
-                    .name = m.name,
-                    .recv_kind = recv_kind,
-                    .params = params,
-                    .ret = ret,
-                });
-            }
-            info.methods = try methods.toOwnedSlice(self.allocator);
+            const info = self.iface_infos.items[iface_info_idx];
+            iface_info_idx += 1;
+            try self.resolveInterfaceMethods(id, info);
         }
         self.checked.interfaces = self.iface_infos.items;
 
@@ -1124,6 +1319,8 @@ pub const Sema = struct {
         }
         self.checked.funcs = self.funcs.items;
         self.checked.func_asts = self.func_asts.items;
+        self.checked.structs = self.struct_infos.items;
+        self.checked.interfaces = self.iface_infos.items;
         self.checked.iface_vtables = try self.iface_vtables.toOwnedSlice(self.allocator);
     }
 
@@ -1606,6 +1803,16 @@ pub const Sema = struct {
                 return self.fail(expr.loc, "undefined identifier '{s}'", .{name});
             },
             .generic_type_value => |g| blk: {
+                if (self.generic_structs.get(g.name) != null or self.generic_interfaces.get(g.name) != null) {
+                    const args = try self.allocator.alloc(Type, g.args.len);
+                    for (g.args, 0..) |arg, i| {
+                        args[i] = try self.resolveType(arg.*);
+                    }
+                    if (self.generic_structs.get(g.name) != null) {
+                        break :blk try self.instantiateGenericStruct(g.name, args, expr.loc);
+                    }
+                    break :blk try self.instantiateGenericInterface(g.name, args, expr.loc);
+                }
                 if (g.args.len != 1) {
                     return self.fail(expr.loc, "'{s}' expects 1 type argument, found {d}", .{ g.name, g.args.len });
                 }
@@ -1632,6 +1839,19 @@ pub const Sema = struct {
                 break :blk exp;
             },
             .composite => try self.checkComposite(expr, expected),
+            .generic_composite => |gc| blk: {
+                const args = try self.allocator.alloc(Type, gc.args.len);
+                for (gc.args, 0..) |arg, i| {
+                    args[i] = try self.resolveType(arg.*);
+                }
+                const ty = try self.instantiateGenericStruct(gc.name, args, expr.loc);
+                if (ty != .struct_t) {
+                    const d = try self.typeDesc(ty);
+                    return self.fail(expr.loc, "composite literal type '{s}' is not a struct", .{d});
+                }
+                try self.checkStructLiteral(expr.loc, ty.struct_t, gc.entries);
+                break :blk ty;
+            },
             .unary => |u| try self.checkUnary(expr.loc, u.op, u.operand, expected),
             .binary => |bin| try self.checkBinary(expr.loc, bin.op, bin.lhs, bin.rhs, expected),
             .call => |c| try self.checkCall(expr, c.callee, c.args),
@@ -2471,29 +2691,49 @@ pub const Sema = struct {
         }
     }
 
-    fn findInterfaceMethodFunc(self: *Sema, m: InterfaceMethodInfo, concrete: Type) ?*const FuncInfo {
+    fn findInterfaceMethodFunc(self: *Sema, m: InterfaceMethodInfo, concrete: Type, bindings: *std.StringHashMapUnmanaged(Type)) error{OutOfMemory}!?*const FuncInfo {
         for (self.funcs.items) |*f| {
             if (!std.mem.eql(u8, f.name, m.name)) continue;
             if (!self.isVisible(f.file_id, f.is_pub)) continue;
             if (f.params.len != m.params.len + 1) continue;
             if (!concreteReceiverMatches(m.recv_kind, concrete, f.params[0])) continue;
-            if (!typeEqlWithSelf(m.ret, f.ret, concrete)) continue;
+            var temp: std.StringHashMapUnmanaged(Type) = .empty;
+            defer temp.deinit(self.allocator);
+            if (!try unifyInterfaceType(self, m.ret, f.ret, concrete, &temp)) continue;
             var ok = true;
             for (m.params, 0..) |pt, pi| {
-                if (!typeEqlWithSelf(pt, f.params[pi + 1], concrete)) {
+                if (!try unifyInterfaceType(self, pt, f.params[pi + 1], concrete, &temp)) {
                     ok = false;
                     break;
                 }
             }
-            if (ok) return f;
+            if (ok) {
+                var it = temp.iterator();
+                while (it.next()) |e| {
+                    if (bindings.get(e.key_ptr.*)) |existing| {
+                        if (!existing.eql(e.value_ptr.*)) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if (!ok) continue;
+                it = temp.iterator();
+                while (it.next()) |e| {
+                    try bindings.put(self.allocator, e.key_ptr.*, e.value_ptr.*);
+                }
+                return f;
+            }
         }
         return null;
     }
 
     fn checkTypeSatisfiesInterface(self: *Sema, concrete: Type, iface: *const InterfaceInfo, loc: ast.Loc, concrete_name: []const u8) error{ Semantic, OutOfMemory }!void {
+        var bindings: std.StringHashMapUnmanaged(Type) = .empty;
+        defer bindings.deinit(self.allocator);
         for (iface.methods) |m| {
-            if (self.findInterfaceMethodFunc(m, concrete) == null) {
-                return self.fail(loc, "type '{s}' does not satisfy interface '{s}': missing or mismatched method '{s}'", .{ concrete_name, iface.name, m.name });
+            if (try self.findInterfaceMethodFunc(m, concrete, &bindings) == null) {
+                return self.fail(loc, "type '{s}' does not satisfy interface '{s}': missing or mismatched method '{s}'", .{ concrete_name, iface.display_name orelse iface.name, m.name });
             }
         }
     }
@@ -2501,6 +2741,18 @@ pub const Sema = struct {
     fn checkMethodCall(self: *Sema, expr: *const ast.Expr, receiver: *const ast.Expr, name: []const u8, args: []const *ast.Expr) error{ Semantic, OutOfMemory }!Type {
         if (receiver.kind == .generic_type_value) {
             const g = receiver.kind.generic_type_value;
+            if (self.generic_interfaces.get(g.name) != null) {
+                const targs = try self.allocator.alloc(Type, g.args.len);
+                for (g.args, 0..) |arg, i| {
+                    targs[i] = try self.resolveType(arg.*);
+                }
+                const ity = try self.instantiateGenericInterface(g.name, targs, receiver.loc);
+                if (std.mem.eql(u8, name, "from")) return self.checkInterfaceFrom(expr, ity.interface_t, args);
+                return self.fail(expr.loc, "generic interface '{s}' has no static method '{s}' (supported: from)", .{ g.name, name });
+            }
+            if (self.generic_structs.get(g.name) != null) {
+                return self.fail(expr.loc, "generic struct '{s}' has no static method '{s}'", .{ g.name, name });
+            }
             if (g.args.len != 1) {
                 return self.fail(receiver.loc, "'{s}' expects 1 type argument, found {d}", .{ g.name, g.args.len });
             }
@@ -4212,9 +4464,11 @@ pub const Sema = struct {
             return self.fail(args[1].loc, "interface '{s}' requires a mutable pointer to '{s}'", .{ iface.name, concrete_name });
         }
         var symbols = try self.allocator.alloc([]const u8, iface.methods.len);
+        var iface_bindings: std.StringHashMapUnmanaged(Type) = .empty;
+        defer iface_bindings.deinit(self.allocator);
         for (iface.methods, 0..) |m, mi| {
-            const f = self.findInterfaceMethodFunc(m, concrete) orelse {
-                return self.fail(expr.loc, "type '{s}' does not satisfy interface '{s}': missing or mismatched method '{s}'", .{ concrete_name, iface.name, m.name });
+            const f = (try self.findInterfaceMethodFunc(m, concrete, &iface_bindings)) orelse {
+                return self.fail(expr.loc, "type '{s}' does not satisfy interface '{s}': missing or mismatched method '{s}'", .{ concrete_name, iface.display_name orelse iface.name, m.name });
             };
             symbols[mi] = f.symbol;
         }
@@ -4313,6 +4567,7 @@ fn parseBuiltinIntTypeName(name: []const u8) ?IntType {
 fn typeHasSelf(t: Type) bool {
     return switch (t) {
         .self_t => true,
+        .assoc_t => true,
         .slice => |s| typeHasSelf(s.elem.*),
         .array => |a| typeHasSelf(a.elem.*),
         .pointer => |p| typeHasSelf(p.elem.*),
@@ -4331,6 +4586,7 @@ fn typeHasSelf(t: Type) bool {
 fn typeEqlWithSelf(a: Type, b: Type, self_ty: Type) bool {
     if (a == .self_t) return b.eql(self_ty);
     return switch (a) {
+        .assoc_t => false,
         .slice => |sa| switch (b) {
             .slice => |sb| sa.is_const == sb.is_const and typeEqlWithSelf(sa.elem.*, sb.elem.*, self_ty),
             else => false,
@@ -4362,6 +4618,50 @@ fn typeEqlWithSelf(a: Type, b: Type, self_ty: Type) bool {
             else => false,
         },
         else => a.eql(b),
+    };
+}
+
+fn unifyInterfaceType(self: *Sema, pattern: Type, concrete: Type, self_ty: Type, bindings: *std.StringHashMapUnmanaged(Type)) error{OutOfMemory}!bool {
+    if (pattern == .self_t) return concrete.eql(self_ty);
+    if (pattern == .assoc_t) {
+        const name = pattern.assoc_t.name;
+        if (bindings.get(name)) |existing| return existing.eql(concrete);
+        try bindings.put(self.allocator, name, concrete);
+        return true;
+    }
+    return switch (pattern) {
+        .slice => |ps| switch (concrete) {
+            .slice => |cs| ps.is_const == cs.is_const and try unifyInterfaceType(self, ps.elem.*, cs.elem.*, self_ty, bindings),
+            else => false,
+        },
+        .array => |pa| switch (concrete) {
+            .array => |ca| pa.len == ca.len and try unifyInterfaceType(self, pa.elem.*, ca.elem.*, self_ty, bindings),
+            else => false,
+        },
+        .pointer => |pp| switch (concrete) {
+            .pointer => |cp| pp.is_const == cp.is_const and try unifyInterfaceType(self, pp.elem.*, cp.elem.*, self_ty, bindings),
+            else => false,
+        },
+        .result_t => |pr| switch (concrete) {
+            .result_t => |cr| (try unifyInterfaceType(self, pr.ok.*, cr.ok.*, self_ty, bindings)) and (try unifyInterfaceType(self, pr.err.*, cr.err.*, self_ty, bindings)),
+            else => false,
+        },
+        .optional_t => |po| switch (concrete) {
+            .optional_t => |co| try unifyInterfaceType(self, po.payload.*, co.payload.*, self_ty, bindings),
+            else => false,
+        },
+        .func_t => |pf| switch (concrete) {
+            .func_t => |cf| blk: {
+                if (pf.params.len != cf.params.len) break :blk false;
+                if (!try unifyInterfaceType(self, pf.ret, cf.ret, self_ty, bindings)) break :blk false;
+                for (pf.params, cf.params) |pp, cp| {
+                    if (!try unifyInterfaceType(self, pp, cp, self_ty, bindings)) break :blk false;
+                }
+                break :blk true;
+            },
+            else => false,
+        },
+        else => pattern.eql(concrete),
     };
 }
 

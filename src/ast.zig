@@ -86,6 +86,7 @@ pub const Expr = struct {
         undefined_lit,
         enum_lit: []const u8,
         composite: struct { type_name: ?[]const u8, entries: []const CompositeEntry },
+        generic_composite: struct { name: []const u8, args: []const *TypeExpr, entries: []const CompositeEntry },
         unary: struct { op: UnaryOp, operand: *Expr },
         binary: struct { op: BinaryOp, lhs: *Expr, rhs: *Expr },
         call: struct { callee: []const u8, args: []const *Expr },
@@ -159,6 +160,7 @@ pub const StructDecl = struct {
     loc: Loc,
     is_pub: bool = false,
     file_id: u32 = 0,
+    type_params: []const Param = &.{},
 };
 
 pub const ErrorSetDecl = struct {
@@ -182,6 +184,8 @@ pub const InterfaceDecl = struct {
     loc: Loc,
     is_pub: bool = false,
     file_id: u32 = 0,
+    type_params: []const Param = &.{},
+    assoc_types: []const []const u8 = &.{},
 };
 
 pub const ImportDecl = struct {
@@ -292,6 +296,23 @@ pub fn cloneExpr(a: std.mem.Allocator, expr: *const Expr, subst: *const TypeSubs
                 };
             }
             break :blk .{ .composite = .{ .type_name = c.type_name, .entries = entries } };
+        },
+        .generic_composite => |c| blk: {
+            const args = try a.alloc(*TypeExpr, c.args.len);
+            for (c.args, 0..) |arg, i| {
+                const na = try a.create(TypeExpr);
+                na.* = try cloneTypeExpr(a, arg.*, subst);
+                args[i] = na;
+            }
+            const entries = try a.alloc(CompositeEntry, c.entries.len);
+            for (c.entries, 0..) |entry, i| {
+                entries[i] = .{
+                    .name = entry.name,
+                    .value = if (entry.value) |v| try cloneExpr(a, v, subst) else null,
+                    .loc = entry.loc,
+                };
+            }
+            break :blk .{ .generic_composite = .{ .name = c.name, .args = args, .entries = entries } };
         },
         .unary => |u| .{ .unary = .{ .op = u.op, .operand = try cloneExpr(a, u.operand, subst) } },
         .binary => |b| .{ .binary = .{

@@ -151,6 +151,7 @@ const Gen = struct {
             .func_t => "%klang.fn",
             .allocator => "%klang.allocator",
             .self_t => unreachable,
+            .assoc_t => unreachable,
         };
     }
 
@@ -1657,6 +1658,7 @@ const Gen = struct {
                 return .{ .repr = repr, .ty = self.checked.exprType(expr) };
             },
             .composite => return self.genComposite(expr),
+            .generic_composite => return self.genComposite(expr),
             .unary => |u| {
                 switch (u.op) {
                     .addr_of => {
@@ -1932,13 +1934,17 @@ const Gen = struct {
 
     fn genCompositeInto(self: *Gen, expr: *const ast.Expr, ptr: []const u8) anyerror!void {
         const ty = self.checked.exprType(expr);
-        const comp = expr.kind.composite;
+        const entries = switch (expr.kind) {
+            .composite => |c| c.entries,
+            .generic_composite => |g| g.entries,
+            else => unreachable,
+        };
         const lt = try self.llvmTypeAlloc(ty);
         switch (ty) {
             .struct_t => |si| {
                 const struct_lt = try std.fmt.allocPrint(self.allocator, "%struct.{s}", .{si.name});
                 const is_tuple = std.mem.startsWith(u8, si.name, "__klang.tuple.");
-                for (comp.entries, 0..) |entry, i| {
+                for (entries, 0..) |entry, i| {
                     const idx = if (is_tuple and entry.name == null) i else fieldIndex(si, entry.name.?).?;
                     const fty = si.fields[idx].ty.*;
                     const val = try self.genArgVal(entry.value.?, fty);
@@ -1949,7 +1955,7 @@ const Gen = struct {
                 }
             },
             .array => |a| {
-                for (comp.entries, 0..) |entry, i| {
+                for (entries, 0..) |entry, i| {
                     const val: Val = if (entry.value) |ev| try self.genExpr(ev) else blk: {
                         const nm = entry.name.?;
                         const id = self.checked.errorTagId(nm).?;
@@ -1963,7 +1969,7 @@ const Gen = struct {
                 }
             },
             .result_t => |ri| {
-                const entry = comp.entries[0];
+                const entry = entries[0];
                 const is_ok = std.mem.eql(u8, entry.name.?, "ok");
                 const tag_ptr = try self.newTemp();
                 try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i32 0\n", .{ tag_ptr, lt, ptr });
@@ -1981,7 +1987,7 @@ const Gen = struct {
                 }
             },
             .optional_t => |oi| {
-                const entry = comp.entries[0];
+                const entry = entries[0];
                 const is_some = std.mem.eql(u8, entry.name.?, "some");
                 const tag_ptr = try self.newTemp();
                 try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i32 0\n", .{ tag_ptr, lt, ptr });
@@ -6013,10 +6019,12 @@ const Gen = struct {
                     }
                     try self.emitPrintLiteral(")");
                 } else if (si.fields.len == 0) {
-                    const text = try std.fmt.allocPrint(self.allocator, "{s}{{}}", .{si.name});
+                    const sname = si.display_name orelse si.name;
+                    const text = try std.fmt.allocPrint(self.allocator, "{s}{{}}", .{sname});
                     try self.emitPrintLiteral(text);
                 } else {
-                    const open = try std.fmt.allocPrint(self.allocator, "{s}{{ ", .{si.name});
+                    const sname = si.display_name orelse si.name;
+                    const open = try std.fmt.allocPrint(self.allocator, "{s}{{ ", .{sname});
                     try self.emitPrintLiteral(open);
                     for (si.fields, 0..) |f, i| {
                         if (i > 0) try self.emitPrintLiteral(", ");
@@ -6074,7 +6082,7 @@ const Gen = struct {
                 const lt = try self.llvmTypeAlloc(ty);
                 const data = try self.newTemp();
                 try self.emit("  {s} = extractvalue {s} {s}, 0\n", .{ data, lt, val.repr });
-                const prefix = try std.fmt.allocPrint(self.allocator, "{s}@", .{iface.name});
+                const prefix = try std.fmt.allocPrint(self.allocator, "{s}@", .{iface.display_name orelse iface.name});
                 try self.emitPrintPtr(prefix, data, newline);
             },
             .allocator => {

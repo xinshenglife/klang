@@ -244,9 +244,14 @@ pub const Parser = struct {
     fn parseInterfaceDecl(self: *Parser, is_pub: bool) error{ Syntax, OutOfMemory }!ast.InterfaceDecl {
         const iface_tok = try self.expect(.keyword_interface, "expected 'interface'");
         const name_tok = try self.expect(.identifier, "expected interface name");
+        var type_params: std.ArrayList(ast.Param) = .empty;
+        if (self.peek().kind == .l_paren) {
+            try self.parseParamList(&type_params);
+        }
         _ = try self.expect(.l_brace, "expected '{' after interface name");
         var methods: std.ArrayList(ast.InterfaceMethod) = .empty;
         errdefer methods.deinit(self.allocator);
+        var assoc_types: std.ArrayList([]const u8) = .empty;
         while (true) {
             const tok = self.peek();
             if (tok.kind == .r_brace) {
@@ -258,6 +263,15 @@ pub const Parser = struct {
             }
             if (tok.kind == .semicolon) {
                 return self.fail(locOf(tok), "semicolons are not allowed in klang");
+            }
+            if (tok.kind == .identifier and std.mem.eql(u8, tok.lexeme, "type")) {
+                _ = self.nextToken();
+                const assoc_tok = try self.expect(.identifier, "expected associated type name after 'type'");
+                try assoc_types.append(self.allocator, assoc_tok.lexeme);
+                if (self.peek().kind == .comma) {
+                    _ = self.nextToken();
+                }
+                continue;
             }
             const fn_tok = try self.expect(.keyword_fn, "expected 'fn' in interface declaration");
             var params: std.ArrayList(ast.Param) = .empty;
@@ -301,11 +315,17 @@ pub const Parser = struct {
             .loc = locOf(iface_tok),
             .is_pub = is_pub,
             .file_id = self.file_id,
+            .type_params = try type_params.toOwnedSlice(self.allocator),
+            .assoc_types = try assoc_types.toOwnedSlice(self.allocator),
         };
     }
 
     fn parseStructDecl(self: *Parser, name_tok: lexer.Token, is_pub: bool) error{ Syntax, OutOfMemory }!ast.StructDecl {
         _ = try self.expect(.keyword_struct, "expected 'struct'");
+        var type_params: std.ArrayList(ast.Param) = .empty;
+        if (self.peek().kind == .l_paren) {
+            try self.parseParamList(&type_params);
+        }
         _ = try self.expect(.l_brace, "expected '{' after 'struct'");
         var fields: std.ArrayList(ast.FieldDecl) = .empty;
         errdefer fields.deinit(self.allocator);
@@ -341,6 +361,7 @@ pub const Parser = struct {
             .loc = locOf(name_tok),
             .is_pub = is_pub,
             .file_id = self.file_id,
+            .type_params = try type_params.toOwnedSlice(self.allocator),
         };
     }
 
@@ -1142,6 +1163,52 @@ pub const Parser = struct {
                         } });
                         continue;
                     }
+                    const saved_pos = self.pos;
+                    const saved_nest = self.nesting;
+                    const saved_diag = self.diagnostic;
+                    _ = self.nextToken();
+                    self.nesting += 1;
+                    var targs: std.ArrayList(*ast.TypeExpr) = .empty;
+                    var ok = true;
+                    if (self.peek().kind != .r_paren) {
+                        while (true) {
+                            const targ = self.parseType() catch {
+                                ok = false;
+                                break;
+                            };
+                            try targs.append(self.allocator, try self.allocType(targ));
+                            if (self.peek().kind == .comma) {
+                                _ = self.nextToken();
+                                continue;
+                            }
+                            break;
+                        }
+                    }
+                    self.nesting -= 1;
+                    if (ok and self.peek().kind == .r_paren) {
+                        _ = self.nextToken();
+                        const next_kind = self.peek().kind;
+                        if (next_kind == .dot or next_kind == .l_brace) {
+                            const args_slice = try targs.toOwnedSlice(self.allocator);
+                            if (next_kind == .l_brace) {
+                                const entries = try self.parseCompositeEntries();
+                                expr = try self.makeExpr(loc, .{ .generic_composite = .{
+                                    .name = path,
+                                    .args = args_slice,
+                                    .entries = entries,
+                                } });
+                            } else {
+                                expr = try self.makeExpr(loc, .{ .generic_type_value = .{
+                                    .name = path,
+                                    .args = args_slice,
+                                } });
+                            }
+                            continue;
+                        }
+                    }
+                    self.pos = saved_pos;
+                    self.nesting = saved_nest;
+                    self.diagnostic = saved_diag;
                 }
                 const args = try self.parseArgs();
                 switch (expr.kind) {
