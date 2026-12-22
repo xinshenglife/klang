@@ -4397,6 +4397,59 @@ test "e2e: print pointer and function value" {
     try expectContains(res.stdout, "\n0x");
 }
 
+test "e2e: ArrayListUnmanaged init append pop toOwnedSlice" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\fn main() void {
+        \\    const a = std.heap.page_allocator
+        \\    var list = std.ArrayListUnmanaged(i32).init()
+        \\    list.append(a, 7)
+        \\    list.append(a, 8)
+        \\    const more: [2]i32 = .{ 9, 10 }
+        \\    list.appendSlice(a, more)
+        \\    std.io.println(list.get(2))
+        \\    list.set(0, 70)
+        \\    switch (list.first()) {
+        \\        .some => |v| std.io.println(v),
+        \\        .none => std.io.println(-1),
+        \\    }
+        \\    switch (list.last()) {
+        \\        .some => |v| std.io.println(v),
+        \\        .none => std.io.println(-1),
+        \\    }
+        \\    switch (list.pop()) {
+        \\        .some => |v| std.io.println(v),
+        \\        .none => std.io.println(-1),
+        \\    }
+        \\    const owned = list.toOwnedSlice(a)
+        \\    switch (owned) {
+        \\        .ok => |s| {
+        \\            std.io.println(s[0])
+        \\            std.io.println(s.len)
+        \\            a.free(s)
+        \\        },
+        \\        .err => |e| std.io.println(e),
+        \\    }
+        \\    list.deinit(a)
+        \\}
+        \\
+    ;
+    try expectRunOutput(arena, &tmp, src,
+        \\9
+        \\70
+        \\10
+        \\10
+        \\70
+        \\3
+        \\
+    );
+}
+
 test "e2e: ArrayList get set first last" {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();

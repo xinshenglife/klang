@@ -311,6 +311,11 @@ pub const CallTarget = union(enum) {
     array_list_ensure_unused_capacity: Type,
     array_list_resize: Type,
     array_list_shrink: Type,
+    array_list_unmanaged_init: Type,
+    array_list_unmanaged_append: Type,
+    array_list_unmanaged_append_slice: Type,
+    array_list_unmanaged_deinit: Type,
+    array_list_unmanaged_to_owned: Type,
     func_value: *const FuncType,
     optional_unwrap_or,
     optional_map,
@@ -472,6 +477,7 @@ pub const Sema = struct {
     loop_depth: usize = 0,
     next_error_tag_id: i32 = 0,
     array_list_cache: std.StringHashMapUnmanaged(Type) = .empty,
+    array_list_unmanaged_cache: std.StringHashMapUnmanaged(Type) = .empty,
     next_list_id: usize = 0,
     next_fnlit_id: usize = 0,
     tuple_cache: std.StringHashMapUnmanaged(Type) = .empty,
@@ -768,6 +774,14 @@ pub const Sema = struct {
                     const elem = try self.resolveType(g.args[0].*);
                     if (elem == .void) return self.fail(g.loc, "ArrayList element type cannot be 'void'", .{});
                     return self.makeArrayListType(elem);
+                }
+                if (std.mem.eql(u8, g.name, "std.ArrayListUnmanaged") or std.mem.eql(u8, g.name, "ArrayListUnmanaged")) {
+                    if (g.args.len != 1) {
+                        return self.fail(g.loc, "'ArrayListUnmanaged' expects 1 type argument, found {d}", .{g.args.len});
+                    }
+                    const elem = try self.resolveType(g.args[0].*);
+                    if (elem == .void) return self.fail(g.loc, "ArrayListUnmanaged element type cannot be 'void'", .{});
+                    return self.makeArrayListUnmanagedType(elem);
                 }
                 if (std.mem.eql(u8, g.name, "std.sync.Atomic")) {
                     if (g.args.len != 1) {
@@ -1536,6 +1550,9 @@ pub const Sema = struct {
                     return self.fail(expr.loc, "'{s}' expects 1 type argument, found {d}", .{ g.name, g.args.len });
                 }
                 const elem = try self.resolveTypeCtx(g.args[0].*, false);
+                if (std.mem.eql(u8, g.name, "std.ArrayListUnmanaged") or std.mem.eql(u8, g.name, "ArrayListUnmanaged")) {
+                    break :blk try self.makeArrayListUnmanagedType(elem);
+                }
                 break :blk try self.makeArrayListType(elem);
             },
             .undefined_lit => blk: {
@@ -1645,7 +1662,7 @@ pub const Sema = struct {
         var cur = bt;
         if (cur == .pointer) cur = cur.pointer.elem.*;
         if (cur == .struct_t) {
-            if (self.arrayListElem(cur)) |elem| {
+            if (self.arrayListElem(cur) orelse self.arrayListUnmanagedElem(cur)) |elem| {
                 if (std.mem.eql(u8, name, "items")) {
                     return .{ .slice = .{ .elem = try self.allocType(elem), .is_const = false } };
                 }
@@ -2413,6 +2430,17 @@ pub const Sema = struct {
                 }
                 return self.fail(expr.loc, "'std.sync.Atomic' has no static method '{s}' (supported: init)", .{name});
             }
+            if (std.mem.eql(u8, g.name, "std.ArrayListUnmanaged") or std.mem.eql(u8, g.name, "ArrayListUnmanaged")) {
+                const list_ty = try self.makeArrayListUnmanagedType(elem);
+                if (std.mem.eql(u8, name, "init")) {
+                    if (args.len != 0) {
+                        return self.fail(expr.loc, "'ArrayListUnmanaged.init' expects 0 arguments, found {d}", .{args.len});
+                    }
+                    try self.checked.call_targets.put(self.allocator, expr, .{ .array_list_unmanaged_init = elem });
+                    return list_ty;
+                }
+                return self.fail(expr.loc, "'ArrayListUnmanaged' has no static method '{s}' (supported: init)", .{name});
+            }
             const list_ty = try self.makeArrayListType(elem);
             if (std.mem.eql(u8, name, "init")) {
                 if (args.len != 1) {
@@ -2753,6 +2781,74 @@ pub const Sema = struct {
                 }
                 return self.fail(expr.loc, "iterator type has no method '{s}'", .{name});
             }
+        }
+        if (self.arrayListUnmanagedElem(recv_ty)) |elem| {
+            const usize_ty = Type{ .int = .{ .signed = false, .bits = 64 } };
+            if (std.mem.eql(u8, name, "append")) {
+                if (args.len != 2) return self.fail(expr.loc, "'ArrayListUnmanaged.append' expects 2 arguments, found {d}", .{args.len});
+                _ = try self.checkExprWith(args[0], .allocator);
+                _ = try self.checkExprWith(args[1], elem);
+                try self.checked.call_targets.put(self.allocator, expr, .{ .array_list_unmanaged_append = elem });
+                return self.makeAllocVoidResult();
+            }
+            if (std.mem.eql(u8, name, "appendSlice")) {
+                if (args.len != 2) return self.fail(expr.loc, "'ArrayListUnmanaged.appendSlice' expects 2 arguments, found {d}", .{args.len});
+                _ = try self.checkExprWith(args[0], .allocator);
+                const expected = if (isU8(elem)) Type.str else Type{ .slice = .{ .elem = try self.allocType(elem), .is_const = true } };
+                _ = try self.checkExprWith(args[1], expected);
+                try self.checked.call_targets.put(self.allocator, expr, .{ .array_list_unmanaged_append_slice = elem });
+                return self.makeAllocVoidResult();
+            }
+            if (std.mem.eql(u8, name, "deinit")) {
+                if (args.len != 1) return self.fail(expr.loc, "'ArrayListUnmanaged.deinit' expects 1 argument, found {d}", .{args.len});
+                if (!isLValueExpr(receiver)) return self.fail(expr.loc, "'ArrayListUnmanaged.deinit' requires an assignable receiver", .{});
+                _ = try self.checkExprWith(args[0], .allocator);
+                try self.checked.call_targets.put(self.allocator, expr, .{ .array_list_unmanaged_deinit = elem });
+                return .void;
+            }
+            if (std.mem.eql(u8, name, "toOwnedSlice")) {
+                if (args.len != 1) return self.fail(expr.loc, "'ArrayListUnmanaged.toOwnedSlice' expects 1 argument, found {d}", .{args.len});
+                if (!isLValueExpr(receiver)) return self.fail(expr.loc, "'ArrayListUnmanaged.toOwnedSlice' requires an assignable receiver", .{});
+                _ = try self.checkExprWith(args[0], .allocator);
+                try self.checked.call_targets.put(self.allocator, expr, .{ .array_list_unmanaged_to_owned = elem });
+                return self.makeAllocResult(elem);
+            }
+            if (std.mem.eql(u8, name, "clearRetainingCapacity")) {
+                if (args.len != 0) return self.fail(expr.loc, "'ArrayListUnmanaged.clearRetainingCapacity' expects 0 arguments, found {d}", .{args.len});
+                if (!isLValueExpr(receiver)) return self.fail(expr.loc, "'ArrayListUnmanaged.clearRetainingCapacity' requires an assignable receiver", .{});
+                try self.checked.call_targets.put(self.allocator, expr, .{ .array_list_clear = elem });
+                return .void;
+            }
+            if (std.mem.eql(u8, name, "pop")) {
+                if (args.len != 0) return self.fail(expr.loc, "'ArrayListUnmanaged.pop' expects 0 arguments, found {d}", .{args.len});
+                if (!isLValueExpr(receiver)) return self.fail(expr.loc, "'ArrayListUnmanaged.pop' requires an assignable receiver", .{});
+                try self.checked.call_targets.put(self.allocator, expr, .{ .array_list_pop = elem });
+                const info = try self.allocator.create(OptionalInfo);
+                info.* = .{ .payload = try self.allocType(elem) };
+                return .{ .optional_t = info };
+            }
+            if (std.mem.eql(u8, name, "get")) {
+                if (args.len != 1) return self.fail(expr.loc, "'ArrayListUnmanaged.get' expects 1 argument, found {d}", .{args.len});
+                _ = try self.checkExprWith(args[0], usize_ty);
+                try self.checked.call_targets.put(self.allocator, expr, .{ .array_list_get = elem });
+                return elem;
+            }
+            if (std.mem.eql(u8, name, "set")) {
+                if (args.len != 2) return self.fail(expr.loc, "'ArrayListUnmanaged.set' expects 2 arguments, found {d}", .{args.len});
+                if (!isLValueExpr(receiver)) return self.fail(expr.loc, "'ArrayListUnmanaged.set' requires an assignable receiver", .{});
+                _ = try self.checkExprWith(args[0], usize_ty);
+                _ = try self.checkExprWith(args[1], elem);
+                try self.checked.call_targets.put(self.allocator, expr, .{ .array_list_set = elem });
+                return .void;
+            }
+            if (std.mem.eql(u8, name, "first") or std.mem.eql(u8, name, "last")) {
+                if (args.len != 0) return self.fail(expr.loc, "'ArrayListUnmanaged.{s}' expects 0 arguments, found {d}", .{ name, args.len });
+                try self.checked.call_targets.put(self.allocator, expr, if (std.mem.eql(u8, name, "first")) .{ .array_list_first = elem } else .{ .array_list_last = elem });
+                const info = try self.allocator.create(OptionalInfo);
+                info.* = .{ .payload = try self.allocType(elem) };
+                return .{ .optional_t = info };
+            }
+            return self.fail(expr.loc, "'ArrayListUnmanaged' has no method '{s}'", .{name});
         }
         if (self.arrayListElem(recv_ty)) |elem| {
             if (std.mem.eql(u8, name, "append")) {
@@ -3188,6 +3284,37 @@ pub const Sema = struct {
         const ptr_ty = si.fields[0].ty.*;
         if (ptr_ty != .pointer) return null;
         return ptr_ty.pointer.elem.*;
+    }
+
+    fn arrayListUnmanagedElem(self: *const Sema, t: Type) ?Type {
+        _ = self;
+        if (t != .struct_t) return null;
+        const si = t.struct_t;
+        if (!std.mem.startsWith(u8, si.name, "__klang.ArrayListUnmanaged_")) return null;
+        if (si.fields.len != 3) return null;
+        const ptr_ty = si.fields[0].ty.*;
+        if (ptr_ty != .pointer) return null;
+        return ptr_ty.pointer.elem.*;
+    }
+
+    fn makeArrayListUnmanagedType(self: *Sema, elem: Type) error{OutOfMemory}!Type {
+        const key = try self.typeDesc(elem);
+        if (self.array_list_unmanaged_cache.get(key)) |t| return t;
+        const name = try std.fmt.allocPrint(self.allocator, "__klang.ArrayListUnmanaged_{d}", .{self.next_list_id});
+        self.next_list_id += 1;
+        const ptr_ty = Type{ .pointer = .{ .elem = try self.allocType(elem), .is_const = false } };
+        const usize_ty = Type{ .int = .{ .signed = false, .bits = 64 } };
+        const fields = try self.allocator.alloc(StructField, 3);
+        fields[0] = .{ .name = "ptr", .ty = try self.allocType(ptr_ty) };
+        fields[1] = .{ .name = "len", .ty = try self.allocType(usize_ty) };
+        fields[2] = .{ .name = "cap", .ty = try self.allocType(usize_ty) };
+        const info = try self.allocator.create(StructInfo);
+        info.* = .{ .name = name, .fields = fields, .loc = .{ .line = 1, .col = 1 }, .file_id = 0, .is_pub = true };
+        try self.struct_infos.append(self.allocator, info);
+        self.checked.structs = self.struct_infos.items;
+        const t = Type{ .struct_t = info };
+        try self.array_list_unmanaged_cache.put(self.allocator, key, t);
+        return t;
     }
 
     fn makeArrayListType(self: *Sema, elem: Type) error{OutOfMemory}!Type {

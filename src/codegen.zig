@@ -1658,7 +1658,7 @@ const Gen = struct {
                 const bt = self.checked.exprType(f.base);
                 var cur = bt;
                 if (cur == .pointer) cur = cur.pointer.elem.*;
-                if (cur == .struct_t and std.mem.startsWith(u8, cur.struct_t.name, "__klang.ArrayList_") and std.mem.eql(u8, f.name, "items")) {
+                if (cur == .struct_t and (std.mem.startsWith(u8, cur.struct_t.name, "__klang.ArrayList_") or std.mem.startsWith(u8, cur.struct_t.name, "__klang.ArrayListUnmanaged_")) and std.mem.eql(u8, f.name, "items")) {
                     const base_ptr = if (bt == .pointer) (try self.genExpr(f.base)).repr else (try self.genAddr(f.base)).ptr;
                     const list_lt = try self.llvmTypeAlloc(cur);
                     const ptr_field = try self.listFieldPtr(list_lt, base_ptr, 0);
@@ -2372,9 +2372,33 @@ const Gen = struct {
         return inner;
     }
 
-    fn genMethodCall(self: *Gen, expr: *const ast.Expr, receiver: *const ast.Expr, name: []const u8, args: []const *ast.Expr) anyerror!Val {
+    fn genMethodCall(self: *Gen, expr: *const ast.Expr, receiver: *const ast.Expr, name: []const u8, raw_args: []const *ast.Expr) anyerror!Val {
         _ = name;
-        const target = self.checked.call_targets.get(expr).?;
+        var target = self.checked.call_targets.get(expr).?;
+        var args = raw_args;
+        switch (target) {
+            .array_list_unmanaged_init => |elem| {
+                _ = elem;
+                const list_ty = self.checked.exprType(expr);
+                const lt = try self.llvmTypeAlloc(list_ty);
+                const slot = try self.newAlloca(lt);
+                try self.emit("  store {s} zeroinitializer, ptr {s}\n", .{ lt, slot });
+                const t = try self.newTemp();
+                try self.emit("  {s} = load {s}, ptr {s}\n", .{ t, lt, slot });
+                return .{ .repr = t, .ty = list_ty };
+            },
+            .array_list_unmanaged_append => |elem| {
+                target = .{ .array_list_append = elem };
+                args = args[1..];
+            },
+            .array_list_unmanaged_append_slice => |elem| {
+                target = .{ .array_list_append_slice = elem };
+                args = args[1..];
+            },
+            .array_list_unmanaged_deinit => |elem| target = .{ .array_list_deinit = elem },
+            .array_list_unmanaged_to_owned => |elem| target = .{ .array_list_to_owned = elem },
+            else => {},
+        }
         switch (target) {
             .async_map => |out_elem| return try self.genAsyncMap(expr, args, out_elem),
             .async_and_then => |out_elem| return try self.genAsyncAndThen(expr, args, out_elem),
@@ -2383,6 +2407,7 @@ const Gen = struct {
             else => {},
         }
         switch (target) {
+            .array_list_unmanaged_init, .array_list_unmanaged_append, .array_list_unmanaged_append_slice, .array_list_unmanaged_deinit, .array_list_unmanaged_to_owned => unreachable,
             .optional_unwrap_or => {
                 const opt_val = try self.genExpr(args[0]);
                 const ot = self.checked.exprType(args[0]);
