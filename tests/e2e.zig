@@ -4397,6 +4397,44 @@ test "e2e: print pointer and function value" {
     try expectContains(res.stdout, "\n0x");
 }
 
+test "e2e: ArrayList get set first last" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\fn main() void {
+        \\    const a = std.heap.page_allocator
+        \\    var list = std.ArrayList(i32).init(a)
+        \\    defer list.deinit()
+        \\    list.append(10)
+        \\    list.append(20)
+        \\    list.append(30)
+        \\    std.io.println(list.get(1))
+        \\    list.set(1, 99)
+        \\    std.io.println(list.get(1))
+        \\    switch (list.first()) {
+        \\        .some => |v| std.io.println(v),
+        \\        .none => std.io.println(-1),
+        \\    }
+        \\    switch (list.last()) {
+        \\        .some => |v| std.io.println(v),
+        \\        .none => std.io.println(-1),
+        \\    }
+        \\}
+        \\
+    ;
+    try expectRunOutput(arena, &tmp, src,
+        \\20
+        \\99
+        \\10
+        \\30
+        \\
+    );
+}
+
 test "e2e: Atomic float load store fetch swap cmpxchg" {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();

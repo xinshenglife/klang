@@ -2,14 +2,64 @@
 
 klang 是一门底层系统语言：显式优先，隐式付费。完整语言规范见 [docs/spec-v1.1.md](docs/spec-v1.1.md)。
 
-当前仓库是 klang 工具链的里程碑 56c：用 Zig 0.17.1 实现的 `klang` 命令行工具，进程内调用 LLVM-C API 完成后端优化与目标文件生成；在核心语法之上支持结构体、数组/切片、指针、`switch`、错误集/`Result`/`Optional`、`for`、结构体方法、`interface`/vtable 动态分发、整数与浮点类型转换、`comptime` 泛型函数与 `where` 静态分发、`if` 表达式、同模块多文件与 `pub` 可见性、自定义迭代器协议、同模块子包与 `import` 命名空间、`klang.mod` 依赖声明、`klang.lock` 与本地缓存外部模块导入、`klang get <module>@<version> [as <alias>]` 本地缓存依赖添加、浮点类型 `f16/f32/f64/f128` 与浮点字面量/算术/比较/打印、`-Dtarget`/`-Doptimize` 构建参数、`lib.klang` 静态库构建、128 位整数与错误集标签打印、数组/切片运行时越界检查、隐式数组退化、`std.mem.Allocator`/`std.heap.page_allocator` 显式分配（`alloc`/`dupe`/`realloc`/`free`）、内置 `std.ArrayList(T)`（`init`/`append`/`appendSlice`/`insert`/`pop`/`orderedRemove`/`swapRemove`/`ensureTotalCapacity`/`ensureUnusedCapacity`/`resize`/`shrinkRetainingCapacity`/`clearRetainingCapacity`/`deinit`/`toOwnedSlice`/`.items`）、`undefined` 初始化、函数类型 `fn(T1, T2) R` 与非捕获函数字面量/函数值调用、`Optional.unwrapOr`/`Optional.map`/`Result.map`/`Result.map_err` 组合子、元组类型 `(T1, T2)`、元组字面量 `(e1, e2, ...)` 与位置复合字面量 `. { e1, e2, ... }`、`std.iter.zip`/`enumerate`/`filter` 惰性迭代器（支持数组/切片/字符串、范围 `a..b`、自定义迭代器源与组合子串联）、`std.thread.spawn`/`Thread.join` 线程、`std.task.spawn`/`Task.join` 任务（join 传播 worker ok 结果）、`std.sync.Mutex` 互斥锁、`std.sync.Atomic(T)` 原子操作、`std.async.Future(T)` 与 `start`/`map`/`andThen`/`join`/`race`/`run`、`std.sync.Channel(T)` 通道、`Result.or_else`/`Result.context` 组合子、`std.sync.Atomic(T).cmpxchg`/`fetchAnd`/`fetchOr`/`fetchXor`、`std.sync.Mutex.tryLock`、`std.sync.Channel` 状态查询 `len`/`isEmpty`/`isClosed`、`std.sync.RwLock` 读写锁、`std.sync.Condvar` 条件变量、`std.io.println` 对结构体/元组/`Optional`/`Result` 的递归打印、`std.async.start` 与 `map`/`andThen`/`join`/`race` 线程化后台执行、`doc`/`vet`/`list`/`mod download`/`mod tidy` 命令与分组导入格式化排序。
+当前仓库是 klang 工具链的里程碑 57a：用 Zig 0.17.1 实现的 `klang` 命令行工具，进程内调用 LLVM-C API 完成后端优化与目标文件生成；在核心语法之上支持结构体、数组/切片、指针、`switch`、错误集/`Result`/`Optional`、`for`、结构体方法、`interface`/vtable 动态分发、整数与浮点类型转换、`comptime` 泛型函数与 `where` 静态分发、`if` 表达式、同模块多文件与 `pub` 可见性、自定义迭代器协议、同模块子包与 `import` 命名空间、`klang.mod` 依赖声明、`klang.lock` 与本地缓存外部模块导入、`klang get <module>@<version> [as <alias>]` 本地缓存依赖添加、浮点类型 `f16/f32/f64/f128` 与浮点字面量/算术/比较/打印、`-Dtarget`/`-Doptimize` 构建参数、`lib.klang` 静态库构建、128 位整数与错误集标签打印、数组/切片运行时越界检查、隐式数组退化、`std.mem.Allocator`/`std.heap.page_allocator` 显式分配（`alloc`/`dupe`/`realloc`/`free`）、内置 `std.ArrayList(T)`（`init`/`append`/`appendSlice`/`insert`/`pop`/`orderedRemove`/`swapRemove`/`ensureTotalCapacity`/`ensureUnusedCapacity`/`resize`/`shrinkRetainingCapacity`/`clearRetainingCapacity`/`deinit`/`toOwnedSlice`/`.items`）、`undefined` 初始化、函数类型 `fn(T1, T2) R` 与非捕获函数字面量/函数值调用、`Optional.unwrapOr`/`Optional.map`/`Result.map`/`Result.map_err` 组合子、元组类型 `(T1, T2)`、元组字面量 `(e1, e2, ...)` 与位置复合字面量 `. { e1, e2, ... }`、`std.iter.zip`/`enumerate`/`filter` 惰性迭代器（支持数组/切片/字符串、范围 `a..b`、自定义迭代器源与组合子串联）、`std.thread.spawn`/`Thread.join` 线程、`std.task.spawn`/`Task.join` 任务（join 传播 worker ok 结果）、`std.sync.Mutex` 互斥锁、`std.sync.Atomic(T)` 原子操作、`std.async.Future(T)` 与 `start`/`map`/`andThen`/`join`/`race`/`run`、`std.sync.Channel(T)` 通道、`Result.or_else`/`Result.context` 组合子、`std.sync.Atomic(T).cmpxchg`/`fetchAnd`/`fetchOr`/`fetchXor`、`std.sync.Mutex.tryLock`、`std.sync.Channel` 状态查询 `len`/`isEmpty`/`isClosed`、`std.sync.RwLock` 读写锁、`std.sync.Condvar` 条件变量、`std.io.println` 对结构体/元组/`Optional`/`Result` 的递归打印、`std.async.start` 与 `map`/`andThen`/`join`/`race` 线程化后台执行、`doc`/`vet`/`list`/`mod download`/`mod tidy` 命令与分组导入格式化排序。
 
 ## 里程碑表
 
-里程碑 1-53 与 54a/54b/55a/55b/56a/56b/56c 已完成；后续计划按顺序执行，状态随完成更新。
+里程碑 1-53 与 54a/54b/55a/55b/56a/56b/56c/57a 已完成；后续计划按顺序执行，状态随完成更新。
 
 | 里程碑 | 主题 | 内容 | 状态 |
 |---|---|---|---|
+| 1 | 工具链引导 | Zig 工程与 `lexer`/`ast`/`parser`/`sema`/`codegen`/`driver`/`fmt`/`mod` 骨架，`klang build`/`run`/`version`，`main` 与 `std.io.println` 字符串输出 | 已完成 |
+| 2 | LLVM-C 后端与核心语法 | 变量声明/赋值、算术/比较/逻辑（短路）表达式、`if`/`while`、函数调用与递归、返回路径检查 | 已完成 |
+| 3 | 结构体/数组/指针/控制流 | 命名结构体与字面量、数组 `[N]T` 与切片、`*T`/`&` 指针、`switch`（整数/区间/错误标签）、错误集/`Result`/`Optional`、`for`、接收者方法、`defer`、`break`/`continue` | 已完成 |
+| 4 | 接口与整数转换 | `interface`、`Interface.from` 构造与 vtable 动态分发；`T.from`/`truncate`/`bitCast`/`wrap` 整数转换与范围检查 | 已完成 |
+| 5 | 泛型与 if 表达式 | `comptime T: type where T: Interface` 显式类型实参泛型函数、约束检查、按具体类型单态化与静态分发；`if` 表达式 | 已完成 |
+| 6 | 同模块多文件 | 根目录非测试 `.klang` 合并为同一模块、`pub` 声明跨文件可见、私有访问报错、共享顶层命名空间 | 已完成 |
+| 7 | 自定义迭代器协议 | `for` 支持 `iterate(self) I` + `next(self) Optional(T)` 自定义迭代器与接口动态分发 | 已完成 |
+| 8 | 子包与 import | 子目录子包、`import` 与分组导入、`别名.<文件stem>.<声明>` 访问 `pub` 声明、未知包/重复别名/根包导入/循环依赖/跨包私有访问报错 | 已完成 |
+| 9 | 依赖与锁文件 | `klang.mod` 的 `require`/`alias`、本地缓存依赖与传递依赖加载、多版本隔离、`klang.lock` 生成与校验 | 已完成 |
+| 10 | 浮点支持 | `f16/f32/f64/f128` 类型、浮点字面量/算术/比较与 `println` 打印 | 已完成 |
+| 11 | 浮点与整数类型转换 | `T.from` 浮点↔整数与浮点↔浮点范围检查（浮点→整数截断取整）、`truncate`、`bitCast`、`wrap` | 已完成 |
+| 12 | 构建参数 | `-Doptimize=Debug\|ReleaseSafe\|ReleaseFast\|ReleaseSmall` 与 `-Dtarget=<arch>-<os>[-<abi>]` 交叉目标初始化与链接 | 已完成 |
+| 13 | 静态库构建 | 仅含 `lib.klang` 时生成 `.ll`/`.obj` 与 `.lib`/`.a` 静态库，不要求 `main` | 已完成 |
+| 14 | 128 位整数打印 | `i128`/`u128` 经 IR 辅助函数 `@klang.print.i128`/`@klang.print.u128` 逐位输出 | 已完成 |
+| 15 | 工具链命令 | `klang vet`、`klang list`、`klang mod download` | 已完成 |
+| 16 | 分组导入格式化 | `klang fmt` 对分组 `import (...)` 路径按字典序排序 | 已完成 |
+| 17 | 错误集标签打印 | `std.io.println` 打印错误集标签名 | 已完成 |
+| 18 | 数组/切片越界检查 | 索引与切片运行时越界/逆序检查，失败调用 `@klang.bounds_fail` 输出 `error: index out of bounds` 并退出码 1 | 已完成 |
+| 19 | 显式分配器 | `std.mem.Allocator`、`std.heap.page_allocator`、`AllocError` 与 `alloc`/`free` | 已完成 |
+| 20 | `undefined` 初始化 | `undefined` 用于有明确期望类型的初始化/赋值，代码生成 `undef` | 已完成 |
+| 21 | `klang mod tidy` | 扫描 `import`、删除未使用 `require`/`alias`、规范化重写 `klang.mod` 并刷新 `klang.lock` | 已完成 |
+| 22 | `f128` 打印 | `f128` 经 `fpext` 转 `double` 后 `printf` 打印 | 已完成 |
+| 23 | 分配器复制与扩容 | `allocator.dupe(T, slice)` 与 `allocator.realloc(slice, n)` | 已完成 |
+| 24 | `klang doc` | 输出当前项目、子包或依赖包的声明签名 | 已完成 |
+| 25 | 数组隐式退化 | `[N]T` 在实参/初始化/赋值/返回/结构体字段/打印位置退化为 `[]T`/`[]const T`，u8 数组退化为 `str` | 已完成 |
+| 26 | 内置列表 | `std.ArrayList(T)` 布局 `{ptr, len, cap, allocator}` 与 `init`/`append`/`appendSlice`/`clearRetainingCapacity`/`deinit`/`toOwnedSlice`/`.items` | 已完成 |
+| 27 | 列表元素插入删除 | `ArrayList` 的 `pop`、`insert`、`orderedRemove`（`llvm.memmove` 搬移） | 已完成 |
+| 28 | 列表容量与删除扩展 | `ArrayList` 的 `swapRemove` 与 `ensureTotalCapacity` | 已完成 |
+| 29 | `klang get` 添加依赖 | `klang get <module>@<version> [as <alias>]` 校验本地缓存、写入 `klang.mod` 并刷新 `klang.lock` | 已完成 |
+| 30 | 列表容量管理 | `ArrayList` 的 `resize`、`ensureUnusedCapacity`、`shrinkRetainingCapacity` | 已完成 |
+| 31 | 函数值与结果组合子 | 函数类型 `fn(T1, T2) R`、非捕获函数字面量/具名函数值、`Optional.unwrapOr`/`Optional.map`/`Result.map`/`Result.map_err` | 已完成 |
+| 32 | 元组类型与迭代器组合 | 元组类型 `(T1, T2)` 与 `.0`/`.1` 访问；`std.iter.zip`/`enumerate`/`filter` 惰性迭代器 | 已完成 |
+| 33 | 元组字面量 | 元组字面量 `(e1, e2, ...)` 与位置复合字面量 `. { e1, e2, ... }` | 已完成 |
+| 34 | 位置元组与线程 | 期望元组类型上下文逐元素检查；`std.thread.spawn`/`Thread.join` 基于 `pthread` 启动与回收 OS 线程 | 已完成 |
+| 35 | 任务 spawn/join | `std.task.spawn`/`Task.join` 与 `TaskError = error{SpawnFailed}` | 已完成 |
+| 36 | 互斥锁 | `std.sync.Mutex` 堆上 `pthread_mutex_t` 与 `init`/`lock`/`unlock`/`deinit` | 已完成 |
+| 37 | 原子类型 | `std.sync.Atomic(T)` 整数原子 `init`/`load`/`store`/`fetchAdd`/`fetchSub`/`swap`（`seq_cst`） | 已完成 |
+| 38 | 异步 Future | `std.async.Future(T)`、`start`/`map`/`run` 与 `AsyncError = error{AsyncFailed}` | 已完成 |
+| 39 | 通道 | `std.sync.Channel(T)` 无界 FIFO 通道与 `init`/`send`/`receive`/`close` | 已完成 |
+| 40 | 异步组合子 | `std.async.andThen`/`join`/`race` | 已完成 |
+| 41 | Result 组合子 | `Result.or_else` 与 `Result.context` | 已完成 |
+| 42 | 原子比较交换 | `std.sync.Atomic(T).cmpxchg(expected, desired)` 返回 `(bool, T)` | 已完成 |
+| 43 | 有界通道 | `std.sync.Channel(T).init(capacity)` 有界通道，队列满时 `send` 阻塞 | 已完成 |
+| 44 | 通道非阻塞接口 | `trySend`/`tryReceive` | 已完成 |
+| 45 | 原子位运算 | `std.sync.Atomic` 的 `fetchAnd`/`fetchOr`/`fetchXor`（仅整数） | 已完成 |
+| 46 | 互斥锁非阻塞加锁 | `std.sync.Mutex.tryLock()` 非阻塞加锁返回 `bool` | 已完成 |
+| 47 | 通道状态查询 | `std.sync.Channel` 的 `len`/`isEmpty`/`isClosed` | 已完成 |
+| 48 | 读写锁 | `std.sync.RwLock` 写者优先、`lockRead`/`unlockRead`/`lockWrite`/`unlockWrite`/`deinit` | 已完成 |
+| 49 | 递归打印 | `std.io.println` 递归打印结构体、元组、`Optional(T)`、`Result(T, E)` | 已完成 |
+| 50 | 异步线程化执行 | `std.async.start` 在独立 OS 线程执行 worker，`run` 等待完成并 join | 已完成 |
 | 51 | 迭代器源扩展 | `std.iter.zip`/`enumerate`/`filter` 支持范围源与自定义迭代器源及流式缓冲 | 已完成 |
 | 52 | 条件变量 API | `std.sync.Condvar` 公开条件变量（初始化、等待、通知、广播、销毁） | 已完成 |
 | 53 | 异步组合子调度 | `std.async.map`/`andThen`/`join`/`race` 后台异步调度，不阻塞调用方 | 已完成 |
@@ -20,7 +70,9 @@ klang 是一门底层系统语言：显式优先，隐式付费。完整语言�
 | 56a | 无换行打印 | `std.io.print(x)` 支持与 `println` 相同类型且不追加换行 | 已完成 |
 | 56b | 打印类型扩展 | 指针/接口/函数值/`Allocator`/非 u8 数组切片打印、嵌套字符串转义 | 已完成 |
 | 56c | `f128` 打印精度 | `f128` 位级转换输出 20 位小数，保留超过 double 的十进制精度 | 已完成 |
-| 57 | 标准库容器与分配器 | `ArrayListUnmanaged`、更多容器方法、`Allocator` 自定义分配器 | 待完成 |
+| 57a | 容器访问方法 | `ArrayList.get(index)`/`set(index, v)`/`first()`/`last()` | 已完成 |
+| 57b | `ArrayListUnmanaged` | 无内置分配器的 `ArrayListUnmanaged(T)` 及其方法 | 待完成 |
+| 57c | 自定义分配器 | `std.mem.Allocator` 自定义分配器支持 | 待完成 |
 | 58 | 错误与上下文 | 带 payload 错误结构打印与错误 payload 语义、`Result.context` 字符串/动态载荷上下文 | 待完成 |
 | 59 | 闭包与函数值 | 捕获型闭包、匿名函数递归、泛型函数值 | 待完成 |
 | 60 | 元组语法扩展 | 元组解构语法、嵌套元组链式数字字段访问 | 待完成 |

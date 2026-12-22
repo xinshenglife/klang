@@ -300,6 +300,10 @@ pub const CallTarget = union(enum) {
     array_list_deinit: Type,
     array_list_to_owned: Type,
     array_list_pop: Type,
+    array_list_get: Type,
+    array_list_set: Type,
+    array_list_first: Type,
+    array_list_last: Type,
     array_list_insert: Type,
     array_list_ordered_remove: Type,
     array_list_swap_remove: Type,
@@ -2786,6 +2790,27 @@ pub const Sema = struct {
                 if (args.len != 0) return self.fail(expr.loc, "'ArrayList.pop' expects 0 arguments, found {d}", .{args.len});
                 if (!isLValueExpr(receiver)) return self.fail(expr.loc, "'ArrayList.pop' requires an assignable receiver", .{});
                 try self.checked.call_targets.put(self.allocator, expr, .{ .array_list_pop = elem });
+                const info = try self.allocator.create(OptionalInfo);
+                info.* = .{ .payload = try self.allocType(elem) };
+                return .{ .optional_t = info };
+            }
+            if (std.mem.eql(u8, name, "get")) {
+                if (args.len != 1) return self.fail(expr.loc, "'ArrayList.get' expects 1 argument, found {d}", .{args.len});
+                _ = try self.checkExprWith(args[0], .{ .int = .{ .signed = false, .bits = 64 } });
+                try self.checked.call_targets.put(self.allocator, expr, .{ .array_list_get = elem });
+                return elem;
+            }
+            if (std.mem.eql(u8, name, "set")) {
+                if (args.len != 2) return self.fail(expr.loc, "'ArrayList.set' expects 2 arguments, found {d}", .{args.len});
+                if (!isLValueExpr(receiver)) return self.fail(expr.loc, "'ArrayList.set' requires an assignable receiver", .{});
+                _ = try self.checkExprWith(args[0], .{ .int = .{ .signed = false, .bits = 64 } });
+                _ = try self.checkExprWith(args[1], elem);
+                try self.checked.call_targets.put(self.allocator, expr, .{ .array_list_set = elem });
+                return .void;
+            }
+            if (std.mem.eql(u8, name, "first") or std.mem.eql(u8, name, "last")) {
+                if (args.len != 0) return self.fail(expr.loc, "'ArrayList.{s}' expects 0 arguments, found {d}", .{ name, args.len });
+                try self.checked.call_targets.put(self.allocator, expr, if (std.mem.eql(u8, name, "first")) .{ .array_list_first = elem } else .{ .array_list_last = elem });
                 const info = try self.allocator.create(OptionalInfo);
                 info.* = .{ .payload = try self.allocType(elem) };
                 return .{ .optional_t = info };

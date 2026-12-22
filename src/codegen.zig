@@ -4679,6 +4679,88 @@ const Gen = struct {
                 try self.emit("  {s} = load {s}, ptr {s}\n", .{ out, opt_lt, res_ptr });
                 return .{ .repr = out, .ty = opt_ty };
             },
+            .array_list_get => |elem| {
+                const lv = try self.genLVal(receiver);
+                const list_lt = try self.llvmTypeAlloc(lv.ty);
+                const elem_lt = try self.llvmTypeAlloc(elem);
+                const idx = try self.genIndexI64(args[0]);
+                const ptr_field = try self.listFieldPtr(list_lt, lv.ptr, 0);
+                const len_field = try self.listFieldPtr(list_lt, lv.ptr, 1);
+                const raw = try self.newTemp();
+                try self.emit("  {s} = load ptr, ptr {s}\n", .{ raw, ptr_field });
+                const len = try self.newTemp();
+                try self.emit("  {s} = load i64, ptr {s}\n", .{ len, len_field });
+                try self.emitIndexBoundsCheck(idx, len);
+                const ep = try self.newTemp();
+                try self.emit("  {s} = getelementptr {s}, ptr {s}, i64 {s}\n", .{ ep, elem_lt, raw, idx });
+                const ev = try self.newTemp();
+                try self.emit("  {s} = load {s}, ptr {s}\n", .{ ev, elem_lt, ep });
+                return .{ .repr = ev, .ty = elem };
+            },
+            .array_list_set => |elem| {
+                const lv = try self.genLVal(receiver);
+                const list_lt = try self.llvmTypeAlloc(lv.ty);
+                const elem_lt = try self.llvmTypeAlloc(elem);
+                const idx = try self.genIndexI64(args[0]);
+                const val = try self.genExpr(args[1]);
+                const ptr_field = try self.listFieldPtr(list_lt, lv.ptr, 0);
+                const len_field = try self.listFieldPtr(list_lt, lv.ptr, 1);
+                const raw = try self.newTemp();
+                try self.emit("  {s} = load ptr, ptr {s}\n", .{ raw, ptr_field });
+                const len = try self.newTemp();
+                try self.emit("  {s} = load i64, ptr {s}\n", .{ len, len_field });
+                try self.emitIndexBoundsCheck(idx, len);
+                const ep = try self.newTemp();
+                try self.emit("  {s} = getelementptr {s}, ptr {s}, i64 {s}\n", .{ ep, elem_lt, raw, idx });
+                try self.emit("  store {s} {s}, ptr {s}\n", .{ elem_lt, val.repr, ep });
+                return .{ .repr = "", .ty = .void };
+            },
+            .array_list_first, .array_list_last => |elem| {
+                const lv = try self.genLVal(receiver);
+                const list_lt = try self.llvmTypeAlloc(lv.ty);
+                const elem_lt = try self.llvmTypeAlloc(elem);
+                const opt_ty = self.checked.exprType(expr);
+                const opt_lt = try self.llvmTypeAlloc(opt_ty);
+                const res_ptr = try self.newAlloca(opt_lt);
+                const ptr_field = try self.listFieldPtr(list_lt, lv.ptr, 0);
+                const len_field = try self.listFieldPtr(list_lt, lv.ptr, 1);
+                const raw = try self.newTemp();
+                try self.emit("  {s} = load ptr, ptr {s}\n", .{ raw, ptr_field });
+                const len = try self.newTemp();
+                try self.emit("  {s} = load i64, ptr {s}\n", .{ len, len_field });
+                const empty = try self.newTemp();
+                try self.emit("  {s} = icmp eq i64 {s}, 0\n", .{ empty, len });
+                const none_lbl = try self.newLabel();
+                const some_lbl = try self.newLabel();
+                const done_lbl = try self.newLabel();
+                try self.emit("  br i1 {s}, label %{s}, label %{s}\n", .{ empty, none_lbl, some_lbl });
+                self.startBlock(none_lbl);
+                const o0 = try self.newTemp();
+                try self.emit("  {s} = insertvalue {s} zeroinitializer, i8 0, 0\n", .{ o0, opt_lt });
+                try self.emit("  store {s} {s}, ptr {s}\n", .{ opt_lt, o0, res_ptr });
+                try self.emit("  br label %{s}\n", .{done_lbl});
+                self.startBlock(some_lbl);
+                var pick: []const u8 = "0";
+                if (target == .array_list_last) {
+                    const lm1 = try self.newTemp();
+                    try self.emit("  {s} = sub i64 {s}, 1\n", .{ lm1, len });
+                    pick = lm1;
+                }
+                const ep = try self.newTemp();
+                try self.emit("  {s} = getelementptr {s}, ptr {s}, i64 {s}\n", .{ ep, elem_lt, raw, pick });
+                const ev = try self.newTemp();
+                try self.emit("  {s} = load {s}, ptr {s}\n", .{ ev, elem_lt, ep });
+                const o1 = try self.newTemp();
+                try self.emit("  {s} = insertvalue {s} zeroinitializer, i8 1, 0\n", .{ o1, opt_lt });
+                const o2 = try self.newTemp();
+                try self.emit("  {s} = insertvalue {s} {s}, {s} {s}, 1\n", .{ o2, opt_lt, o1, elem_lt, ev });
+                try self.emit("  store {s} {s}, ptr {s}\n", .{ opt_lt, o2, res_ptr });
+                try self.emit("  br label %{s}\n", .{done_lbl});
+                self.startBlock(done_lbl);
+                const out = try self.newTemp();
+                try self.emit("  {s} = load {s}, ptr {s}\n", .{ out, opt_lt, res_ptr });
+                return .{ .repr = out, .ty = opt_ty };
+            },
             .array_list_insert => |elem| {
                 const lv = try self.genLVal(receiver);
                 const list_lt = try self.llvmTypeAlloc(lv.ty);
