@@ -20,17 +20,30 @@ fn runKlang(arena: std.mem.Allocator, dir: Io.Dir, args: []const []const u8) !st
 }
 
 fn runKlangEnv(arena: std.mem.Allocator, dir: Io.Dir, args: []const []const u8, klang_path: ?[]const u8) !std.process.RunResult {
+    return runKlangEnvRegistry(arena, dir, args, klang_path, null, null);
+}
+
+fn runKlangEnvRegistry(
+    arena: std.mem.Allocator,
+    dir: Io.Dir,
+    args: []const []const u8,
+    klang_path: ?[]const u8,
+    registry_url: ?[]const u8,
+    registry_pubkey: ?[]const u8,
+) !std.process.RunResult {
     var argv: std.ArrayList([]const u8) = .empty;
     try argv.append(arena, try klangPath(arena));
     try argv.appendSlice(arena, args);
     var env_map: ?std.process.Environ.Map = null;
-    if (klang_path) |kp| {
+    if (klang_path != null or registry_url != null or registry_pubkey != null) {
         if (builtin.os.tag == .windows) {
             env_map = try std.process.Environ.createMap(.{ .block = .global }, gpa);
         } else {
             env_map = std.process.Environ.Map.init(gpa);
         }
-        try env_map.?.put("KLANG_PATH", kp);
+        if (klang_path) |kp| try env_map.?.put("KLANG_PATH", kp);
+        if (registry_url) |r| try env_map.?.put("KLANG_REGISTRY", r);
+        if (registry_pubkey) |p| try env_map.?.put("KLANG_REGISTRY_PUBKEY", p);
     }
     defer if (env_map) |*m| m.deinit();
     return std.process.run(gpa, io, .{
@@ -118,6 +131,126 @@ fn expectProjectBuildError(arena: std.mem.Allocator, tmp: *std.testing.TmpDir, n
     try expectExit(res, 1);
     try std.testing.expectEqualStrings("", res.stdout);
     try expectContains(res.stderr, needle);
+}
+
+const TestRoute = struct {
+    path: []const u8,
+    body: []const u8,
+    delay_ms: u32 = 0,
+};
+
+const TestServerContext = struct {
+    io: Io,
+    routes: []const TestRoute,
+    expected_requests: usize,
+    mutex: std.Io.Mutex = .init,
+    active: usize = 0,
+    max_active: usize = 0,
+};
+
+fn testServerConn(ctx: *TestServerContext, stream: std.Io.net.Stream) void {
+    defer stream.close(ctx.io);
+    var read_buf: [8192]u8 = undefined;
+    var reader = stream.reader(ctx.io, &read_buf);
+    var write_buf: [8192]u8 = undefined;
+    var writer = stream.writer(ctx.io, &write_buf);
+    var srv = std.http.Server.init(&reader.interface, &writer.interface);
+    var req = srv.receiveHead() catch return;
+    var body: []const u8 = "not found";
+    var status: std.http.Status = .not_found;
+    var delay_ms: u32 = 0;
+    for (ctx.routes) |route| {
+        if (std.mem.eql(u8, route.path, req.head.target)) {
+            body = route.body;
+            status = .ok;
+            delay_ms = route.delay_ms;
+            break;
+        }
+    }
+    ctx.mutex.lockUncancelable(ctx.io);
+    ctx.active += 1;
+    if (ctx.active > ctx.max_active) ctx.max_active = ctx.active;
+    ctx.mutex.unlock(ctx.io);
+    if (delay_ms > 0) std.Io.sleep(ctx.io, std.Io.Duration.fromMilliseconds(delay_ms), .awake) catch {};
+    req.respond(body, .{ .status = status, .keep_alive = false }) catch {};
+    ctx.mutex.lockUncancelable(ctx.io);
+    ctx.active -= 1;
+    ctx.mutex.unlock(ctx.io);
+}
+
+fn testServerLoop(server: *std.Io.net.Server, ctx: *TestServerContext) void {
+    var threads: [16]std.Thread = undefined;
+    var count: usize = 0;
+    while (count < ctx.expected_requests) {
+        const stream = server.accept(ctx.io) catch break;
+        if (count >= threads.len) {
+            stream.close(ctx.io);
+            continue;
+        }
+        threads[count] = std.Thread.spawn(.{}, testServerConn, .{ ctx, stream }) catch {
+            stream.close(ctx.io);
+            continue;
+        };
+        count += 1;
+    }
+    for (threads[0..count]) |th| th.join();
+}
+
+fn hexLower(arena: std.mem.Allocator, bytes: []const u8) ![]const u8 {
+    const digits = "0123456789abcdef";
+    const out = try arena.alloc(u8, bytes.len * 2);
+    for (bytes, 0..) |b, i| {
+        out[i * 2] = digits[b >> 4];
+        out[i * 2 + 1] = digits[b & 0x0f];
+    }
+    return out;
+}
+
+const TestPkgFile = struct {
+    path: []const u8,
+    content: []const u8,
+};
+
+fn makeBundle(arena: std.mem.Allocator, files: []const TestPkgFile) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(arena, "KLANGPKG1\n");
+    try out.print(arena, "{d}\n", .{files.len});
+    for (files) |f| {
+        try out.print(arena, "{d} {d}\n", .{ f.path.len, f.content.len });
+        try out.appendSlice(arena, f.path);
+        try out.appendSlice(arena, f.content);
+    }
+    return out.toOwnedSlice(arena);
+}
+
+fn runTool(arena: std.mem.Allocator, dir: Io.Dir, argv: []const []const u8) !std.process.RunResult {
+    return std.process.run(arena, io, .{
+        .argv = argv,
+        .cwd = .{ .dir = dir },
+        .stdout_limit = .limited(1 << 20),
+        .stderr_limit = .limited(1 << 20),
+    });
+}
+
+fn testSigningKey() !std.crypto.sign.Ed25519.KeyPair {
+    var seed: [32]u8 = undefined;
+    for (&seed, 0..) |*b, i| b.* = @intCast(i + 1);
+    return std.crypto.sign.Ed25519.KeyPair.generateDeterministic(seed);
+}
+
+fn startTestServer(
+    arena: std.mem.Allocator,
+    port: u16,
+    routes: []const TestRoute,
+    expected_requests: usize,
+) !struct { server: *std.Io.net.Server, ctx: *TestServerContext, thread: std.Thread } {
+    const server = try arena.create(std.Io.net.Server);
+    const addr: std.Io.net.IpAddress = .{ .ip4 = std.Io.net.Ip4Address.loopback(port) };
+    server.* = try addr.listen(io, .{ .reuse_address = true });
+    const ctx = try arena.create(TestServerContext);
+    ctx.* = .{ .io = io, .routes = routes, .expected_requests = expected_requests };
+    const thread = try std.Thread.spawn(.{}, testServerLoop, .{ server, ctx });
+    return .{ .server = server, .ctx = ctx, .thread = thread };
 }
 
 test "e2e: version" {
@@ -5375,6 +5508,225 @@ test "e2e: incremental compilation and LTO" {
     defer gpa.free(bad_lto.stderr);
     try expectExit(bad_lto, 2);
     try expectContains(bad_lto.stderr, "invalid lto value");
+}
+
+test "e2e: registry downloads with semver ranges, signatures, and concurrency" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var cache = std.testing.tmpDir(.{});
+    defer cache.cleanup();
+    var path_buf: [4096]u8 = undefined;
+    const cache_len = try cache.dir.realPath(io, &path_buf);
+    const cache_path = try arena.dupe(u8, path_buf[0..cache_len]);
+
+    const kp = try testSigningKey();
+    const pk_bytes = kp.public_key.toBytes();
+    const pubkey_hex = try hexLower(arena, &pk_bytes);
+
+    const alpha_bundle = try makeBundle(arena, &.{
+        .{ .path = "klang.mod", .content = "module github.com/user1/alpha\nversion v1.3.0\n" },
+        .{ .path = "src/lib.klang", .content = "pub fn value() i32 {\n    return 13\n}\n" },
+    });
+    const alpha_sig = try hexLower(arena, &(try kp.sign(alpha_bundle, null)).toBytes());
+    const beta_bundle = try makeBundle(arena, &.{
+        .{ .path = "klang.mod", .content = "module github.com/user1/beta\nversion v1.2.5\n" },
+        .{ .path = "src/lib.klang", .content = "pub fn value() i32 {\n    return 25\n}\n" },
+    });
+    const beta_sig = try hexLower(arena, &(try kp.sign(beta_bundle, null)).toBytes());
+
+    const routes = [_]TestRoute{
+        .{ .path = "/mod/github.com/user1/alpha/versions", .body = "v1.0.0\nv1.3.0\nv2.0.0\n" },
+        .{ .path = "/mod/github.com/user1/beta/versions", .body = "v1.2.0\nv1.2.5\nv1.3.0\n" },
+        .{ .path = "/mod/github.com/user1/alpha/@v/v1.3.0.klpkg", .body = alpha_bundle, .delay_ms = 120 },
+        .{ .path = "/mod/github.com/user1/alpha/@v/v1.3.0.sig", .body = alpha_sig, .delay_ms = 120 },
+        .{ .path = "/mod/github.com/user1/beta/@v/v1.2.5.klpkg", .body = beta_bundle, .delay_ms = 120 },
+        .{ .path = "/mod/github.com/user1/beta/@v/v1.2.5.sig", .body = beta_sig, .delay_ms = 120 },
+    };
+    var srv = try startTestServer(arena, 39171, &routes, 6);
+    const registry_url = "http://127.0.0.1:39171";
+    try writeNested(tmp.dir, "klang.mod",
+        \\module github.com/user1/app69
+        \\version v1.0.0
+        \\require (
+        \\    github.com/user1/alpha ^1.0.0
+        \\    github.com/user1/beta ~1.2.0
+        \\)
+        \\
+    );
+    try writeNested(tmp.dir, "main.klang",
+        \\import github.com/user1/alpha
+        \\import github.com/user1/beta
+        \\fn main() void {
+        \\    std.io.println(alpha.value())
+        \\    std.io.println(beta.value())
+        \\}
+        \\
+    );
+    const got = try runKlangEnvRegistry(arena, tmp.dir, &.{"get"}, cache_path, registry_url, pubkey_hex);
+    defer gpa.free(got.stdout);
+    defer gpa.free(got.stderr);
+    srv.thread.join();
+    srv.server.deinit(io);
+    try expectExit(got, 0);
+    try std.testing.expectEqualStrings("", got.stderr);
+    const manifest_text = try tmp.dir.readFileAlloc(io, "klang.mod", arena, .limited(1 << 20));
+    try expectContains(manifest_text, "github.com/user1/alpha v1.3.0");
+    try expectContains(manifest_text, "github.com/user1/beta v1.2.5");
+    const lock_text = try tmp.dir.readFileAlloc(io, "klang.lock", arena, .limited(1 << 20));
+    try expectContains(lock_text, "github.com/user1/alpha v1.3.0 h1:");
+    try expectContains(lock_text, "github.com/user1/beta v1.2.5 h1:");
+    try std.testing.expect(srv.ctx.max_active >= 2);
+
+    const run_res = try runKlangEnv(arena, tmp.dir, &.{"run"}, cache_path);
+    defer gpa.free(run_res.stdout);
+    defer gpa.free(run_res.stderr);
+    try expectExit(run_res, 0);
+    try std.testing.expectEqualStrings("13\n25\n", try normalizeNewlines(arena, run_res.stdout));
+
+    const gamma_bundle = try makeBundle(arena, &.{
+        .{ .path = "klang.mod", .content = "module github.com/user1/gamma\nversion v1.0.0\n" },
+        .{ .path = "src/lib.klang", .content = "pub fn value() i32 {\n    return 1\n}\n" },
+    });
+    const bad_sig = try hexLower(arena, &(try kp.sign("tampered", null)).toBytes());
+    const bad_routes = [_]TestRoute{
+        .{ .path = "/mod/github.com/user1/gamma/@v/v1.0.0.klpkg", .body = gamma_bundle },
+        .{ .path = "/mod/github.com/user1/gamma/@v/v1.0.0.sig", .body = bad_sig },
+    };
+    var bad_srv = try startTestServer(arena, 39172, &bad_routes, 2);
+    try writeNested(tmp.dir, "klang.mod",
+        \\module github.com/user1/app69
+        \\version v1.0.0
+        \\require (
+        \\    github.com/user1/gamma v1.0.0
+        \\)
+        \\
+    );
+    try writeNested(tmp.dir, "main.klang",
+        \\import github.com/user1/gamma
+        \\fn main() void {
+        \\    std.io.println(gamma.value())
+        \\}
+        \\
+    );
+    const bad = try runKlangEnvRegistry(arena, tmp.dir, &.{"get"}, cache_path, "http://127.0.0.1:39172", pubkey_hex);
+    defer gpa.free(bad.stdout);
+    defer gpa.free(bad.stderr);
+    bad_srv.thread.join();
+    bad_srv.server.deinit(io);
+    try expectExit(bad, 1);
+    try expectContains(bad.stderr, "signature verification failed for 'github.com/user1/gamma@v1.0.0'");
+    if (cache.dir.openDir(io, "pkg/mod/github.com/user1/gamma/v1.0.0", .{})) |d| {
+        var dir = d;
+        dir.close(io);
+        return error.TestUnexpectedResult;
+    } else |_| {}
+
+    try writeNested(tmp.dir, "klang.mod",
+        \\module github.com/user1/app69
+        \\version v1.0.0
+        \\require (
+        \\    github.com/user1/gamma v1.0.0
+        \\)
+        \\
+    );
+    const no_key = try runKlangEnvRegistry(arena, tmp.dir, &.{"get"}, cache_path, "http://127.0.0.1:39173", null);
+    defer gpa.free(no_key.stdout);
+    defer gpa.free(no_key.stderr);
+    try expectExit(no_key, 1);
+    try expectContains(no_key.stderr, "KLANG_REGISTRY_PUBKEY must be set");
+
+    const range_routes = [_]TestRoute{
+        .{ .path = "/mod/github.com/user1/alpha/versions", .body = "v1.0.0\nv1.3.0\nv2.0.0\n" },
+    };
+    var range_srv = try startTestServer(arena, 39174, &range_routes, 1);
+    try writeNested(tmp.dir, "klang.mod",
+        \\module github.com/user1/app69
+        \\version v1.0.0
+        \\require (
+        \\    github.com/user1/alpha ^9.0.0
+        \\)
+        \\
+    );
+    const no_match = try runKlangEnvRegistry(arena, tmp.dir, &.{"get"}, cache_path, "http://127.0.0.1:39174", pubkey_hex);
+    defer gpa.free(no_match.stdout);
+    defer gpa.free(no_match.stderr);
+    range_srv.thread.join();
+    range_srv.server.deinit(io);
+    try expectExit(no_match, 1);
+    try expectContains(no_match.stderr, "no version of 'github.com/user1/alpha' satisfies '^9.0.0'");
+}
+
+test "e2e: git dependency fetch via klang get" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var cache = std.testing.tmpDir(.{});
+    defer cache.cleanup();
+    var repo = std.testing.tmpDir(.{});
+    defer repo.cleanup();
+    var path_buf: [4096]u8 = undefined;
+    const cache_len = try cache.dir.realPath(io, &path_buf);
+    const cache_path = try arena.dupe(u8, path_buf[0..cache_len]);
+    var repo_buf: [4096]u8 = undefined;
+    const repo_len = try repo.dir.realPath(io, &repo_buf);
+    const repo_path = try arena.dupe(u8, repo_buf[0..repo_len]);
+
+    try writeNested(repo.dir, "klang.mod",
+        \\module github.com/user1/gitlib
+        \\version v1.0.0
+        \\
+    );
+    try writeNested(repo.dir, "src/lib.klang",
+        \\pub fn answer() i32 {
+        \\    return 42
+        \\}
+        \\
+    );
+    const init_res = try runTool(arena, repo.dir, &.{ "git", "init" });
+    try expectExit(init_res, 0);
+    const add_res = try runTool(arena, repo.dir, &.{ "git", "add", "." });
+    try expectExit(add_res, 0);
+    const commit_res = try runTool(arena, repo.dir, &.{ "git", "-c", "user.name=klang", "-c", "user.email=klang@example.com", "commit", "-m", "init" });
+    try expectExit(commit_res, 0);
+    const rev_res = try runTool(arena, repo.dir, &.{ "git", "rev-parse", "HEAD" });
+    try expectExit(rev_res, 0);
+    const commit = std.mem.trim(u8, rev_res.stdout, " \t\r\n");
+
+    const manifest = try std.fmt.allocPrint(arena,
+        \\module github.com/user1/app69git
+        \\version v1.0.0
+        \\require (
+        \\    github.com/user1/gitlib v1.0.0 git {s} ref {s}
+        \\)
+        \\
+    , .{ repo_path, commit });
+    try writeNested(tmp.dir, "klang.mod", manifest);
+    try writeNested(tmp.dir, "main.klang",
+        \\import github.com/user1/gitlib
+        \\fn main() void {
+        \\    std.io.println(gitlib.answer())
+        \\}
+        \\
+    );
+    const got = try runKlangEnv(arena, tmp.dir, &.{"get"}, cache_path);
+    defer gpa.free(got.stdout);
+    defer gpa.free(got.stderr);
+    try expectExit(got, 0);
+    try std.testing.expectEqualStrings("", got.stderr);
+    const lock_text = try tmp.dir.readFileAlloc(io, "klang.lock", arena, .limited(1 << 20));
+    try expectContains(lock_text, "github.com/user1/gitlib v1.0.0 h1:");
+    const cached_lib = try cache.dir.readFileAlloc(io, "pkg/mod/github.com/user1/gitlib/v1.0.0/src/lib.klang", arena, .limited(1 << 20));
+    try expectContains(cached_lib, "answer");
+    const run_res = try runKlangEnv(arena, tmp.dir, &.{"run"}, cache_path);
+    defer gpa.free(run_res.stdout);
+    defer gpa.free(run_res.stderr);
+    try expectExit(run_res, 0);
+    try std.testing.expectEqualStrings("42\n", try normalizeNewlines(arena, run_res.stdout));
 }
 
 test "e2e: run std.thread spawn and join" {

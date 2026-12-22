@@ -10,6 +10,8 @@ pub const Require = struct {
     module: []const u8,
     version: []const u8,
     alias: ?[]const u8 = null,
+    git_url: ?[]const u8 = null,
+    git_ref: ?[]const u8 = null,
 };
 
 pub const Alias = struct {
@@ -68,14 +70,28 @@ pub const Parser = struct {
         if (!validModulePath(module)) return self.fail(line_no, 1, "invalid module path in require");
         const version = it.next() orelse return self.fail(line_no, 1, "require entry requires a version");
         var alias: ?[]const u8 = null;
-        if (it.next()) |kw| {
-            if (!std.mem.eql(u8, kw, "as")) return self.fail(line_no, 1, "unexpected tokens in require entry");
-            const a = it.next() orelse return self.fail(line_no, 1, "'as' in require requires an alias name");
-            if (!validAliasName(a)) return self.fail(line_no, 1, "invalid alias name in require");
-            if (it.next() != null) return self.fail(line_no, 1, "unexpected tokens after require alias");
-            alias = a;
+        var git_url: ?[]const u8 = null;
+        var git_ref: ?[]const u8 = null;
+        while (it.next()) |kw| {
+            if (std.mem.eql(u8, kw, "as")) {
+                if (alias != null) return self.fail(line_no, 1, "duplicate alias in require entry");
+                const a = it.next() orelse return self.fail(line_no, 1, "'as' in require requires an alias name");
+                if (!validAliasName(a)) return self.fail(line_no, 1, "invalid alias name in require");
+                alias = a;
+            } else if (std.mem.eql(u8, kw, "git")) {
+                if (git_url != null) return self.fail(line_no, 1, "duplicate git source in require entry");
+                const url = it.next() orelse return self.fail(line_no, 1, "'git' in require requires a repository URL");
+                git_url = url;
+            } else if (std.mem.eql(u8, kw, "ref")) {
+                if (git_url == null) return self.fail(line_no, 1, "'ref' in require requires a preceding 'git' source");
+                if (git_ref != null) return self.fail(line_no, 1, "duplicate ref in require entry");
+                const ref = it.next() orelse return self.fail(line_no, 1, "'ref' in require requires a git ref");
+                git_ref = ref;
+            } else {
+                return self.fail(line_no, 1, "unexpected tokens in require entry");
+            }
         }
-        try requires.append(self.allocator, .{ .module = module, .version = version, .alias = alias });
+        try requires.append(self.allocator, .{ .module = module, .version = version, .alias = alias, .git_url = git_url, .git_ref = git_ref });
         if (alias) |a| {
             try aliases.append(self.allocator, .{ .name = a, .module = module, .version = version });
         }
@@ -228,11 +244,11 @@ pub fn render(allocator: std.mem.Allocator, manifest: Manifest) ![]const u8 {
     if (manifest.requires.len > 0) {
         try out.appendSlice(allocator, "require (\n");
         for (manifest.requires) |req| {
-            if (req.alias) |a| {
-                try out.print(allocator, "    {s} {s} as {s}\n", .{ req.module, req.version, a });
-            } else {
-                try out.print(allocator, "    {s} {s}\n", .{ req.module, req.version });
-            }
+            try out.print(allocator, "    {s} {s}", .{ req.module, req.version });
+            if (req.alias) |a| try out.print(allocator, " as {s}", .{a});
+            if (req.git_url) |url| try out.print(allocator, " git {s}", .{url});
+            if (req.git_ref) |ref| try out.print(allocator, " ref {s}", .{ref});
+            try out.append(allocator, '\n');
         }
         try out.appendSlice(allocator, ")\n");
     }

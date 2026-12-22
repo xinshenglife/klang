@@ -4,9 +4,9 @@
 
 ## 目标
 
-按 `docs/spec-v1.1.md` 实现 klang 语言编译器与工具链。当前处于里程碑 68：Zig 0.17.1 实现，进程内 LLVM-C API 完成 IR 解析/验证/优化/目标文件生成，`zig cc` 负责链接；在里程碑 67 基础上支持增量编译缓存与 LTO 全程序优化。
+按 `docs/spec-v1.1.md` 实现 klang 语言编译器与工具链。当前处于里程碑 69：Zig 0.17.1 实现，进程内 LLVM-C API 完成 IR 解析/验证/优化/目标文件生成，`zig cc` 负责链接；在里程碑 68 基础上支持依赖网络下载、语义化版本范围、Git 依赖、签名校验与并发下载。
 
-## 边界（里程碑 68 已实现）
+## 边界（里程碑 69 已实现）
 
 - 类型：`void`、`bool`、`i8/i16/i32/i64/i128`、`u8/u16/u32/u64/u128`、`usize`(=u64)、`isize`(=i64)、`f16/f32/f64/f128`、`[]const u8`（字符串/字节切片）、`[N]T`、`[]T`/`[]const T`、`*T`/`*const T`、函数类型 `fn(T1, T2) R`、元组类型 `(T1, T2)`、命名结构体、错误集 `error{...}` 与并集 `A | B`、`Result(T, E)`、`Optional(T)`、`interface` 类型。
 - 顶层声明：`const Name = struct { field: Type, ... }`、`const Name = struct(comptime T: type) { ... }`、`const Name = error{Tag, ...}`、`interface Name { fn method(self: *Self, ...) Ret ... }`、`interface Name(comptime T: type) { ... }`、函数；接收者方法语法 `fn (self: T) name(...) Ret { ... }` 等价于首参 `self: T` 的普通函数；同名方法可按接收者类型区分。
@@ -43,7 +43,8 @@
 - 显式分配器：内置类型 `std.mem.Allocator`（LLVM `%klang.allocator = type { ptr, ptr, ptr, ptr }`，字段依次为 `ctx`、`alloc_fn`、`free_fn`、`realloc_fn`）与 `std.heap.page_allocator`（零值，回调为空时回退 `malloc`/`free`/`realloc`）；`std.mem.Allocator.init(ctx: *u8, alloc: fn(*u8, usize) Optional(*u8), free: fn(*u8, *u8) void, realloc: fn(*u8, *u8, usize) Optional(*u8))` 构造自定义分配器；内置错误集 `AllocError = error{OutOfMemory}`；支持 `allocator.alloc(T, n)` 返回 `Result([]T, AllocError)`（经回调分配、`n=0` 分配 1 字节、失败或回调返回 `.none` 时 tag=1 且 `err=OutOfMemory`）、`allocator.dupe(T, slice)`（经回调分配 + `llvm.memcpy` 复制）、`allocator.realloc(slice, n)`（经回调重分配，失败保留原切片）与 `allocator.free(slice|ptr)`（经回调释放）；`std.ArrayList` 与 `std.ArrayListUnmanaged` 的分配/重分配/释放同样经其分配器回调；支持作为函数参数/变量传递；`Allocator` 其他静态方法或实例方法报错。
 - 标准库容器：内置 `std.ArrayList(T)`，支持 `std.ArrayList(T).init(allocator)`、`append(v)`、`appendSlice(slice)`、`clearRetainingCapacity()`、`pop()`（返回 `Optional(T)`）、`insert(index, v)`、`get(index)`、`set(index, v)`、`first()`、`last()`、`orderedRemove(index)`、`swapRemove(index)`（返回被移除元素）、`ensureTotalCapacity(n)`、`ensureUnusedCapacity(additional)`、`resize(new_len, value)`（均返回 `Result(void, AllocError)`）、`shrinkRetainingCapacity(new_len)`、`deinit()`、`toOwnedSlice()`（返回 `Result([]T, AllocError)`）与 `.items` 字段；列表布局为 `{ptr, len, cap, allocator}`，容量不足时按倍增策略 `realloc`，插入/删除使用 `llvm.memmove` 搬移元素。
 - 无内置分配器列表：内置 `std.ArrayListUnmanaged(T)`，布局 `{ptr, len, cap}`；支持 `init()`、`append(allocator, v)`、`appendSlice(allocator, slice)`、`clearRetainingCapacity()`、`pop()`、`deinit(allocator)`、`toOwnedSlice(allocator)`、`get(index)`、`set(index, v)`、`first()`、`last()`、`insert(allocator, index, v)`、`orderedRemove(allocator, index)`、`swapRemove(allocator, index)`、`ensureTotalCapacity(allocator, n)`、`ensureUnusedCapacity(allocator, additional)`、`resize(allocator, new_len, value)`、`shrinkRetainingCapacity(allocator, new_len)` 与 `.items` 字段。
-- `klang.mod` 仅支持 `module` 与 `version` 两条指令；其它指令报错。
+- `klang.mod` 支持 `module`、`version`、`require`（条目支持 `as <alias>`、`git <url>`、`ref <ref>`）、`alias`；其它指令报错。
+- 依赖网络能力：设置 `KLANG_REGISTRY=<base_url>` 后 `klang get`、`klang mod download`、`klang mod tidy` 与构建缺失依赖时从 `<base_url>/mod/<module>/@v/<version>.klpkg` 下载 `KLANGPKG1` 包（`<file_count>` 与每项 `<path_len> <content_len>` 后接路径与内容），从 `<base_url>/mod/<module>/@v/<version>.sig` 下载 Ed25519 十六进制签名并用 `KLANG_REGISTRY_PUBKEY`（64 位十六进制公钥）校验，校验通过且 `klang.mod` 模块/版本匹配后才写入缓存；`require` 版本支持语义化版本范围（`^`、`~`、`>=`/`>`/`<=`/`<`、`1.x`、`1.2.x`、`*` 及空格/逗号分隔组合），`klang get`/`mod tidy`/`get <module>@<range>` 通过 `<base_url>/mod/<module>/versions` 列表选择最高匹配版本并写回精确版本，无匹配或缺少 `KLANG_REGISTRY`/`KLANG_REGISTRY_PUBKEY` 报错；`require <module> <version> [as <alias>] git <url> [ref <ref>]` 通过 `git clone`/`git checkout` 拉取到缓存并移除 `.git`；缺失的直接依赖并发下载（每依赖独立线程），下载失败或签名/包格式/manifest 校验失败报错且不写缓存；未设置 `KLANG_REGISTRY` 且无 `git` 时保持离线报错 `missing package '<module>@<version>' in klang_path`。
 - `klang test`：测试文件 = `*_test.klang` 或 `test/` 目录下的 `.klang`，按独立 klang 程序编译运行，退出码 0 即通过。
 - 构建脚本：项目根目录 `build.klang` 在 `klang build` 与 `klang run` 前作为独立 klang 程序编译运行（不纳入模块源文件），其 stdout 行作为构建指令（空行与 `#` 开头注释忽略）：`name <artifact>` 覆盖产物名（仅字母/数字/`_`/`-`）、`optimize <Debug|ReleaseSafe|ReleaseFast|ReleaseSmall>` 设置默认优化级别（CLI `-Doptimize` 优先）、`target <triple>` 校验并设置默认目标（CLI `-Dtarget` 优先）、`extra-exe <name> <main_file>` 定义额外可执行产物（该主文件从主构建排除，额外产物由该主文件加其余根源文件与依赖编译生成 `<name>.ll/.obj/<name>.exe`）、`link-lib <path>` 将静态库路径传给 `zig cc` 链接；未知指令、非法参数、重复/缺失 token、缺失额外主文件、构建脚本编译失败或非零退出均报错。
 - C 互操作与 ABI：支持顶层 `extern fn name(params) Ret` 外部函数声明（C ABI，无隐藏 `env` 参数，LLVM `declare` 外部符号，支持 `pub`，参数/返回支持基础类型与指针，内置运行时符号如 `puts`/`malloc`/`free`/`realloc`/`memcpy`/`memmove` 不重复声明；外部函数不可作函数值或方法/comptime/泛型）；支持 `extern fn name(params) Ret { ... }` 导出 C ABI 函数（定义无隐藏 `env` 参数，静态库构建时以原名导出供跨模块/外部调用）；支持内联汇编表达式 `asm("...")`（生成 `call void asm sideeffect "<...>", ""()`，要求单个字符串字面量参数，无输入/输出约束）；库产物通过 `build.klang` 的 `link-lib <path>` 与 `extern fn` 声明被其他项目链接消费（如库项目 `lib.klang` 中 `pub extern fn` 导出、消费项目链接 `.klang/out/<lib>.lib`/`.a`）。
@@ -56,7 +57,7 @@
 
 ## 非目标（当前里程碑不做）
 
-comptime 解释器对字符串/数组/结构体/`switch`/`for`/`defer` 与运行时变量的求值、泛型函数在 comptime 上下文的调用、comptime 值参数用于泛型结构体/接口声明、任意 comptime 表达式作为数组长度（仅字面量或函数 comptime 值参数）、泛型接口作为 `where` 约束（`where T: GenericIface(args)`）、关联类型的动态分发、嵌套 `Self`（切片/数组/`Optional`/`Result`/函数类型内）的动态分发与动态接口值运行时具体类型校验、在泛型函数体内显式命名 `Self.Item`、联网下载/注册表与 `klang get` 网络拉取、语义化版本范围求解（仅精确版本）、Git 依赖、签名校验、并发下载、线程/协程、`ArrayList` 的 `swapRemove` 之外更完整的标准库容器方法与 `ArrayListUnmanaged`、内部 klang 函数跨模块 ABI（仅支持 `extern` 导出 C ABI 供跨模块链接消费）、`klang mod tidy` 联网补齐缺失依赖；静态方法仅支持非泛型结构体且不支持 comptime 静态方法、extern 函数不支持可变参数/结构体 C ABI 布局保证/函数值/方法，内联汇编仅支持无操作数 `asm("...")`、泛型类型实参需显式写出且仅支持类型表达式（不支持省略或推断类型实参）；使用关联类型的接口仅支持静态分发；`Interface.from` 第二参数支持指向具体值的指针或具体值本身；闭包按引用捕获与捕获变量可变性（当前按值捕获且捕获副本不可变）、捕获型闭包作为 `Allocator.init` 回调（回调需非捕获）；赋值与函数参数位置的元组解构（仅声明语句支持）；用户态栈切换协程、跨目标线程/任务运行。
+comptime 解释器对字符串/数组/结构体/`switch`/`for`/`defer` 与运行时变量的求值、泛型函数在 comptime 上下文的调用、comptime 值参数用于泛型结构体/接口声明、任意 comptime 表达式作为数组长度（仅字面量或函数 comptime 值参数）、泛型接口作为 `where` 约束（`where T: GenericIface(args)`）、关联类型的动态分发、嵌套 `Self`（切片/数组/`Optional`/`Result`/函数类型内）的动态分发与动态接口值运行时具体类型校验、在泛型函数体内显式命名 `Self.Item`、注册表元数据/版本列表签名、依赖冲突求解与最小版本选择（仅单个 require 范围取最高匹配版本）、Git 子模块与历史浅克隆、线程/协程、`ArrayList` 的 `swapRemove` 之外更完整的标准库容器方法与 `ArrayListUnmanaged`、内部 klang 函数跨模块 ABI（仅支持 `extern` 导出 C ABI 供跨模块链接消费）；静态方法仅支持非泛型结构体且不支持 comptime 静态方法、extern 函数不支持可变参数/结构体 C ABI 布局保证/函数值/方法，内联汇编仅支持无操作数 `asm("...")`、泛型类型实参需显式写出且仅支持类型表达式（不支持省略或推断类型实参）；使用关联类型的接口仅支持静态分发；`Interface.from` 第二参数支持指向具体值的指针或具体值本身；闭包按引用捕获与捕获变量可变性（当前按值捕获且捕获副本不可变）、捕获型闭包作为 `Allocator.init` 回调（回调需非捕获）；赋值与函数参数位置的元组解构（仅声明语句支持）；用户态栈切换协程、跨目标线程/任务运行。
 
 ## 命令
 
@@ -83,6 +84,8 @@ comptime 解释器对字符串/数组/结构体/`switch`/`for`/`defer` 与运行
 - `src/parser.zig`：语法分析，拒绝分号与不支持结构；处理换行分隔语句、接收者方法语法、接口方法签名、`comptime`/`where` 参数、`if` 表达式、`pub` 顶层声明、`import` 路径与限定类型/复合字面量/`where` 约束。
 - `src/packages.zig`：多模块子包发现与声明登记、按别名/完整路径/默认版本解析 `import`、未知包/重复别名/根包导入/循环依赖检测、跨包限定名解析与内部名称改写、跨包私有访问诊断。
 - `src/lock.zig`：`klang.lock` 渲染/解析与依赖文件集合 SHA-256 哈希。
+- `src/semver.zig`：语义化版本解析/比较与版本范围匹配、最高匹配版本选择。
+- `src/registry.zig`：注册表 HTTP 下载、`KLANGPKG1` 包解析与缓存写入、Ed25519 签名校验、Git 仓库拉取。
 - `src/mod.zig`：`klang.mod` 解析与校验（`module`/`version`/`require`/`alias`）与产物名推导。
 - `src/main.zig`：CLI 参数解析、`KLANG_PATH` 环境解析与退出码。
 - `src/sema.zig`：类型检查、作用域、结构体/错误集/接口/`Result`/`Optional` 类型解析、接口满足检查与 vtable 记录、泛型模板注册/约束检查/单态化、跨文件 `pub` 可见性检查、自定义迭代器协议检查与 `for` 展开记录、整数转换语义、左值与可变性、穷尽性检查、返回路径、调用解析（记录到 `Checked`）。

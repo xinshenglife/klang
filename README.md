@@ -2,11 +2,11 @@
 
 klang 是一门底层系统语言：显式优先，隐式付费。完整语言规范见 [docs/spec-v1.1.md](docs/spec-v1.1.md)。
 
-当前仓库是 klang 工具链的里程碑 68：用 Zig 0.17.1 实现的 `klang` 命令行工具，进程内调用 LLVM-C API 完成后端优化与目标文件生成；在核心语法之上支持结构体、数组/切片、指针、`switch`、错误集/`Result`/`Optional`、`for`、结构体方法、`interface`/vtable 动态分发、整数与浮点类型转换、`comptime` 泛型函数与 `where` 静态分发、`if` 表达式、同模块多文件与 `pub` 可见性、自定义迭代器协议、同模块子包与 `import` 命名空间、`klang.mod` 依赖声明、`klang.lock` 与本地缓存外部模块导入、`klang get <module>@<version> [as <alias>]` 本地缓存依赖添加、浮点类型 `f16/f32/f64/f128` 与浮点字面量/算术/比较/打印、`-Dtarget`/`-Doptimize` 构建参数、`lib.klang` 静态库构建、128 位整数与错误集标签打印、数组/切片运行时越界检查、隐式数组退化、`std.mem.Allocator`/`std.heap.page_allocator` 显式分配（`alloc`/`dupe`/`realloc`/`free`）与 `std.mem.Allocator.init` 自定义分配器回调（容器分配经回调分发）、内置 `std.ArrayList(T)`（`init`/`append`/`appendSlice`/`insert`/`pop`/`orderedRemove`/`swapRemove`/`ensureTotalCapacity`/`ensureUnusedCapacity`/`resize`/`shrinkRetainingCapacity`/`clearRetainingCapacity`/`deinit`/`toOwnedSlice`/`.items`）、`undefined` 初始化、函数类型 `fn(T1, T2) R` 与非捕获函数字面量/函数值调用、`Optional.unwrapOr`/`Optional.map`/`Result.map`/`Result.map_err` 组合子、捕获型闭包（按值捕获、嵌套、逃逸返回）与匿名函数自递归、泛型函数值 `f(T)`、元组类型 `(T1, T2)`、元组字面量 `(e1, e2, ...)` 与位置复合字面量 `. { e1, e2, ... }`、元组解构声明 `const (a, b) = ...`（嵌套/`_`/类型注解）与嵌套元组链式字段访问 `t.0.1`、泛型结构体（`struct(comptime T: type)`、`Box(i32)` 显式/推断字面量、嵌套与递归实例化）、泛型接口（`interface Mapper(comptime T: type)` 与 `Mapper(i32).from` 动态分发）、接口关联类型 `type Item`/`Self.Item` 静态约束绑定、`comptime fn` 编译期函数与 `comptime <expr>` 编译期求值、comptime 值参数（整型/布尔/浮点/依赖类型参数的值参数及 `[n]T` 数组长度）、结构体字段级 `pub` 与私有字段访问控制、跨包静态结构体方法 `fn Type.name(...)` / `Type.name(...)`、子包导入根包、`Interface.from` 非指针第二参数（值构造/堆拷贝）与 `Self` 非接收者位置动态分发、`build.klang` 构建脚本（产物名/默认优化/默认目标/额外可执行产物/`link-lib` 静态库链接）、`extern fn` 外部函数与 C ABI 导出、内联汇编 `asm("...")`、静态库跨模块链接消费、DWARF 调试信息生成、增量编译缓存、LTO 全程序优化、`std.iter.zip`/`enumerate`/`filter` 惰性迭代器（支持数组/切片/字符串、范围 `a..b`、自定义迭代器源与组合子串联）、`std.thread.spawn`/`Thread.join` 线程、`std.task.spawn`/`Task.join` 任务（join 传播 worker ok 结果）、`std.sync.Mutex` 互斥锁、`std.sync.Atomic(T)` 原子操作、`std.async.Future(T)` 与 `start`/`map`/`andThen`/`join`/`race`/`run`、`std.sync.Channel(T)` 通道、`Result.or_else`/`Result.context` 组合子（`context` 支持错误集、字符串与带 payload 错误结构上下文）、带 payload 错误结构（`tag: error{...}` + 字段）的构造/解包/打印、`std.sync.Atomic(T).cmpxchg`/`fetchAnd`/`fetchOr`/`fetchXor`、`std.sync.Mutex.tryLock`、`std.sync.Channel` 状态查询 `len`/`isEmpty`/`isClosed`、`std.sync.RwLock` 读写锁、`std.sync.Condvar` 条件变量、`std.io.println` 对结构体/元组/`Optional`/`Result` 的递归打印、`std.async.start` 与 `map`/`andThen`/`join`/`race` 线程化后台执行、`doc`/`vet`/`list`/`mod download`/`mod tidy` 命令与分组导入格式化排序。
+当前仓库是 klang 工具链的里程碑 69：用 Zig 0.17.1 实现的 `klang` 命令行工具，进程内调用 LLVM-C API 完成后端优化与目标文件生成；在核心语法之上支持结构体、数组/切片、指针、`switch`、错误集/`Result`/`Optional`、`for`、结构体方法、`interface`/vtable 动态分发、整数与浮点类型转换、`comptime` 泛型函数与 `where` 静态分发、`if` 表达式、同模块多文件与 `pub` 可见性、自定义迭代器协议、同模块子包与 `import` 命名空间、`klang.mod` 依赖声明、`klang.lock` 与本地缓存外部模块导入、`klang get <module>@<version> [as <alias>]` 本地缓存依赖添加、浮点类型 `f16/f32/f64/f128` 与浮点字面量/算术/比较/打印、`-Dtarget`/`-Doptimize` 构建参数、`lib.klang` 静态库构建、128 位整数与错误集标签打印、数组/切片运行时越界检查、隐式数组退化、`std.mem.Allocator`/`std.heap.page_allocator` 显式分配（`alloc`/`dupe`/`realloc`/`free`）与 `std.mem.Allocator.init` 自定义分配器回调（容器分配经回调分发）、内置 `std.ArrayList(T)`（`init`/`append`/`appendSlice`/`insert`/`pop`/`orderedRemove`/`swapRemove`/`ensureTotalCapacity`/`ensureUnusedCapacity`/`resize`/`shrinkRetainingCapacity`/`clearRetainingCapacity`/`deinit`/`toOwnedSlice`/`.items`）、`undefined` 初始化、函数类型 `fn(T1, T2) R` 与非捕获函数字面量/函数值调用、`Optional.unwrapOr`/`Optional.map`/`Result.map`/`Result.map_err` 组合子、捕获型闭包（按值捕获、嵌套、逃逸返回）与匿名函数自递归、泛型函数值 `f(T)`、元组类型 `(T1, T2)`、元组字面量 `(e1, e2, ...)` 与位置复合字面量 `. { e1, e2, ... }`、元组解构声明 `const (a, b) = ...`（嵌套/`_`/类型注解）与嵌套元组链式字段访问 `t.0.1`、泛型结构体（`struct(comptime T: type)`、`Box(i32)` 显式/推断字面量、嵌套与递归实例化）、泛型接口（`interface Mapper(comptime T: type)` 与 `Mapper(i32).from` 动态分发）、接口关联类型 `type Item`/`Self.Item` 静态约束绑定、`comptime fn` 编译期函数与 `comptime <expr>` 编译期求值、comptime 值参数（整型/布尔/浮点/依赖类型参数的值参数及 `[n]T` 数组长度）、结构体字段级 `pub` 与私有字段访问控制、跨包静态结构体方法 `fn Type.name(...)` / `Type.name(...)`、子包导入根包、`Interface.from` 非指针第二参数（值构造/堆拷贝）与 `Self` 非接收者位置动态分发、`build.klang` 构建脚本（产物名/默认优化/默认目标/额外可执行产物/`link-lib` 静态库链接）、`extern fn` 外部函数与 C ABI 导出、内联汇编 `asm("...")`、静态库跨模块链接消费、DWARF 调试信息生成、增量编译缓存、LTO 全程序优化、依赖网络下载、语义化版本范围、Git 依赖、签名校验、并发下载、`std.iter.zip`/`enumerate`/`filter` 惰性迭代器（支持数组/切片/字符串、范围 `a..b`、自定义迭代器源与组合子串联）、`std.thread.spawn`/`Thread.join` 线程、`std.task.spawn`/`Task.join` 任务（join 传播 worker ok 结果）、`std.sync.Mutex` 互斥锁、`std.sync.Atomic(T)` 原子操作、`std.async.Future(T)` 与 `start`/`map`/`andThen`/`join`/`race`/`run`、`std.sync.Channel(T)` 通道、`Result.or_else`/`Result.context` 组合子（`context` 支持错误集、字符串与带 payload 错误结构上下文）、带 payload 错误结构（`tag: error{...}` + 字段）的构造/解包/打印、`std.sync.Atomic(T).cmpxchg`/`fetchAnd`/`fetchOr`/`fetchXor`、`std.sync.Mutex.tryLock`、`std.sync.Channel` 状态查询 `len`/`isEmpty`/`isClosed`、`std.sync.RwLock` 读写锁、`std.sync.Condvar` 条件变量、`std.io.println` 对结构体/元组/`Optional`/`Result` 的递归打印、`std.async.start` 与 `map`/`andThen`/`join`/`race` 线程化后台执行、`doc`/`vet`/`list`/`mod download`/`mod tidy` 命令与分组导入格式化排序。
 
 ## 里程碑表
 
-里程碑 1-53 与 54a/54b/55a/55b/56a/56b/56c/57a/57b/57c/57d/58/59/60/61/62/63/64/65/66/67/68 已完成；后续计划按顺序执行，状态随完成更新。
+里程碑 1-53 与 54a/54b/55a/55b/56a/56b/56c/57a/57b/57c/57d/58/59/60/61/62/63/64/65/66/67/68/69 已完成；后续计划按顺序执行，状态随完成更新。
 
 「自动化测试」列给出各已完成里程碑对应的测试名（单元测试或端到端测试）；`zig build test` 一次运行全部测试，测试名可在 `tests/e2e.zig` 与 `src/*.zig` 中按 `test "<名称>"` 检索。
 
@@ -87,7 +87,7 @@ klang 是一门底层系统语言：显式优先，隐式付费。完整语言�
 | 66 | C 互操作与 ABI | 外部函数声明、C 互操作、内联汇编、跨模块 ABI、库产物跨模块链接消费 | `e2e: extern functions, inline asm, and static library consumption` | 已完成 |
 | 67 | 调试信息 | DWARF 调试信息生成 | `e2e: DWARF debug info generation` | 已完成 |
 | 68 | 编译优化 | 增量编译与 LTO | `e2e: incremental compilation and LTO` | 已完成 |
-| 69 | 依赖网络能力 | `klang get`/`mod tidy` 联网、语义化版本范围、Git 依赖、签名校验、并发下载 | 待实现后补充 | 待完成 |
+| 69 | 依赖网络能力 | `klang get`/`mod tidy` 联网、语义化版本范围、Git 依赖、签名校验、并发下载 | `e2e: registry downloads with semver ranges, signatures, and concurrency`、`e2e: git dependency fetch via klang get`、`semver parse compare and ranges` | 已完成 |
 | 70 | 跨目标与平台 | 跨目标运行线程/任务、Windows 输出行尾统一 | 待实现后补充 | 待完成 |
 
 ## 怎么跑
@@ -115,13 +115,13 @@ cd examples/hello
 | `klang build [-Dtarget=...] [-Doptimize=...]` | 读取当前目录 `klang.mod`、根目录非测试 `.klang` 文件与子包目录 `.klang` 文件；含 `main.klang` 时生成 `.klang/out/<name>.ll`、`.obj` 并链接为可执行文件；仅含 `lib.klang` 时生成 `.klang/out/<name>.ll`、`.obj` 与静态库 `<name>.lib`（Windows）或 `<name>.a`；支持 `Debug`/`ReleaseSafe`/`ReleaseFast`/`ReleaseSmall` 与交叉目标（如 `aarch64-linux`、`x86_64-windows`） |
 | `klang run [-Dtarget=...] [-Doptimize=...]` | 构建并运行产物，透传退出码 |
 | `klang test [-Dtarget=...] [-Doptimize=...]` | 发现 `*_test.klang` 与 `test/` 下 `.klang` 文件，逐个与同模块库文件、子包及外部依赖合并编译运行；退出码 0 记 `ok`，否则 `FAIL` |
-| `klang get` | 校验本地缓存中的依赖并生成/更新 `klang.lock`（不联网） |
-| `klang get <module>@<version> [as <alias>]` | 校验本地缓存、写入 `klang.mod` 依赖并刷新 `klang.lock`（不联网下载） |
+| `klang get` | 校验本地缓存并生成/更新 `klang.lock`；设置 `KLANG_REGISTRY` 时联网下载缺失依赖并解析语义化版本范围 |
+| `klang get <module>@<version> [as <alias>]` | 校验本地缓存或从注册表下载（含版本范围解析）、写入 `klang.mod` 依赖并刷新 `klang.lock` |
 | `klang doc [pkg]` | 输出当前项目、子包或依赖包的声明签名 |
 | `klang vet` | 对当前项目与依赖执行解析与类型检查，不写产物 |
 | `klang list` | 输出模块版本、`require` 与 `alias` 映射 |
-| `klang mod download` | 校验本地依赖缓存并更新 `klang.lock`（不联网） |
-| `klang mod tidy` | 扫描项目 `import`，删除未使用的 `require`/`alias`，重写 `klang.mod` 并刷新 `klang.lock`（不联网） |
+| `klang mod download` | 校验本地依赖缓存、联网下载缺失依赖并更新 `klang.lock` |
+| `klang mod tidy` | 扫描项目 `import`，删除未使用的 `require`/`alias`，重写 `klang.mod`，解析版本范围、联网补齐缺失依赖并刷新 `klang.lock` |
 | `klang fmt [-d\|-w] <path>...` | 默认输出格式化结果；`-d` 输出 diff 且有改动时退出码 1；`-w` 写回；目录会递归处理 `.klang` 文件 |
 
 根目录 `build.klang` 会在 `klang build`/`klang run` 前作为独立 klang 程序编译运行（不纳入模块源文件），其 stdout 行作为构建指令：`name <artifact>` 覆盖产物名、`optimize <mode>` 设置默认优化级别（CLI `-Doptimize` 优先）、`target <triple>` 设置默认目标（CLI `-Dtarget` 优先）、`extra-exe <name> <main_file>` 生成额外可执行产物、`link-lib <path>` 传入静态库路径给链接器；未知指令、非法参数、缺失主文件、脚本编译失败或非零退出均报错。
@@ -224,7 +224,8 @@ fn main() void {
 - `std.io.println` 支持字符串、布尔、全部整数（含 `i128`/`u128`）、`f16/f32/f64/f128` 与错误集标签名；`f128` 经位级转换输出 20 位小数；同时支持递归打印结构体（`Name{ .f = v }`）、元组（`(a, b)`）、`Optional(T)`（`some(v)`/`none`）、`Result(T, E)`（`ok(v)`/`err(e)`）、指针、接口、函数值、`Allocator` 与非 u8 数组/切片，嵌套字符串带引号转义。
 - 模块：项目根目录所有非测试 `.klang` 文件属于同一模块；顶层 `pub fn` / `pub const`（struct/error）/ `pub interface` 在模块内可见，非 `pub` 仅定义文件内可见；跨文件访问私有声明报错。
 - 子包：根目录下的子目录为独立子包；`import <module_path>/<rel_dir>`（支持 `import (...)` 分组）引入子包，以 `别名.<文件stem>.<声明>` 或 `别名.<声明>` 访问 `pub` 声明；支持函数、类型、接口、错误集、泛型、复合字面量与静态结构体方法；子包可 `import <自身模块路径>` 导入根包并访问根包 `pub` 声明（根包与子包相互引用不报循环依赖）；未知包、重复别名、根包导入根包、子包间循环依赖与跨包私有访问报错。
-- 依赖：`klang.mod` 支持 `require (...)`/`require <module> <version> [as <alias>]` 与 `alias (...)`/`alias <name> = <module> <version>`；依赖从 `$KLANG_PATH/pkg/mod/<module>/<version>/`（未设置回退 `~/.klang`）加载，支持直接与传递依赖、完整模块路径/别名导入与多版本隔离；`klang.lock` 记录模块版本与 `h1:<sha256>` 哈希，构建/运行/测试时自动生成或校验，`klang get` 重新校验缓存并更新锁文件。
+- 依赖：`klang.mod` 支持 `require (...)`/`require <module> <version> [as <alias>] [git <url> [ref <ref>]]` 与 `alias (...)`/`alias <name> = <module> <version>`；依赖从 `$KLANG_PATH/pkg/mod/<module>/<version>/`（未设置回退 `~/.klang`）加载，支持直接与传递依赖、完整模块路径/别名导入与多版本隔离；`klang.lock` 记录模块版本与 `h1:<sha256>` 哈希，构建/运行/测试时自动生成或校验，`klang get` 重新校验缓存并更新锁文件。
+- 依赖网络能力：设置 `KLANG_REGISTRY=<base_url>` 与 `KLANG_REGISTRY_PUBKEY=<ed25519 公钥 hex>` 后，缺失依赖从 `<base_url>/mod/<module>/@v/<version>.klpkg`（`KLANGPKG1` 包）与 `.sig`（Ed25519 十六进制签名）下载，校验签名与 `klang.mod` 后写入缓存；`require` 支持 `^`、`~`、比较符、`1.x`、`*` 等语义化版本范围，由 `klang get`/`mod tidy`/`get <module>@<range>` 查询 `<base_url>/mod/<module>/versions` 并解析为最高匹配精确版本；`git <url> [ref <ref>]` 通过 `git clone`/`git checkout` 拉取；多个缺失直接依赖并发下载。
 - `klang.mod` 支持 `module <path>` 与 `version <v>`。
 - `klang fmt` 规则：4 空格缩进、`{` 不换行、运算符/逗号/冒号空格规范、去分号、保留源码换行、末尾单换行。
 
@@ -237,7 +238,7 @@ fn main() void {
 
 ## 已知限制
 
-- 尚未支持 comptime 解释器对字符串/数组/结构体/`switch`/`for`/`defer` 与运行时变量的求值、泛型函数在 comptime 上下文的调用、comptime 值参数用于泛型结构体/接口声明、任意 comptime 表达式作为数组长度（仅字面量或函数 comptime 值参数）、泛型接口作为 `where` 约束（`where T: GenericIface(args)`）、关联类型动态分发、嵌套 `Self`（切片/数组/`Optional`/`Result`/函数类型内）的动态分发与动态接口值运行时具体类型校验、泛型函数体内显式命名 `Self.Item`、联网下载/注册表与 `klang get` 网络拉取、语义化版本范围求解（仅精确版本）、Git 依赖、签名校验、并发下载、线程/协程、`klang mod tidy` 联网补齐缺失依赖；静态方法仅支持非泛型结构体且不支持 comptime 静态方法；extern 函数不支持可变参数、结构体 C ABI 布局保证、函数值或方法；内联汇编仅支持无操作数 `asm("...")`。
+- 尚未支持 comptime 解释器对字符串/数组/结构体/`switch`/`for`/`defer` 与运行时变量的求值、泛型函数在 comptime 上下文的调用、comptime 值参数用于泛型结构体/接口声明、任意 comptime 表达式作为数组长度（仅字面量或函数 comptime 值参数）、泛型接口作为 `where` 约束（`where T: GenericIface(args)`）、关联类型动态分发、嵌套 `Self`（切片/数组/`Optional`/`Result`/函数类型内）的动态分发与动态接口值运行时具体类型校验、泛型函数体内显式命名 `Self.Item`、注册表元数据/版本列表签名、依赖冲突求解与最小版本选择（仅单个 require 范围取最高匹配版本）、Git 子模块与历史浅克隆、线程/协程、静态方法仅支持非泛型结构体且不支持 comptime 静态方法；extern 函数不支持可变参数、结构体 C ABI 布局保证、函数值或方法；内联汇编仅支持无操作数 `asm("...")`。
 - 自定义迭代器协议为结构性检查，尚未将泛型接口或关联类型用于 `for` 协议检查；`std.iter.zip`/`enumerate`/`filter` 已支持数组、切片、字符串、范围、自定义迭代器与组合子串联源；元组声明支持解构（嵌套、`_` 忽略、可选类型注解），赋值与函数参数位置不支持解构；支持嵌套元组链式数字字段访问（如 `nested.0.1`）；`std.thread`/`std.task` 目前仅支持 `spawn`/`join`，`std.task` 使用固定 4 工作线程池与每任务条件变量实现且未提供用户态栈切换协程，`std.async` 线程池及调度器，跨目标运行线程/任务未支持。显式分配器支持 `std.mem.Allocator`/`std.heap.page_allocator` 的 `alloc`/`dupe`/`realloc`/`free` 与 `std.mem.Allocator.init` 自定义回调，内置 `std.ArrayList(T)`/`std.ArrayListUnmanaged(T)` 支持 `init`/`append`/`appendSlice`/`insert`/`pop`/`orderedRemove`/`swapRemove`/`ensureTotalCapacity`/`ensureUnusedCapacity`/`resize`/`shrinkRetainingCapacity`/`clearRetainingCapacity`/`deinit`/`toOwnedSlice`/`.items`。
 - 泛型类型实参需显式写出且仅支持类型表达式（不支持省略或推断类型实参）；使用关联类型的接口仅支持静态分发；`Interface.from` 第二参数支持指向具体值的指针或具体值本身；`T.from` 等转换覆盖整数与浮点。
 - 闭包按值捕获外层局部变量且捕获副本不可变，不支持按引用捕获与捕获变量写回；匿名函数递归通过变量自身名捕获闭包值实现；泛型函数值需显式写出类型实参 `f(T)` 且要求函数有运行时参数；`Allocator.init` 回调需为非捕获函数（不携带 env）。

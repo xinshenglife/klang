@@ -9,10 +9,14 @@ const codegen = @import("codegen.zig");
 const llvm_c = @import("llvm_c.zig");
 const fmt_mod = @import("fmt.zig");
 const mod = @import("mod.zig");
+const semver = @import("semver.zig");
+const registry = @import("registry.zig");
 
 const Io = std.Io;
 
 pub const version = "0.1.0-dev";
+pub var registry_url: ?[]const u8 = null;
+pub var registry_pubkey: ?[]const u8 = null;
 pub const out_dir = ".klang/out";
 const max_file_bytes: usize = 64 * 1024 * 1024;
 
@@ -553,7 +557,191 @@ fn sortFileEntries(items: []lock_mod.FileEntry) void {
 const LoadedRequire = struct {
     module: []const u8,
     version: []const u8,
+    git_url: ?[]const u8 = null,
+    git_ref: ?[]const u8 = null,
 };
+
+fn packageDirExists(arena: std.mem.Allocator, io: Io, cwd_dir: Io.Dir, klang_path: []const u8, module: []const u8, pkg_version: []const u8) !bool {
+    const version_dir = try std.fs.path.join(arena, &.{ klang_path, "pkg", "mod", module, pkg_version });
+    var dir = cwd_dir.openDir(io, version_dir, .{}) catch return false;
+    dir.close(io);
+    return true;
+}
+
+const DownloadJob = struct {
+    module: []const u8,
+    version: []const u8,
+    base_url: []const u8,
+    bundle: ?[]u8 = null,
+    sig: ?[]u8 = null,
+    err: ?[]u8 = null,
+    ok: bool = false,
+};
+
+fn downloadJobFn(job: *DownloadJob, io: Io) void {
+    var err_text: []const u8 = "";
+    job.ok = registry.downloadPackageBytes(std.heap.page_allocator, io, job.base_url, job.module, job.version, &job.bundle, &job.sig, &err_text);
+    if (!job.ok) {
+        job.err = std.heap.page_allocator.dupe(u8, err_text) catch null;
+    }
+}
+
+fn prefetchMissingRequires(
+    arena: std.mem.Allocator,
+    io: Io,
+    cwd_dir: Io.Dir,
+    stderr: *Io.Writer,
+    klang_path: []const u8,
+    requires: []const mod.Require,
+) !bool {
+    var jobs: std.ArrayList(DownloadJob) = .empty;
+    for (requires) |req| {
+        if (try packageDirExists(arena, io, cwd_dir, klang_path, req.module, req.version)) continue;
+        if (req.git_url) |url| {
+            if (!try registry.fetchGitPackage(arena, io, cwd_dir, stderr, klang_path, req.module, req.version, url, req.git_ref)) return false;
+            continue;
+        }
+        if (registry_url) |base| {
+            if (registry_pubkey == null or registry_pubkey.?.len == 0) {
+                try stderr.writeAll("error: KLANG_REGISTRY_PUBKEY must be set to verify registry downloads\n");
+                return false;
+            }
+            try jobs.append(arena, .{ .module = req.module, .version = req.version, .base_url = base });
+        }
+    }
+    if (jobs.items.len == 0) return true;
+    var threads: std.ArrayList(std.Thread) = .empty;
+    for (jobs.items) |*job| {
+        const th = std.Thread.spawn(.{}, downloadJobFn, .{ job, io }) catch {
+            try stderr.writeAll("error: failed to spawn download worker\n");
+            return false;
+        };
+        try threads.append(arena, th);
+    }
+    for (threads.items) |th| th.join();
+    var all_ok = true;
+    for (jobs.items) |*job| {
+        defer {
+            if (job.bundle) |b| std.heap.page_allocator.free(b);
+            if (job.sig) |s| std.heap.page_allocator.free(s);
+            if (job.err) |e| std.heap.page_allocator.free(e);
+        }
+        if (!job.ok) {
+            try stderr.print("error: download failed for '{s}@{s}': {s}\n", .{ job.module, job.version, job.err orelse "unknown error" });
+            all_ok = false;
+            continue;
+        }
+        if (!try registry.validateAndExtract(arena, io, cwd_dir, stderr, klang_path, job.module, job.version, job.bundle.?, job.sig.?, registry_pubkey.?)) {
+            all_ok = false;
+        }
+    }
+    return all_ok;
+}
+
+fn ensurePackageAvailable(
+    arena: std.mem.Allocator,
+    io: Io,
+    cwd_dir: Io.Dir,
+    stderr: *Io.Writer,
+    klang_path: []const u8,
+    item: LoadedRequire,
+) !bool {
+    if (try packageDirExists(arena, io, cwd_dir, klang_path, item.module, item.version)) return true;
+    if (item.git_url) |url| {
+        return registry.fetchGitPackage(arena, io, cwd_dir, stderr, klang_path, item.module, item.version, url, item.git_ref);
+    }
+    if (registry_url) |base| {
+        if (registry_pubkey == null or registry_pubkey.?.len == 0) {
+            try stderr.writeAll("error: KLANG_REGISTRY_PUBKEY must be set to verify registry downloads\n");
+            return false;
+        }
+        return registry.fetchPackageToCache(arena, io, cwd_dir, stderr, klang_path, item.module, item.version, base, registry_pubkey);
+    }
+    try stderr.print("error: missing package '{s}@{s}' in klang_path\n", .{ item.module, item.version });
+    return false;
+}
+
+fn fetchRegistryVersions(
+    arena: std.mem.Allocator,
+    io: Io,
+    stderr: *Io.Writer,
+    base: []const u8,
+    module: []const u8,
+) !?[]const []const u8 {
+    const url = try registry.versionsUrl(arena, base, module);
+    var err_text: []const u8 = "";
+    const text = registry.httpGet(arena, io, url, &err_text) orelse {
+        try stderr.print("error: cannot fetch versions for '{s}': {s}\n", .{ module, err_text });
+        return null;
+    };
+    var versions: std.ArrayList([]const u8) = .empty;
+    var it = std.mem.splitScalar(u8, text, '\n');
+    while (it.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \t\r");
+        if (line.len == 0) continue;
+        try versions.append(arena, try arena.dupe(u8, line));
+    }
+    return try versions.toOwnedSlice(arena);
+}
+
+fn resolveVersionRange(
+    arena: std.mem.Allocator,
+    io: Io,
+    stderr: *Io.Writer,
+    module: []const u8,
+    range: []const u8,
+) !?[]const u8 {
+    if (semver.isExact(range)) return range;
+    const base = registry_url orelse {
+        try stderr.print("error: version range '{s}' for '{s}' requires KLANG_REGISTRY\n", .{ range, module });
+        return null;
+    };
+    const versions = (try fetchRegistryVersions(arena, io, stderr, base, module)) orelse return null;
+    const best = semver.selectBestVersion(range, versions) orelse {
+        try stderr.print("error: no version of '{s}' satisfies '{s}'\n", .{ module, range });
+        return null;
+    };
+    return best;
+}
+
+fn resolveManifestRanges(
+    arena: std.mem.Allocator,
+    io: Io,
+    stderr: *Io.Writer,
+    manifest: mod.Manifest,
+) !?mod.Manifest {
+    var requires: std.ArrayList(mod.Require) = .empty;
+    var changed = false;
+    for (manifest.requires) |req| {
+        const resolved = (try resolveVersionRange(arena, io, stderr, req.module, req.version)) orelse return null;
+        if (!std.mem.eql(u8, resolved, req.version)) changed = true;
+        try requires.append(arena, .{
+            .module = req.module,
+            .version = resolved,
+            .alias = req.alias,
+            .git_url = req.git_url,
+            .git_ref = req.git_ref,
+        });
+    }
+    if (!changed) return manifest;
+    var aliases: std.ArrayList(mod.Alias) = .empty;
+    for (manifest.aliases) |al| {
+        var new_version = al.version;
+        for (manifest.requires, 0..) |req, ri| {
+            if (std.mem.eql(u8, req.module, al.module) and std.mem.eql(u8, req.version, al.version)) {
+                new_version = requires.items[ri].version;
+                break;
+            }
+        }
+        try aliases.append(arena, .{ .name = al.name, .module = al.module, .version = new_version });
+    }
+    return .{
+        .module_path = manifest.module_path,
+        .version = manifest.version,
+        .requires = try requires.toOwnedSlice(arena),
+        .aliases = try aliases.toOwnedSlice(arena),
+    };
+}
 
 fn prepareDependencies(
     arena: std.mem.Allocator,
@@ -575,15 +763,17 @@ fn prepareDependencies(
     try module_map.put(arena, try std.fmt.allocPrint(arena, "{s}@{s}", .{ manifest.module_path, manifest.version }), 0);
     var external_files: std.ArrayList(SourceFile) = .empty;
     var lock_requires: std.ArrayList(lock_mod.LockRequire) = .empty;
+    if (!try prefetchMissingRequires(arena, io, cwd_dir, stderr, klang_path, manifest.requires)) return null;
     var queue: std.ArrayList(LoadedRequire) = .empty;
     for (manifest.requires) |req| {
-        try queue.append(arena, .{ .module = req.module, .version = req.version });
+        try queue.append(arena, .{ .module = req.module, .version = req.version, .git_url = req.git_url, .git_ref = req.git_ref });
     }
     var qi: usize = 0;
     while (qi < queue.items.len) : (qi += 1) {
         const item = queue.items[qi];
         const mod_key = try std.fmt.allocPrint(arena, "{s}@{s}", .{ item.module, item.version });
         if (module_map.contains(mod_key)) continue;
+        if (!try ensurePackageAvailable(arena, io, cwd_dir, stderr, klang_path, item)) return null;
         const version_dir = try std.fs.path.join(arena, &.{ klang_path, "pkg", "mod", item.module, item.version });
         var dir = cwd_dir.openDir(io, version_dir, .{ .iterate = true }) catch |err| switch (err) {
             error.FileNotFound => {
@@ -623,7 +813,7 @@ fn prepareDependencies(
             .aliases = dep_manifest.aliases,
         });
         for (dep_manifest.requires) |req| {
-            try queue.append(arena, .{ .module = req.module, .version = req.version });
+            try queue.append(arena, .{ .module = req.module, .version = req.version, .git_url = req.git_url, .git_ref = req.git_ref });
         }
 
         var hash_entries: std.ArrayList(lock_mod.FileEntry) = .empty;
@@ -1392,7 +1582,8 @@ pub fn modTidy(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, stderr: *Io
         .requires = kept_requires.items,
         .aliases = kept_aliases.items,
     };
-    const rendered = try mod.render(arena, new_manifest);
+    const resolved_manifest = (try resolveManifestRanges(arena, io, stderr, new_manifest)) orelse return 1;
+    const rendered = try mod.render(arena, resolved_manifest);
     const old_source = (try readFile(io, cwd_dir, "klang.mod", arena)) orelse "";
     if (!std.mem.eql(u8, old_source, rendered)) {
         cwd_dir.writeFile(io, .{ .sub_path = "klang.mod", .data = rendered }) catch |err| {
@@ -1400,7 +1591,7 @@ pub fn modTidy(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, stderr: *Io
             return 1;
         };
     }
-    const deps = (try prepareDependencies(arena, io, cwd_dir, stderr, new_manifest, klang_path, true)) orelse return 1;
+    const deps = (try prepareDependencies(arena, io, cwd_dir, stderr, resolved_manifest, klang_path, true)) orelse return 1;
     _ = deps;
     return 0;
 }
@@ -1412,7 +1603,16 @@ pub fn get(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, stderr: *Io.Wri
         error.Reported => return 1,
         else => return err,
     };
-    _ = (try prepareDependencies(arena, io, cwd_dir, stderr, manifest, klang_path, true)) orelse return 1;
+    const resolved_manifest = (try resolveManifestRanges(arena, io, stderr, manifest)) orelse return 1;
+    const rendered = try mod.render(arena, resolved_manifest);
+    const old_source = (try readFile(io, cwd_dir, "klang.mod", arena)) orelse "";
+    if (!std.mem.eql(u8, old_source, rendered)) {
+        cwd_dir.writeFile(io, .{ .sub_path = "klang.mod", .data = rendered }) catch |err| {
+            try stderr.print("error: cannot write 'klang.mod': {s}\n", .{@errorName(err)});
+            return 1;
+        };
+    }
+    _ = (try prepareDependencies(arena, io, cwd_dir, stderr, resolved_manifest, klang_path, true)) orelse return 1;
     return 0;
 }
 
@@ -1431,18 +1631,31 @@ pub fn getPackage(
         return 2;
     };
     const module = spec[0..at];
-    const pkg_version = spec[at + 1 ..];
-    if (module.len == 0 or pkg_version.len == 0) {
+    const requested_version = spec[at + 1 ..];
+    if (module.len == 0 or requested_version.len == 0) {
         try stderr.print("error: invalid package spec '{s}' (expected <module>@<version>)\n", .{spec});
         return 2;
     }
+    const pkg_version = (try resolveVersionRange(arena, io, stderr, module, requested_version)) orelse return 1;
     const cwd_dir = Io.Dir.cwd();
     const version_dir = try std.fs.path.join(arena, &.{ klang_path, "pkg", "mod", module, pkg_version });
-    var pkg_dir = cwd_dir.openDir(io, version_dir, .{ .iterate = true }) catch {
-        try stderr.print("error: missing package '{s}@{s}' in klang_path\n", .{ module, pkg_version });
-        return 1;
+    const pkg_exists = blk: {
+        var d = cwd_dir.openDir(io, version_dir, .{ .iterate = true }) catch break :blk false;
+        d.close(io);
+        break :blk true;
     };
-    pkg_dir.close(io);
+    if (!pkg_exists) {
+        if (registry_url) |base| {
+            if (registry_pubkey == null or registry_pubkey.?.len == 0) {
+                try stderr.writeAll("error: KLANG_REGISTRY_PUBKEY must be set to verify registry downloads\n");
+                return 1;
+            }
+            if (!try registry.fetchPackageToCache(arena, io, cwd_dir, stderr, klang_path, module, pkg_version, base, registry_pubkey)) return 1;
+        } else {
+            try stderr.print("error: missing package '{s}@{s}' in klang_path\n", .{ module, pkg_version });
+            return 1;
+        }
+    }
     const pkg_manifest_source = cwd_dir.readFileAlloc(io, try std.fs.path.join(arena, &.{ version_dir, "klang.mod" }), arena, .limited(max_file_bytes)) catch {
         try stderr.print("error: missing klang.mod in package '{s}@{s}'\n", .{ module, pkg_version });
         return 1;

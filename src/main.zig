@@ -10,6 +10,8 @@ test {
     _ = @import("mod.zig");
     _ = @import("lock.zig");
     _ = @import("packages.zig");
+    _ = @import("semver.zig");
+    _ = @import("registry.zig");
     _ = @import("driver.zig");
 }
 
@@ -91,6 +93,12 @@ pub fn main(init: std.process.Init) !void {
         std.debug.print("error: cannot resolve klang_path: {s}\n", .{@errorName(err)});
         std.process.exit(1);
     };
+    if (init.environ_map.get("KLANG_REGISTRY")) |v| {
+        if (v.len > 0) driver.registry_url = v;
+    }
+    if (init.environ_map.get("KLANG_REGISTRY_PUBKEY")) |v| {
+        if (v.len > 0) driver.registry_pubkey = v;
+    }
 
     var stdout_buffer: [4096]u8 = undefined;
     var stdout_file_writer: Io.File.Writer = .init(.stdout(), io, &stdout_buffer);
