@@ -5201,7 +5201,7 @@ test "e2e: interface value construction and dynamic Self dispatch" {
         \\}
         \\
     ;
-    try expectBuildError(arena, &tmp, nested_self, "nested 'Self'");
+    try expectRunOutput(arena, &tmp, nested_self, "1\n");
 }
 
 test "e2e: build.klang directives and extra executables" {
@@ -8375,4 +8375,200 @@ test "e2e: comptime defer cleanup" {
         \\
     ;
     try expectBuildError(arena, &tmp, boom, "division by zero in comptime expression");
+}
+
+test "e2e: generic inference static methods and nested Self dispatch" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\const MyErr = error{Bad}
+        \\interface Nested {
+        \\    fn get(self: Self) i32
+        \\    fn opt(self: Self) Optional(Self)
+        \\    fn arr(self: Self) [2]Self
+        \\    fn res(self: Self) Result(Self, MyErr)
+        \\    fn map(self: Self, f: fn(Self) Self) Self
+        \\    fn reverse(self: Self, items: []Self) []Self
+        \\}
+        \\interface Source {
+        \\    type Item
+        \\    fn next(self: *const Self) Optional(Self.Item)
+        \\}
+        \\const X = struct {
+        \\    pub v: i32,
+        \\}
+        \\fn (self: X) get() i32 {
+        \\    return self.v
+        \\}
+        \\fn (self: X) opt() Optional(X) {
+        \\    return .{ .some = X{ .v = self.v + 1 } }
+        \\}
+        \\fn (self: X) arr() [2]X {
+        \\    return .{ X{ .v = self.v }, X{ .v = self.v + 2 } }
+        \\}
+        \\fn (self: X) res() Result(X, MyErr) {
+        \\    return .{ .ok = X{ .v = self.v + 5 } }
+        \\}
+        \\fn (self: X) map(f: fn(X) X) X {
+        \\    return f(self)
+        \\}
+        \\fn (self: X) reverse(items: []X) []X {
+        \\    return items
+        \\}
+        \\fn (self: *const X) next() Optional(i32) {
+        \\    return .{ .some = self.v }
+        \\}
+        \\fn first(comptime S: type where S: Source, s: *const S) Self.Item {
+        \\    const v = s.next()
+        \\    switch (v) {
+        \\        .some => |x| {
+        \\            return x
+        \\        },
+        \\        .none => {
+        \\            return 0
+        \\        },
+        \\    }
+        \\}
+        \\const Box = struct(comptime T: type) {
+        \\    value: T,
+        \\}
+        \\fn Box.single(comptime T: type, v: T) Box(T) {
+        \\    return Box(T){ .value = v }
+        \\}
+        \\const Math = struct {
+        \\    n: i32,
+        \\}
+        \\fn Math.twice(comptime T: type, v: T) T {
+        \\    return v + v
+        \\}
+        \\comptime fn Math.double(v: i32) i32 {
+        \\    return v * 2
+        \\}
+        \\fn add(comptime T: type, a: T, b: T) T {
+        \\    return a + b
+        \\}
+        \\fn bump(x: Nested) Nested {
+        \\    const v = x.get()
+        \\    return Nested.from(X, X{ .v = v + 10 })
+        \\}
+        \\fn main() void {
+        \\    const n: Nested = Nested.from(X, X{ .v = 3 })
+        \\    const o = n.opt()
+        \\    switch (o) {
+        \\        .some => |v| {
+        \\            std.io.println(v.get())
+        \\        },
+        \\        .none => {
+        \\            std.io.println(0)
+        \\        },
+        \\    }
+        \\    const a = n.arr()
+        \\    std.io.println(a[0].get())
+        \\    std.io.println(a[1].get())
+        \\    const r = n.res()
+        \\    switch (r) {
+        \\        .ok => |v| {
+        \\            std.io.println(v.get())
+        \\        },
+        \\        .err => |e| {
+        \\            std.io.println(e)
+        \\        },
+        \\    }
+        \\    const m = n.map(bump)
+        \\    std.io.println(m.get())
+        \\    const items: [2]Nested = .{ Nested.from(X, X{ .v = 7 }), Nested.from(X, X{ .v = 8 }) }
+        \\    const rev = n.reverse(items)
+        \\    for rev as it: Nested {
+        \\        std.io.println(it.get())
+        \\    }
+        \\    const x = X{ .v = 42 }
+        \\    std.io.println(first(X, &x))
+        \\    const b = Box.single(i32, 5)
+        \\    std.io.println(b.value)
+        \\    const b2 = Box{ .value = 9 }
+        \\    std.io.println(b2.value)
+        \\    std.io.println(Math.twice(21))
+        \\    std.io.println(comptime Math.double(21))
+        \\    std.io.println(add(2, 3))
+        \\}
+        \\
+    ;
+    try expectRunOutput(arena, &tmp, src, "4\n3\n5\n8\n13\n7\n8\n42\n5\n9\n42\n42\n5\n");
+
+    const conflict =
+        \\fn same(comptime T: type, a: T, b: T) T {
+        \\    return a
+        \\}
+        \\fn main() void {
+        \\    std.io.println(same(1, "x"))
+        \\}
+        \\
+    ;
+    try expectBuildError(arena, &tmp, conflict, "conflicting inferred types for 'T'");
+
+    const no_infer =
+        \\fn make(comptime T: type, n: i32) T {
+        \\    return undefined
+        \\}
+        \\fn main() void {
+        \\    const v: i32 = make(1)
+        \\    std.io.println(v)
+        \\}
+        \\
+    ;
+    try expectBuildError(arena, &tmp, no_infer, "cannot infer type argument for 'T'");
+
+    const generic_static_needs_comptime =
+        \\const Box = struct(comptime T: type) {
+        \\    value: T,
+        \\}
+        \\fn Box.bad(v: i32) i32 {
+        \\    return v
+        \\}
+        \\fn main() void {
+        \\    std.io.println(Box.bad(1))
+        \\}
+        \\
+    ;
+    try expectBuildError(arena, &tmp, generic_static_needs_comptime, "requires comptime parameters");
+
+    const runtime_comptime_static =
+        \\const Math = struct {
+        \\    n: i32,
+        \\}
+        \\comptime fn Math.double(v: i32) i32 {
+        \\    return v * 2
+        \\}
+        \\fn main() void {
+        \\    std.io.println(Math.double(21))
+        \\}
+        \\
+    ;
+    try expectBuildError(arena, &tmp, runtime_comptime_static, "can only be called in comptime context");
+
+    const unbound_assoc =
+        \\interface Source {
+        \\    type Item
+        \\    fn next(self: *const Self) i32
+        \\}
+        \\const Counter = struct {
+        \\    n: i32,
+        \\}
+        \\fn (self: *const Counter) next() i32 {
+        \\    return self.n
+        \\}
+        \\fn first(comptime S: type where S: Source, s: *const S) Self.Item {
+        \\    return s.next()
+        \\}
+        \\fn main() void {
+        \\    const c = Counter{ .n = 1 }
+        \\    std.io.println(first(Counter, &c))
+        \\}
+        \\
+    ;
+    try expectBuildError(arena, &tmp, unbound_assoc, "associated type 'Self.Item' is not determined");
 }

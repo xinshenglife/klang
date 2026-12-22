@@ -26,6 +26,8 @@ pub const StructInfo = struct {
     is_pub: bool = false,
     display_name: ?[]const u8 = null,
     generic_desc: ?[]const u8 = null,
+    generic_origin: ?[]const u8 = null,
+    generic_args: []const ComptimeArg = &.{},
 };
 
 pub const ErrorSetInfo = struct {
@@ -119,6 +121,8 @@ pub const InterfaceInfo = struct {
     assoc_types: []const []const u8 = &.{},
     assoc_bindings: []const AssocBinding = &.{},
     base_iface: ?*const InterfaceInfo = null,
+    generic_origin: ?[]const u8 = null,
+    generic_args: []const ComptimeArg = &.{},
 };
 
 pub const AssocType = struct {
@@ -159,6 +163,7 @@ pub const GenericFuncInfo = struct {
     loc: ast.Loc,
     file_id: u32 = 0,
     is_pub: bool = false,
+    is_static: bool = false,
 };
 
 pub const Specialization = struct {
@@ -329,6 +334,7 @@ fn isPrintableValue(t: Type) bool {
 pub const CallTarget = union(enum) {
     user: []const u8,
     static_method: []const u8,
+    generic_static: struct { symbol: []const u8, skip: usize },
     inline_asm: struct {
         template: []const u8,
         constraints: []const u8 = "\"\"",
@@ -566,6 +572,11 @@ const EvalFlow = union(enum) {
     cont,
 };
 
+const GenericSelfCtx = struct {
+    self_ty: Type,
+    assoc: []const AssocBinding = &.{},
+};
+
 fn parseComptimeIntText(raw_in: []const u8) !i128 {
     if (raw_in.len == 0) return error.InvalidCharacter;
     if (raw_in[0] == '-') {
@@ -668,11 +679,15 @@ pub const Sema = struct {
     generic_iface_instances: std.StringHashMapUnmanaged(Type) = .empty,
     type_subst_frames: std.ArrayList(TypeSubstFrame) = .empty,
     next_gstruct_id: usize = 0,
+    next_infer_id: usize = 0,
     next_giface_id: usize = 0,
     next_biface_id: usize = 0,
     current_iface: ?*const InterfaceInfo = null,
     comptime_funcs: std.StringHashMapUnmanaged(ComptimeFuncInfo) = .empty,
     static_methods: std.StringHashMapUnmanaged(usize) = .empty,
+    generic_static_methods: std.StringHashMapUnmanaged(usize) = .empty,
+    generic_self_ctxs: std.StringHashMapUnmanaged(GenericSelfCtx) = .empty,
+    current_generic_self: ?GenericSelfCtx = null,
     next_static_id: usize = 0,
 
     fn fail(self: *Sema, loc: ast.Loc, comptime fmt: []const u8, args: anytype) error{ Semantic, OutOfMemory } {
@@ -855,17 +870,27 @@ pub const Sema = struct {
                 }
                 if (std.mem.eql(u8, name, "Self")) {
                     if (self.allow_self_type) return .self_t;
+                    if (self.current_generic_self) |ctx| return ctx.self_ty;
                     return self.fail(n.loc, "unknown type '{s}'", .{name});
                 }
-                if (self.allow_self_type and std.mem.startsWith(u8, name, "Self.")) {
+                if (std.mem.startsWith(u8, name, "Self.")) {
                     const assoc_name = name[5..];
-                    const iface = self.current_iface orelse return self.fail(n.loc, "unknown type '{s}'", .{name});
-                    for (iface.assoc_types) |at| {
-                        if (std.mem.eql(u8, at, assoc_name)) {
-                            return .{ .assoc_t = .{ .iface = iface, .name = at } };
+                    if (self.allow_self_type) {
+                        const iface = self.current_iface orelse return self.fail(n.loc, "unknown type '{s}'", .{name});
+                        for (iface.assoc_types) |at| {
+                            if (std.mem.eql(u8, at, assoc_name)) {
+                                return .{ .assoc_t = .{ .iface = iface, .name = at } };
+                            }
                         }
+                        return self.fail(n.loc, "interface '{s}' has no associated type '{s}'", .{ iface.name, assoc_name });
                     }
-                    return self.fail(n.loc, "interface '{s}' has no associated type '{s}'", .{ iface.name, assoc_name });
+                    if (self.current_generic_self) |ctx| {
+                        for (ctx.assoc) |b| {
+                            if (std.mem.eql(u8, b.name, assoc_name)) return b.ty;
+                        }
+                        return self.fail(n.loc, "associated type 'Self.{s}' is not determined by the interface methods", .{assoc_name});
+                    }
+                    return self.fail(n.loc, "unknown type '{s}'", .{name});
                 }
                 if (std.mem.eql(u8, name, "void")) return .void;
                 if (std.mem.eql(u8, name, "bool")) return .bool_t;
@@ -1306,7 +1331,16 @@ pub const Sema = struct {
         const mangled = try std.fmt.allocPrint(self.allocator, "__klang.gstruct.{d}", .{self.next_gstruct_id});
         self.next_gstruct_id += 1;
         const info = try self.allocator.create(StructInfo);
-        info.* = .{ .name = mangled, .loc = loc, .file_id = decl.file_id, .is_pub = decl.is_pub, .display_name = name, .generic_desc = key };
+        info.* = .{
+            .name = mangled,
+            .loc = loc,
+            .file_id = decl.file_id,
+            .is_pub = decl.is_pub,
+            .display_name = name,
+            .generic_desc = key,
+            .generic_origin = name,
+            .generic_args = args,
+        };
         try self.struct_infos.append(self.allocator, info);
         const ty = Type{ .struct_t = info };
         try self.generic_struct_instances.put(self.allocator, key, ty);
@@ -1341,7 +1375,16 @@ pub const Sema = struct {
         const mangled = try std.fmt.allocPrint(self.allocator, "__klang.giface.{d}", .{self.next_giface_id});
         self.next_giface_id += 1;
         const info = try self.allocator.create(InterfaceInfo);
-        info.* = .{ .name = mangled, .loc = loc, .file_id = decl.file_id, .is_pub = decl.is_pub, .display_name = key, .assoc_types = decl.assoc_types };
+        info.* = .{
+            .name = mangled,
+            .loc = loc,
+            .file_id = decl.file_id,
+            .is_pub = decl.is_pub,
+            .display_name = key,
+            .assoc_types = decl.assoc_types,
+            .generic_origin = name,
+            .generic_args = args,
+        };
         try self.iface_infos.append(self.allocator, info);
         const ty = Type{ .interface_t = info };
         try self.generic_iface_instances.put(self.allocator, key, ty);
@@ -1352,6 +1395,76 @@ pub const Sema = struct {
         self.current_file_id = prev_file;
         self.popTypeSubst();
         return ty;
+    }
+
+    fn buildGenericTypeParams(self: *Sema, func: *const ast.Func, comptime_count: usize) error{ Semantic, OutOfMemory }![]GenericTypeParam {
+        var tps = try self.allocator.alloc(GenericTypeParam, comptime_count);
+        for (func.params, 0..) |p, pi| {
+            if (pi < comptime_count) {
+                if (!p.is_comptime) {
+                    return self.fail(p.loc, "comptime parameters must appear before runtime parameters", .{});
+                }
+                if (p.ty == .type_kw) {
+                    var iface_ptr: ?*const InterfaceInfo = null;
+                    var constraint_generic: ?[]const u8 = null;
+                    if (p.constraint) |cname| {
+                        if (!self.typeVisible(cname)) {
+                            return self.fail(p.loc, "interface '{s}' is private to its file", .{cname});
+                        }
+                        if (p.constraint_args.len > 0) {
+                            const gdecl = self.generic_interfaces.get(cname) orelse {
+                                if (self.types.get(cname) != null) {
+                                    return self.fail(p.loc, "where constraint '{s}' is not a generic interface", .{cname});
+                                }
+                                return self.fail(p.loc, "unknown generic interface '{s}' in where constraint", .{cname});
+                            };
+                            if (p.constraint_args.len != gdecl.type_params.len) {
+                                return self.fail(p.loc, "generic interface '{s}' expects {d} type argument(s), found {d}", .{ cname, gdecl.type_params.len, p.constraint_args.len });
+                            }
+                            constraint_generic = cname;
+                        } else {
+                            const ct = self.types.get(cname) orelse {
+                                return self.fail(p.loc, "unknown interface '{s}' in where constraint", .{cname});
+                            };
+                            if (ct != .interface_t) {
+                                return self.fail(p.loc, "where constraint '{s}' is not an interface", .{cname});
+                            }
+                            iface_ptr = ct.interface_t;
+                        }
+                    }
+                    tps[pi] = .{
+                        .name = p.name,
+                        .kind = .type_param,
+                        .constraint = iface_ptr,
+                        .constraint_generic = constraint_generic,
+                        .constraint_args_ast = p.constraint_args,
+                    };
+                } else {
+                    if (p.constraint != null) {
+                        return self.fail(p.loc, "'where' constraint requires a type parameter", .{});
+                    }
+                    var refers_to_type_param = false;
+                    if (p.ty == .named) {
+                        for (tps[0..pi]) |prev| {
+                            if (prev.kind == .type_param and std.mem.eql(u8, prev.name, p.ty.named.name)) {
+                                refers_to_type_param = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (refers_to_type_param) {
+                        tps[pi] = .{ .name = p.name, .kind = .value_param, .value_ty_expr = p.ty };
+                    } else {
+                        const vt = try self.resolveType(p.ty);
+                        if (vt == .void) return self.fail(p.loc, "comptime parameter '{s}' cannot have type 'void'", .{p.name});
+                        tps[pi] = .{ .name = p.name, .kind = .value_param, .value_ty = vt };
+                    }
+                }
+            } else if (p.is_comptime) {
+                return self.fail(p.loc, "comptime parameters must appear before runtime parameters", .{});
+            }
+        }
+        return tps;
     }
 
     pub fn check(self: *Sema, program: *const ast.Program) error{ Semantic, OutOfMemory }!void {
@@ -1515,31 +1628,77 @@ pub const Sema = struct {
                 continue;
             }
             if (func.static_owner) |owner_name| {
-                if (func.is_comptime) {
-                    return self.fail(func.loc, "static method '{s}' cannot be comptime", .{func.name});
-                }
                 if (func.is_method) {
                     return self.fail(func.loc, "invalid static method declaration '{s}'", .{func.name});
                 }
-                const owner_ty = self.lookupTypeByName(owner_name) orelse {
+                const is_generic_owner = self.generic_structs.contains(owner_name);
+                const owner_ty: ?Type = if (self.types.get(owner_name)) |t| blk: {
+                    if (!self.typeVisible(owner_name)) {
+                        return self.fail(func.loc, "type '{s}' is private to its file", .{owner_name});
+                    }
+                    if (t != .struct_t) {
+                        return self.fail(func.loc, "static method owner '{s}' is not a struct", .{owner_name});
+                    }
+                    break :blk t;
+                } else null;
+                if (owner_ty == null and !is_generic_owner) {
                     return self.fail(func.loc, "unknown type '{s}' for static method '{s}'", .{ owner_name, func.name });
+                }
+                const key = if (owner_ty) |ot|
+                    try std.fmt.allocPrint(self.allocator, "{s}.{s}", .{ ot.struct_t.name, func.name })
+                else
+                    try std.fmt.allocPrint(self.allocator, "{s}.{s}", .{ owner_name, func.name });
+                if (func.is_comptime) {
+                    if (self.comptime_funcs.contains(key)) {
+                        return self.fail(func.loc, "duplicate static method '{s}'", .{func.name});
+                    }
+                    for (func.params) |*param| {
+                        if (param.is_comptime) {
+                            return self.fail(param.loc, "comptime function parameters cannot be comptime", .{});
+                        }
+                        const pty = try self.resolveType(param.ty);
+                        if (pty == .void) return self.fail(param.loc, "parameter '{s}' cannot have type 'void'", .{param.name});
+                    }
+                    _ = try self.resolveType(func.return_type);
+                    try self.comptime_funcs.put(self.allocator, key, .{
+                        .ast = func,
+                        .file_id = func.file_id,
+                        .is_pub = func.is_pub,
+                    });
+                    continue;
+                }
+                var comptime_count: usize = 0;
+                for (func.params) |p| {
+                    if (p.is_comptime) comptime_count += 1;
+                }
+                if (comptime_count > 0) {
+                    if (self.generic_static_methods.contains(key)) {
+                        return self.fail(func.loc, "duplicate static method '{s}'", .{func.name});
+                    }
+                    const tps = try self.buildGenericTypeParams(func, comptime_count);
+                    const gi = self.generic_funcs.items.len;
+                    try self.generic_funcs.append(self.allocator, .{
+                        .name = key,
+                        .ast = func,
+                        .type_params = tps,
+                        .runtime_param_count = func.params.len - comptime_count,
+                        .loc = func.loc,
+                        .file_id = func.file_id,
+                        .is_pub = func.is_pub,
+                        .is_static = true,
+                    });
+                    try self.generic_static_methods.put(self.allocator, key, gi);
+                    continue;
+                }
+                const ot = owner_ty orelse {
+                    return self.fail(func.loc, "static method '{s}' on generic struct '{s}' requires comptime parameters", .{ func.name, owner_name });
                 };
-                if (!self.typeVisible(owner_name)) {
-                    return self.fail(func.loc, "type '{s}' is private to its file", .{owner_name});
-                }
-                if (owner_ty != .struct_t) {
-                    return self.fail(func.loc, "static method owner '{s}' is not a struct", .{owner_name});
-                }
-                const key = try std.fmt.allocPrint(self.allocator, "{s}.{s}", .{ owner_ty.struct_t.name, func.name });
                 if (self.static_methods.contains(key)) {
-                    return self.fail(func.loc, "duplicate static method '{s}' on struct '{s}'", .{ func.name, owner_ty.struct_t.display_name orelse owner_ty.struct_t.name });
+                    return self.fail(func.loc, "duplicate static method '{s}' on struct '{s}'", .{ func.name, ot.struct_t.display_name orelse ot.struct_t.name });
                 }
                 const ret = try self.resolveType(func.return_type);
                 var param_types = try self.allocator.alloc(Type, func.params.len);
                 for (func.params, 0..) |*param, i| {
-                    if (param.is_comptime) {
-                        return self.fail(param.loc, "static method parameters cannot be comptime", .{});
-                    }
                     const pty = try self.resolveType(param.ty);
                     if (pty == .void) {
                         return self.fail(param.loc, "parameter '{s}' cannot have type 'void'", .{param.name});
@@ -1617,72 +1776,7 @@ pub const Sema = struct {
                 if (self.comptime_funcs.contains(func.name)) {
                     return self.fail(func.loc, "duplicate function '{s}'", .{func.name});
                 }
-                var tps = try self.allocator.alloc(GenericTypeParam, comptime_count);
-                for (func.params, 0..) |p, pi| {
-                    if (pi < comptime_count) {
-                        if (!p.is_comptime) {
-                            return self.fail(p.loc, "comptime parameters must appear before runtime parameters", .{});
-                        }
-                        if (p.ty == .type_kw) {
-                            var iface_ptr: ?*const InterfaceInfo = null;
-                            var constraint_generic: ?[]const u8 = null;
-                            if (p.constraint) |cname| {
-                                if (!self.typeVisible(cname)) {
-                                    return self.fail(p.loc, "interface '{s}' is private to its file", .{cname});
-                                }
-                                if (p.constraint_args.len > 0) {
-                                    const gdecl = self.generic_interfaces.get(cname) orelse {
-                                        if (self.types.get(cname) != null) {
-                                            return self.fail(p.loc, "where constraint '{s}' is not a generic interface", .{cname});
-                                        }
-                                        return self.fail(p.loc, "unknown generic interface '{s}' in where constraint", .{cname});
-                                    };
-                                    if (p.constraint_args.len != gdecl.type_params.len) {
-                                        return self.fail(p.loc, "generic interface '{s}' expects {d} type argument(s), found {d}", .{ cname, gdecl.type_params.len, p.constraint_args.len });
-                                    }
-                                    constraint_generic = cname;
-                                } else {
-                                    const ct = self.types.get(cname) orelse {
-                                        return self.fail(p.loc, "unknown interface '{s}' in where constraint", .{cname});
-                                    };
-                                    if (ct != .interface_t) {
-                                        return self.fail(p.loc, "where constraint '{s}' is not an interface", .{cname});
-                                    }
-                                    iface_ptr = ct.interface_t;
-                                }
-                            }
-                            tps[pi] = .{
-                                .name = p.name,
-                                .kind = .type_param,
-                                .constraint = iface_ptr,
-                                .constraint_generic = constraint_generic,
-                                .constraint_args_ast = p.constraint_args,
-                            };
-                        } else {
-                            if (p.constraint != null) {
-                                return self.fail(p.loc, "'where' constraint requires a type parameter", .{});
-                            }
-                            var refers_to_type_param = false;
-                            if (p.ty == .named) {
-                                for (tps[0..pi]) |prev| {
-                                    if (prev.kind == .type_param and std.mem.eql(u8, prev.name, p.ty.named.name)) {
-                                        refers_to_type_param = true;
-                                        break;
-                                    }
-                                }
-                            }
-                            if (refers_to_type_param) {
-                                tps[pi] = .{ .name = p.name, .kind = .value_param, .value_ty_expr = p.ty };
-                            } else {
-                                const vt = try self.resolveType(p.ty);
-                                if (vt == .void) return self.fail(p.loc, "comptime parameter '{s}' cannot have type 'void'", .{p.name});
-                                tps[pi] = .{ .name = p.name, .kind = .value_param, .value_ty = vt };
-                            }
-                        }
-                    } else if (p.is_comptime) {
-                        return self.fail(p.loc, "comptime parameters must appear before runtime parameters", .{});
-                    }
-                }
+                const tps = try self.buildGenericTypeParams(func, comptime_count);
                 try self.generic_funcs.append(self.allocator, .{
                     .name = func.name,
                     .ast = func,
@@ -1778,6 +1872,11 @@ pub const Sema = struct {
         const ret_ty = self.funcs.items[func_index].ret;
         self.current_ret = ret_ty;
         self.loop_depth = 0;
+        const prev_ctx = self.current_generic_self;
+        if (self.generic_self_ctxs.get(self.funcs.items[func_index].symbol)) |ctx| {
+            self.current_generic_self = ctx;
+        }
+        defer self.current_generic_self = prev_ctx;
         try self.pushScope();
         for (func.params) |*param| {
             const pty = self.checked.param_types.get(param) orelse {
@@ -2703,6 +2802,38 @@ pub const Sema = struct {
     fn checkComposite(self: *Sema, expr: *const ast.Expr, expected: ?Type) error{ Semantic, OutOfMemory }!Type {
         const comp = expr.kind.composite;
         if (comp.type_name) |tn| {
+            if (self.generic_structs.get(tn)) |decl| {
+                var bindings: std.StringHashMapUnmanaged(Type) = .empty;
+                defer bindings.deinit(self.allocator);
+                for (comp.entries) |entry| {
+                    const fname = entry.name orelse return self.fail(entry.loc, "generic struct literal requires field names", .{});
+                    var fdecl: ?*const ast.FieldDecl = null;
+                    for (decl.fields) |*fd| {
+                        if (std.mem.eql(u8, fd.name, fname)) {
+                            fdecl = fd;
+                            break;
+                        }
+                    }
+                    const fd = fdecl orelse return self.fail(entry.loc, "struct '{s}' has no field '{s}'", .{ tn, fname });
+                    const v = entry.value orelse return self.fail(entry.loc, "field '{s}' is missing a value", .{fname});
+                    const actual = try self.checkExpr(v, null);
+                    try self.inferGenericTypeFromExpr(fd.ty, actual, decl.type_params, &bindings, entry.loc);
+                }
+                var gargs = try self.allocator.alloc(ComptimeArg, decl.type_params.len);
+                for (decl.type_params, 0..) |tp, pi| {
+                    if (tp.ty == .type_kw) {
+                        const ty = bindings.get(tp.name) orelse {
+                            return self.fail(expr.loc, "cannot infer type argument for '{s}' in '{s}' literal", .{ tp.name, tn });
+                        };
+                        gargs[pi] = .{ .type_arg = ty };
+                    } else {
+                        return self.fail(expr.loc, "cannot infer comptime value argument for '{s}' in '{s}' literal", .{ tp.name, tn });
+                    }
+                }
+                const named = try self.instantiateGenericStruct(tn, gargs, expr.loc);
+                try self.checkStructLiteral(expr.loc, named.struct_t, comp.entries);
+                return named;
+            }
             const named = self.types.get(tn) orelse return self.fail(expr.loc, "unknown type '{s}'", .{tn});
             if (named != .struct_t) {
                 const d = try self.typeDesc(named);
@@ -3308,26 +3439,231 @@ pub const Sema = struct {
         return f.ret;
     }
 
+    fn findGenericTypeParam(params: []const ast.Param, name: []const u8) ?usize {
+        for (params, 0..) |p, i| {
+            if (p.ty == .type_kw and std.mem.eql(u8, p.name, name)) return i;
+        }
+        return null;
+    }
+
+    fn bindInferredTypeArg(self: *Sema, params: []const ast.Param, bindings: *std.StringHashMapUnmanaged(Type), name: []const u8, actual: Type, loc: ast.Loc) error{ Semantic, OutOfMemory }!void {
+        if (findGenericTypeParam(params, name) == null) return;
+        if (bindings.get(name)) |existing| {
+            if (!existing.eql(actual)) {
+                const d1 = try self.typeDesc(existing);
+                const d2 = try self.typeDesc(actual);
+                return self.fail(loc, "conflicting inferred types for '{s}': '{s}' and '{s}'", .{ name, d1, d2 });
+            }
+            return;
+        }
+        try bindings.put(self.allocator, name, actual);
+    }
+
+    fn inferGenericTypeFromExpr(self: *Sema, te: ast.TypeExpr, actual: Type, params: []const ast.Param, bindings: *std.StringHashMapUnmanaged(Type), loc: ast.Loc) error{ Semantic, OutOfMemory }!void {
+        switch (te) {
+            .named => |n| try self.bindInferredTypeArg(params, bindings, n.name, actual, loc),
+            .slice => |s| switch (actual) {
+                .slice => |sl| try self.inferGenericTypeFromExpr(s.elem.*, sl.elem.*, params, bindings, loc),
+                .str => try self.inferGenericTypeFromExpr(s.elem.*, .{ .int = .{ .signed = false, .bits = 8 } }, params, bindings, loc),
+                else => {},
+            },
+            .array => |a| switch (actual) {
+                .array => |ar| try self.inferGenericTypeFromExpr(a.elem.*, ar.elem.*, params, bindings, loc),
+                else => {},
+            },
+            .pointer => |p| switch (actual) {
+                .pointer => |pt| try self.inferGenericTypeFromExpr(p.elem.*, pt.elem.*, params, bindings, loc),
+                else => {},
+            },
+            .generic => |g| {
+                if (std.mem.eql(u8, g.name, "Optional")) {
+                    if (actual == .optional_t and g.args.len == 1) {
+                        try self.inferGenericTypeFromExpr(g.args[0].*, actual.optional_t.payload.*, params, bindings, loc);
+                    }
+                } else if (std.mem.eql(u8, g.name, "Result")) {
+                    if (actual == .result_t and g.args.len == 2) {
+                        try self.inferGenericTypeFromExpr(g.args[0].*, actual.result_t.ok.*, params, bindings, loc);
+                        try self.inferGenericTypeFromExpr(g.args[1].*, actual.result_t.err.*, params, bindings, loc);
+                    }
+                } else if (actual == .struct_t) {
+                    const si = actual.struct_t;
+                    if (si.generic_origin) |origin| {
+                        if (std.mem.eql(u8, origin, g.name) and si.generic_args.len == g.args.len) {
+                            for (g.args, si.generic_args) |ga, inst| {
+                                if (inst == .type_arg) try self.inferGenericTypeFromExpr(ga.*, inst.type_arg, params, bindings, loc);
+                            }
+                        }
+                    }
+                } else if (actual == .interface_t) {
+                    const ii = actual.interface_t.base_iface orelse actual.interface_t;
+                    if (ii.generic_origin) |origin| {
+                        if (std.mem.eql(u8, origin, g.name) and ii.generic_args.len == g.args.len) {
+                            for (g.args, ii.generic_args) |ga, inst| {
+                                if (inst == .type_arg) try self.inferGenericTypeFromExpr(ga.*, inst.type_arg, params, bindings, loc);
+                            }
+                        }
+                    }
+                }
+            },
+            .tuple => |t| {
+                if (actual == .struct_t and std.mem.startsWith(u8, actual.struct_t.name, "__klang.tuple.") and actual.struct_t.fields.len == t.elems.len) {
+                    for (t.elems, actual.struct_t.fields) |te_elem, fld| {
+                        try self.inferGenericTypeFromExpr(te_elem.*, fld.ty.*, params, bindings, loc);
+                    }
+                }
+            },
+            .fn_type => |ft| {
+                if (actual == .func_t and actual.func_t.params.len == ft.params.len) {
+                    for (ft.params, actual.func_t.params) |pt, at| {
+                        try self.inferGenericTypeFromExpr(pt.*, at, params, bindings, loc);
+                    }
+                    try self.inferGenericTypeFromExpr(ft.ret.*, actual.func_t.ret, params, bindings, loc);
+                }
+            },
+            else => {},
+        }
+    }
+
+    fn registerInferredTypeName(self: *Sema, ty: Type) error{OutOfMemory}![]const u8 {
+        const name = try std.fmt.allocPrint(self.allocator, "__klang.infer.{d}", .{self.next_infer_id});
+        self.next_infer_id += 1;
+        try self.types.put(self.allocator, name, ty);
+        return name;
+    }
+
+    fn buildGenericSelfCtx(self: *Sema, g: GenericFuncInfo, comptime_args: []const ComptimeArg, loc: ast.Loc) error{ Semantic, OutOfMemory }!?GenericSelfCtx {
+        var chosen_iface: ?*const InterfaceInfo = null;
+        var chosen_ty: Type = .void;
+        for (g.type_params, 0..) |tp, pi| {
+            if (tp.kind != .type_param) continue;
+            const concrete = switch (comptime_args[pi]) {
+                .type_arg => |t| t,
+                else => continue,
+            };
+            var iface: ?*const InterfaceInfo = tp.constraint;
+            if (tp.constraint_generic) |gname| {
+                var subst: ast.TypeSubst = .{};
+                for (g.type_params, comptime_args) |ptp, ca| {
+                    if (ptp.kind == .type_param) {
+                        if (ca == .type_arg) {
+                            const nm = try self.registerInferredTypeName(ca.type_arg);
+                            try subst.types.put(self.allocator, ptp.name, nm);
+                        }
+                    }
+                }
+                const gdecl = self.generic_interfaces.get(gname) orelse continue;
+                const cloned_args = try self.allocator.alloc(*ast.TypeExpr, tp.constraint_args_ast.len);
+                for (tp.constraint_args_ast, 0..) |te, ai| {
+                    const cloned_te = try self.allocator.create(ast.TypeExpr);
+                    cloned_te.* = try ast.cloneTypeExpr(self.allocator, te.*, &subst);
+                    cloned_args[ai] = cloned_te;
+                }
+                const targs = try self.resolveGenericTypeArgs(gdecl.type_params, cloned_args, loc);
+                const ity = try self.instantiateGenericInterface(gname, targs, loc);
+                iface = ity.interface_t;
+            }
+            if (iface) |ifc| {
+                if (chosen_iface == null or ifc.assoc_types.len > 0) {
+                    chosen_iface = ifc;
+                    chosen_ty = concrete;
+                }
+                if (ifc.assoc_types.len > 0) break;
+            }
+        }
+        const ifc = chosen_iface orelse return null;
+        if (ifc.assoc_types.len == 0) return .{ .self_ty = chosen_ty, .assoc = &.{} };
+        var bindings: std.StringHashMapUnmanaged(Type) = .empty;
+        defer bindings.deinit(self.allocator);
+        for (ifc.methods) |m| {
+            _ = try self.findInterfaceMethodFunc(m, chosen_ty, &bindings);
+        }
+        var list: std.ArrayList(AssocBinding) = .empty;
+        for (ifc.assoc_types) |at| {
+            if (bindings.get(at)) |ty| {
+                try list.append(self.allocator, .{ .name = at, .ty = ty });
+            }
+        }
+        return .{ .self_ty = chosen_ty, .assoc = try list.toOwnedSlice(self.allocator) };
+    }
+
     fn checkGenericCall(self: *Sema, expr: *const ast.Expr, generic_index: usize, args: []const *ast.Expr) error{ Semantic, OutOfMemory }!Type {
         const g = self.generic_funcs.items[generic_index];
         if (!self.isVisible(g.file_id, g.is_pub)) {
             return self.fail(expr.loc, "function '{s}' is private to its file", .{g.name});
         }
         const comptime_count = g.type_params.len;
-        if (args.len < comptime_count) {
-            return self.fail(expr.loc, "generic function '{s}' expects {d} comptime argument(s), found {d}", .{ g.name, comptime_count, args.len });
-        }
         var all_type_params = true;
         for (g.type_params) |tp| {
             if (tp.kind != .type_param) all_type_params = false;
         }
-        const is_func_value = all_type_params and args.len == comptime_count and g.runtime_param_count > 0;
-        if (!is_func_value and args.len - comptime_count != g.runtime_param_count) {
+        var is_func_value = false;
+        if (all_type_params and args.len == comptime_count and g.runtime_param_count > 0) {
+            var all_named_types = true;
+            for (args[0..comptime_count]) |arg| {
+                switch (arg.kind) {
+                    .ident => |n| {
+                        if (self.lookupTypeByName(n) == null) all_named_types = false;
+                    },
+                    else => all_named_types = false,
+                }
+            }
+            if (all_named_types) is_func_value = true;
+        }
+        var explicit_prefix = args.len >= comptime_count;
+        if (explicit_prefix) {
+            for (g.type_params, 0..) |tp, pi| {
+                if (tp.kind != .type_param) continue;
+                switch (args[pi].kind) {
+                    .ident => |n| {
+                        if (self.lookupTypeByName(n) == null) explicit_prefix = false;
+                    },
+                    else => explicit_prefix = false,
+                }
+            }
+        }
+        const explicit = args.len == comptime_count + g.runtime_param_count or is_func_value;
+        const infer = !explicit and !explicit_prefix and all_type_params and g.runtime_param_count > 0 and args.len == g.runtime_param_count;
+        if (!explicit and !infer) {
+            if (args.len < comptime_count) {
+                return self.fail(expr.loc, "generic function '{s}' expects {d} comptime argument(s), found {d}", .{ g.name, comptime_count, args.len });
+            }
             return self.fail(expr.loc, "generic function '{s}' expects {d} argument(s), found {d}", .{ g.name, g.runtime_param_count, args.len - comptime_count });
         }
         var comptime_args = try self.allocator.alloc(ComptimeArg, comptime_count);
         var subst: ast.TypeSubst = .{};
-        for (g.type_params, 0..) |tp, pi| {
+        if (infer) {
+            var bindings: std.StringHashMapUnmanaged(Type) = .empty;
+            defer bindings.deinit(self.allocator);
+            var actual_types = try self.allocator.alloc(Type, g.runtime_param_count);
+            for (args, 0..) |arg, ai| {
+                actual_types[ai] = try self.checkExpr(arg, null);
+            }
+            for (g.ast.params[comptime_count..], 0..) |p, pi| {
+                try self.inferGenericTypeFromExpr(p.ty, actual_types[pi], g.ast.params[0..comptime_count], &bindings, args[pi].loc);
+            }
+            for (g.type_params, 0..) |tp, pi| {
+                const ty = bindings.get(tp.name) orelse {
+                    return self.fail(expr.loc, "cannot infer type argument for '{s}' in call to '{s}'", .{ tp.name, g.name });
+                };
+                comptime_args[pi] = .{ .type_arg = ty };
+                const tname = try self.registerInferredTypeName(ty);
+                try subst.types.put(self.allocator, tp.name, tname);
+                if (tp.constraint) |iface| {
+                    try self.checkTypeSatisfiesInterface(ty, iface, expr.loc, try self.typeDesc(ty));
+                } else if (tp.constraint_generic) |gname| {
+                    const gdecl = self.generic_interfaces.get(gname).?;
+                    const cloned_args = try self.allocator.alloc(*ast.TypeExpr, tp.constraint_args_ast.len);
+                    for (tp.constraint_args_ast, 0..) |te, ai| {
+                        const cloned_te = try self.allocator.create(ast.TypeExpr);
+                        cloned_te.* = try ast.cloneTypeExpr(self.allocator, te.*, &subst);
+                        cloned_args[ai] = cloned_te;
+                    }
+                    const targs = try self.resolveGenericTypeArgs(gdecl.type_params, cloned_args, expr.loc);
+                    const ity = try self.instantiateGenericInterface(gname, targs, expr.loc);
+                    try self.checkTypeSatisfiesInterface(ty, ity.interface_t, expr.loc, try self.typeDesc(ty));
+                }
+            }
+        } else for (g.type_params, 0..) |tp, pi| {
             const arg = args[pi];
             switch (tp.kind) {
                 .type_param => {
@@ -3400,6 +3736,9 @@ pub const Sema = struct {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => unreachable,
             };
+            const gctx = try self.buildGenericSelfCtx(g, comptime_args, expr.loc);
+            const prev_ctx = self.current_generic_self;
+            self.current_generic_self = gctx;
             var params = try self.allocator.alloc(Type, cloned.params.len);
             for (cloned.params, 0..) |*p, pi| {
                 const pt = try self.resolveType(p.ty);
@@ -3408,6 +3747,10 @@ pub const Sema = struct {
                 try self.checked.param_types.put(self.allocator, p, pt);
             }
             const ret = try self.resolveType(cloned.return_type);
+            self.current_generic_self = prev_ctx;
+            if (gctx) |ctx| {
+                try self.generic_self_ctxs.put(self.allocator, symbol, ctx);
+            }
             const idx = self.funcs.items.len;
             try self.funcs.append(self.allocator, .{
                 .name = g.name,
@@ -3434,8 +3777,12 @@ pub const Sema = struct {
             try self.checked.call_targets.put(self.allocator, expr, .{ .func_ref = f.symbol });
             return .{ .func_t = ft_info };
         }
-        try self.checkArgs(expr.loc, &f, args[comptime_count..]);
-        try self.checked.call_targets.put(self.allocator, expr, .{ .user = f.symbol });
+        try self.checkArgs(expr.loc, &f, args[if (infer) 0 else comptime_count..]);
+        if (g.is_static) {
+            try self.checked.call_targets.put(self.allocator, expr, .{ .generic_static = .{ .symbol = f.symbol, .skip = if (infer) 0 else comptime_count } });
+        } else {
+            try self.checked.call_targets.put(self.allocator, expr, .{ .user = f.symbol });
+        }
         return f.ret;
     }
 
@@ -3674,6 +4021,15 @@ pub const Sema = struct {
                 return self.fail(expr.loc, "unsupported index expression in comptime context", .{});
             },
             .call => |c| return self.evalComptimeCall(ctx, c.callee, c.args, expr.loc),
+            .method_call => |mc| {
+                if (mc.receiver.kind == .ident) {
+                    const key = try std.fmt.allocPrint(self.allocator, "{s}.{s}", .{ mc.receiver.kind.ident, mc.name });
+                    if (self.comptime_funcs.contains(key) or self.generic_static_methods.contains(key)) {
+                        return self.evalComptimeCall(ctx, key, mc.args, expr.loc);
+                    }
+                }
+                return self.fail(expr.loc, "unsupported method call in comptime expression", .{});
+            },
             .switch_expr => |sw| {
                 const sv = try self.evalComptimeExpr(ctx, sw.scrutinee);
                 const scrutinee = switch (sv) {
@@ -4306,6 +4662,16 @@ pub const Sema = struct {
 
         if (receiver.kind == .ident and (try self.lookupVar(receiver.kind.ident)) == null) {
             const rname = receiver.kind.ident;
+            const static_key = try std.fmt.allocPrint(self.allocator, "{s}.{s}", .{ rname, name });
+            if (self.generic_static_methods.get(static_key)) |gi| {
+                return self.checkGenericCall(expr, gi, args);
+            }
+            if (self.comptime_funcs.get(static_key)) |cf| {
+                if (!self.isVisible(cf.file_id, cf.is_pub)) {
+                    return self.fail(expr.loc, "function '{s}' is private to its file", .{static_key});
+                }
+                return self.fail(expr.loc, "comptime function '{s}' can only be called in comptime context", .{static_key});
+            }
             if (std.mem.eql(u8, rname, "Optional")) return self.checkOptionalStatic(expr, name, args);
             if (std.mem.eql(u8, rname, "Result")) return self.checkResultStatic(expr, name, args);
             if (self.types.get(rname)) |rt| {
@@ -4832,9 +5198,6 @@ pub const Sema = struct {
             }
             const mi = found orelse return self.fail(expr.loc, "interface '{s}' has no method '{s}'", .{ iface.name, name });
             const m = iface.methods[mi];
-            if (typeHasUnsupportedSelf(m.ret) or hasUnsupportedSelfInSlice(m.params)) {
-                return self.fail(expr.loc, "interface method '{s}' uses nested 'Self' which is not supported by dynamic dispatch", .{name});
-            }
             const iface_ty: Type = .{ .interface_t = iface };
             if (args.len != m.params.len) {
                 return self.fail(expr.loc, "method '{s}' expects {d} argument(s), found {d}", .{ name, m.params.len, args.len });
@@ -5935,9 +6298,6 @@ pub const Sema = struct {
         var needs_mutable = false;
         for (iface.methods) |m| {
             if (m.recv_kind == .ptr) needs_mutable = true;
-            if (typeHasUnsupportedSelf(m.ret) or hasUnsupportedSelfInSlice(m.params)) {
-                return self.fail(expr.loc, "interface '{s}' uses nested 'Self' which is not supported by dynamic dispatch", .{iface.name});
-            }
         }
         const value_expected = switch (args[1].kind) {
             .int_lit, .float_lit, .bool_lit, .string_lit, .tuple_lit => true,
