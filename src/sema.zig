@@ -319,7 +319,7 @@ pub const CallTarget = union(enum) {
     static_method: []const u8,
     builtin_println,
     builtin_print,
-    interface_from: usize,
+    interface_from: struct { vti: usize, by_value: bool },
     interface_method: struct { iface: *const InterfaceInfo, method_index: usize },
     int_conv: struct { op: IntConvOp, target: Type, source: Type },
     allocator_init,
@@ -4066,22 +4066,27 @@ pub const Sema = struct {
             }
             const mi = found orelse return self.fail(expr.loc, "interface '{s}' has no method '{s}'", .{ iface.name, name });
             const m = iface.methods[mi];
-            if (typeHasSelf(m.ret)) {
-                return self.fail(expr.loc, "interface method '{s}' uses 'Self' outside its receiver and only supports static dispatch", .{name});
+            if (typeHasAssoc(m.ret)) {
+                return self.fail(expr.loc, "interface method '{s}' uses an associated type and only supports static dispatch", .{name});
             }
             for (m.params) |pt| {
-                if (typeHasSelf(pt)) {
-                    return self.fail(expr.loc, "interface method '{s}' uses 'Self' outside its receiver and only supports static dispatch", .{name});
+                if (typeHasAssoc(pt)) {
+                    return self.fail(expr.loc, "interface method '{s}' uses an associated type and only supports static dispatch", .{name});
                 }
             }
+            if (typeHasUnsupportedSelf(m.ret) or hasUnsupportedSelfInSlice(m.params)) {
+                return self.fail(expr.loc, "interface method '{s}' uses nested 'Self' which is not supported by dynamic dispatch", .{name});
+            }
+            const iface_ty: Type = .{ .interface_t = iface };
             if (args.len != m.params.len) {
                 return self.fail(expr.loc, "method '{s}' expects {d} argument(s), found {d}", .{ name, m.params.len, args.len });
             }
             for (args, m.params) |arg, pty| {
-                _ = try self.checkExprWith(arg, pty);
+                const expected = try replaceSelfType(self.allocator, pty, iface_ty);
+                _ = try self.checkExprWith(arg, expected);
             }
             try self.checked.call_targets.put(self.allocator, expr, .{ .interface_method = .{ .iface = iface, .method_index = mi } });
-            return m.ret;
+            return try replaceSelfType(self.allocator, m.ret, iface_ty);
         }
 
         var first: ?*const FuncInfo = null;
@@ -5110,26 +5115,34 @@ pub const Sema = struct {
         if (concrete == .interface_t or concrete == .void or concrete == .error_set) {
             return self.fail(args[0].loc, "type '{s}' cannot be used to construct interface '{s}'", .{ concrete_name, iface.name });
         }
-        const arg_ty = try self.checkExpr(args[1], null);
-        if (arg_ty != .pointer or !arg_ty.pointer.elem.*.eql(concrete)) {
-            const d1 = try self.typeDesc(concrete);
-            const d2 = try self.typeDesc(arg_ty);
-            return self.fail(args[1].loc, "interface '{s}.from' expects pointer to '{s}', found '{s}'", .{ iface.name, d1, d2 });
-        }
         var needs_mutable = false;
         for (iface.methods) |m| {
             if (m.recv_kind == .ptr) needs_mutable = true;
-            if (typeHasSelf(m.ret)) {
-                return self.fail(expr.loc, "interface '{s}' uses 'Self' outside its receiver and only supports static dispatch", .{iface.name});
+            if (typeHasAssoc(m.ret) or hasAssocInSlice(m.params)) {
+                return self.fail(expr.loc, "interface '{s}' uses an associated type and only supports static dispatch", .{iface.name});
             }
-            for (m.params) |pt| {
-                if (typeHasSelf(pt)) {
-                    return self.fail(expr.loc, "interface '{s}' uses 'Self' outside its receiver and only supports static dispatch", .{iface.name});
-                }
+            if (typeHasUnsupportedSelf(m.ret) or hasUnsupportedSelfInSlice(m.params)) {
+                return self.fail(expr.loc, "interface '{s}' uses nested 'Self' which is not supported by dynamic dispatch", .{iface.name});
             }
         }
-        if (needs_mutable and arg_ty.pointer.is_const) {
-            return self.fail(args[1].loc, "interface '{s}' requires a mutable pointer to '{s}'", .{ iface.name, concrete_name });
+        const value_expected = switch (args[1].kind) {
+            .int_lit, .float_lit, .bool_lit, .string_lit, .tuple_lit => true,
+            .composite => |c| c.type_name == null,
+            .unary => |u| u.op != .addr_of,
+            else => false,
+        };
+        const arg_ty = if (value_expected) try self.checkExprWith(args[1], concrete) else try self.checkExpr(args[1], null);
+        var by_value = false;
+        if (arg_ty.eql(concrete)) {
+            by_value = true;
+        } else if (arg_ty == .pointer and arg_ty.pointer.elem.*.eql(concrete)) {
+            if (needs_mutable and arg_ty.pointer.is_const) {
+                return self.fail(args[1].loc, "interface '{s}' requires a mutable pointer to '{s}'", .{ iface.name, concrete_name });
+            }
+        } else {
+            const d1 = try self.typeDesc(concrete);
+            const d2 = try self.typeDesc(arg_ty);
+            return self.fail(args[1].loc, "interface '{s}.from' expects pointer to or value of '{s}', found '{s}'", .{ iface.name, d1, d2 });
         }
         var symbols = try self.allocator.alloc([]const u8, iface.methods.len);
         var iface_bindings: std.StringHashMapUnmanaged(Type) = .empty;
@@ -5156,7 +5169,7 @@ pub const Sema = struct {
             });
             break :blk i;
         };
-        try self.checked.call_targets.put(self.allocator, expr, .{ .interface_from = vti });
+        try self.checked.call_targets.put(self.allocator, expr, .{ .interface_from = .{ .vti = vti, .by_value = by_value } });
         return .{ .interface_t = iface };
     }
 
@@ -5230,6 +5243,107 @@ fn parseBuiltinIntTypeName(name: []const u8) ?IntType {
         }
     }
     return null;
+}
+
+fn typeHasAssoc(t: Type) bool {
+    return switch (t) {
+        .assoc_t => true,
+        .slice => |s| typeHasAssoc(s.elem.*),
+        .array => |a| typeHasAssoc(a.elem.*),
+        .pointer => |p| typeHasAssoc(p.elem.*),
+        .result_t => |r| typeHasAssoc(r.ok.*) or typeHasAssoc(r.err.*),
+        .optional_t => |o| typeHasAssoc(o.payload.*),
+        .func_t => |f| blk: {
+            if (typeHasAssoc(f.ret)) break :blk true;
+            for (f.params) |p| {
+                if (typeHasAssoc(p)) break :blk true;
+            }
+            break :blk false;
+        },
+        else => false,
+    };
+}
+
+fn hasAssocInSlice(ts: []const Type) bool {
+    for (ts) |t| {
+        if (typeHasAssoc(t)) return true;
+    }
+    return false;
+}
+
+fn typeHasUnsupportedSelf(t: Type) bool {
+    return switch (t) {
+        .self_t => false,
+        .pointer => |p| switch (p.elem.*) {
+            .self_t => false,
+            else => typeHasSelf(p.elem.*),
+        },
+        .assoc_t => true,
+        .slice => |s| typeHasSelf(s.elem.*),
+        .array => |a| typeHasSelf(a.elem.*),
+        .result_t => |r| typeHasSelf(r.ok.*) or typeHasSelf(r.err.*),
+        .optional_t => |o| typeHasSelf(o.payload.*),
+        .func_t => |f| blk: {
+            if (typeHasSelf(f.ret)) break :blk true;
+            for (f.params) |p| {
+                if (typeHasSelf(p)) break :blk true;
+            }
+            break :blk false;
+        },
+        else => false,
+    };
+}
+
+fn hasUnsupportedSelfInSlice(ts: []const Type) bool {
+    for (ts) |t| {
+        if (typeHasUnsupportedSelf(t)) return true;
+    }
+    return false;
+}
+
+pub fn replaceSelfType(a: std.mem.Allocator, t: Type, iface_ty: Type) error{OutOfMemory}!Type {
+    return switch (t) {
+        .self_t => iface_ty,
+        .slice => |s| blk: {
+            const elem = try a.create(Type);
+            elem.* = try replaceSelfType(a, s.elem.*, iface_ty);
+            break :blk .{ .slice = .{ .elem = elem, .is_const = s.is_const } };
+        },
+        .array => |ar| blk: {
+            const elem = try a.create(Type);
+            elem.* = try replaceSelfType(a, ar.elem.*, iface_ty);
+            break :blk .{ .array = .{ .len = ar.len, .elem = elem } };
+        },
+        .pointer => |p| blk: {
+            const elem = try a.create(Type);
+            elem.* = try replaceSelfType(a, p.elem.*, iface_ty);
+            break :blk .{ .pointer = .{ .elem = elem, .is_const = p.is_const or p.elem.* == .self_t } };
+        },
+        .result_t => |r| blk: {
+            const ok = try a.create(Type);
+            ok.* = try replaceSelfType(a, r.ok.*, iface_ty);
+            const err = try a.create(Type);
+            err.* = try replaceSelfType(a, r.err.*, iface_ty);
+            const ri = try a.create(ResultInfo);
+            ri.* = .{ .ok = ok, .err = err };
+            break :blk .{ .result_t = ri };
+        },
+        .optional_t => |o| blk: {
+            const payload = try a.create(Type);
+            payload.* = try replaceSelfType(a, o.payload.*, iface_ty);
+            const oi = try a.create(OptionalInfo);
+            oi.* = .{ .payload = payload };
+            break :blk .{ .optional_t = oi };
+        },
+        .func_t => |f| blk: {
+            const params = try a.alloc(Type, f.params.len);
+            for (f.params, 0..) |p, i| params[i] = try replaceSelfType(a, p, iface_ty);
+            const ft = try a.create(FuncType);
+            ft.* = .{ .params = params, .ret = try replaceSelfType(a, f.ret, iface_ty) };
+            break :blk .{ .func_t = ft };
+        },
+        else => t,
+    };
 }
 
 fn typeHasSelf(t: Type) bool {
@@ -6107,8 +6221,8 @@ test "sema rejects if expression branch type mismatch" {
     , "expected type 'i32', found '[]const u8'");
 }
 
-test "sema rejects dynamic construction of Self-parameter interface" {
-    try expectSemaError(
+test "sema accepts dynamic construction of Self-parameter interface" {
+    var ts = try TestSema.run(std.testing.allocator,
         \\interface Ordered {
         \\    fn gt(self: Self, other: Self) bool
         \\}
@@ -6118,9 +6232,13 @@ test "sema rejects dynamic construction of Self-parameter interface" {
         \\fn main() void {
         \\    var a: i32 = 1
         \\    const o: Ordered = Ordered.from(i32, &a)
+        \\    std.io.println(o.gt(o))
         \\}
         \\
-    , "interface 'Ordered' uses 'Self' outside its receiver and only supports static dispatch");
+    );
+    defer ts.deinit();
+    try std.testing.expect(ts.sema.diagnostic == null);
+    try std.testing.expectEqual(@as(usize, 1), ts.sema.checked.iface_vtables.len);
 }
 
 test "sema rejects unknown interface method" {

@@ -209,9 +209,16 @@ const Gen = struct {
             }
             for (iface.methods, 0..) |m, mi| {
                 const f = self.checked.lookupFuncBySymbol(vt.method_symbols[mi]).?;
-                const ret_lt = try self.llvmTypeAlloc(m.ret);
-                try self.funcs.print(self.allocator, "define {s} @klang_iface_{s}_{d}_{d}(ptr %data", .{ ret_lt, iface.name, vti, mi });
+                const iface_ty: Type = .{ .interface_t = iface };
+                const ret_ty = try sema.replaceSelfType(self.allocator, m.ret, iface_ty);
+                const ret_lt = try self.llvmTypeAlloc(ret_ty);
+                const iface_lt = try self.llvmTypeAlloc(iface_ty);
+                const param_tys = try self.allocator.alloc(Type, m.params.len);
                 for (m.params, 0..) |pt, pi| {
+                    param_tys[pi] = try sema.replaceSelfType(self.allocator, pt, iface_ty);
+                }
+                try self.funcs.print(self.allocator, "define {s} @klang_iface_{s}_{d}_{d}(ptr %data", .{ ret_lt, iface.name, vti, mi });
+                for (param_tys, 0..) |pt, pi| {
                     const plt = try self.llvmTypeAlloc(pt);
                     try self.funcs.print(self.allocator, ", {s} %arg.{d}", .{ plt, pi });
                 }
@@ -227,11 +234,29 @@ const Gen = struct {
                     },
                 }
                 for (m.params, 0..) |pt, pi| {
-                    const plt = try self.llvmTypeAlloc(pt);
-                    try call_args.print(self.allocator, ", {s} %arg.{d}", .{ plt, pi });
+                    const concrete_pt = f.params[pi + 1];
+                    if (pt == .self_t) {
+                        const clt = try self.llvmTypeAlloc(concrete_pt);
+                        try self.funcs.print(self.allocator, "  %u{d}_data = extractvalue {s} %arg.{d}, 0\n  %u{d} = load {s}, ptr %u{d}_data\n", .{ pi, iface_lt, pi, pi, clt, pi });
+                        try call_args.print(self.allocator, ", {s} %u{d}", .{ clt, pi });
+                    } else if (pt == .pointer and pt.pointer.elem.* == .self_t) {
+                        try self.funcs.print(self.allocator, "  %u{d}_iv = load {s}, ptr %arg.{d}\n  %u{d} = extractvalue {s} %u{d}_iv, 0\n", .{ pi, iface_lt, pi, pi, iface_lt, pi });
+                        try call_args.print(self.allocator, ", ptr %u{d}", .{pi});
+                    } else {
+                        const plt = try self.llvmTypeAlloc(param_tys[pi]);
+                        try call_args.print(self.allocator, ", {s} %arg.{d}", .{ plt, pi });
+                    }
                 }
-                if (m.ret == .void) {
+                if (ret_ty == .void) {
                     try self.funcs.print(self.allocator, "  call void @{s}({s})\n  ret void\n}}\n\n", .{ f.symbol, call_args.items });
+                } else if (m.ret == .self_t) {
+                    const concrete_lt = try self.llvmTypeAlloc(f.ret);
+                    try self.funcs.print(self.allocator, "  %res = call {s} @{s}({s})\n", .{ concrete_lt, f.symbol, call_args.items });
+                    try self.funcs.print(self.allocator, "  %szp = getelementptr {s}, ptr null, i32 1\n  %sz = ptrtoint ptr %szp to i64\n  %mem = call ptr @malloc(i64 %sz)\n  store {s} %res, ptr %mem\n", .{ concrete_lt, concrete_lt });
+                    try self.funcs.print(self.allocator, "  %box0 = insertvalue {s} zeroinitializer, ptr %mem, 0\n  %box1 = insertvalue {s} %box0, ptr @klang_vtable_{s}_{d}, 1\n  ret {s} %box1\n}}\n\n", .{ iface_lt, iface_lt, iface.name, vti, iface_lt });
+                } else if (m.ret == .pointer and m.ret.pointer.elem.* == .self_t) {
+                    try self.funcs.print(self.allocator, "  %res = call ptr @{s}({s})\n", .{ f.symbol, call_args.items });
+                    try self.funcs.print(self.allocator, "  %cell = call ptr @malloc(i64 16)\n  %box0 = insertvalue {s} zeroinitializer, ptr %res, 0\n  %box1 = insertvalue {s} %box0, ptr @klang_vtable_{s}_{d}, 1\n  store {s} %box1, ptr %cell\n  ret ptr %cell\n}}\n\n", .{ iface_lt, iface_lt, iface.name, vti, iface_lt });
                 } else {
                     try self.funcs.print(self.allocator, "  %t0 = call {s} @{s}({s})\n  ret {s} %t0\n}}\n\n", .{ ret_lt, f.symbol, call_args.items, ret_lt });
                 }
@@ -5564,19 +5589,35 @@ const Gen = struct {
                 }
                 return self.emitUserCall(f, try buf.toOwnedSlice(self.allocator));
             },
-            .interface_from => |vti| {
-                const vt = self.checked.iface_vtables[vti];
-                const data = try self.genExpr(args[1]);
+            .interface_from => |info| {
+                const vt = self.checked.iface_vtables[info.vti];
                 const iface_lt = try self.llvmTypeAlloc(.{ .interface_t = vt.iface });
+                var data_repr: []const u8 = undefined;
+                if (info.by_value) {
+                    const v = try self.genExpr(args[1]);
+                    const clt = try self.llvmTypeAlloc(vt.concrete);
+                    const sizep = try self.newTemp();
+                    try self.emit("  {s} = getelementptr {s}, ptr null, i32 1\n", .{ sizep, clt });
+                    const sz = try self.newTemp();
+                    try self.emit("  {s} = ptrtoint ptr {s} to i64\n", .{ sz, sizep });
+                    const mem = try self.newTemp();
+                    try self.emit("  {s} = call ptr @malloc(i64 {s})\n", .{ mem, sz });
+                    try self.emit("  store {s} {s}, ptr {s}\n", .{ clt, v.repr, mem });
+                    data_repr = mem;
+                } else {
+                    const v = try self.genExpr(args[1]);
+                    data_repr = v.repr;
+                }
                 const t0 = try self.newTemp();
-                try self.emit("  {s} = insertvalue {s} zeroinitializer, ptr {s}, 0\n", .{ t0, iface_lt, data.repr });
+                try self.emit("  {s} = insertvalue {s} zeroinitializer, ptr {s}, 0\n", .{ t0, iface_lt, data_repr });
                 const t1 = try self.newTemp();
-                try self.emit("  {s} = insertvalue {s} {s}, ptr @klang_vtable_{s}_{d}, 1\n", .{ t1, iface_lt, t0, vt.iface.name, vti });
+                try self.emit("  {s} = insertvalue {s} {s}, ptr @klang_vtable_{s}_{d}, 1\n", .{ t1, iface_lt, t0, vt.iface.name, info.vti });
                 return .{ .repr = t1, .ty = self.checked.exprType(expr) };
             },
             .interface_method => |im| {
                 const recv_val = try self.genExpr(receiver);
-                const iface_lt = try self.llvmTypeAlloc(.{ .interface_t = im.iface });
+                const iface_ty: Type = .{ .interface_t = im.iface };
+                const iface_lt = try self.llvmTypeAlloc(iface_ty);
                 const data = try self.newTemp();
                 const vt = try self.newTemp();
                 try self.emit("  {s} = extractvalue {s} {s}, 0\n", .{ data, iface_lt, recv_val.repr });
@@ -5586,21 +5627,23 @@ const Gen = struct {
                 const fnptr = try self.newTemp();
                 try self.emit("  {s} = load ptr, ptr {s}\n", .{ fnptr, slot });
                 const m = im.iface.methods[im.method_index];
+                const ret_ty = try sema.replaceSelfType(self.allocator, m.ret, iface_ty);
                 var buf: std.ArrayList(u8) = .empty;
                 try buf.print(self.allocator, "ptr {s}", .{data});
                 for (args, 0..) |arg, i| {
                     const val = try self.genExpr(arg);
-                    const lt = try self.llvmTypeAlloc(m.params[i]);
+                    const pty = try sema.replaceSelfType(self.allocator, m.params[i], iface_ty);
+                    const lt = try self.llvmTypeAlloc(pty);
                     try buf.print(self.allocator, ", {s} {s}", .{ lt, val.repr });
                 }
-                if (m.ret == .void) {
+                if (ret_ty == .void) {
                     try self.emit("  call void {s}({s})\n", .{ fnptr, buf.items });
                     return .{ .repr = "", .ty = .void };
                 }
-                const rt = try self.llvmTypeAlloc(m.ret);
+                const rt = try self.llvmTypeAlloc(ret_ty);
                 const res = try self.newTemp();
                 try self.emit("  {s} = call {s} {s}({s})\n", .{ res, rt, fnptr, buf.items });
-                return .{ .repr = res, .ty = m.ret };
+                return .{ .repr = res, .ty = ret_ty };
             },
             .int_conv => |conv| return self.genIntConv(expr, conv, args[0]),
         }

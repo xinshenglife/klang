@@ -4,13 +4,13 @@
 
 ## 目标
 
-按 `docs/spec-v1.1.md` 实现 klang 语言编译器与工具链。当前处于里程碑 63：Zig 0.17.1 实现，进程内 LLVM-C API 完成 IR 解析/验证/优化/目标文件生成，`zig cc` 负责链接；在里程碑 62 基础上支持结构体字段级 `pub`、跨包静态结构体方法与子包导入根包。
+按 `docs/spec-v1.1.md` 实现 klang 语言编译器与工具链。当前处于里程碑 64：Zig 0.17.1 实现，进程内 LLVM-C API 完成 IR 解析/验证/优化/目标文件生成，`zig cc` 负责链接；在里程碑 63 基础上支持 `Interface.from` 非指针第二参数与 `Self` 非接收者位置动态分发。
 
-## 边界（里程碑 63 已实现）
+## 边界（里程碑 64 已实现）
 
 - 类型：`void`、`bool`、`i8/i16/i32/i64/i128`、`u8/u16/u32/u64/u128`、`usize`(=u64)、`isize`(=i64)、`f16/f32/f64/f128`、`[]const u8`（字符串/字节切片）、`[N]T`、`[]T`/`[]const T`、`*T`/`*const T`、函数类型 `fn(T1, T2) R`、元组类型 `(T1, T2)`、命名结构体、错误集 `error{...}` 与并集 `A | B`、`Result(T, E)`、`Optional(T)`、`interface` 类型。
 - 顶层声明：`const Name = struct { field: Type, ... }`、`const Name = struct(comptime T: type) { ... }`、`const Name = error{Tag, ...}`、`interface Name { fn method(self: *Self, ...) Ret ... }`、`interface Name(comptime T: type) { ... }`、函数；接收者方法语法 `fn (self: T) name(...) Ret { ... }` 等价于首参 `self: T` 的普通函数；同名方法可按接收者类型区分。
-- 接口：`Interface.from(T, &value)` 在构造点检查 `T` 的方法集并生成 vtable，接口值布局 `{ptr, ptr}`；`r.method(...)` 通过 vtable 动态分发；支持 `self: *Self`、`self: *const Self`、`self: Self` 接收者；接口方法签名允许在其他参数/返回值使用 `Self`，但此类接口仅支持 `where` 静态分发，动态 `Interface.from` 构造报错；接口体内可声明关联类型 `type Item`，方法签名可用 `Self.Item`，`where T: Interface` 静态约束按方法逐一统一 `Self.Item` 与实现方法的具体类型并要求跨方法一致；含关联类型的接口动态 `Interface.from` 报错。
+- 接口：`Interface.from(T, &value)` 与 `Interface.from(T, value)` 在构造点检查 `T` 的方法集并生成 vtable，接口值布局 `{ptr, ptr}`（指针参数共享原值，值参数堆拷贝具体值并持有）；`r.method(...)` 通过 vtable 动态分发；支持 `self: *Self`、`self: *const Self`、`self: Self` 接收者；接口方法签名允许在其他参数/返回值使用 `Self` 并支持动态分发（thunk 在接口值与具体类型之间解包/装箱，支持顶层 `Self`、`*Self`/`*const Self` 参数与顶层 `Self`、`*Self` 返回值；接口指针参数按只读接口值传递）；接口体内可声明关联类型 `type Item`，方法签名可用 `Self.Item`，`where T: Interface` 静态约束按方法逐一统一 `Self.Item` 与实现方法的具体类型并要求跨方法一致；含关联类型或嵌套 `Self`（如切片/`Optional`/`Result` 内）的接口动态构造与动态调用报错。
 - 类型转换：整数与浮点类型支持 `T.from(x)`（返回 `Result(T, CastError)`，`CastError = error{Overflow}`；整数↔整数、整数→浮点、浮点→整数、浮点↔浮点均做范围检查，浮点→整数按截断取整，浮点窄化允许 NaN）、`T.truncate(x)`（同类整数或同类浮点窄化）、`T.bitCast(x)`（同宽整数/浮点位重解释）、`T.wrap(x)`（整数）；`truncate`/`wrap` 目标不得宽于源类型。
 - 泛型：支持 `fn f(comptime T: type where T: Interface, ...) Ret` 显式类型实参调用 `f(i32, ...)`；在调用点检查 `where` 约束、按具体类型单态化函数体并静态分发方法；泛型结构体 `const Box = struct(comptime T: type) { value: T }` 与泛型接口 `interface Mapper(comptime T: type) { fn map(self: *Self, x: T) T }` 以 `Box(i32)` / `Mapper(i32)` 显式类型实参实例化（支持多类型参数、嵌套实例化、递归经指针/`Optional` 间接、`where` 约束检查）；泛型结构体支持推断复合字面量 `.{ ... }` 与显式 `Box(i32){ ... }`、字段读写/嵌套、接收者方法、递归打印显示 `Box{ ... }`；泛型接口支持 `Mapper(i32).from(T, &value)` 动态分发与打印显示 `Mapper(i32)@0x<hex>`；`if (cond) a else b` 可作表达式（分支类型必须一致）。
 - comptime：支持 `comptime fn name(params) Ret { ... }` 编译期函数（可 `pub`，仅能在 comptime 上下文调用，运行期调用报错）与 `comptime <expr>` 表达式；编译期解释器在语义分析阶段求值整型/布尔/浮点字面量、局部变量与赋值、`if`/`while`、`return`/`break`/`continue`、算术/比较/逻辑（短路）表达式、`if` 表达式与函数调用（可递归调用 comptime 函数与纯函数）；支持 `fn f(comptime n: i32, ...)` / `comptime flag: bool` / 浮点及 `comptime T: type, comptime n: T` 值参数（在调用点求值实参、按值单态化并内联为常量，值参数可用作数组长度 `[n]T`）；comptime 整数范围检查与除零/溢出诊断。
@@ -52,7 +52,7 @@
 
 ## 非目标（当前里程碑不做）
 
-comptime 解释器对字符串/数组/结构体/`switch`/`for`/`defer` 与运行时变量的求值、泛型函数在 comptime 上下文的调用、comptime 值参数用于泛型结构体/接口声明、任意 comptime 表达式作为数组长度（仅字面量或函数 comptime 值参数）、泛型接口作为 `where` 约束（`where T: GenericIface(args)`）、关联类型的动态分发与在泛型函数体内显式命名 `Self.Item`、联网下载/注册表与 `klang get` 网络拉取、语义化版本范围求解（仅精确版本）、Git 依赖、签名校验、并发下载、`build.klang`、库产物的跨模块链接消费、线程/协程、`ArrayList` 的 `swapRemove` 之外更完整的标准库容器方法与 `ArrayListUnmanaged`、跨模块 ABI、`klang mod tidy` 联网补齐缺失依赖；静态方法仅支持非泛型结构体且不支持 comptime 静态方法、泛型类型实参需显式写出且仅支持类型表达式（不支持省略或推断类型实参）；使用 `Self` 非接收者位置或关联类型的接口仅支持静态分发，`Interface.from` 第二参数仅支持指向具体值的指针；闭包按引用捕获与捕获变量可变性（当前按值捕获且捕获副本不可变）、捕获型闭包作为 `Allocator.init` 回调（回调需非捕获）；赋值与函数参数位置的元组解构（仅声明语句支持）；用户态栈切换协程、跨目标线程/任务运行。
+comptime 解释器对字符串/数组/结构体/`switch`/`for`/`defer` 与运行时变量的求值、泛型函数在 comptime 上下文的调用、comptime 值参数用于泛型结构体/接口声明、任意 comptime 表达式作为数组长度（仅字面量或函数 comptime 值参数）、泛型接口作为 `where` 约束（`where T: GenericIface(args)`）、关联类型的动态分发、嵌套 `Self`（切片/数组/`Optional`/`Result`/函数类型内）的动态分发与动态接口值运行时具体类型校验、在泛型函数体内显式命名 `Self.Item`、联网下载/注册表与 `klang get` 网络拉取、语义化版本范围求解（仅精确版本）、Git 依赖、签名校验、并发下载、`build.klang`、库产物的跨模块链接消费、线程/协程、`ArrayList` 的 `swapRemove` 之外更完整的标准库容器方法与 `ArrayListUnmanaged`、跨模块 ABI、`klang mod tidy` 联网补齐缺失依赖；静态方法仅支持非泛型结构体且不支持 comptime 静态方法、泛型类型实参需显式写出且仅支持类型表达式（不支持省略或推断类型实参）；使用关联类型的接口仅支持静态分发；`Interface.from` 第二参数支持指向具体值的指针或具体值本身；闭包按引用捕获与捕获变量可变性（当前按值捕获且捕获副本不可变）、捕获型闭包作为 `Allocator.init` 回调（回调需非捕获）；赋值与函数参数位置的元组解构（仅声明语句支持）；用户态栈切换协程、跨目标线程/任务运行。
 
 ## 命令
 

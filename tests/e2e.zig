@@ -1758,15 +1758,15 @@ test "e2e: build errors for milestone 4 interfaces and conversions" {
         \\interface Ordered {
         \\    fn gt(self: Self, other: Self) bool
         \\}
-        \\fn (self: i32) gt(other: i32) bool {
-        \\    return self > other
+        \\fn (self: i32) gt(other: i64) bool {
+        \\    return true
         \\}
         \\fn main() void {
         \\    var a: i32 = 1
         \\    const o: Ordered = Ordered.from(i32, &a)
         \\}
         \\
-    , "interface 'Ordered' uses 'Self' outside its receiver and only supports static dispatch");
+    , "does not satisfy interface 'Ordered'");
 
     try expectBuildError(arena, &tmp,
         \\interface Reader {
@@ -4961,6 +4961,98 @@ test "e2e: subpackage imports root package" {
         \\
     );
     try expectProjectBuildError(arena, &tmp, "function 'hidden' is private to its file");
+}
+
+test "e2e: interface value construction and dynamic Self dispatch" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\interface Val {
+        \\    fn add(self: Self, other: Self) Self
+        \\    fn get(self: Self) i32
+        \\}
+        \\const Box = struct {
+        \\    pub v: i32,
+        \\}
+        \\fn (self: Box) add(other: Box) Box {
+        \\    return Box{ .v = self.v + other.v }
+        \\}
+        \\fn (self: Box) get() i32 {
+        \\    return self.v
+        \\}
+        \\interface Counter {
+        \\    fn inc(self: *Self) i32
+        \\}
+        \\const C = struct {
+        \\    pub n: i32,
+        \\}
+        \\fn (self: *C) inc() i32 {
+        \\    self.n += 1
+        \\    return self.n
+        \\}
+        \\interface PtrVal {
+        \\    fn sumPtr(self: *Self, other: *Self) i32
+        \\}
+        \\fn (self: *Box) sumPtr(other: *Box) i32 {
+        \\    return self.v + other.v
+        \\}
+        \\interface Ordered {
+        \\    fn gt(self: Self, other: Self) bool
+        \\}
+        \\fn (self: i32) gt(other: i32) bool {
+        \\    return self > other
+        \\}
+        \\fn main() void {
+        \\    const a: Val = Val.from(Box, Box{ .v = 3 })
+        \\    const b: Val = Val.from(Box, .{ .v = 4 })
+        \\    const c: Val = a.add(b)
+        \\    std.io.println(c.get())
+        \\    std.io.println(a.get())
+        \\    const ctr: Counter = Counter.from(C, C{ .n = 0 })
+        \\    std.io.println(ctr.inc())
+        \\    std.io.println(ctr.inc())
+        \\    const x: PtrVal = PtrVal.from(Box, Box{ .v = 10 })
+        \\    const y: PtrVal = PtrVal.from(Box, Box{ .v = 20 })
+        \\    std.io.println(x.sumPtr(&y))
+        \\    const p: Ordered = Ordered.from(i32, 5)
+        \\    const q: Ordered = Ordered.from(i32, 8)
+        \\    std.io.println(p.gt(q))
+        \\    std.io.println(q.gt(p))
+        \\}
+        \\
+    ;
+    try expectRunOutput(arena, &tmp, src,
+        \\7
+        \\3
+        \\1
+        \\2
+        \\30
+        \\false
+        \\true
+        \\
+    );
+
+    const nested_self =
+        \\interface Nested {
+        \\    fn list(self: Self) []Self
+        \\}
+        \\const X = struct {
+        \\    v: i32,
+        \\}
+        \\fn (self: X) list() []X {
+        \\    return undefined
+        \\}
+        \\fn main() void {
+        \\    const n: Nested = Nested.from(X, X{ .v = 1 })
+        \\    std.io.println(1)
+        \\}
+        \\
+    ;
+    try expectBuildError(arena, &tmp, nested_self, "nested 'Self'");
 }
 
 test "e2e: run std.thread spawn and join" {
