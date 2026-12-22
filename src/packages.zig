@@ -329,6 +329,7 @@ pub fn prepare(
         const funcs = @constCast(program.funcs);
         for (funcs) |*func| {
             if (func.static_owner != null) continue;
+            if (func.is_extern) continue;
             const method_like = func.is_method or (func.params.len > 0 and std.mem.eql(u8, func.params[0].name, "self"));
             if (method_like) continue;
             const orig = func.name;

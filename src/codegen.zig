@@ -2569,12 +2569,16 @@ const Gen = struct {
                 try self.emit("  {s} = insertvalue %klang.fn {s}, ptr null, 1\n", .{ t1, t0 });
                 return .{ .repr = t1, .ty = result_ty };
             },
+            .inline_asm => |raw| {
+                try self.emit("  call void asm sideeffect {s}, \"\"()\n", .{raw});
+                return .{ .repr = "", .ty = .void };
+            },
             else => unreachable,
         }
     }
 
     fn emitUserCall(self: *Gen, f: *const sema.FuncInfo, arg_str: []const u8) !Val {
-        const full = if (std.mem.eql(u8, f.name, "main"))
+        const full = if (f.is_extern or std.mem.eql(u8, f.name, "main"))
             arg_str
         else if (arg_str.len == 0)
             "ptr null"
@@ -2701,6 +2705,7 @@ const Gen = struct {
             else => {},
         }
         switch (target) {
+            .inline_asm => return self.genCall(expr, "", args),
             .array_list_unmanaged_init, .array_list_unmanaged_append, .array_list_unmanaged_append_slice, .array_list_unmanaged_deinit, .array_list_unmanaged_to_owned, .array_list_unmanaged_insert, .array_list_unmanaged_ordered_remove, .array_list_unmanaged_swap_remove, .array_list_unmanaged_ensure_total, .array_list_unmanaged_ensure_unused, .array_list_unmanaged_resize, .array_list_unmanaged_shrink => unreachable,
             .optional_unwrap_or => {
                 const opt_val = try self.genExpr(args[0]);
@@ -6427,7 +6432,7 @@ const Gen = struct {
         try self.pushScope();
 
         var sig: std.ArrayList(u8) = .empty;
-        if (!self.is_main) try sig.appendSlice(self.allocator, "ptr %env");
+        if (!self.is_main and !info.is_extern) try sig.appendSlice(self.allocator, "ptr %env");
         for (func.params, 0..) |_, i| {
             if (sig.items.len > 0) try sig.appendSlice(self.allocator, ", ");
             const lt = try self.llvmTypeAlloc(info.params[i]);
@@ -6441,7 +6446,7 @@ const Gen = struct {
             try self.bindVar(param.name, .{ .alloca = alloca_name, .ty = info.params[i] });
         }
 
-        if (!self.is_main) {
+        if (!self.is_main and !info.is_extern) {
             if (self.checked.func_captures.get(info.symbol)) |caps| {
                 if (caps.len > 0) {
                     const env_ty = try std.fmt.allocPrint(self.allocator, "%klang.env.{s}", .{info.symbol});
@@ -6491,12 +6496,33 @@ const Gen = struct {
     }
 };
 
+fn isBuiltinRuntimeSymbol(name: []const u8) bool {
+    const builtins = [_][]const u8{ "puts", "malloc", "free", "realloc", "memcpy", "memmove" };
+    for (builtins) |b| {
+        if (std.mem.eql(u8, b, name)) return true;
+    }
+    return false;
+}
+
 pub fn emit(allocator: std.mem.Allocator, checked: *const sema.Checked, program: *const ast.Program, source_name: []const u8) ![]u8 {
     _ = program;
     var gen = Gen{ .allocator = allocator, .checked = checked };
     try gen.emitStructDefs();
     try gen.emitInterfaceSupport();
+    for (checked.funcs) |f| {
+        if (f.is_extern and !f.is_extern_export and !isBuiltinRuntimeSymbol(f.symbol)) {
+            const rt = try gen.llvmTypeAlloc(f.ret);
+            try gen.funcs.print(allocator, "declare {s} @{s}(", .{ rt, f.symbol });
+            for (f.params, 0..) |pt, pi| {
+                if (pi > 0) try gen.funcs.appendSlice(allocator, ", ");
+                const plt = try gen.llvmTypeAlloc(pt);
+                try gen.funcs.print(allocator, "{s}", .{plt});
+            }
+            try gen.funcs.appendSlice(allocator, ")\n\n");
+        }
+    }
     for (checked.func_asts, 0..) |func, i| {
+        if (checked.funcs[i].is_extern and !checked.funcs[i].is_extern_export) continue;
         try gen.genFunc(func, &checked.funcs[i]);
     }
 

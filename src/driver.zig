@@ -24,6 +24,7 @@ pub const BuildOptions = struct {
     target: ?[]const u8 = null,
     optimize: OptimizeMode = .debug,
     optimize_explicit: bool = false,
+    link_libs: []const []const u8 = &.{},
 };
 
 const ResolvedTarget = struct {
@@ -297,7 +298,11 @@ fn compileAndLink(
     if (resolved_target) |rt| {
         try cc_argv.appendSlice(arena, &.{ "-target", rt.zig_target });
     }
-    try cc_argv.appendSlice(arena, &.{ obj_rel, "-o", exe_rel });
+    try cc_argv.append(arena, obj_rel);
+    for (options.link_libs) |lib_path| {
+        try cc_argv.append(arena, lib_path);
+    }
+    try cc_argv.appendSlice(arena, &.{ "-o", exe_rel });
 
     const result = std.process.run(arena, io, .{
         .argv = cc_argv.items,
@@ -641,6 +646,7 @@ const BuildScriptConfig = struct {
     optimize: ?OptimizeMode = null,
     target: ?[]const u8 = null,
     extra_exes: []const ExtraExe = &.{},
+    link_libs: []const []const u8 = &.{},
 };
 
 fn validArtifactName(name: []const u8) bool {
@@ -689,6 +695,7 @@ fn loadBuildScriptConfig(arena: std.mem.Allocator, io: Io, cwd_dir: Io.Dir, stde
     }
     var cfg = BuildScriptConfig{};
     var exes: std.ArrayList(ExtraExe) = .empty;
+    var link_libs: std.ArrayList([]const u8) = .empty;
     var lines = std.mem.splitScalar(u8, result.stdout, '\n');
     var line_no: usize = 0;
     while (lines.next()) |raw| {
@@ -753,12 +760,23 @@ fn loadBuildScriptConfig(arena: std.mem.Allocator, io: Io, cwd_dir: Io.Dir, stde
                 return error.Reported;
             }
             try exes.append(arena, .{ .name = name, .main_file = main_file });
+        } else if (std.mem.eql(u8, cmd, "link-lib")) {
+            const path = toks.next() orelse {
+                try stderr.print("error: build.klang line {d}: 'link-lib' requires a library path\n", .{line_no});
+                return error.Reported;
+            };
+            if (toks.next() != null) {
+                try stderr.print("error: build.klang line {d}: unexpected tokens after link-lib path\n", .{line_no});
+                return error.Reported;
+            }
+            try link_libs.append(arena, path);
         } else {
             try stderr.print("error: build.klang line {d}: unknown build directive '{s}'\n", .{ line_no, cmd });
             return error.Reported;
         }
     }
     cfg.extra_exes = try exes.toOwnedSlice(arena);
+    cfg.link_libs = try link_libs.toOwnedSlice(arena);
     return cfg;
 }
 
@@ -770,6 +788,7 @@ fn applyBuildScriptOptions(options: BuildOptions, cfg: BuildScriptConfig) BuildO
     if (options.target == null) {
         if (cfg.target) |t| out.target = t;
     }
+    if (cfg.link_libs.len > 0) out.link_libs = cfg.link_libs;
     return out;
 }
 

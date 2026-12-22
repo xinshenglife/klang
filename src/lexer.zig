@@ -23,6 +23,7 @@ pub const TokenKind = enum {
     keyword_where,
     keyword_pub,
     keyword_import,
+    keyword_extern,
     identifier,
     int_literal,
     float_literal,
@@ -107,6 +108,7 @@ fn keywordKind(lexeme: []const u8) ?TokenKind {
         .{ "comptime", TokenKind.keyword_comptime },
         .{ "where", TokenKind.keyword_where },
         .{ "pub", TokenKind.keyword_pub },
+        .{ "extern", TokenKind.keyword_extern },
         .{ "import", TokenKind.keyword_import },
     };
     inline for (table) |entry| {

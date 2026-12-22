@@ -317,6 +317,7 @@ fn isPrintableValue(t: Type) bool {
 pub const CallTarget = union(enum) {
     user: []const u8,
     static_method: []const u8,
+    inline_asm: []const u8,
     builtin_println,
     builtin_print,
     interface_from: struct { vti: usize, by_value: bool },
@@ -425,6 +426,8 @@ pub const FuncInfo = struct {
     is_method: bool = false,
     file_id: u32 = 0,
     is_pub: bool = false,
+    is_extern: bool = false,
+    is_extern_export: bool = false,
 };
 
 pub const Capture = struct {
@@ -1299,6 +1302,52 @@ pub const Sema = struct {
         // Pass 3: collect function signatures and generic templates.
         for (program.funcs) |*func| {
             self.current_file_id = func.file_id;
+            if (func.is_extern) {
+                if (func.is_comptime or func.is_method or func.static_owner != null) {
+                    return self.fail(func.loc, "invalid extern function declaration '{s}'", .{func.name});
+                }
+                for (self.funcs.items) |existing| {
+                    if (std.mem.eql(u8, existing.name, func.name)) {
+                        return self.fail(func.loc, "duplicate function '{s}'", .{func.name});
+                    }
+                }
+                for (self.generic_funcs.items) |existing| {
+                    if (std.mem.eql(u8, existing.name, func.name)) {
+                        return self.fail(func.loc, "duplicate function '{s}'", .{func.name});
+                    }
+                }
+                if (self.comptime_funcs.contains(func.name)) {
+                    return self.fail(func.loc, "duplicate function '{s}'", .{func.name});
+                }
+                const ret = try self.resolveType(func.return_type);
+                var param_types = try self.allocator.alloc(Type, func.params.len);
+                for (func.params, 0..) |*param, i| {
+                    if (param.is_comptime) {
+                        return self.fail(param.loc, "extern function parameters cannot be comptime", .{});
+                    }
+                    const pty = try self.resolveType(param.ty);
+                    if (pty == .void) {
+                        return self.fail(param.loc, "parameter '{s}' cannot have type 'void'", .{param.name});
+                    }
+                    param_types[i] = pty;
+                    try self.checked.param_types.put(self.allocator, param, pty);
+                }
+                const idx = self.funcs.items.len;
+                try self.funcs.append(self.allocator, .{
+                    .name = func.name,
+                    .params = param_types,
+                    .ret = ret,
+                    .symbol = func.name,
+                    .is_method = false,
+                    .file_id = func.file_id,
+                    .is_pub = func.is_pub,
+                    .is_extern = true,
+                    .is_extern_export = func.is_extern_export,
+                });
+                try self.func_asts.append(self.allocator, func);
+                _ = idx;
+                continue;
+            }
             if (func.static_owner) |owner_name| {
                 if (func.is_comptime) {
                     return self.fail(func.loc, "static method '{s}' cannot be comptime", .{func.name});
@@ -1523,6 +1572,7 @@ pub const Sema = struct {
         const initial_func_count = self.func_asts.items.len;
         var fi: usize = 0;
         while (fi < initial_func_count) : (fi += 1) {
+            if (self.funcs.items[fi].is_extern and !self.funcs.items[fi].is_extern_export) continue;
             try self.checkFuncBody(fi);
         }
         while (self.pending_specs.items.len > 0) {
@@ -2048,6 +2098,7 @@ pub const Sema = struct {
             .ident => |name| blk: {
                 if (try self.lookupVar(name)) |v| break :blk v.ty;
                 if (self.lookupFuncInfo(name)) |fi| {
+                    if (fi.is_extern) return self.fail(expr.loc, "extern function '{s}' cannot be used as a function value", .{name});
                     const info = try self.allocator.create(FuncType);
                     info.* = .{ .params = fi.params, .ret = fi.ret };
                     break :blk Type{ .func_t = info };
@@ -2781,6 +2832,18 @@ pub const Sema = struct {
                 try self.checked.call_targets.put(self.allocator, expr, .{ .func_value = ft });
                 return ft.ret;
             }
+        }
+        if (std.mem.eql(u8, callee, "asm")) {
+            if (args.len != 1) {
+                return self.fail(expr.loc, "'asm' expects 1 string literal argument, found {d}", .{args.len});
+            }
+            const raw = switch (args[0].kind) {
+                .string_lit => |r| r,
+                else => return self.fail(args[0].loc, "'asm' requires a string literal", .{}),
+            };
+            _ = try self.checkExpr(args[0], null);
+            try self.checked.call_targets.put(self.allocator, expr, .{ .inline_asm = raw });
+            return .void;
         }
         if (self.comptime_funcs.get(callee)) |cf| {
             if (!self.isVisible(cf.file_id, cf.is_pub)) {

@@ -4,9 +4,9 @@
 
 ## 目标
 
-按 `docs/spec-v1.1.md` 实现 klang 语言编译器与工具链。当前处于里程碑 65：Zig 0.17.1 实现，进程内 LLVM-C API 完成 IR 解析/验证/优化/目标文件生成，`zig cc` 负责链接；在里程碑 64 基础上支持 `build.klang` 构建脚本与额外可执行产物配置。
+按 `docs/spec-v1.1.md` 实现 klang 语言编译器与工具链。当前处于里程碑 66：Zig 0.17.1 实现，进程内 LLVM-C API 完成 IR 解析/验证/优化/目标文件生成，`zig cc` 负责链接；在里程碑 65 基础上支持外部函数声明、C ABI 导出、内联汇编与静态库跨模块链接消费。
 
-## 边界（里程碑 65 已实现）
+## 边界（里程碑 66 已实现）
 
 - 类型：`void`、`bool`、`i8/i16/i32/i64/i128`、`u8/u16/u32/u64/u128`、`usize`(=u64)、`isize`(=i64)、`f16/f32/f64/f128`、`[]const u8`（字符串/字节切片）、`[N]T`、`[]T`/`[]const T`、`*T`/`*const T`、函数类型 `fn(T1, T2) R`、元组类型 `(T1, T2)`、命名结构体、错误集 `error{...}` 与并集 `A | B`、`Result(T, E)`、`Optional(T)`、`interface` 类型。
 - 顶层声明：`const Name = struct { field: Type, ... }`、`const Name = struct(comptime T: type) { ... }`、`const Name = error{Tag, ...}`、`interface Name { fn method(self: *Self, ...) Ret ... }`、`interface Name(comptime T: type) { ... }`、函数；接收者方法语法 `fn (self: T) name(...) Ret { ... }` 等价于首参 `self: T` 的普通函数；同名方法可按接收者类型区分。
@@ -45,7 +45,8 @@
 - 无内置分配器列表：内置 `std.ArrayListUnmanaged(T)`，布局 `{ptr, len, cap}`；支持 `init()`、`append(allocator, v)`、`appendSlice(allocator, slice)`、`clearRetainingCapacity()`、`pop()`、`deinit(allocator)`、`toOwnedSlice(allocator)`、`get(index)`、`set(index, v)`、`first()`、`last()`、`insert(allocator, index, v)`、`orderedRemove(allocator, index)`、`swapRemove(allocator, index)`、`ensureTotalCapacity(allocator, n)`、`ensureUnusedCapacity(allocator, additional)`、`resize(allocator, new_len, value)`、`shrinkRetainingCapacity(allocator, new_len)` 与 `.items` 字段。
 - `klang.mod` 仅支持 `module` 与 `version` 两条指令；其它指令报错。
 - `klang test`：测试文件 = `*_test.klang` 或 `test/` 目录下的 `.klang`，按独立 klang 程序编译运行，退出码 0 即通过。
-- 构建脚本：项目根目录 `build.klang` 在 `klang build` 与 `klang run` 前作为独立 klang 程序编译运行（不纳入模块源文件），其 stdout 行作为构建指令（空行与 `#` 开头注释忽略）：`name <artifact>` 覆盖产物名（仅字母/数字/`_`/`-`）、`optimize <Debug|ReleaseSafe|ReleaseFast|ReleaseSmall>` 设置默认优化级别（CLI `-Doptimize` 优先）、`target <triple>` 校验并设置默认目标（CLI `-Dtarget` 优先）、`extra-exe <name> <main_file>` 定义额外可执行产物（该主文件从主构建排除，额外产物由该主文件加其余根源文件与依赖编译生成 `<name>.ll/.obj/<name>.exe`）；未知指令、非法参数、重复/缺失 token、缺失额外主文件、构建脚本编译失败或非零退出均报错。
+- 构建脚本：项目根目录 `build.klang` 在 `klang build` 与 `klang run` 前作为独立 klang 程序编译运行（不纳入模块源文件），其 stdout 行作为构建指令（空行与 `#` 开头注释忽略）：`name <artifact>` 覆盖产物名（仅字母/数字/`_`/`-`）、`optimize <Debug|ReleaseSafe|ReleaseFast|ReleaseSmall>` 设置默认优化级别（CLI `-Doptimize` 优先）、`target <triple>` 校验并设置默认目标（CLI `-Dtarget` 优先）、`extra-exe <name> <main_file>` 定义额外可执行产物（该主文件从主构建排除，额外产物由该主文件加其余根源文件与依赖编译生成 `<name>.ll/.obj/<name>.exe`）、`link-lib <path>` 将静态库路径传给 `zig cc` 链接；未知指令、非法参数、重复/缺失 token、缺失额外主文件、构建脚本编译失败或非零退出均报错。
+- C 互操作与 ABI：支持顶层 `extern fn name(params) Ret` 外部函数声明（C ABI，无隐藏 `env` 参数，LLVM `declare` 外部符号，支持 `pub`，参数/返回支持基础类型与指针，内置运行时符号如 `puts`/`malloc`/`free`/`realloc`/`memcpy`/`memmove` 不重复声明；外部函数不可作函数值或方法/comptime/泛型）；支持 `extern fn name(params) Ret { ... }` 导出 C ABI 函数（定义无隐藏 `env` 参数，静态库构建时以原名导出供跨模块/外部调用）；支持内联汇编表达式 `asm("...")`（生成 `call void asm sideeffect "<...>", ""()`，要求单个字符串字面量参数，无输入/输出约束）；库产物通过 `build.klang` 的 `link-lib <path>` 与 `extern fn` 声明被其他项目链接消费（如库项目 `lib.klang` 中 `pub extern fn` 导出、消费项目链接 `.klang/out/<lib>.lib`/`.a`）。
 - 产物目录 `.klang/out/`：可执行项目生成 `<name>.ll`、`<name>.obj`、`<name>.exe`；仅含 `lib.klang` 且无 `main.klang` 时 `klang build` 生成 `<name>.ll`、`<name>.obj` 与静态库 `<name>.lib`（Windows）或 `<name>.a`（其他平台，`zig ar rcs`），不要求 `main` 函数（模块路径最后一段为 `<name>`）；`klang run` 仍要求 `main.klang`。
 - 后端：`src/codegen.zig` 生成 LLVM IR 文本（结构体命名类型、切片 `{ptr,i64}`、`Result`/`Optional` 标签结构、接口 `%klang.iface.*`/`%klang.vtable.*`、vtable 全局与 thunk、`switch` 分支链、`for` 循环与 defer 清理、整数转换范围检查），`src/llvm_c.zig` 通过 LLVM-C API 解析、验证、运行优化 pass 并生成目标文件，`src/driver.zig` 调用 `zig cc` 链接。
 - 构建参数：`build`/`run`/`test` 支持 `-Doptimize=Debug|ReleaseSafe|ReleaseFast|ReleaseSmall`（默认 `Debug`，分别使用 LLVM codegen 级别 0/2/3/2 与 pass 串 `mem2reg,instcombine<no-verify-fixpoint>,simplifycfg`/`default<O2>`/`default<O3>`/`default<O2>`）与 `-Dtarget=<arch>-<os>[-<abi>]`（支持 `x86_64`/`x86`/`aarch64`/`arm`/`riscv64`/`wasm32`；`linux`/`windows`/`macos`/`freestanding`；`gnu`/`musl`/`none`/`msvc`）；显式目标通过 LLVM-C 初始化 X86/AArch64/ARM/RISCV/WebAssembly 目标并用 `zig cc -target <target>` 链接；非法参数或未知目标报错。
@@ -53,7 +54,7 @@
 
 ## 非目标（当前里程碑不做）
 
-comptime 解释器对字符串/数组/结构体/`switch`/`for`/`defer` 与运行时变量的求值、泛型函数在 comptime 上下文的调用、comptime 值参数用于泛型结构体/接口声明、任意 comptime 表达式作为数组长度（仅字面量或函数 comptime 值参数）、泛型接口作为 `where` 约束（`where T: GenericIface(args)`）、关联类型的动态分发、嵌套 `Self`（切片/数组/`Optional`/`Result`/函数类型内）的动态分发与动态接口值运行时具体类型校验、在泛型函数体内显式命名 `Self.Item`、联网下载/注册表与 `klang get` 网络拉取、语义化版本范围求解（仅精确版本）、Git 依赖、签名校验、并发下载、库产物的跨模块链接消费、线程/协程、`ArrayList` 的 `swapRemove` 之外更完整的标准库容器方法与 `ArrayListUnmanaged`、跨模块 ABI、`klang mod tidy` 联网补齐缺失依赖；静态方法仅支持非泛型结构体且不支持 comptime 静态方法、泛型类型实参需显式写出且仅支持类型表达式（不支持省略或推断类型实参）；使用关联类型的接口仅支持静态分发；`Interface.from` 第二参数支持指向具体值的指针或具体值本身；闭包按引用捕获与捕获变量可变性（当前按值捕获且捕获副本不可变）、捕获型闭包作为 `Allocator.init` 回调（回调需非捕获）；赋值与函数参数位置的元组解构（仅声明语句支持）；用户态栈切换协程、跨目标线程/任务运行。
+comptime 解释器对字符串/数组/结构体/`switch`/`for`/`defer` 与运行时变量的求值、泛型函数在 comptime 上下文的调用、comptime 值参数用于泛型结构体/接口声明、任意 comptime 表达式作为数组长度（仅字面量或函数 comptime 值参数）、泛型接口作为 `where` 约束（`where T: GenericIface(args)`）、关联类型的动态分发、嵌套 `Self`（切片/数组/`Optional`/`Result`/函数类型内）的动态分发与动态接口值运行时具体类型校验、在泛型函数体内显式命名 `Self.Item`、联网下载/注册表与 `klang get` 网络拉取、语义化版本范围求解（仅精确版本）、Git 依赖、签名校验、并发下载、线程/协程、`ArrayList` 的 `swapRemove` 之外更完整的标准库容器方法与 `ArrayListUnmanaged`、内部 klang 函数跨模块 ABI（仅支持 `extern` 导出 C ABI 供跨模块链接消费）、`klang mod tidy` 联网补齐缺失依赖；静态方法仅支持非泛型结构体且不支持 comptime 静态方法、extern 函数不支持可变参数/结构体 C ABI 布局保证/函数值/方法，内联汇编仅支持无操作数 `asm("...")`、泛型类型实参需显式写出且仅支持类型表达式（不支持省略或推断类型实参）；使用关联类型的接口仅支持静态分发；`Interface.from` 第二参数支持指向具体值的指针或具体值本身；闭包按引用捕获与捕获变量可变性（当前按值捕获且捕获副本不可变）、捕获型闭包作为 `Allocator.init` 回调（回调需非捕获）；赋值与函数参数位置的元组解构（仅声明语句支持）；用户态栈切换协程、跨目标线程/任务运行。
 
 ## 命令
 

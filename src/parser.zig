@@ -169,13 +169,13 @@ pub const Parser = struct {
                 _ = self.nextToken();
                 is_pub = true;
                 const next = self.peek();
-                if (next.kind != .keyword_fn and next.kind != .keyword_const and next.kind != .keyword_interface and next.kind != .keyword_comptime) {
+                if (next.kind != .keyword_fn and next.kind != .keyword_const and next.kind != .keyword_interface and next.kind != .keyword_comptime and next.kind != .keyword_extern) {
                     return self.fail(locOf(next), "'pub' must precede a top-level fn, const, or interface declaration");
                 }
             }
             const decl_tok = self.peek();
             if (decl_tok.kind == .keyword_fn) {
-                try funcs.append(self.allocator, try self.parseFunc(is_pub, false));
+                try funcs.append(self.allocator, try self.parseFunc(is_pub, false, false));
                 continue;
             }
             if (decl_tok.kind == .keyword_comptime) {
@@ -183,7 +183,15 @@ pub const Parser = struct {
                 if (self.peek().kind != .keyword_fn) {
                     return self.fail(locOf(self.peek()), "'comptime' at top level must precede 'fn'");
                 }
-                try funcs.append(self.allocator, try self.parseFunc(is_pub, true));
+                try funcs.append(self.allocator, try self.parseFunc(is_pub, true, false));
+                continue;
+            }
+            if (decl_tok.kind == .keyword_extern) {
+                _ = self.nextToken();
+                if (self.peek().kind != .keyword_fn) {
+                    return self.fail(locOf(self.peek()), "'extern' at top level must precede 'fn'");
+                }
+                try funcs.append(self.allocator, try self.parseFunc(is_pub, false, true));
                 continue;
             }
             if (decl_tok.kind == .keyword_interface) {
@@ -450,7 +458,7 @@ pub const Parser = struct {
         _ = try self.expect(.r_paren, "expected ')' after parameters");
     }
 
-    fn parseFunc(self: *Parser, is_pub: bool, is_comptime: bool) error{ Syntax, OutOfMemory }!ast.Func {
+    fn parseFunc(self: *Parser, is_pub: bool, is_comptime: bool, is_extern: bool) error{ Syntax, OutOfMemory }!ast.Func {
         const fn_tok = try self.expect(.keyword_fn, "expected 'fn'");
         var params: std.ArrayList(ast.Param) = .empty;
         errdefer params.deinit(self.allocator);
@@ -495,7 +503,20 @@ pub const Parser = struct {
             try self.parseParamList(&params);
         }
         const ret_ty = try self.parseType();
-        const body = try self.parseBlock();
+        var body: *ast.Block = undefined;
+        var extern_export = false;
+        if (is_extern) {
+            if (self.peek().kind == .l_brace) {
+                body = try self.parseBlock();
+                extern_export = true;
+            } else {
+                const empty_block = try self.allocator.create(ast.Block);
+                empty_block.* = .{ .stmts = &.{}, .loc = locOf(fn_tok) };
+                body = empty_block;
+            }
+        } else {
+            body = try self.parseBlock();
+        }
         return .{
             .name = name_tok.lexeme,
             .params = try params.toOwnedSlice(self.allocator),
@@ -507,6 +528,8 @@ pub const Parser = struct {
             .file_id = self.file_id,
             .is_comptime = is_comptime,
             .static_owner = static_owner,
+            .is_extern = is_extern,
+            .is_extern_export = extern_export,
         };
     }
 

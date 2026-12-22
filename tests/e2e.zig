@@ -5148,6 +5148,100 @@ test "e2e: build.klang directives and extra executables" {
     try expectProjectBuildError(arena, &tmp, "undefined identifier 'nope'");
 }
 
+test "e2e: extern functions, inline asm, and static library consumption" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try writeNested(tmp.dir, "klang.mod", "module github.com/user1/ext66\nversion v1.0.0\n");
+    try writeNested(tmp.dir, "main.klang",
+        \\extern fn abs(x: i32) i32
+        \\extern fn puts(s: *const u8) i32
+        \\fn main() void {
+        \\    std.io.println(abs(-5))
+        \\    const s: []const u8 = "hello"
+        \\    const p: *const u8 = &s[0]
+        \\    puts(p)
+        \\    asm("nop")
+        \\    std.io.println("done")
+        \\}
+        \\
+    );
+    const res = try runKlang(arena, tmp.dir, &.{"run"});
+    defer gpa.free(res.stdout);
+    defer gpa.free(res.stderr);
+    try expectExit(res, 0);
+    try std.testing.expectEqualStrings("5\nhello\ndone\n", try normalizeNewlines(arena, res.stdout));
+    const ir = try tmp.dir.readFileAlloc(io, ".klang/out/ext66.ll", arena, .limited(1 << 20));
+    try expectContains(ir, "call void asm sideeffect \"nop\"");
+    try expectContains(ir, "declare i32 @abs(i32)");
+
+    try tmp.dir.deleteFile(io, "main.klang");
+    tmp.dir.deleteFile(io, "klang.lock") catch {};
+    try writeNested(tmp.dir, "klang.mod", "module github.com/user1/liba\nversion v1.0.0\n");
+    try writeNested(tmp.dir, "lib.klang",
+        \\pub extern fn lib_add(a: i32, b: i32) i32 {
+        \\    return a + b
+        \\}
+        \\pub extern fn lib_mul(a: i32, b: i32) i32 {
+        \\    return a * b
+        \\}
+        \\
+    );
+    const lib_res = try runKlang(arena, tmp.dir, &.{"build"});
+    defer gpa.free(lib_res.stdout);
+    defer gpa.free(lib_res.stderr);
+    try expectExit(lib_res, 0);
+    const lib_suffix = if (builtin.os.tag == .windows) ".lib" else ".a";
+    try tmp.dir.access(io, try std.fmt.allocPrint(arena, ".klang/out/liba{s}", .{lib_suffix}), .{});
+    const lib_ir = try tmp.dir.readFileAlloc(io, ".klang/out/liba.ll", arena, .limited(1 << 20));
+    try expectContains(lib_ir, "define i32 @lib_add(i32 %arg.0, i32 %arg.1)");
+
+    try tmp.dir.deleteFile(io, "lib.klang");
+    tmp.dir.deleteFile(io, "klang.lock") catch {};
+    try writeNested(tmp.dir, "klang.mod", "module github.com/user1/app66\nversion v1.0.0\n");
+    try writeNested(tmp.dir, "build.klang",
+        \\fn main() void {
+        \\    std.io.println("link-lib .klang/out/liba.lib")
+        \\}
+        \\
+    );
+    try writeNested(tmp.dir, "main.klang",
+        \\extern fn lib_add(a: i32, b: i32) i32
+        \\extern fn lib_mul(a: i32, b: i32) i32
+        \\fn main() void {
+        \\    std.io.println(lib_add(3, 4))
+        \\    std.io.println(lib_mul(6, 7))
+        \\}
+        \\
+    );
+    const app_res = try runKlang(arena, tmp.dir, &.{"run"});
+    defer gpa.free(app_res.stdout);
+    defer gpa.free(app_res.stderr);
+    try expectExit(app_res, 0);
+    try std.testing.expectEqualStrings("7\n42\n", try normalizeNewlines(arena, app_res.stdout));
+
+    try writeNested(tmp.dir, "main.klang",
+        \\extern fn abs(x: i32) i32
+        \\fn main() void {
+        \\    const f = abs
+        \\    std.io.println(f(-1))
+        \\}
+        \\
+    );
+    try expectProjectBuildError(arena, &tmp, "extern function 'abs' cannot be used as a function value");
+
+    try writeNested(tmp.dir, "main.klang",
+        \\fn main() void {
+        \\    asm(1)
+        \\}
+        \\
+    );
+    try expectProjectBuildError(arena, &tmp, "'asm' requires a string literal");
+}
+
 test "e2e: run std.thread spawn and join" {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
