@@ -58,7 +58,7 @@
 
 ## 新里程碑（71-75，按顺序完善）
 
-- 71 comptime 完整化：解释器支持 `for`/`switch`/`defer`/字符串/数组/结构体，comptime 调用泛型函数，comptime 值参数用于泛型结构体/接口，任意 comptime 表达式作为数组长度；71a 已完成 `for` 整数范围、`switch` 整数分支与 comptime 泛型函数调用（`e2e: comptime control flow and generic calls`）；71b 已完成 comptime 字符串常量/值参数、字符串比较、`.len`、索引与字符串 `for` 迭代（`e2e: comptime strings and value params`）。
+- 71 comptime 完整化：解释器支持 `for`/`switch`/`defer`/字符串/数组/结构体，comptime 调用泛型函数，comptime 值参数用于泛型结构体/接口，任意 comptime 表达式作为数组长度；71a 已完成 `for` 整数范围、`switch` 整数分支与 comptime 泛型函数调用（`e2e: comptime control flow and generic calls`）；71b 已完成 comptime 字符串常量/值参数、字符串比较、`.len`、索引与字符串 `for` 迭代（`e2e: comptime strings and value params`）；71c 已完成 comptime 数组/结构体/元组字面量、索引与字段访问、`.len` 及数组 `for` 迭代（`e2e: comptime arrays and structs`）。
 - 72 闭包与函数值增强：按引用捕获、捕获变量可变与写回、捕获型闭包作为 `Allocator.init` 回调。
 - 73 类型与接口边界：泛型类型实参推断/省略、关联类型动态分发、嵌套 `Self` 动态分发、泛型函数体内 `Self.Item`、泛型/comptime 静态方法、赋值与函数参数位置元组解构、迭代器协议与泛型接口集成。
 - 74 C 互操作与底层能力：extern 可变参数、结构体 C ABI 布局保证、extern 函数值/方法、内联汇编操作数、内部 klang 函数跨模块 ABI、完整 DWARF 行号与局部变量信息；74a 已完成 extern 可变参数声明与调用（`e2e: extern variadic functions`）。

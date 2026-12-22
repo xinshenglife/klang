@@ -513,12 +513,16 @@ const TypeSubstFrame = struct {
     map: std.StringHashMapUnmanaged(Type) = .empty,
 };
 
+pub const StructConstField = struct { name: []const u8, value: ConstVal };
+
 pub const ConstVal = union(enum) {
     void_val,
     int: i128,
     bool_t: bool,
     float: f64,
     str: []const u8,
+    array: []const ConstVal,
+    struct_val: []const StructConstField,
 };
 
 const EvalVar = struct {
@@ -2100,6 +2104,7 @@ pub const Sema = struct {
                     .float => Type{ .float = .{ .bits = 64 } },
                     .str => .str,
                     .void_val => .void,
+                    .array, .struct_val => return self.fail(expr.loc, "comptime array/struct value must be reduced to a scalar before use", .{}),
                 };
                 const cc = try self.coerceComptimeConst(val, target, expr.loc);
                 try self.checked.comptime_values.put(self.allocator, expr, cc.text);
@@ -3207,10 +3212,56 @@ pub const Sema = struct {
                 };
                 return self.evalComptimeExpr(ctx, if (cb) ie.then_expr else ie.else_expr);
             },
+            .composite => |comp| {
+                var vals: std.ArrayList(ConstVal) = .empty;
+                for (comp.entries) |entry| {
+                    const ve = entry.value orelse return self.fail(entry.loc, "comptime composite entry requires a value", .{});
+                    try vals.append(self.allocator, try self.evalComptimeExpr(ctx, ve));
+                }
+                var has_named = false;
+                var has_unnamed = false;
+                for (comp.entries) |entry| {
+                    if (entry.name == null) has_unnamed = true else has_named = true;
+                }
+                if (has_named and has_unnamed) {
+                    return self.fail(expr.loc, "comptime composite literal cannot mix named and positional entries", .{});
+                }
+                if (has_named) {
+                    var fields = try self.allocator.alloc(StructConstField, comp.entries.len);
+                    for (comp.entries, 0..) |entry, i| {
+                        fields[i] = .{ .name = entry.name.?, .value = vals.items[i] };
+                    }
+                    return .{ .struct_val = fields };
+                }
+                return .{ .array = try vals.toOwnedSlice(self.allocator) };
+            },
+            .tuple_lit => |tl| {
+                var vals = try self.allocator.alloc(ConstVal, tl.elems.len);
+                for (tl.elems, 0..) |e, i| {
+                    vals[i] = try self.evalComptimeExpr(ctx, e);
+                }
+                return .{ .array = vals };
+            },
             .field => |f| {
                 const base = try self.evalComptimeExpr(ctx, f.base);
                 if (base == .str and std.mem.eql(u8, f.name, "len")) {
                     return .{ .int = @intCast(base.str.len) };
+                }
+                if (base == .array) {
+                    if (std.mem.eql(u8, f.name, "len")) return .{ .int = @intCast(base.array.len) };
+                    const idx = parseComptimeIntText(f.name) catch {
+                        return self.fail(expr.loc, "unsupported array field '{s}' in comptime expression", .{f.name});
+                    };
+                    if (idx < 0 or idx >= @as(i128, @intCast(base.array.len))) {
+                        return self.fail(expr.loc, "comptime array field index out of bounds", .{});
+                    }
+                    return base.array[@intCast(idx)];
+                }
+                if (base == .struct_val) {
+                    for (base.struct_val) |field| {
+                        if (std.mem.eql(u8, field.name, f.name)) return field.value;
+                    }
+                    return self.fail(expr.loc, "unknown field '{s}' in comptime struct", .{f.name});
                 }
                 return self.fail(expr.loc, "unsupported field access in comptime expression", .{});
             },
@@ -3226,6 +3277,17 @@ pub const Sema = struct {
                         return self.fail(expr.loc, "comptime string index out of bounds", .{});
                     }
                     return .{ .int = @intCast(base.str[@intCast(idx)]) };
+                }
+                if (base == .array) {
+                    const idx_val = try self.evalComptimeExpr(ctx, ix.index);
+                    const idx = switch (idx_val) {
+                        .int => |x| x,
+                        else => return self.fail(ix.index.loc, "comptime array index must be an integer", .{}),
+                    };
+                    if (idx < 0 or idx >= @as(i128, @intCast(base.array.len))) {
+                        return self.fail(expr.loc, "comptime array index out of bounds", .{});
+                    }
+                    return base.array[@intCast(idx)];
                 }
                 return self.fail(expr.loc, "unsupported index expression in comptime context", .{});
             },
@@ -3552,6 +3614,28 @@ pub const Sema = struct {
                     return .{ .normal = .void_val };
                 }
                 const iter_val = try self.evalComptimeExpr(ctx, fs.iterable);
+                if (iter_val == .array) {
+                    var index: i128 = 0;
+                    while (index < @as(i128, @intCast(iter_val.array.len))) : (index += 1) {
+                        if (index > 100000) return self.fail(stmt.loc, "comptime loop iteration limit exceeded", .{});
+                        {
+                            try self.pushEvalScope(ctx);
+                            defer self.popEvalScope(ctx);
+                            try self.defineEvalVar(ctx, fs.item_name, iter_val.array[@intCast(index)], true);
+                            if (fs.index_name) |index_name| {
+                                try self.defineEvalVar(ctx, index_name, .{ .int = index }, true);
+                            }
+                            const flow = try self.evalComptimeBlock(ctx, fs.body);
+                            switch (flow) {
+                                .normal => {},
+                                .cont => continue,
+                                .brk => break,
+                                .ret => return flow,
+                            }
+                        }
+                    }
+                    return .{ .normal = .void_val };
+                }
                 if (iter_val == .str) {
                     var index: i128 = 0;
                     for (iter_val.str) |byte| {
@@ -3578,7 +3662,7 @@ pub const Sema = struct {
                     }
                     return .{ .normal = .void_val };
                 }
-                return self.fail(stmt.loc, "comptime for supports integer ranges and strings only", .{});
+                return self.fail(stmt.loc, "comptime for supports integer ranges, strings, and arrays only", .{});
             },
             .defer_stmt => return self.fail(stmt.loc, "unsupported statement in comptime function", .{}),
         }

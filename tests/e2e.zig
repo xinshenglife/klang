@@ -7770,3 +7770,48 @@ test "e2e: extern variadic functions" {
     try expectContains(ir, "declare i32 @printf(ptr, ...)");
     try expectContains(ir, "call i32 (ptr, ...) @printf");
 }
+
+test "e2e: comptime arrays and structs" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\const Point = struct { x: i32, y: i32 }
+        \\fn arr_sum(comptime n: i32) i32 {
+        \\    var total: i32 = 0
+        \\    const a: [5]i32 = .{ 1, 2, 3, 4, 5 }
+        \\    for a as v: i32 {
+        \\        total += v
+        \\    }
+        \\    return total + a.len + a[0] + a[4] + n
+        \\}
+        \\fn point_sum() i32 {
+        \\    const p = Point{ .x = 7, .y = 8 }
+        \\    const q: Point = .{ .x = 3, .y = 4 }
+        \\    return p.x + p.y + q.x + q.y
+        \\}
+        \\fn tuple_sum() i32 {
+        \\    const t: (i32, i32) = (10, 20)
+        \\    return t.0 + t.1
+        \\}
+        \\fn main() void {
+        \\    const a: i32 = comptime arr_sum(1)
+        \\    const b: i32 = comptime point_sum()
+        \\    const c: i32 = comptime tuple_sum()
+        \\    std.io.println(a)
+        \\    std.io.println(b)
+        \\    std.io.println(c)
+        \\}
+        \\
+    ;
+    try writeProject(&tmp, src);
+    const res = try runKlang(arena, tmp.dir, &.{"run"});
+    defer gpa.free(res.stdout);
+    defer gpa.free(res.stderr);
+    try expectExit(res, 0);
+    try std.testing.expectEqualStrings("", res.stderr);
+    try std.testing.expectEqualStrings("27\n22\n30\n", try normalizeNewlines(arena, res.stdout));
+}
