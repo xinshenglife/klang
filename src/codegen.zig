@@ -6014,6 +6014,214 @@ const Gen = struct {
                 }
                 return .{ .repr = "", .ty = .void };
             },
+            .coroutine_yield => {
+                if (!self.windows) return error.UnsupportedTarget;
+                const target_ptr = try self.newTemp();
+                try self.emit("  {s} = load ptr, ptr @klang.coro.yield_target\n", .{target_ptr});
+                try self.emit("  call void @SwitchToFiber(ptr {s})\n", .{target_ptr});
+                return .{ .repr = "", .ty = .void };
+            },
+            .coroutine_is_done => {
+                if (!self.windows) return error.UnsupportedTarget;
+                const recv_val = try self.genExpr(receiver);
+                const recv_ty = self.checked.exprType(receiver);
+                const handle_lt = try self.llvmTypeAlloc(recv_ty);
+                const state = try self.newTemp();
+                try self.emit("  {s} = extractvalue {s} {s}, 0\n", .{ state, handle_lt, recv_val.repr });
+                const donep = try self.newTemp();
+                try self.emit("  {s} = getelementptr {{ %klang.fn, ptr, ptr, i32, ptr }}, ptr {s}, i32 0, i32 3\n", .{ donep, state });
+                const done = try self.newTemp();
+                try self.emit("  {s} = load i32, ptr {s}\n", .{ done, donep });
+                const res = try self.newTemp();
+                try self.emit("  {s} = icmp ne i32 {s}, 0\n", .{ res, done });
+                return .{ .repr = res, .ty = .bool_t };
+            },
+            .coroutine_resume => {
+                if (!self.windows) return error.UnsupportedTarget;
+                const recv_val = try self.genExpr(receiver);
+                const recv_ty = self.checked.exprType(receiver);
+                const handle_lt = try self.llvmTypeAlloc(recv_ty);
+                const state = try self.newTemp();
+                try self.emit("  {s} = extractvalue {s} {s}, 0\n", .{ state, handle_lt, recv_val.repr });
+                const donep = try self.newTemp();
+                try self.emit("  {s} = getelementptr {{ %klang.fn, ptr, ptr, i32, ptr }}, ptr {s}, i32 0, i32 3\n", .{ donep, state });
+                const done = try self.newTemp();
+                try self.emit("  {s} = load i32, ptr {s}\n", .{ done, donep });
+                const is_done = try self.newTemp();
+                try self.emit("  {s} = icmp ne i32 {s}, 0\n", .{ is_done, done });
+                const do_lbl = try self.newLabel();
+                const merge_lbl = try self.newLabel();
+                try self.emit("  br i1 {s}, label %{s}, label %{s}\n", .{ is_done, merge_lbl, do_lbl });
+                self.startBlock(do_lbl);
+                const cur = try self.newTemp();
+                try self.emit("  {s} = load ptr, ptr @klang.coro.cur\n", .{cur});
+                const cur_null = try self.newTemp();
+                try self.emit("  {s} = icmp eq ptr {s}, null\n", .{ cur_null, cur });
+                const main_fiber = try self.newTemp();
+                try self.emit("  {s} = load ptr, ptr @klang.coro.main\n", .{main_fiber});
+                const parent = try self.newTemp();
+                try self.emit("  {s} = select i1 {s}, ptr {s}, ptr {s}\n", .{ parent, cur_null, main_fiber, cur });
+                const parentp = try self.newTemp();
+                try self.emit("  {s} = getelementptr {{ %klang.fn, ptr, ptr, i32, ptr }}, ptr {s}, i32 0, i32 4\n", .{ parentp, state });
+                try self.emit("  store ptr {s}, ptr {s}\n", .{ parent, parentp });
+                const old_slot = try self.newAlloca("ptr");
+                const old_target = try self.newTemp();
+                try self.emit("  {s} = load ptr, ptr @klang.coro.yield_target\n", .{old_target});
+                try self.emit("  store ptr {s}, ptr {s}\n", .{ old_target, old_slot });
+                try self.emit("  store ptr {s}, ptr @klang.coro.yield_target\n", .{parent});
+                const fiberp = try self.newTemp();
+                try self.emit("  {s} = getelementptr {{ %klang.fn, ptr, ptr, i32, ptr }}, ptr {s}, i32 0, i32 2\n", .{ fiberp, state });
+                const fiber = try self.newTemp();
+                try self.emit("  {s} = load ptr, ptr {s}\n", .{ fiber, fiberp });
+                try self.emit("  store ptr {s}, ptr @klang.coro.cur\n", .{fiber});
+                try self.emit("  call void @SwitchToFiber(ptr {s})\n", .{fiber});
+                try self.emit("  store ptr {s}, ptr @klang.coro.cur\n", .{parent});
+                const old_restore = try self.newTemp();
+                try self.emit("  {s} = load ptr, ptr {s}\n", .{ old_restore, old_slot });
+                try self.emit("  store ptr {s}, ptr @klang.coro.yield_target\n", .{old_restore});
+                try self.emit("  br label %{s}\n", .{merge_lbl});
+                self.startBlock(merge_lbl);
+                return .{ .repr = "", .ty = .void };
+            },
+            .coroutine_spawn => {
+                if (!self.windows) return error.UnsupportedTarget;
+                const result_ty = self.checked.exprType(expr);
+                const handle_ty = result_ty.result_t.ok.*;
+                const handle_si = handle_ty.struct_t;
+                const handle_lt = try self.llvmTypeAlloc(handle_ty);
+                const handle_struct_lt = try std.fmt.allocPrint(self.allocator, "%struct.{s}", .{handle_si.name});
+                const ctx_field_lt = try self.llvmTypeAlloc(handle_si.fields[0].ty.*);
+                const tid_field_lt = try self.llvmTypeAlloc(handle_si.fields[1].ty.*);
+                const fv = try self.genExpr(args[0]);
+                const ft = self.checked.exprType(args[0]).func_t;
+                const tuple_ty = self.checked.exprType(args[1]);
+                const tuple_lt = try self.llvmTypeAlloc(tuple_ty);
+                const args_val = try self.genExpr(args[1]);
+                const state_lt = "{ %klang.fn, ptr, ptr, i32, ptr }";
+                const tramp_name = try std.fmt.allocPrint(self.allocator, "__klang.coro.tramp.{d}", .{self.next_tramp_id});
+                self.next_tramp_id += 1;
+                var tr: std.ArrayList(u8) = .empty;
+                try tr.print(self.allocator, "define void @{s}(ptr %state) {{\nentry:\n", .{tramp_name});
+                try tr.print(self.allocator, "  %fnp = getelementptr {s}, ptr %state, i32 0, i32 0\n", .{state_lt});
+                try tr.appendSlice(self.allocator, "  %fnv = load %klang.fn, ptr %fnp\n");
+                try tr.appendSlice(self.allocator, "  %fn = extractvalue %klang.fn %fnv, 0\n");
+                try tr.appendSlice(self.allocator, "  %env = extractvalue %klang.fn %fnv, 1\n");
+                try tr.print(self.allocator, "  %argp = getelementptr {s}, ptr %state, i32 0, i32 1\n", .{state_lt});
+                try tr.appendSlice(self.allocator, "  %aptr = load ptr, ptr %argp\n");
+                try tr.print(self.allocator, "  %args = load {s}, ptr %aptr\n", .{tuple_lt});
+                try tr.appendSlice(self.allocator, "  call void @free(ptr %aptr)\n");
+                for (0..ft.params.len) |i| {
+                    try tr.print(self.allocator, "  %a{d} = extractvalue {s} %args, {d}\n", .{ i, tuple_lt, i });
+                }
+                var arg_buf: std.ArrayList(u8) = .empty;
+                try arg_buf.appendSlice(self.allocator, "ptr %env");
+                for (ft.params, 0..) |pty, i| {
+                    const plt = try self.llvmTypeAlloc(pty);
+                    try arg_buf.print(self.allocator, ", {s} %a{d}", .{ plt, i });
+                }
+                if (ft.ret == .void) {
+                    try tr.print(self.allocator, "  call void %fn({s})\n", .{arg_buf.items});
+                } else {
+                    const rlt = try self.llvmTypeAlloc(ft.ret);
+                    try tr.print(self.allocator, "  %r = call {s} %fn({s})\n", .{ rlt, arg_buf.items });
+                }
+                try tr.print(self.allocator, "  %donep = getelementptr {s}, ptr %state, i32 0, i32 3\n", .{state_lt});
+                try tr.appendSlice(self.allocator, "  store i32 1, ptr %donep\n");
+                try tr.print(self.allocator, "  %parp = getelementptr {s}, ptr %state, i32 0, i32 4\n", .{state_lt});
+                try tr.appendSlice(self.allocator, "  %par = load ptr, ptr %parp\n");
+                try tr.appendSlice(self.allocator, "  call void @SwitchToFiber(ptr %par)\n");
+                try tr.appendSlice(self.allocator, "  ret void\n}\n\n");
+                try self.trampolines.append(self.allocator, try tr.toOwnedSlice(self.allocator));
+
+                const size_ptr = try self.newTemp();
+                try self.emit("  {s} = getelementptr {s}, ptr null, i64 1\n", .{ size_ptr, state_lt });
+                const bytes = try self.newTemp();
+                try self.emit("  {s} = ptrtoint ptr {s} to i64\n", .{ bytes, size_ptr });
+                const state = try self.newTemp();
+                try self.emit("  {s} = call ptr @malloc(i64 {s})\n", .{ state, bytes });
+                const alloc_ok = try self.newTemp();
+                try self.emit("  {s} = icmp ne ptr {s}, null\n", .{ alloc_ok, state });
+                const alloc_lbl = try self.newLabel();
+                const alloc_err_lbl = try self.newLabel();
+                const conv_lbl = try self.newLabel();
+                const have_lbl = try self.newLabel();
+                const ok_lbl = try self.newLabel();
+                const err_lbl = try self.newLabel();
+                const merge_lbl = try self.newLabel();
+                try self.emit("  br i1 {s}, label %{s}, label %{s}\n", .{ alloc_ok, alloc_lbl, alloc_err_lbl });
+                self.startBlock(alloc_lbl);
+                const fnp = try self.newTemp();
+                try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i32 0\n", .{ fnp, state_lt, state });
+                try self.emit("  store %klang.fn {s}, ptr {s}\n", .{ fv.repr, fnp });
+                const asize = try self.newTemp();
+                try self.emit("  {s} = getelementptr {s}, ptr null, i64 1\n", .{ asize, tuple_lt });
+                const abytes = try self.newTemp();
+                try self.emit("  {s} = ptrtoint ptr {s} to i64\n", .{ abytes, asize });
+                const aptr = try self.newTemp();
+                try self.emit("  {s} = call ptr @malloc(i64 {s})\n", .{ aptr, abytes });
+                try self.emit("  store {s} {s}, ptr {s}\n", .{ tuple_lt, args_val.repr, aptr });
+                const argp = try self.newTemp();
+                try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i32 1\n", .{ argp, state_lt, state });
+                try self.emit("  store ptr {s}, ptr {s}\n", .{ aptr, argp });
+                const donep = try self.newTemp();
+                try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i32 3\n", .{ donep, state_lt, state });
+                try self.emit("  store i32 0, ptr {s}\n", .{donep});
+                const parp = try self.newTemp();
+                try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i32 4\n", .{ parp, state_lt, state });
+                try self.emit("  store ptr null, ptr {s}\n", .{parp});
+                const mainp = try self.newTemp();
+                try self.emit("  {s} = load ptr, ptr @klang.coro.main\n", .{mainp});
+                const has_main = try self.newTemp();
+                try self.emit("  {s} = icmp ne ptr {s}, null\n", .{ has_main, mainp });
+                try self.emit("  br i1 {s}, label %{s}, label %{s}\n", .{ has_main, have_lbl, conv_lbl });
+                self.startBlock(conv_lbl);
+                const new_main = try self.newTemp();
+                try self.emit("  {s} = call ptr @ConvertThreadToFiber(ptr null)\n", .{new_main});
+                try self.emit("  store ptr {s}, ptr @klang.coro.main\n", .{new_main});
+                try self.emit("  br label %{s}\n", .{have_lbl});
+                self.startBlock(have_lbl);
+                const fiber = try self.newTemp();
+                try self.emit("  {s} = call ptr @CreateFiber(i64 65536, ptr @{s}, ptr {s})\n", .{ fiber, tramp_name, state });
+                const fiber_ok = try self.newTemp();
+                try self.emit("  {s} = icmp ne ptr {s}, null\n", .{ fiber_ok, fiber });
+                try self.emit("  br i1 {s}, label %{s}, label %{s}\n", .{ fiber_ok, ok_lbl, err_lbl });
+                self.startBlock(ok_lbl);
+                const fiberp = try self.newTemp();
+                try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i32 2\n", .{ fiberp, state_lt, state });
+                try self.emit("  store ptr {s}, ptr {s}\n", .{ fiber, fiberp });
+                const handle_ptr = try self.newAlloca(handle_lt);
+                const hf0 = try self.newTemp();
+                try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i32 0\n", .{ hf0, handle_struct_lt, handle_ptr });
+                try self.emit("  store {s} {s}, ptr {s}\n", .{ ctx_field_lt, state, hf0 });
+                const hf1 = try self.newTemp();
+                try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i32 1\n", .{ hf1, handle_struct_lt, handle_ptr });
+                try self.emit("  store {s} zeroinitializer, ptr {s}\n", .{ tid_field_lt, hf1 });
+                const handle_val = try self.newTemp();
+                try self.emit("  {s} = load {s}, ptr {s}\n", .{ handle_val, handle_lt, handle_ptr });
+                const res_ptr = try self.newAlloca(try self.llvmTypeAlloc(result_ty));
+                const rlt = try self.llvmTypeAlloc(result_ty);
+                const ok0 = try self.newTemp();
+                try self.emit("  {s} = insertvalue {s} zeroinitializer, i8 0, 0\n", .{ ok0, rlt });
+                const ok1 = try self.newTemp();
+                try self.emit("  {s} = insertvalue {s} {s}, {s} {s}, 1\n", .{ ok1, rlt, ok0, handle_lt, handle_val });
+                try self.emit("  store {s} {s}, ptr {s}\n", .{ rlt, ok1, res_ptr });
+                try self.emit("  br label %{s}\n", .{merge_lbl});
+                self.startBlock(alloc_err_lbl);
+                try self.emit("  br label %{s}\n", .{err_lbl});
+                self.startBlock(err_lbl);
+                try self.emit("  call void @free(ptr {s})\n", .{state});
+                const err_id = self.checked.errorTagId("CreateFailed") orelse 0;
+                const er0 = try self.newTemp();
+                try self.emit("  {s} = insertvalue {s} zeroinitializer, i8 1, 0\n", .{ er0, rlt });
+                const er1 = try self.newTemp();
+                try self.emit("  {s} = insertvalue {s} {s}, i32 {d}, 2\n", .{ er1, rlt, er0, err_id });
+                try self.emit("  store {s} {s}, ptr {s}\n", .{ rlt, er1, res_ptr });
+                try self.emit("  br label %{s}\n", .{merge_lbl});
+                self.startBlock(merge_lbl);
+                const out = try self.newTemp();
+                try self.emit("  {s} = load {s}, ptr {s}\n", .{ out, rlt, res_ptr });
+                return .{ .repr = out, .ty = result_ty };
+            },
             .thread_detach => {
                 const recv_val = try self.genExpr(receiver);
                 const recv_ty = self.checked.exprType(receiver);
@@ -8051,7 +8259,7 @@ pub fn emit(allocator: std.mem.Allocator, checked: *const sema.Checked, program:
         var it = checked.call_targets.valueIterator();
         while (it.next()) |t| {
             switch (t.*) {
-                .thread_spawn, .thread_join, .thread_detach, .task_spawn, .task_join, .async_start, .async_map, .async_run, .async_and_then, .async_join, .async_race, .mutex_init, .mutex_lock, .mutex_unlock, .mutex_deinit, .mutex_try_lock, .rwlock_init, .rwlock_lock_read, .rwlock_unlock_read, .rwlock_lock_write, .rwlock_unlock_write, .rwlock_deinit, .condvar_init, .condvar_wait, .condvar_signal, .condvar_broadcast, .condvar_deinit, .channel_init, .channel_send, .channel_receive, .channel_close, .channel_try_send, .channel_try_receive, .channel_len, .channel_is_empty, .channel_is_closed => return error.UnsupportedTarget,
+                .thread_spawn, .thread_join, .thread_detach, .coroutine_spawn, .coroutine_resume, .coroutine_is_done, .coroutine_yield, .task_spawn, .task_join, .async_start, .async_map, .async_run, .async_and_then, .async_join, .async_race, .mutex_init, .mutex_lock, .mutex_unlock, .mutex_deinit, .mutex_try_lock, .rwlock_init, .rwlock_lock_read, .rwlock_unlock_read, .rwlock_lock_write, .rwlock_unlock_write, .rwlock_deinit, .condvar_init, .condvar_wait, .condvar_signal, .condvar_broadcast, .condvar_deinit, .channel_init, .channel_send, .channel_receive, .channel_close, .channel_try_send, .channel_try_receive, .channel_len, .channel_is_empty, .channel_is_closed => return error.UnsupportedTarget,
                 else => {},
             }
         }
@@ -8547,6 +8755,7 @@ pub fn emit(allocator: std.mem.Allocator, checked: *const sema.Checked, program:
     } else {
         try out.appendSlice(allocator, "declare i32 @usleep(i32)\n");
     }
+    try out.appendSlice(allocator, "@klang.coro.main = internal global ptr null\n@klang.coro.cur = internal global ptr null\n@klang.coro.yield_target = internal global ptr null\ndeclare ptr @ConvertThreadToFiber(ptr)\ndeclare ptr @CreateFiber(i64, ptr, ptr)\ndeclare void @SwitchToFiber(ptr)\n");
     try out.appendSlice(allocator, "declare i32 @pthread_create(ptr, ptr, ptr, ptr)\n");
     try out.print(allocator, "declare i32 @pthread_join({s}, ptr)\n", .{gen.pthreadType()});
     try out.print(allocator, "declare i32 @pthread_detach({s})\n", .{gen.pthreadType()});

@@ -9396,6 +9396,50 @@ test "e2e: comptime local const evaluation" {
     , "not a compile-time constant");
 }
 
+test "e2e: user-space stackful coroutine" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\const WorkerError = error{Boom}
+        \\fn worker(n: i32) Result(void, WorkerError) {
+        \\    std.io.println(1)
+        \\    std.coroutine.yield()
+        \\    std.io.println(2)
+        \\    std.coroutine.yield()
+        \\    std.io.println(3)
+        \\    return .{ .ok = void }
+        \\}
+        \\fn main() void {
+        \\    const r = std.coroutine.start(worker, .{ 5 })
+        \\    const c = switch (r) {
+        \\        .ok => |h| h,
+        \\        .err => |e| return,
+        \\    }
+        \\    std.io.println(0)
+        \\    c.resume()
+        \\    std.io.println(4)
+        \\    c.resume()
+        \\    std.io.println(5)
+        \\    c.resume()
+        \\    std.io.println(6)
+        \\    std.io.println(c.isDone())
+        \\}
+        \\
+    ;
+    try expectRunOutput(arena, &tmp, src, "0\n1\n4\n2\n5\n3\n6\ntrue\n");
+
+    try expectBuildError(arena, &tmp,
+        \\fn main() void {
+        \\    const r = std.coroutine.start(1, .{ 1 })
+        \\}
+        \\
+    , "'std.coroutine.start' requires a function value as first argument, found 'i64'");
+}
+
 test "e2e: comptime immutable capture evaluation" {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();

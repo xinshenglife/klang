@@ -428,6 +428,10 @@ pub const CallTarget = union(enum) {
     thread_spawn,
     thread_join,
     thread_detach,
+    coroutine_spawn,
+    coroutine_resume,
+    coroutine_is_done,
+    coroutine_yield,
     task_spawn,
     task_join,
     task_is_done,
@@ -697,6 +701,7 @@ pub const Sema = struct {
     next_task_id: usize = 0,
     iter_types: std.AutoHashMapUnmanaged(*const StructInfo, *const IterInfo) = .empty,
     thread_type: ?Type = null,
+    coroutine_type: ?Type = null,
     task_type: ?Type = null,
     mutex_type: ?Type = null,
     rwlock_type: ?Type = null,
@@ -781,6 +786,9 @@ pub const Sema = struct {
                 }
                 if (std.mem.eql(u8, s.name, "__klang.thread")) {
                     break :blk "std.thread.Thread";
+                }
+                if (std.mem.eql(u8, s.name, "__klang.coroutine")) {
+                    break :blk "std.coroutine.Coroutine";
                 }
                 if (std.mem.startsWith(u8, s.name, "__klang.task")) {
                     break :blk "std.task.Task";
@@ -1513,6 +1521,9 @@ pub const Sema = struct {
         const task_err = try self.makeErrorSet("TaskError", &.{"SpawnFailed"}, .{ .line = 1, .col = 1 });
         try self.types.put(self.allocator, "TaskError", task_err);
         try self.type_vis.put(self.allocator, "TaskError", .{ .file_id = 0, .is_pub = true });
+        const coroutine_err = try self.makeErrorSet("CoroutineError", &.{"CreateFailed"}, .{ .line = 1, .col = 1 });
+        try self.types.put(self.allocator, "CoroutineError", coroutine_err);
+        try self.type_vis.put(self.allocator, "CoroutineError", .{ .file_id = 0, .is_pub = true });
         const async_err = try self.makeErrorSet("AsyncError", &.{"AsyncFailed"}, .{ .line = 1, .col = 1 });
         try self.types.put(self.allocator, "AsyncError", async_err);
         try self.type_vis.put(self.allocator, "AsyncError", .{ .file_id = 0, .is_pub = true });
@@ -4845,6 +4856,15 @@ pub const Sema = struct {
                 if (std.mem.eql(u8, name, "spawn")) return self.checkTaskSpawn(expr, args);
                 return self.fail(expr.loc, "std.task has no method '{s}' (supported: spawn)", .{name});
             }
+            if (rf.base.kind == .ident and std.mem.eql(u8, rf.base.kind.ident, "std") and std.mem.eql(u8, rf.name, "coroutine")) {
+                if (std.mem.eql(u8, name, "start")) return self.checkCoroutineSpawn(expr, args);
+                if (std.mem.eql(u8, name, "yield")) {
+                    if (args.len != 0) return self.fail(expr.loc, "'std.coroutine.yield' expects 0 arguments, found {d}", .{args.len});
+                    try self.checked.call_targets.put(self.allocator, expr, .coroutine_yield);
+                    return .void;
+                }
+                return self.fail(expr.loc, "std.coroutine has no method '{s}' (supported: start, yield)", .{name});
+            }
             if (rf.base.kind == .field and rf.base.kind.field.base.kind == .ident and std.mem.eql(u8, rf.base.kind.field.base.kind.ident, "std") and std.mem.eql(u8, rf.base.kind.field.name, "sync") and std.mem.eql(u8, rf.name, "Mutex")) {
                 if (std.mem.eql(u8, name, "init")) {
                     if (args.len != 0) return self.fail(expr.loc, "'std.sync.Mutex.init' expects 0 arguments, found {d}", .{args.len});
@@ -5252,6 +5272,19 @@ pub const Sema = struct {
                 return .bool_t;
             }
             return self.fail(expr.loc, "Mutex has no method '{s}' (supported: lock, unlock, tryLock, deinit)", .{name});
+        }
+        if (recv_ty == .struct_t and std.mem.eql(u8, recv_ty.struct_t.name, "__klang.coroutine")) {
+            if (std.mem.eql(u8, name, "resume")) {
+                if (args.len != 0) return self.fail(expr.loc, "'resume' expects 0 arguments, found {d}", .{args.len});
+                try self.checked.call_targets.put(self.allocator, expr, .coroutine_resume);
+                return .void;
+            }
+            if (std.mem.eql(u8, name, "isDone")) {
+                if (args.len != 0) return self.fail(expr.loc, "'isDone' expects 0 arguments, found {d}", .{args.len});
+                try self.checked.call_targets.put(self.allocator, expr, .coroutine_is_done);
+                return .bool_t;
+            }
+            return self.fail(expr.loc, "Coroutine has no method '{s}' (supported: resume, isDone)", .{name});
         }
         if (recv_ty == .struct_t and (std.mem.eql(u8, recv_ty.struct_t.name, "__klang.thread") or std.mem.startsWith(u8, recv_ty.struct_t.name, "__klang.task"))) {
             const is_task = std.mem.startsWith(u8, recv_ty.struct_t.name, "__klang.task");
@@ -6285,6 +6318,13 @@ pub const Sema = struct {
         return t;
     }
 
+    fn getCoroutineType(self: *Sema) error{OutOfMemory}!Type {
+        if (self.coroutine_type) |t| return t;
+        const t = try self.makeSpawnType("__klang.coroutine");
+        self.coroutine_type = t;
+        return t;
+    }
+
     fn getTaskType(self: *Sema) error{OutOfMemory}!Type {
         if (self.task_type) |t| return t;
         const t = try self.makeSpawnType("__klang.task");
@@ -6568,6 +6608,40 @@ pub const Sema = struct {
         const info = try self.allocator.create(ResultInfo);
         info.* = .{ .ok = try self.allocType(ok_ty), .err = try self.allocType(err_ty) };
         try self.checked.call_targets.put(self.allocator, expr, .{ .async_run = ok_ty });
+        return .{ .result_t = info };
+    }
+
+    fn checkCoroutineSpawn(self: *Sema, expr: *const ast.Expr, args: []const *ast.Expr) error{ Semantic, OutOfMemory }!Type {
+        const api = "std.coroutine.start";
+        if (args.len != 2) return self.fail(expr.loc, "'{s}' expects 2 arguments, found {d}", .{ api, args.len });
+        const fv = try self.checkExpr(args[0], null);
+        if (fv != .func_t) {
+            const d = try self.typeDesc(fv);
+            return self.fail(args[0].loc, "'{s}' requires a function value as first argument, found '{s}'", .{ api, d });
+        }
+        const ft = fv.func_t;
+        const expected_args = try self.makeTupleType(ft.params);
+        const av = try self.checkExprWith(args[1], expected_args);
+        const tsi = av.struct_t;
+        if (ft.params.len != tsi.fields.len) {
+            return self.fail(args[1].loc, "'{s}' function expects {d} argument(s), found {d}", .{ api, ft.params.len, tsi.fields.len });
+        }
+        for (ft.params, tsi.fields) |p, f| {
+            if (!p.eql(f.ty.*)) {
+                const d1 = try self.typeDesc(p);
+                const d2 = try self.typeDesc(f.ty.*);
+                return self.fail(args[1].loc, "'{s}' argument type mismatch: expected '{s}', found '{s}'", .{ api, d1, d2 });
+            }
+        }
+        if (ft.ret != .result_t or ft.ret.result_t.ok.* != .void) {
+            const d = try self.typeDesc(ft.ret);
+            return self.fail(args[0].loc, "'{s}' worker must return 'Result(void, E)', found '{s}'", .{ api, d });
+        }
+        const handle_ty = try self.getCoroutineType();
+        const err_ty = self.types.get("CoroutineError").?;
+        const info = try self.allocator.create(ResultInfo);
+        info.* = .{ .ok = try self.allocType(handle_ty), .err = try self.allocType(err_ty) };
+        try self.checked.call_targets.put(self.allocator, expr, .coroutine_spawn);
         return .{ .result_t = info };
     }
 

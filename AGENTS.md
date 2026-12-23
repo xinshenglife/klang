@@ -4,7 +4,7 @@
 
 ## 目标
 
-按 `docs/spec-v1.1.md` 实现 klang 语言编译器与工具链。当前处于里程碑 94（已完成 71/71a/71b/71c/71d/72/73/74/74a/75/75a/76/77/78/79/80/81/82/83/84/85/86/87/88/89/90/91/92/93/94，里程碑 71-94 全部完成）：在里程碑 70 基线上按顺序完善 71 comptime 完整化、72 闭包与函数值增强、73 类型与接口边界、74 C 互操作与底层能力、75 标准库与运行时增强、76 泛型接口约束与关联类型动态分发、77 迭代器协议泛型化与元组解构扩展、78 闭包按引用捕获与可变写回、79 C ABI 结构体、extern 函数值与内联汇编操作数、80 comptime 泛型值参数与任意数组长度表达式；已完成 71a（comptime `for`/`switch`/泛型调用）、71b（comptime 字符串与值参数）、71c（comptime 数组/结构体/元组）、71d（comptime `defer`）、72（闭包按引用捕获与可变写回、捕获型闭包 `Allocator.init` 回调，由 78 实现）、74a（extern 可变参数）、75a（`std.iter.map`/`take`/`skip`）、76（泛型接口约束与关联类型动态分发）、77（迭代器协议泛型化与元组解构扩展）、78（闭包按引用捕获与可变写回）、79（C ABI 结构体、extern 函数值与内联汇编操作数）、80（comptime 泛型值参数与任意数组长度表达式）、73（泛型类型实参推断/省略、泛型/comptime 静态方法、泛型函数体 `Self.Item`、嵌套 `Self` 动态分发）、74（内部 klang 函数跨模块 ABI 与完整 DWARF 行号/局部变量信息）、75（`std.iter` 归约组合子、字符串/时间/容器增强、线程 detach、wasm32/freestanding 限制处理）、81（字符串搜索/裁剪与列表反转）、82（Optional/Result 组合子）、83（`std.iter` 查找组合子）、84（高精度时间与任务完成状态）、85（Git 浅克隆与子模块拉取）、86（传递依赖版本范围解析）、87（注册表版本列表签名校验）、88（comptime 本地常量传播）、89（传递依赖版本冲突求解与最小版本选择）、90（comptime 可变局部变量常量传播）、91（comptime 赋值常量传播）、92（comptime 复合赋值常量传播）、93（comptime 聚合字段/索引赋值传播）、94（comptime 不可变捕获常量求值）。
+按 `docs/spec-v1.1.md` 实现 klang 语言编译器与工具链。当前处于里程碑 95（已完成 71/71a/71b/71c/71d/72/73/74/74a/75/75a/76/77/78/79/80/81/82/83/84/85/86/87/88/89/90/91/92/93/94/95，里程碑 71-95 全部完成）：在里程碑 70 基线上按顺序完善 71 comptime 完整化、72 闭包与函数值增强、73 类型与接口边界、74 C 互操作与底层能力、75 标准库与运行时增强、76 泛型接口约束与关联类型动态分发、77 迭代器协议泛型化与元组解构扩展、78 闭包按引用捕获与可变写回、79 C ABI 结构体、extern 函数值与内联汇编操作数、80 comptime 泛型值参数与任意数组长度表达式；已完成 71a（comptime `for`/`switch`/泛型调用）、71b（comptime 字符串与值参数）、71c（comptime 数组/结构体/元组）、71d（comptime `defer`）、72（闭包按引用捕获与可变写回、捕获型闭包 `Allocator.init` 回调，由 78 实现）、74a（extern 可变参数）、75a（`std.iter.map`/`take`/`skip`）、76（泛型接口约束与关联类型动态分发）、77（迭代器协议泛型化与元组解构扩展）、78（闭包按引用捕获与可变写回）、79（C ABI 结构体、extern 函数值与内联汇编操作数）、80（comptime 泛型值参数与任意数组长度表达式）、73（泛型类型实参推断/省略、泛型/comptime 静态方法、泛型函数体 `Self.Item`、嵌套 `Self` 动态分发）、74（内部 klang 函数跨模块 ABI 与完整 DWARF 行号/局部变量信息）、75（`std.iter` 归约组合子、字符串/时间/容器增强、线程 detach、wasm32/freestanding 限制处理）、81（字符串搜索/裁剪与列表反转）、82（Optional/Result 组合子）、83（`std.iter` 查找组合子）、84（高精度时间与任务完成状态）、85（Git 浅克隆与子模块拉取）、86（传递依赖版本范围解析）、87（注册表版本列表签名校验）、88（comptime 本地常量传播）、89（传递依赖版本冲突求解与最小版本选择）、90（comptime 可变局部变量常量传播）、91（comptime 赋值常量传播）、92（comptime 复合赋值常量传播）、93（comptime 聚合字段/索引赋值传播）、94（comptime 不可变捕获常量求值）、95（用户态栈切换协程）。
 
 ## 边界（里程碑 70 已实现）
 
@@ -33,6 +33,7 @@
 - 读写锁 `std.sync.RwLock`：类型名可用于 `std.sync.RwLock`/`*std.sync.RwLock` 标注；`std.sync.RwLock.init()` 初始化堆上互斥锁与条件变量并返回 RwLock 值；实例方法 `lockRead()`、`unlockRead()`、`lockWrite()`、`unlockWrite()`、`deinit()`；多读者并发、单写者互斥（写者优先，避免写者饥饿）；方法接收者支持值与指针。
 - 条件变量 `std.sync.Condvar`：类型名可用于 `std.sync.Condvar`/`*std.sync.Condvar` 标注；`std.sync.Condvar.init()` 初始化堆上 `pthread_cond_t` 并返回 Condvar 值；实例方法 `wait(mutex)`（接受 `std.sync.Mutex` 或 `*std.sync.Mutex`，底层 `pthread_cond_wait`）、`signal()`、`broadcast()`、`deinit()`；方法接收者支持值与指针。
 - 原子 `std.sync.Atomic(T)`：`T` 为位宽 ≤128 的整数类型或浮点类型 `f16`/`f32`/`f64`（浮点原子操作经同宽整数位级转换；`fetchAnd`/`fetchOr`/`fetchXor` 仅支持整数；128 位整数原子操作通过全局自旋锁串行化）；`std.sync.Atomic(T).init(v)` 返回值类型原子变量，实例方法 `load()`、`store(v)`、`fetchAdd(v)`、`fetchSub(v)`、`swap(v)`、`fetchAnd(v)`、`fetchOr(v)`、`fetchXor(v)`、`cmpxchg(expected, desired)`（`load`/`fetchAdd`/`fetchSub`/`swap`/`fetchAnd`/`fetchOr`/`fetchXor` 返回操作前旧值，`store` 返回 `void`，`cmpxchg` 返回 `(bool, T)` 成功标志与操作前旧值）；支持值与指针接收者（值接收者须为可赋值左值），代码生成使用 LLVM 原子 `load`/`store`/`atomicrmw`/`cmpxchg`（`seq_cst`）。
+- 协程 `std.coroutine`：内置 `CoroutineError = error{CreateFailed}`；`std.coroutine.start(worker, args)` 要求 `worker` 为返回 `Result(void, E)` 的函数值、`args` 为逐项匹配元组，返回 `Result(Coroutine, CoroutineError)`；`Coroutine.resume()` 恢复协程执行直到 `std.coroutine.yield()` 或完成，`Coroutine.isDone()` 返回 `bool`，`std.coroutine.yield()` 暂停并切回调用方；Windows 目标经 Windows Fiber API 实现用户态栈切换，非 Windows 目标构建报 `UnsupportedTarget`。
 - 异步 `std.async`：内置 `AsyncError = error{AsyncFailed}`；`std.async.Future(T)` 为泛型类型（`T` 不得为 `void`）；`std.async.start(worker, args)` 要求 `worker` 为函数值且返回 `Result(T, E)`、`args` 为逐项匹配的元组，返回 `Future(T)`；`std.async.map(fut, f)` 要求 `f: fn(T) U` 且 `U` 非 `void`，失败状态向结果 Future 传播；`std.async.andThen(fut, f)` 要求 `f: fn(T) Future(U)`，失败时传播失败且不调用 `f`；`std.async.join(f1, f2)` 返回 `Future((T1, T2))`（任一失败则失败）；`std.async.race(f1, f2)` 要求两 Future 元素类型相同，返回首个成功 Future（均失败则失败）；`std.async.run(fut)` 返回 `Result(T, AsyncError)`；`start` 分配状态与互斥锁/条件变量并在独立 OS 线程执行 worker，立即返回 Future；`run` 及 `map`/`andThen`/`join`/`race` 通过 `@klang.async.resolve` 等待完成并 join 线程；`map`/`andThen`/`join`/`race` 各自分配状态并启动后台线程，在后台线程内解析输入 Future、计算并写入结果 cell，立即返回新 Future；线程创建失败时 `run` 返回 `.AsyncFailed`。
 - 通道 `std.sync.Channel(T)`：`T` 不得为 `void`；`std.sync.Channel(T).init()` 创建无界 FIFO 通道，`init(capacity)` 创建容量为 `capacity` 的有界通道（堆上互斥锁、接收/发送条件变量与链表队列）；实例方法 `send(v)`（加锁追加节点并唤醒接收者；有界且队列满时阻塞等待，关闭后丢弃并返回）、`trySend(v)`（非阻塞：已关闭或队列已满返回 `false`，否则入队返回 `true`）、`receive()`（为空时阻塞等待，关闭且为空返回 `Optional(T)` 的 `.none`，否则 `.some` 返回队首元素并唤醒等待发送者）、`tryReceive()`（非阻塞：为空立即返回 `.none`，否则弹出队首返回 `.some`）、`close()`（标记关闭并广播唤醒接收与发送等待者）、`len()`（返回当前元素个数 `usize`）、`isEmpty()`/`isClosed()`（返回 `bool`）；支持值与指针接收者（值接收者须为可赋值左值）；类型名可用于 `std.sync.Channel(T)`/`*std.sync.Channel(T)` 标注。
 - `for`：数组、切片、字符串、整数范围 `a..b`、自定义迭代器；绑定 `for iterable as item: T`，可带 `, idx: usize`；类型可写 `_` 推断；`break`/`continue` 支持嵌套循环与 `defer` 清理。
@@ -56,7 +57,7 @@
 - 构建参数：`build`/`run`/`test` 支持 `-Doptimize=Debug|ReleaseSafe|ReleaseFast|ReleaseSmall`（默认 `Debug`，分别使用 LLVM codegen 级别 0/2/3/2 与 pass 串 `mem2reg,instcombine<no-verify-fixpoint>,simplifycfg`/`default<O2>`/`default<O3>`/`default<O2>`）与 `-Dtarget=<arch>-<os>[-<abi>]`（支持 `x86_64`/`x86`/`aarch64`/`arm`/`riscv64`/`wasm32`；`linux`/`windows`/`macos`/`freestanding`；`gnu`/`musl`/`none`/`msvc`）；显式目标通过 LLVM-C 初始化 X86/AArch64/ARM/RISCV/WebAssembly 目标并用 `zig cc -target <target>` 链接；非法参数或未知目标报错。
 - 工具链命令：`klang vet` 对当前项目（含依赖）执行解析与语义检查但不写产物；`klang doc [pkg]` 输出当前项目、子包或依赖包的声明签名；`klang list` 输出模块版本、`require` 与 `alias` 映射；`klang mod download` 校验本地依赖缓存并更新 `klang.lock`（不联网）；`klang mod tidy` 扫描项目（含测试文件）`import`，删除未使用的 `require`/`alias`，规范化重写 `klang.mod` 并校验缓存刷新 `klang.lock`（不联网补齐缺失依赖）。
 
-## 新里程碑（71-94，按顺序完善）
+## 新里程碑（71-95，按顺序完善）
 
 - 71 comptime 完整化：解释器支持 `for`/`switch`/`defer`/字符串/数组/结构体，comptime 调用泛型函数，comptime 值参数用于泛型结构体/接口，任意 comptime 表达式作为数组长度；71a 已完成 `for` 整数范围、`switch` 整数分支与 comptime 泛型函数调用（`e2e: comptime control flow and generic calls`）；71b 已完成 comptime 字符串常量/值参数、字符串比较、`.len`、索引与字符串 `for` 迭代（`e2e: comptime strings and value params`）；71c 已完成 comptime 数组/结构体/元组字面量、索引与字段访问、`.len` 及数组 `for` 迭代（`e2e: comptime arrays and structs`）；71d 已完成 comptime `defer`（块/函数退出时逆序执行，覆盖 return/break/continue 路径；`e2e: comptime defer cleanup`）；已完成。
 - 72 闭包与函数值增强：按引用捕获、捕获变量可变与写回、捕获型闭包作为 `Allocator.init` 回调；已由里程碑 78 实现并验证（`e2e: closures by reference and mutable capture`）；已完成。
@@ -82,10 +83,11 @@
 - 92 comptime 复合赋值常量传播：`x += expr`、`x -= expr`、`x *= expr`、`x /= expr`、`x %= expr` 在变量已有常量值、未取址/捕获且右值编译期可求值时，按对应算术运算更新常量值（整数溢出/除零等诊断按失败处理并使常量失效）；运行时右值使常量失效；验收测试 `e2e: comptime compound assignment propagation`（五类复合赋值传播正向输出与运行时右值负向报错）；已完成。
 - 93 comptime 聚合字段/索引赋值传播：结构体字段与数组索引路径的简单赋值和复合赋值、嵌套路径及元组解构赋值，在根变量常量值有效、未取址/捕获、索引与右值编译期可求值时，复制并更新聚合常量值；路径或右值不可编译期求值时使根变量常量失效；验收测试 `e2e: comptime aggregate field index propagation`（字段/数组元素与嵌套路径赋值、复合赋值、元组解构赋值后 comptime 表达式与字段数组长度正向输出，运行时字段赋值负向报错）；已完成。
 - 94 comptime 不可变捕获常量求值：闭包捕获外层不可变局部 `const` 时保留其 comptime 常量值并在闭包体内可见，闭包内 `comptime` 表达式与数组长度可继续求值；捕获可变变量仍清除常量值并标记 escaped，闭包内 comptime 引用报 `not a compile-time constant`；验收测试 `e2e: comptime immutable capture evaluation`（捕获不可变常量正向输出 `8\n4\n`，捕获可变变量负向报错）；已完成。
+- 95 用户态栈切换协程：内置 `CoroutineError = error{CreateFailed}` 与类型 `std.coroutine.Coroutine`；`std.coroutine.start(worker, args)` 要求 `worker` 返回 `Result(void, E)`、`args` 为逐项匹配元组，返回 `Result(Coroutine, CoroutineError)`；`Coroutine.resume()` 切换到协程直到 `std.coroutine.yield()` 或完成，`Coroutine.isDone()` 返回完成状态，`std.coroutine.yield()` 切回调用方；Windows 目标使用 `ConvertThreadToFiber`/`CreateFiber`/`SwitchToFiber` 实现用户态栈切换，非 Windows 目标使用时报 `UnsupportedTarget`；验收测试 `e2e: user-space stackful coroutine`（交替执行输出 `0\n1\n4\n2\n5\n3\n6\ntrue\n`，非法 worker 负向报错）；已完成。
 
 ## 非目标（里程碑 70 基线；71-80 按新里程碑逐步移出）
 
-对运行时赋值、已取可变地址或被闭包捕获的可变变量进行 comptime 求值、线程/协程、`ArrayList` 的 `swapRemove` 之外更完整的标准库容器方法与 `ArrayListUnmanaged`；用户态栈切换协程、`wasm32`/`freestanding` 目标线程/任务/异步/同步/通道运行（构建期报错限制）。
+对运行时赋值、已取可变地址或被闭包捕获的可变变量进行 comptime 求值、非 Windows 目标用户态协程运行、线程/协程、`ArrayList` 的 `swapRemove` 之外更完整的标准库容器方法与 `ArrayListUnmanaged`；用户态栈切换协程、`wasm32`/`freestanding` 目标线程/任务/异步/同步/通道运行（构建期报错限制）。
 
 ## 命令
 
@@ -118,7 +120,7 @@
 - `src/mod.zig`：`klang.mod` 解析与校验（`module`/`version`/`require`/`alias`）与产物名推导。
 - `src/main.zig`：CLI 参数解析、`KLANG_PATH` 环境解析与退出码。
 - `src/sema.zig`：类型检查、作用域、结构体/错误集/接口/`Result`/`Optional` 类型解析、接口满足检查与 vtable 记录、泛型模板注册/约束检查/单态化、跨文件 `pub` 可见性检查、自定义迭代器协议检查与 `for` 展开记录、整数转换语义、左值与可变性、穷尽性检查、返回路径、调用解析（记录到 `Checked`）。
-- `src/codegen.zig`：LLVM IR 文本生成（结构体/数组/切片/指针、`Result`/`Optional` 标签结构、接口值/vtable/thunk/动态调用、泛型特化函数、整数转换、`switch`/`for`/`if` 表达式控制流、自定义迭代器循环、defer、`printf`/`puts` 降级）。
+- `src/codegen.zig`：LLVM IR 文本生成（结构体/数组/切片/指针、`Result`/`Optional` 标签结构、接口值/vtable/thunk/动态调用、泛型特化函数、整数转换、`switch`/`for`/`if` 表达式控制流、自定义迭代器循环、defer、`printf`/`puts` 降级、Windows Fiber 协程 trampoline 与切换）。
 - `src/llvm_c.zig`：LLVM-C API 绑定：解析 IR、验证、优化、生成目标文件与 LLVM bitcode。
 - `src/fmt.zig`：规范化格式化与行级 LCS diff（支持 `pub`、`import` 与分组导入、分组导入路径字典序排序、既有语法）。
 - `src/driver.zig`：`build`/`run`/`test`/`get`/`fmt` 工具链流程；递归收集根目录与子包文件、加载本地缓存依赖与传递依赖、生成/校验 `klang.lock`、按文件报告诊断、`klang test` 链接同模块库文件、子包与外部依赖文件。
