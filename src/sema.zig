@@ -675,6 +675,7 @@ pub const Sema = struct {
     lit_bind_mutable: bool = false,
     lit_bind_defined: bool = false,
     current_ret: Type = .void,
+    current_is_main: bool = false,
     types: std.StringHashMapUnmanaged(Type) = .empty,
     type_vis: std.StringHashMapUnmanaged(TypeVis) = .empty,
     current_file_id: u32 = 0,
@@ -1941,6 +1942,7 @@ pub const Sema = struct {
         self.current_file_id = func.file_id;
         const ret_ty = self.funcs.items[func_index].ret;
         self.current_ret = ret_ty;
+        self.current_is_main = std.mem.eql(u8, func.name, "main");
         self.loop_depth = 0;
         const prev_ctx = self.current_generic_self;
         if (self.generic_self_ctxs.get(self.funcs.items[func_index].symbol)) |ctx| {
@@ -1956,7 +1958,8 @@ pub const Sema = struct {
         }
         const terminates = try self.checkStmts(func.body.stmts);
         self.popScope();
-        if (ret_ty != .void and !terminates) {
+        const is_implicit_ok_main = self.current_is_main and ret_ty == .result_t;
+        if (ret_ty != .void and !is_implicit_ok_main and !terminates) {
             return self.fail(func.loc, "missing return in function '{s}'", .{func.name});
         }
     }
@@ -2311,6 +2314,7 @@ pub const Sema = struct {
                     }
                 } else {
                     const value = maybe orelse {
+                        if (self.current_is_main and self.current_ret == .result_t) return true;
                         const d = try self.typeDesc(self.current_ret);
                         return self.fail(stmt.loc, "missing return value in function returning '{s}'", .{d});
                     };

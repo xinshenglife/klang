@@ -8437,9 +8437,7 @@ const Gen = struct {
         self.popScope();
 
         if (!terminated) {
-            if (self.is_main and self.current_ret == .result_t) {
-                try self.emit("  unreachable\n", .{});
-            } else if (self.is_main) {
+            if (self.is_main) {
                 try self.emit("  ret i32 0\n", .{});
             } else if (info.ret == .void) {
                 try self.emit("  ret void\n", .{});

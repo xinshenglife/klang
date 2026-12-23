@@ -10290,21 +10290,8 @@ test "e2e: main Result ok exits zero" {
     defer tmp.cleanup();
 
     const src =
-        \\const WorkerError = error{Boom}
-        \\fn helper(ok: bool) Result(void, WorkerError) {
-        \\    if (ok) {
-        \\        return .{ .ok = void }
-        \\    }
-        \\    return .{ .err = .Boom }
-        \\}
         \\fn main() Result(void, ProcessError) {
         \\    std.io.println("go")
-        \\    const r = helper(true)
-        \\    switch (r) {
-        \\        .ok => {},
-        \\        .err => return .{ .err = .{ .tag = .Failed, .code = 1, .message = "boom" } },
-        \\    }
-        \\    return .{ .ok = void }
         \\}
         \\
     ;
@@ -10315,6 +10302,21 @@ test "e2e: main Result ok exits zero" {
     try expectExit(res, 0);
     try std.testing.expectEqualStrings("go\n", try normalizeNewlines(arena, res.stdout));
     try std.testing.expectEqualStrings("", res.stderr);
+
+    const bare_src =
+        \\fn main() Result(void, ProcessError) {
+        \\    std.io.println("early")
+        \\    return
+        \\}
+        \\
+    ;
+    try writeProject(&tmp, bare_src);
+    const bare_res = try runKlang(arena, tmp.dir, &.{"run"});
+    defer gpa.free(bare_res.stdout);
+    defer gpa.free(bare_res.stderr);
+    try expectExit(bare_res, 0);
+    try std.testing.expectEqualStrings("early\n", try normalizeNewlines(arena, bare_res.stdout));
+    try std.testing.expectEqualStrings("", bare_res.stderr);
 }
 
 test "e2e: main ProcessError prints stderr and maps exit code" {
@@ -10420,9 +10422,11 @@ test "e2e: main ProcessError prints stderr and maps exit code" {
         \\
     , "main 'Result' error type must be 'ProcessError'");
     try expectBuildError(arena, &tmp,
-        \\fn main() Result(void, ProcessError) {
+        \\fn helper() Result(void, ProcessError) {
         \\    std.io.println("missing")
         \\}
+        \\fn main() void {
+        \\}
         \\
-    , "missing return in function 'main'");
+    , "missing return in function 'helper'");
 }

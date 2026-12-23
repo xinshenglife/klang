@@ -59,7 +59,7 @@
 
 ```klang
 // hello.klang
-fn main() void {
+fn main() Result(void, ProcessError) {
     std.io.println("Hello, klang!")
 }
 ```
@@ -75,10 +75,13 @@ klang build -Dtarget=aarch64-linux
 ```klang
 const x: i32 = 42        // 常量
 var y: i32 = 0           // 可变
-var z = 10               // 推断为 comptime_int，赋值后固定
+var z: i32 = 10          // 必须显式写类型
 ```
 
-语句无分号，使用换行分隔；`;` 是语法错误。
+- 值绑定（`var` / `const`）必须显式写类型 `: T`，不做类型推断、不猜测类型；省略类型由编译器报错。
+- 类型声明（`const Name = struct/error/interface/...`）不是值绑定，不使用 `: type` 标注。
+- 函数参数与返回值、结构体字段、`for` 绑定同样必须显式写类型；数字/字符串等字面量必须出现在有明确期望类型的位置，无期望类型的字面量表达式报错。
+- 语句无分号，使用换行分隔；`;` 是语法错误。
 
 无隐式类型转换、无隐式分配、无隐式控制流。
 
@@ -150,9 +153,8 @@ fn parse(src: []const u8) Result(i32, ParseError) {
 
 ### 入口函数 `main`
 
-可执行项目的入口只允许两种签名（无参数，不可为泛型或 comptime 函数）：
+可执行项目的入口只允许：
 
-- `fn main() void`：正常返回时进程退出码为 0；
 - `fn main() Result(void, ProcessError)`：返回 `.ok` 时进程退出码为 0；返回 `.err` 时运行时按下述规则输出到 stderr 并按 `code` 退出。
 
 `ProcessError` 是标准库内建的进程边界错误结构：
@@ -165,9 +167,10 @@ const ProcessError = struct {
 }
 ```
 
+- `Result(void, ProcessError)` 入口允许省略成功返回：执行到函数体末尾，或执行不带值的 `return`，等价于返回 `.ok = void`（进程退出码 0）；只有需要报告失败时才显式返回 `.err`。显式 `return .{ .ok = void }` 同样允许。
 - `.err` 时运行时在函数内 `defer` 执行完成后刷新 stdout，并向 stderr 输出 `error: <Tag>: <message>`（`message` 为空时输出 `error: <Tag>`），随后以 `code` 作为退出码结束；`code` 为 0（越界）时归一为 1。
 - 领域错误（如 `ReadError`、`ThreadError`、`http.Error`）必须在 `main` 内显式映射为 `ProcessError`，不做隐式转换。
-- 其他返回类型（包括 `Result(void, E)` 中 `E` 不是 `ProcessError`、`ok` 类型不是 `void`）由编译器报错；不设 `Result(void, E)` 泛型入口。
+- 其他返回类型由编译器报错；
 
 ---
 
@@ -201,8 +204,8 @@ fn parse(src: []const u8) Result(i32, ParseError) {
 
 ```klang
 fn process(src: []const u8) Result(i32, ParseError | IoError) {
-    const r = parse(src)
-    const v = switch (r) {
+    const r: Result(i32, ParseError) = parse(src)
+    const v: i32 = switch (r) {
         .ok => |val| val,
         .err => |e| return .{ .err = e },
     }
@@ -259,8 +262,8 @@ fn find(items: []const i32, target: i32) Optional(usize) {
     return .{ .none }
 }
 
-const idx = find(items, 42)
-const value = switch (idx) {
+const idx: Optional(usize) = find(items, 42)
+const value: usize = switch (idx) {
     .some => |i| i,
     .none => return,
 }
@@ -269,8 +272,8 @@ const value = switch (idx) {
 组合子：
 
 ```klang
-const v = Optional.unwrapOr(idx, 0)
-const mapped = Optional.map(idx, fn(i: usize) usize { return i * 2 })
+const v: usize = Optional.unwrapOr(idx, 0)
+const mapped: Optional(usize) = Optional.map(idx, fn(i: usize) usize { return i * 2 })
 ```
 
 `Optional(T)` 和 `Result(T, E)` 语义分离：可选是“有/无”，错误是“成功/失败”。
@@ -286,7 +289,7 @@ const mapped = Optional.map(idx, fn(i: usize) usize { return i * 2 })
 fn len(self: []const u8) usize { return self.len }
 fn (self: []const u8) len() usize { return self.len }
 
-const n = "hello".len()   // 展开为 len("hello")
+const n: usize = "hello".len()   // 展开为 len("hello")
 ```
 
 ### 规则
@@ -338,23 +341,23 @@ note: interface construction at main.klang:5
 
 ```klang
 fn readAll(r: Reader, allocator: std.mem.Allocator) Result([]u8, ReadError) {
-    var list = std.ArrayList(u8).init(allocator)
+    var list: std.ArrayList(u8) = std.ArrayList(u8).init(allocator)
     defer list.deinit()
 
     var buf: [4096]u8 = undefined
     while (true) {
-        const n = switch (r.read(buf[0..])) {
+        const n: usize = switch (r.read(buf[0..])) {
             .ok => |v| v,
             .err => |e| return .{ .err = e },
         }
         if (n == 0) break
-        const appended = list.appendSlice(buf[0..n])
+        const appended: Result(void, AllocError) = list.appendSlice(buf[0..n])
         switch (appended) {
             .ok => {},
             .err => return .{ .err = .IoFailed },
         }
     }
-    const owned = list.toOwnedSlice()
+    const owned: Result([]u8, AllocError) = list.toOwnedSlice()
     return switch (owned) {
         .ok => |slice| .{ .ok = slice },
         .err => .{ .err = .IoFailed },
@@ -364,13 +367,13 @@ fn readAll(r: Reader, allocator: std.mem.Allocator) Result([]u8, ReadError) {
 
 ```klang
 fn main() Result(void, ProcessError) {
-    var file = File{ .fd = 3, .closed = false }
-    const r1 = Reader.from(File, &file)
-    const data1 = readAll(r1, allocator)
+    var file: File = File{ .fd = 3, .closed = false }
+    const r1: Reader = Reader.from(File, &file)
+    const data1: Result([]u8, ReadError) = readAll(r1, allocator)
 
-    var mem = MemoryReader{ .data = "hello", .pos = 0 }
-    const r2 = Reader.from(MemoryReader, &mem)
-    const data2 = readAll(r2, allocator)
+    var mem: MemoryReader = MemoryReader{ .data = "hello", .pos = 0 }
+    const r2: Reader = Reader.from(MemoryReader, &mem)
+    const data2: Result([]u8, ReadError) = readAll(r2, allocator)
 
     return .{ .ok = void }
 }
@@ -382,23 +385,23 @@ fn main() Result(void, ProcessError) {
 
 ```klang
 fn readAllStatic(comptime R: type where R: Reader, r: *R, allocator: std.mem.Allocator) Result([]u8, ReadError) {
-    var list = std.ArrayList(u8).init(allocator)
+    var list: std.ArrayList(u8) = std.ArrayList(u8).init(allocator)
     defer list.deinit()
 
     var buf: [4096]u8 = undefined
     while (true) {
-        const n = switch (r.read(buf[0..])) {
+        const n: usize = switch (r.read(buf[0..])) {
             .ok => |v| v,
             .err => |e| return .{ .err = e },
         }
         if (n == 0) break
-        const appended = list.appendSlice(buf[0..n])
+        const appended: Result(void, AllocError) = list.appendSlice(buf[0..n])
         switch (appended) {
             .ok => {},
             .err => return .{ .err = .IoFailed },
         }
     }
-    const owned = list.toOwnedSlice()
+    const owned: Result([]u8, AllocError) = list.toOwnedSlice()
     return switch (owned) {
         .ok => |slice| .{ .ok = slice },
         .err => .{ .err = .IoFailed },
@@ -407,10 +410,10 @@ fn readAllStatic(comptime R: type where R: Reader, r: *R, allocator: std.mem.All
 ```
 
 ```klang
-var file = File{ .fd = 3, .closed = false }
-const data1 = readAllStatic(File, &file, allocator)        // 编译期展开，直接调 File.read
-var mem = MemoryReader{ .data = "hello", .pos = 0 }
-const data2 = readAllStatic(MemoryReader, &mem, allocator) // 编译期展开
+var file: File = File{ .fd = 3, .closed = false }
+const data1: Result([]u8, ReadError) = readAllStatic(File, &file, allocator)        // 编译期展开，直接调 File.read
+var mem: MemoryReader = MemoryReader{ .data = "hello", .pos = 0 }
+const data2: Result([]u8, ReadError) = readAllStatic(MemoryReader, &mem, allocator) // 编译期展开
 ```
 
 ### 8.5 规则
@@ -460,15 +463,15 @@ fn max(comptime T: type where T: Ordered, a: T, b: T) T {
 
 ```klang
 fn buildList(allocator: std.mem.Allocator) Result(List, AllocError) {
-    const r = List.init(allocator)
-    const list = switch (r) {
+    const r: Result(List, AllocError) = List.init(allocator)
+    const list: List = switch (r) {
         .ok => |l| l,
         .err => |e| return .{ .err = e },
     }
     defer list.deinit()
 
-    const buf = allocator.alloc(u8, 1024)
-    const b = switch (buf) {
+    const buf: Result([]u8, AllocError) = allocator.alloc(u8, 1024)
+    const b: []u8 = switch (buf) {
         .ok => |v| v,
         .err => |e| {
             list.deinit()
@@ -524,16 +527,11 @@ for 0..n as i: usize {
     ...
 }
 
-// 显式推断：用 `_` 表达推断意愿，不默认隐藏
-for items as item: _ {
-    ...
-}
-
 // 并行迭代用标准库组合
-const zipped = std.iter.zip(a, b)
+const zipped: std.iter.Zip(i32, []const u8) = std.iter.zip(a, b)
 for zipped as pair: (i32, []const u8) {
-    const x = pair.0
-    const s = pair.1
+    const x: i32 = pair.0
+    const s: []const u8 = pair.1
     ...
 }
 ```
@@ -544,7 +542,7 @@ for zipped as pair: (i32, []const u8) {
 - 变量名和类型都写出来，和 `const x: T` 一致；
 - 没有管道符 `|item|`；
 - 索引可选：需要时写 `idx: usize`，不需要时不写；
-- `_` 是显式推断意愿，不是默认推断；
+- 绑定类型必须显式写出，不允许用 `_` 推断；
 - 禁止 C 风格三表达式 `for (init; cond; inc)`；
 - 迭代源必须满足 `Iterable` 接口，展开为显式 `iterate()` + `next()` 调用。
 
@@ -576,7 +574,7 @@ switch (value) {
     else => ...,
 }
 
-const desc = switch (code) {
+const desc: str = switch (code) {
     200 => "ok",
     404 => "not found",
     else => "unknown",
@@ -620,12 +618,12 @@ fn worker(allocator: std.mem.Allocator, id: usize) Result(void, WorkerError) {
 }
 
 fn main() Result(void, ProcessError) {
-    const t = std.thread.spawn(worker, .{allocator, 1})
-    const handle = switch (t) {
+    const t: Result(Thread, ThreadError) = std.thread.spawn(worker, .{allocator, 1})
+    const handle: Thread = switch (t) {
         .ok => |h| h,
         .err => |e| return .{ .err = .{ .tag = .Failed, .code = 1, .message = "thread start failed" } },
     }
-    const r = handle.join()
+    const r: Result(void, ThreadError) = handle.join()
     return switch (r) {
         .ok => .{ .ok = void },
         .err => |e| .{ .err = .{ .tag = .Failed, .code = 1, .message = "thread join failed" } },
@@ -653,12 +651,12 @@ fn worker(id: usize) Result(void, TaskError) {
 }
 
 fn main() Result(void, ProcessError) {
-    const t = std.task.spawn(worker, .{1})
-    const handle = switch (t) {
+    const t: Result(Task, TaskError) = std.task.spawn(worker, .{1})
+    const handle: Task = switch (t) {
         .ok => |h| h,
         .err => |e| return .{ .err = .{ .tag = .Failed, .code = 1, .message = "task start failed" } },
     }
-    const r = handle.join()
+    const r: Result(void, TaskError) = handle.join()
     return switch (r) {
         .ok => .{ .ok = void },
         .err => |e| .{ .err = .{ .tag = .Failed, .code = 1, .message = "task join failed" } },
@@ -681,10 +679,10 @@ fn compute(x: i32) Result(i32, ComputeError) {
 fn main() Result(void, ProcessError) {
     const fut: std.async.Future(i32) = std.async.start(compute, .{21})
 
-    const doubled = std.async.map(fut, fn(v: i32) i32 { return v + 1 })
-    const result = std.async.run(doubled)
+    const doubled: std.async.Future(i32) = std.async.map(fut, fn(v: i32) i32 { return v + 1 })
+    const result: Result(i32, AsyncError) = std.async.run(doubled)
 
-    const v = switch (result) {
+    const v: i32 = switch (result) {
         .ok => |val| val,
         .err => |e| return .{ .err = .{ .tag = .Failed, .code = 1, .message = "async failed" } },
     }
@@ -751,7 +749,7 @@ fn privateHelper(x: i32) i32 {   // 仅 util.klang 内可见
 ```klang
 // main.klang
 fn main() void {
-    const v = helper(21)        // 直接用，不需要 import
+    const v: i32 = helper(21)        // 直接用，不需要 import
     std.io.println("done")
 }
 ```
@@ -763,7 +761,7 @@ fn main() void {
 import github.com/user1/myapp/net
 
 fn main() void {
-    const c = net.http.Client.init()
+    const c: net.http.Client = net.http.Client.init()
     ...
 }
 ```
@@ -901,8 +899,8 @@ import github.com/user1/http
 import http2
 
 fn main() Result(void, ProcessError) {
-    const c1 = http.Client.init()       // v1
-    const c2 = http2.Client.init()      // v2
+    const c1: http.Client = http.Client.init()       // v1
+    const c2: http2.Client = http2.Client.init()      // v2
     // c1 和 c2 不能互相赋值，类型不同
     ...
 }
@@ -946,9 +944,9 @@ klang build -Doptimize=ReleaseFast
 ```klang
 // build.klang（可选）
 pub fn build(b: *std.Build) void {
-    const target = b.standardTargetOptions(.{})
+    const target: std.Build.Target = b.standardTargetOptions(.{})
 
-    const exe = b.addExecutable(.{
+    const exe: std.Build.Artifact = b.addExecutable(.{
         .name = "myapp",
         .root_source_file = "main.klang",
         .target = target,
