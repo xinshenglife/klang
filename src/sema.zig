@@ -2866,7 +2866,10 @@ pub const Sema = struct {
             },
             .if_stmt => |if_s| {
                 const pre_init = try self.captureInit();
-                _ = try self.checkExprWith(if_s.cond, .bool_t);
+                const cond_ty = try self.checkExpr(if_s.cond, null);
+                if (cond_ty != .bool_t) {
+                    return self.fail(if_s.cond.loc, "if condition must be bool", .{});
+                }
                 const then_term = try self.checkBlock(if_s.then_block);
                 const then_init = try self.captureInit();
                 self.applyInit(pre_init);
@@ -2989,10 +2992,16 @@ pub const Sema = struct {
                 const bt = try self.resolveType(te);
                 if (bt == .int) range_expected = bt;
             }
-            const rt = try self.checkNumPair(start, end, range_expected);
+            const rt = self.checkNumPair(start, end, range_expected) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.Semantic => {
+                    const d = self.diagnostic.?;
+                    if (std.mem.indexOf(u8, d.message, "out of range") != null) return err;
+                    return self.fail(f.iterable.loc, "range bounds must have the same integer type", .{});
+                },
+            };
             if (rt != .int) {
-                const d = try self.typeDesc(rt);
-                return self.fail(f.iterable.loc, "for range requires integer bounds, found '{s}'", .{d});
+                return self.fail(f.iterable.loc, "range bounds must have the same integer type", .{});
             }
             try self.checked.expr_types.put(self.allocator, f.iterable, rt);
             item_type = rt;
@@ -9453,7 +9462,7 @@ test "sema rejects non-bool if condition" {
         \\    return .{ .ok = .{} }
         \\}
         \\
-    , "expected type 'bool', found 'i32'");
+    , "if condition must be bool");
 }
 
 test "sema rejects for over non-builtin iterable" {

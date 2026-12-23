@@ -1592,6 +1592,18 @@ test "e2e: reject for over custom type interface and std.iter iterator" {
         \\}
         \\
     , "is not a builtin iterable");
+
+    try expectBuildError(arena, &tmp,
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    const a: i32 = 0
+        \\    const b: i64 = 5
+        \\    for a..b as item: i64 {
+        \\        std.io.println(item)
+        \\    }
+        \\    return .{ .ok = .{} }
+        \\}
+        \\
+    , "range bounds must have the same integer type");
 }
 
 test "e2e: if else and else if statements" {
@@ -1717,6 +1729,16 @@ test "e2e: reject if expression in value position" {
         \\}
         \\
     , "expected block after if condition");
+
+    try expectBuildError(arena, &tmp,
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    if (1) {
+        \\        std.io.println("bad")
+        \\    }
+        \\    return .{ .ok = .{} }
+        \\}
+        \\
+    , "if condition must be bool");
 }
 
 test "e2e: run defer with switch return and loop break" {
