@@ -945,6 +945,7 @@ pub const Sema = struct {
     condvar_type: ?Type = null,
     atomic_cache: std.StringHashMapUnmanaged(Type) = .empty,
     future_cache: std.StringHashMapUnmanaged(Type) = .empty,
+    task_cache: std.StringHashMapUnmanaged(Type) = .empty,
     channel_cache: std.StringHashMapUnmanaged(Type) = .empty,
     next_future_id: usize = 0,
     next_channel_id: usize = 0,
@@ -1594,12 +1595,19 @@ pub const Sema = struct {
                     const elem = try self.resolveType(g.args[0].*);
                     return self.makeAtomicType(elem, g.loc);
                 }
-                if (std.mem.eql(u8, g.name, "std.async.Future")) {
+                if (std.mem.eql(u8, g.name, "std.async.Future") or std.mem.eql(u8, g.name, "Future")) {
                     if (g.args.len != 1) {
-                        return self.fail(g.loc, "'std.async.Future' expects 1 type argument, found {d}", .{g.args.len});
+                        return self.fail(g.loc, "'Future' expects 1 type argument, found {d}", .{g.args.len});
                     }
                     const elem = try self.resolveType(g.args[0].*);
                     return self.makeFutureType(elem, g.loc);
+                }
+                if (std.mem.eql(u8, g.name, "std.task.Task") or std.mem.eql(u8, g.name, "Task")) {
+                    if (g.args.len != 1) {
+                        return self.fail(g.loc, "'Task' expects 1 type argument, found {d}", .{g.args.len});
+                    }
+                    const elem = try self.resolveType(g.args[0].*);
+                    return self.makeTaskType(elem, g.loc);
                 }
                 if (std.mem.eql(u8, g.name, "std.sync.Channel")) {
                     if (g.args.len != 1) {
@@ -3514,6 +3522,17 @@ pub const Sema = struct {
         const actual = try self.checkExpr(expr, expected);
         if (expected) |exp| {
             if (!exp.isAssignableFrom(actual)) {
+                if (actual == .result_t and exp == .result_t and expr.kind == .method_call and
+                    std.mem.eql(u8, expr.kind.method_call.name, "join"))
+                {
+                    if (self.types.get("TaskError")) |te| {
+                        if (actual.result_t.err.*.eql(te) and exp.result_t.err.*.eql(te) and
+                            !actual.result_t.ok.*.eql(exp.result_t.ok.*))
+                        {
+                            return self.fail(expr.loc, "Task.join result type mismatch", .{});
+                        }
+                    }
+                }
                 const d1 = try self.typeDesc(exp);
                 const d2 = try self.typeDesc(actual);
                 if (exp == .error_set and actual == .error_set) {
@@ -7670,6 +7689,8 @@ pub const Sema = struct {
 
     fn makeTaskType(self: *Sema, elem: Type, loc: ast.Loc) error{OutOfMemory}!Type {
         _ = loc;
+        const key = try self.typeDesc(elem);
+        if (self.task_cache.get(key)) |t| return t;
         const name = try std.fmt.allocPrint(self.allocator, "__klang.task.{d}", .{self.next_task_id});
         self.next_task_id += 1;
         const u8_ty = Type{ .int = .{ .signed = false, .bits = 8 } };
@@ -7683,7 +7704,9 @@ pub const Sema = struct {
         try self.struct_infos.append(self.allocator, info);
         self.checked.structs = self.struct_infos.items;
         try self.checked.task_elems.put(self.allocator, info, elem);
-        return .{ .struct_t = info };
+        const t = Type{ .struct_t = info };
+        try self.task_cache.put(self.allocator, key, t);
+        return t;
     }
 
     fn makeChannelType(self: *Sema, elem: Type, loc: ast.Loc) error{ Semantic, OutOfMemory }!Type {
@@ -7705,7 +7728,7 @@ pub const Sema = struct {
     }
 
     fn makeFutureType(self: *Sema, elem: Type, loc: ast.Loc) error{ Semantic, OutOfMemory }!Type {
-        if (elem == .void) return self.fail(loc, "'std.async.Future' element type cannot be 'struct {{}}'", .{});
+        if (elem == .void) return self.fail(loc, "std.async.Future payload cannot be struct {{}}", .{});
         const key = try self.typeDesc(elem);
         if (self.future_cache.get(key)) |t| return t;
         const u8_ty = Type{ .int = .{ .signed = false, .bits = 8 } };
@@ -7807,7 +7830,7 @@ pub const Sema = struct {
         }
         const ok_ty = ft.ret.result_t.ok.*;
         if (ok_ty == .void) {
-            return self.fail(args[0].loc, "'std.async.start' worker must return 'Result(T, E)' with non-void T", .{});
+            return self.fail(args[0].loc, "std.async.Future payload cannot be struct {{}}", .{});
         }
         const expected_args = try self.makeTupleType(ft.params);
         const av = try self.checkExprWith(args[1], expected_args);
@@ -7850,7 +7873,7 @@ pub const Sema = struct {
         }
         const out_ty = ft.ret;
         if (out_ty == .void) {
-            return self.fail(args[1].loc, "'std.async.map' function must return a non-void type", .{});
+            return self.fail(args[1].loc, "std.async.map function must not return struct {{}}", .{});
         }
         try self.checked.call_targets.put(self.allocator, expr, .{ .async_map = out_ty });
         return self.makeFutureType(out_ty, expr.loc);
@@ -7879,8 +7902,7 @@ pub const Sema = struct {
             return self.fail(args[1].loc, "'std.async.andThen' function parameter type mismatch: expected '{s}', found '{s}'", .{ d1, d2 });
         }
         if (ft.ret != .struct_t or !std.mem.startsWith(u8, ft.ret.struct_t.name, "__klang.future.")) {
-            const d = try self.typeDesc(ft.ret);
-            return self.fail(args[1].loc, "'std.async.andThen' function must return a Future, found '{s}'", .{d});
+            return self.fail(args[1].loc, "std.async.andThen function must return Future(U)", .{});
         }
         const out_ty = ft.ret.struct_t.fields[1].ty.*;
         try self.checked.call_targets.put(self.allocator, expr, .{ .async_and_then = out_ty });
@@ -7924,9 +7946,7 @@ pub const Sema = struct {
         const e1 = t1.struct_t.fields[1].ty.*;
         const e2 = t2.struct_t.fields[1].ty.*;
         if (!e1.eql(e2)) {
-            const d1 = try self.typeDesc(e1);
-            const d2 = try self.typeDesc(e2);
-            return self.fail(expr.loc, "'std.async.race' requires Futures with the same element type, found '{s}' and '{s}'", .{ d1, d2 });
+            return self.fail(expr.loc, "std.async.race futures must have the same element type", .{});
         }
         try self.checked.call_targets.put(self.allocator, expr, .{ .async_race = e1 });
         return self.makeFutureType(e1, expr.loc);
@@ -7991,23 +8011,30 @@ pub const Sema = struct {
         }
         const ft = fv.func_t;
         const expected_args = try self.makeTupleType(ft.params);
-        const av = try self.checkExprWith(args[1], expected_args);
+        const av = self.checkExprWith(args[1], expected_args) catch |err| {
+            if (is_task and err == error.Semantic) {
+                return self.fail(args[1].loc, "std.task.spawn arguments must match worker parameters", .{});
+            }
+            return err;
+        };
         const tsi = av.struct_t;
         if (ft.params.len != tsi.fields.len) {
+            if (is_task) return self.fail(args[1].loc, "std.task.spawn arguments must match worker parameters", .{});
             return self.fail(args[1].loc, "'{s}' function expects {d} argument(s), found {d}", .{ api, ft.params.len, tsi.fields.len });
         }
         for (ft.params, tsi.fields) |p, f| {
             if (!p.eql(f.ty.*)) {
+                if (is_task) return self.fail(args[1].loc, "std.task.spawn arguments must match worker parameters", .{});
                 const d1 = try self.typeDesc(p);
                 const d2 = try self.typeDesc(f.ty.*);
                 return self.fail(args[1].loc, "'{s}' argument type mismatch: expected '{s}', found '{s}'", .{ api, d1, d2 });
             }
         }
         if (ft.ret != .result_t or (!is_task and ft.ret.result_t.ok.* != .void)) {
-            const d = try self.typeDesc(ft.ret);
             if (is_task) {
-                return self.fail(args[0].loc, "'{s}' worker must return 'Result(T, E)', found '{s}'", .{ api, d });
+                return self.fail(args[0].loc, "std.task.spawn worker must return Result(T, E)", .{});
             }
+            const d = try self.typeDesc(ft.ret);
             return self.fail(args[0].loc, "'{s}' worker must return 'Result(struct {{}}, E)', found '{s}'", .{ api, d });
         }
         const handle_ty = if (is_task) try self.makeTaskType(ft.ret.result_t.ok.*, expr.loc) else try self.getThreadType();
@@ -10337,7 +10364,7 @@ test "sema rejects std.task.spawn with wrong argument type" {
         \\    return .{ .ok = .{} }
         \\}
         \\
-    , "expected type 'i32', found '[]const u8'");
+    , "std.task.spawn arguments must match worker parameters");
 }
 
 test "sema rejects std.task.spawn worker with invalid return type" {
@@ -10350,7 +10377,7 @@ test "sema rejects std.task.spawn worker with invalid return type" {
         \\    return .{ .ok = .{} }
         \\}
         \\
-    , "'std.task.spawn' worker must return 'Result(T, E)', found 'i32'");
+    , "std.task.spawn worker must return Result(T, E)");
 }
 
 test "sema rejects unknown method on Task" {
@@ -10623,7 +10650,7 @@ test "sema rejects std.async.map function returning void" {
         \\    return .{ .ok = .{} }
         \\}
         \\
-    , "'std.async.map' function must return a non-void type");
+    , "std.async.map function must not return struct {}");
 }
 
 test "sema rejects std.async.run with non-Future argument" {
@@ -10658,7 +10685,7 @@ test "sema rejects Future with void element type" {
         \\    return .{ .ok = .{} }
         \\}
         \\
-    , "'std.async.Future' element type cannot be 'struct {}'");
+    , "std.async.Future payload cannot be struct {}");
 }
 
 test "sema accepts std.sync.Channel with pointer and value receivers" {
@@ -10875,7 +10902,7 @@ test "sema rejects std.async.andThen function returning non-Future" {
         \\    return .{ .ok = .{} }
         \\}
         \\
-    , "'std.async.andThen' function must return a Future, found 'i32'");
+    , "std.async.andThen function must return Future(U)");
 }
 
 test "sema rejects std.async.andThen function with wrong parameter type" {
@@ -10927,7 +10954,7 @@ test "sema rejects std.async.race with mismatched element types" {
         \\    return .{ .ok = .{} }
         \\}
         \\
-    , "'std.async.race' requires Futures with the same element type, found 'i32' and 'i64'");
+    , "std.async.race futures must have the same element type");
 }
 
 test "sema accepts Result or_else and context" {

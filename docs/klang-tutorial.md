@@ -1875,9 +1875,9 @@ klang 没有 `go`、`async`、`await` 关键字，线程、任务、协程、异
 
 ### std.task
 
-- `std.task.spawn(worker, args)`：`worker` 返回 `Result(T, E)`，返回 `Result(Task(T), TaskError)`（当前类型名 `std.task.Task`）。
-- `Task.join()` → `Result(T, TaskError)`，成功时传播 worker 的 ok 载荷。
-- `Task.isDone()` → `bool`。
+- `std.task.spawn(worker, args)`：`worker` 返回 `Result(T, E)`，返回 `Result(Task(T), TaskError)`；任务加入 `std.runtime` 统一调度器，与 `std.async` 共享同一调度器。
+- `Task(T).join()` → `Result(T, TaskError)`，成功时传播 worker 的 ok 载荷。
+- `Task(T).isDone()` → `bool`。
 
 #### 实例：任务
 
@@ -1889,7 +1889,7 @@ fn doubleIt(x: i32) Result(i32, WorkError) {
 }
 
 fn main() Result(struct {}, ProcessError) {
-    const spawned: Result(std.task.Task, TaskError) = std.task.spawn(doubleIt, .{ 21 })
+    const spawned: Result(Task(i32), TaskError) = std.task.spawn(doubleIt, .{ 21 })
     switch (spawned) {
         .ok as task => {
             switch (task.join()) {
@@ -1950,7 +1950,7 @@ true
 - `std.sync.Condvar`：`wait(mutex)`、`signal`、`broadcast`。
 - `std.sync.Atomic(T)`：`load`、`store`、`fetchAdd`、`fetchSub`、`swap`、`fetchAnd`、`fetchOr`、`fetchXor`、`cmpxchg`，所有操作 `seq_cst`。
 - `std.sync.Channel(T)`：无界或带容量，`send`、`trySend`、`receive`、`tryReceive`、`close`、`len`、`isEmpty`、`isClosed`。
-- `std.async.Future(T)`：`start`、`map`、`andThen`、`join`、`race`、`run`。
+- `std.async.Future(T)`：`start`、`map`、`andThen`、`join`、`race`、`run`；`start` 提交到 `std.runtime` 统一调度器并立即返回 Future。
 - `thread_local var name: T = init`：每个线程独立副本，首次访问时初始化。
 
 ---
@@ -2182,7 +2182,6 @@ klang fmt -d
 | 功能 | 当前状态 |
 |---|---|
 | `std.iter.Iterator(T)` 新消费模型 | 规范已定义，当前编译器使用 `std.iter.iterator` |
-| 统一调度器 `std.runtime` 与栈式 `std.task` | 规范已定义，当前仍是固定线程池/独立 OS 线程实现 |
 | `build.klang` 的 `std.Build` API | 规范已定义，当前仍是旧 stdout 指令协议 |
 | `klang mod download` 联网预下载 | 实现中，当前离线校验缓存 |
 | `klang fmt` 100 列折行 | 实现中 |

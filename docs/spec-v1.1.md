@@ -37,7 +37,7 @@
 | 隐式转换 | 仅允许 §2.8 白名单；其余禁止 | 取代“无隐式类型转换”的绝对措辞 |
 | `T.from` 示例 | 返回 `Result(T, CastError)` | 修正原规范示例类型错误 |
 | `build.klang` | 采用 `std.Build` 普通 klang 代码模型，废弃 stdout 指令协议 | 当前指令协议实现标记为实现中，后续替换 |
-| 任务与调度 | `std.task` 为 `std.runtime` 统一调度器上的栈式协程；`Task(T)` 为泛型句柄 | 当前线程池实现标记为实现中，后续替换 |
+| 任务与调度 | `std.task` 为 `std.runtime` 统一调度器上的栈式协程；`Task(T)` 为泛型句柄 | 已实现并通过 e2e 验收，见 R-TASK-001 / R-ASYNC-001 |
 | 多版本与依赖 | `klang.mod` 支持精确版本与语义化版本范围、`git/ref`；锁文件与签名校验为规范行为 | 补齐原规范缺失语法 |
 | 后端降级 | §21 改为具体 ABI 与目标矩阵；`thread_local` 定义为顶层存储限定符 | 消除“需要确定”等非规范措辞 |
 | 字符串与字面量 | 字符串字面量类型为 `[]const u8`；无期望类型整数字面量默认 `i64`，浮点默认 `f64` | 与已冻结实现约定一致 |
@@ -1267,10 +1267,10 @@
   - `std.task.spawn arguments must match worker parameters`：实参不匹配。
   - `Task.join result type mismatch`：join 期望类型与 worker ok 类型不一致。
 - **验收**：
-  - 正向：`e2e: unified runtime task spawn join and isDone`（待新增）。
-  - 负向：`e2e: reject invalid task worker signature`（待新增）。
-- **实现**：`src/sema.zig`、`src/codegen.zig`（当前为固定 4 线程池实现，需按 R-TASK-001 替换）
-- **状态**：实现中
+  - 正向：`e2e: unified runtime task spawn join and isDone`（既有断言）。
+  - 负向：`e2e: reject invalid task worker signature`（既有断言）。
+- **实现**：`src/sema.zig`、`src/codegen.zig`
+- **状态**：冻结
 
 ### R-CORO-001 `std.coroutine` 栈式协程
 
@@ -1302,10 +1302,10 @@
   - `std.async.andThen function must return Future(U)`：`andThen` 返回类型不符。
   - `std.async.race futures must have the same element type`：`race` 元素类型不同。
 - **验收**：
-  - 正向：`e2e: std.async start map andThen join race run`（待新增）。
-  - 负向：`e2e: reject invalid async combinator signatures`（待新增）。
-- **实现**：`src/sema.zig`、`src/codegen.zig`（当前为独立 OS 线程实现，需接入统一调度器）
-- **状态**：实现中
+  - 正向：`e2e: std.async start map andThen join race run`（既有断言）。
+  - 负向：`e2e: reject invalid async combinator signatures`（既有断言）。
+- **实现**：`src/sema.zig`、`src/codegen.zig`
+- **状态**：冻结
 
 ### R-SYNC-001 `std.sync` 同步原语
 
@@ -1857,8 +1857,6 @@
 
 | 规则 | 当前实现差异 | 后续动作 |
 |---|---|---|
-| R-TASK-001 | `std.task` 当前为固定 4 工作线程池，无 `std.runtime` 统一调度器 | 实现统一调度器与栈式任务、`Task(T)` 泛型句柄 |
-| R-ASYNC-001 | `std.async` 当前独立 OS 线程执行，未接入 `std.runtime` | 接入统一调度器并保持 Future 组合子语义 |
 | R-BUILD-002 | `build.klang` 当前使用 stdout 指令协议（`name`/`optimize`/`target`/`extra-exe`/`link-lib`） | 提供 `std.Build` 宿主模块并替换指令协议 |
 | R-CLI-001 | `klang mod download` 当前仅离线校验缓存 | 支持配置 `KLANG_REGISTRY` 时联网预下载 |
 | R-FMT-001 | `klang fmt` 未实现 100 列确定性折行 | 实现折行规则并补 100 列用例 |

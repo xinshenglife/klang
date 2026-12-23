@@ -190,6 +190,39 @@ fn targetRestricted(resolved: ?ResolvedTarget) bool {
     return false;
 }
 
+fn targetRuntimeAsm(resolved: ?ResolvedTarget) u8 {
+    if (resolved) |rt| {
+        if (std.mem.indexOf(u8, rt.llvm_triple, "windows") != null) return 0;
+        if (std.mem.indexOf(u8, rt.llvm_triple, "macos") != null) {
+            if (std.mem.startsWith(u8, rt.llvm_triple, "x86_64-")) return 6;
+            if (std.mem.startsWith(u8, rt.llvm_triple, "aarch64-")) return 7;
+            return 0;
+        }
+        if (std.mem.indexOf(u8, rt.llvm_triple, "linux") != null) {
+            if (std.mem.startsWith(u8, rt.llvm_triple, "x86_64-")) return 1;
+            if (std.mem.startsWith(u8, rt.llvm_triple, "aarch64-")) return 2;
+            if (std.mem.startsWith(u8, rt.llvm_triple, "riscv64-")) return 3;
+            if (std.mem.startsWith(u8, rt.llvm_triple, "i386-")) return 4;
+            if (std.mem.startsWith(u8, rt.llvm_triple, "arm-")) return 5;
+        }
+        return 0;
+    }
+    if (builtin.os.tag == .windows) return 0;
+    if (builtin.os.tag == .macos) {
+        if (builtin.cpu.arch == .x86_64) return 6;
+        if (builtin.cpu.arch == .aarch64) return 7;
+        return 0;
+    }
+    if (builtin.os.tag == .linux) {
+        if (builtin.cpu.arch == .x86_64) return 1;
+        if (builtin.cpu.arch == .aarch64) return 2;
+        if (builtin.cpu.arch == .riscv64) return 3;
+        if (builtin.cpu.arch == .x86) return 4;
+        if (builtin.cpu.arch == .arm) return 5;
+    }
+    return 0;
+}
+
 fn targetCoroAsm(resolved: ?ResolvedTarget) u8 {
     if (resolved) |rt| {
         if (std.mem.indexOf(u8, rt.llvm_triple, "macos") != null) {
@@ -230,7 +263,7 @@ fn targetPtrBits(resolved: ?ResolvedTarget) u8 {
     return @bitSizeOf(usize);
 }
 
-fn compileParsed(arena: std.mem.Allocator, stderr: *Io.Writer, parsed: *const ParsedModule, require_main: bool, lto: bool, windows: bool, ptr_bits: u8, restricted: bool, coro_asm: u8) !?[]const u8 {
+fn compileParsed(arena: std.mem.Allocator, stderr: *Io.Writer, parsed: *const ParsedModule, require_main: bool, lto: bool, windows: bool, ptr_bits: u8, restricted: bool, coro_asm: u8, runtime_asm: u8) !?[]const u8 {
     var s = sema.Sema{ .allocator = arena, .require_main = require_main };
     s.check(&parsed.program) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -241,7 +274,7 @@ fn compileParsed(arena: std.mem.Allocator, stderr: *Io.Writer, parsed: *const Pa
             return null;
         },
     };
-    return codegen.emit(arena, &s.checked, &parsed.program, parsed.file_names[0], lto, windows, ptr_bits, parsed.file_names, restricted, coro_asm) catch |err| switch (err) {
+    return codegen.emit(arena, &s.checked, &parsed.program, parsed.file_names[0], lto, windows, ptr_bits, parsed.file_names, restricted, coro_asm, runtime_asm) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.UnsupportedTarget => {
             try stderr.print("module: error: threading/async/sync features are not supported on wasm32/freestanding targets\n", .{});
@@ -443,7 +476,7 @@ fn compileAndLink(
     }
 
     const parsed = (try parseModule(arena, stderr, files, modules)) orelse return error.Reported;
-    const ir = (try compileParsed(arena, stderr, &parsed, true, options.lto, targetIsWindows(resolved_target), targetPtrBits(resolved_target), targetRestricted(resolved_target), targetCoroAsm(resolved_target))) orelse return error.Reported;
+    const ir = (try compileParsed(arena, stderr, &parsed, true, options.lto, targetIsWindows(resolved_target), targetPtrBits(resolved_target), targetRestricted(resolved_target), targetCoroAsm(resolved_target), targetRuntimeAsm(resolved_target))) orelse return error.Reported;
 
     cwd_dir.createDirPath(io, out_dir) catch |err| {
         try stderr.print("error: cannot create output directory '{s}': {s}\n", .{ out_dir, @errorName(err) });
@@ -522,7 +555,7 @@ fn compileLibrary(
     if (try cacheHit(io, cwd_dir, arena, cache_rel, fingerprint, artifacts)) return;
 
     const parsed = (try parseModule(arena, stderr, files, modules)) orelse return error.Reported;
-    const ir = (try compileParsed(arena, stderr, &parsed, false, options.lto, targetIsWindows(resolved_target), targetPtrBits(resolved_target), targetRestricted(resolved_target), targetCoroAsm(resolved_target))) orelse return error.Reported;
+    const ir = (try compileParsed(arena, stderr, &parsed, false, options.lto, targetIsWindows(resolved_target), targetPtrBits(resolved_target), targetRestricted(resolved_target), targetCoroAsm(resolved_target), targetRuntimeAsm(resolved_target))) orelse return error.Reported;
 
     cwd_dir.createDirPath(io, out_dir) catch |err| {
         try stderr.print("error: cannot create output directory '{s}': {s}\n", .{ out_dir, @errorName(err) });
@@ -1517,7 +1550,7 @@ pub fn vet(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, stderr: *Io.Wri
     const sources = (try loadBuildSources(arena, io, cwd_dir, stderr)) orelse return 1;
     const files = try appendExternalFiles(arena, sources.files, deps.files);
     const parsed = (try parseModule(arena, stderr, files, deps.modules)) orelse return 1;
-    _ = (try compileParsed(arena, stderr, &parsed, !sources.is_library, false, builtin.os.tag == .windows, @bitSizeOf(usize), false, targetCoroAsm(null))) orelse return 1;
+    _ = (try compileParsed(arena, stderr, &parsed, !sources.is_library, false, builtin.os.tag == .windows, @bitSizeOf(usize), false, targetCoroAsm(null), targetRuntimeAsm(null))) orelse return 1;
     return 0;
 }
 

@@ -115,6 +115,7 @@ const Gen = struct {
     ptr_bits: u8 = @bitSizeOf(usize),
     restricted: bool = false,
     coro_asm: u8 = 0,
+    runtime_asm: u8 = 0,
 
     fn newTemp(self: *Gen) ![]const u8 {
         const id = self.val_counter;
@@ -2106,6 +2107,492 @@ const Gen = struct {
         return .{ .repr = out, .ty = out_ty };
     }
 
+    fn emitRuntimeSupport(self: *Gen) !void {
+        const alloc = self.allocator;
+        try self.globals.appendSlice(alloc,
+            \\%klang.runtime.job = type { ptr, ptr, ptr, ptr, ptr }
+            \\@klang.runtime.lock = global [64 x i8] zeroinitializer, align 8
+            \\@klang.runtime.cond = global [80 x i8] zeroinitializer, align 8
+            \\@klang.runtime.init = global i32 0, align 4
+            \\@klang.runtime.head = global ptr null, align 8
+            \\@klang.runtime.tail = global ptr null, align 8
+            \\@klang.runtime.wait_head = global ptr null, align 8
+            \\@klang.runtime.current = thread_local global ptr null, align 8
+            \\@klang.runtime.sched_ctx = global ptr null, align 8
+            \\
+            \\
+        );
+        const ci: []const u8 = if (self.ptr_bits == 32) "i32" else "i64";
+        const job_bytes: usize = if (self.ptr_bits == 32) 32 else 48;
+        const ctx_bytes: usize = if (self.runtime_asm == 2 or self.runtime_asm == 3 or self.runtime_asm == 5 or self.runtime_asm == 7) 256 else 64;
+        const sched_bytes: usize = ctx_bytes;
+
+        var f: std.ArrayList(u8) = .empty;
+        try f.appendSlice(alloc,
+            \\define void @klang.runtime.enqueue_locked(ptr %job) {
+            \\entry:
+            \\  %np = getelementptr %klang.runtime.job, ptr %job, i32 0, i32 3
+            \\  store ptr null, ptr %np
+            \\  %h = load ptr, ptr @klang.runtime.head
+            \\  %empty = icmp eq ptr %h, null
+            \\  br i1 %empty, label %first, label %append
+            \\first:
+            \\  store ptr %job, ptr @klang.runtime.head
+            \\  store ptr %job, ptr @klang.runtime.tail
+            \\  br label %done
+            \\append:
+            \\  %t = load ptr, ptr @klang.runtime.tail
+            \\  %tp = getelementptr %klang.runtime.job, ptr %t, i32 0, i32 3
+            \\  store ptr %job, ptr %tp
+            \\  store ptr %job, ptr @klang.runtime.tail
+            \\  br label %done
+            \\done:
+            \\  ret void
+            \\}
+            \\
+            \\define void @klang.runtime.add_waiter(ptr %job) {
+            \\entry:
+            \\  %lr = call i32 @pthread_mutex_lock(ptr @klang.runtime.lock)
+            \\  %head = load ptr, ptr @klang.runtime.wait_head
+            \\  %nextp = getelementptr %klang.runtime.job, ptr %job, i32 0, i32 3
+            \\  store ptr %head, ptr %nextp
+            \\  store ptr %job, ptr @klang.runtime.wait_head
+            \\  %ur = call i32 @pthread_mutex_unlock(ptr @klang.runtime.lock)
+            \\  ret void
+            \\}
+            \\
+            \\define void @klang.runtime.scan_waiters() {
+            \\entry:
+            \\  %lr = call i32 @pthread_mutex_lock(ptr @klang.runtime.lock)
+            \\  %head = load ptr, ptr @klang.runtime.wait_head
+            \\  %newp = alloca ptr
+            \\  store ptr null, ptr %newp
+            \\  br label %loop
+            \\loop:
+            \\  %cur = phi ptr [ %head, %entry ], [ %next, %advance ]
+            \\  %isnull = icmp eq ptr %cur, null
+            \\  br i1 %isnull, label %finish, label %check
+            \\check:
+            \\  %nextp = getelementptr %klang.runtime.job, ptr %cur, i32 0, i32 3
+            \\  %next = load ptr, ptr %nextp
+            \\  store ptr null, ptr %nextp
+            \\  %wsp = getelementptr %klang.runtime.job, ptr %cur, i32 0, i32 4
+            \\  %ws = load ptr, ptr %wsp
+            \\  %donep = getelementptr i8, ptr %ws, i64 144
+            \\  %done = load i32, ptr %donep
+            \\  %isdone = icmp ne i32 %done, 0
+            \\  br i1 %isdone, label %ready, label %still
+            \\ready:
+            \\  call void @klang.runtime.enqueue_locked(ptr %cur)
+            \\  br label %advance
+            \\still:
+            \\  %nh = load ptr, ptr %newp
+            \\  store ptr %nh, ptr %nextp
+            \\  store ptr %cur, ptr %newp
+            \\  br label %advance
+            \\advance:
+            \\  br label %loop
+            \\finish:
+            \\  %nh2 = load ptr, ptr %newp
+            \\  store ptr %nh2, ptr @klang.runtime.wait_head
+            \\  %ur = call i32 @pthread_mutex_unlock(ptr @klang.runtime.lock)
+            \\  ret void
+            \\}
+            \\
+            \\define void @klang.runtime.yield_wait(ptr %job, ptr %state) {
+            \\entry:
+            \\  %wp = getelementptr %klang.runtime.job, ptr %job, i32 0, i32 4
+            \\  store ptr %state, ptr %wp
+            \\  call void @klang.runtime.add_waiter(ptr %job)
+            \\  %cp = getelementptr %klang.runtime.job, ptr %job, i32 0, i32 0
+            \\  %ctx = load ptr, ptr %cp
+            \\  call void @klang.runtime.switch_to_sched(ptr %ctx)
+            \\  %wp2 = getelementptr %klang.runtime.job, ptr %job, i32 0, i32 4
+            \\  store ptr null, ptr %wp2
+            \\  ret void
+            \\}
+            \\
+            \\define void @klang.runtime.await_state(ptr %state) {
+            \\entry:
+            \\  %isnull = icmp eq ptr %state, null
+            \\  br i1 %isnull, label %done0, label %checkctx
+            \\done0:
+            \\  ret void
+            \\checkctx:
+            \\  %cur = load ptr, ptr @klang.runtime.current
+            \\  %iscur = icmp ne ptr %cur, null
+            \\  br i1 %iscur, label %park, label %block
+            \\park:
+            \\  call void @klang.runtime.yield_wait(ptr %cur, ptr %state)
+            \\  ret void
+            \\block:
+            \\  %mptr = getelementptr i8, ptr %state, i64 0
+            \\  %lr = call i32 @pthread_mutex_lock(ptr %mptr)
+            \\  br label %wait_loop
+            \\wait_loop:
+            \\  %donep = getelementptr i8, ptr %state, i64 144
+            \\  %done = load i32, ptr %donep
+            \\  %isdone = icmp ne i32 %done, 0
+            \\  br i1 %isdone, label %ready, label %wait
+            \\wait:
+            \\  %condp = getelementptr i8, ptr %state, i64 64
+            \\  %w = call i32 @pthread_cond_wait(ptr %condp, ptr %mptr)
+            \\  br label %wait_loop
+            \\ready:
+            \\  %ur = call i32 @pthread_mutex_unlock(ptr %mptr)
+            \\  ret void
+            \\}
+            \\
+            \\
+        );
+
+        // switch_to_sched / switch_to_job
+        if (self.windows) {
+            try f.appendSlice(alloc,
+                \\define void @klang.runtime.switch_to_sched(ptr %jctx) {
+                \\entry:
+                \\  %s = load ptr, ptr @klang.runtime.sched_ctx
+                \\  call void @SwitchToFiber(ptr %s)
+                \\  ret void
+                \\}
+                \\define void @klang.runtime.switch_to_job(ptr %ctx) {
+                \\entry:
+                \\  call void @SwitchToFiber(ptr %ctx)
+                \\  ret void
+                \\}
+                \\
+                \\
+            );
+        } else if (self.runtime_asm != 0) {
+            try f.appendSlice(alloc,
+                \\define void @klang.runtime.switch_to_sched(ptr %jctx) {
+                \\entry:
+                \\  %s = load ptr, ptr @klang.runtime.sched_ctx
+                \\  call void @klang_ctx_switch(ptr %jctx, ptr %s)
+                \\  ret void
+                \\}
+                \\define void @klang.runtime.switch_to_job(ptr %ctx) {
+                \\entry:
+                \\  %s = load ptr, ptr @klang.runtime.sched_ctx
+                \\  call void @klang_ctx_switch(ptr %s, ptr %ctx)
+                \\  ret void
+                \\}
+                \\
+                \\
+            );
+        } else {
+            try f.appendSlice(alloc,
+                \\define void @klang.runtime.switch_to_sched(ptr %jctx) {
+                \\entry:
+                \\  %s = load ptr, ptr @klang.runtime.sched_ctx
+                \\  %r = call i32 @swapcontext(ptr %jctx, ptr %s)
+                \\  ret void
+                \\}
+                \\define void @klang.runtime.switch_to_job(ptr %ctx) {
+                \\entry:
+                \\  %s = load ptr, ptr @klang.runtime.sched_ctx
+                \\  %r = call i32 @swapcontext(ptr %s, ptr %ctx)
+                \\  ret void
+                \\}
+                \\
+                \\
+            );
+        }
+
+        // job_entry
+        if (self.windows or self.runtime_asm != 0) {
+            try f.appendSlice(alloc,
+                \\define void @klang.runtime.job_entry(ptr %job) {
+                \\entry:
+                \\  %tp = getelementptr %klang.runtime.job, ptr %job, i32 0, i32 1
+                \\  %tramp = load ptr, ptr %tp
+                \\  %ap = getelementptr %klang.runtime.job, ptr %job, i32 0, i32 2
+                \\  %arg = load ptr, ptr %ap
+                \\  %r = call ptr %tramp(ptr %arg)
+                \\  %cp = getelementptr %klang.runtime.job, ptr %job, i32 0, i32 0
+                \\  %ctx = load ptr, ptr %cp
+                \\  call void @klang.runtime.switch_to_sched(ptr %ctx)
+                \\  unreachable
+                \\}
+                \\
+                \\
+            );
+        } else {
+            try f.appendSlice(alloc,
+                \\define void @klang.runtime.job_entry(i32 %lo, i32 %hi) {
+                \\entry:
+                \\  %lo64 = zext i32 %lo to i64
+                \\  %hi64 = zext i32 %hi to i64
+                \\  %hs = shl i64 %hi64, 32
+                \\  %raw = or i64 %lo64, %hs
+                \\  %job = inttoptr i64 %raw to ptr
+                \\  %tp = getelementptr %klang.runtime.job, ptr %job, i32 0, i32 1
+                \\  %tramp = load ptr, ptr %tp
+                \\  %ap = getelementptr %klang.runtime.job, ptr %job, i32 0, i32 2
+                \\  %arg = load ptr, ptr %ap
+                \\  %r = call ptr %tramp(ptr %arg)
+                \\  %cp = getelementptr %klang.runtime.job, ptr %job, i32 0, i32 0
+                \\  %ctx = load ptr, ptr %cp
+                \\  call void @klang.runtime.switch_to_sched(ptr %ctx)
+                \\  unreachable
+                \\}
+                \\
+                \\
+            );
+        }
+
+        // worker
+        if (self.windows) {
+            try f.appendSlice(alloc,
+                \\define ptr @klang.runtime.worker(ptr %arg) {
+                \\entry:
+                \\  %sched = call ptr @ConvertThreadToFiber(ptr null)
+                \\  store ptr %sched, ptr @klang.runtime.sched_ctx
+                \\  br label %loop
+                \\
+                \\
+            );
+        } else if (self.runtime_asm != 0) {
+            try f.print(alloc,
+                \\define ptr @klang.runtime.worker(ptr %arg) {{
+                \\entry:
+                \\  %sched = call ptr @calloc({s} 1, {s} {d})
+                \\  store ptr %sched, ptr @klang.runtime.sched_ctx
+                \\  br label %loop
+                \\
+                \\
+            , .{ ci, ci, sched_bytes });
+        } else {
+            try f.appendSlice(alloc,
+                \\define ptr @klang.runtime.worker(ptr %arg) {
+                \\entry:
+                \\  %sched = call ptr @calloc(i64 1, i64 1024)
+                \\  %grc = call i32 @getcontext(ptr %sched)
+                \\  store ptr %sched, ptr @klang.runtime.sched_ctx
+                \\  br label %loop
+                \\
+                \\
+            );
+        }
+        try f.appendSlice(alloc,
+            \\loop:
+            \\  call void @klang.runtime.scan_waiters()
+            \\  %lr = call i32 @pthread_mutex_lock(ptr @klang.runtime.lock)
+            \\  %head = load ptr, ptr @klang.runtime.head
+            \\  %empty = icmp eq ptr %head, null
+            \\  br i1 %empty, label %wait, label %pop
+            \\wait:
+            \\  %w = call i32 @pthread_cond_wait(ptr @klang.runtime.cond, ptr @klang.runtime.lock)
+            \\  %urw = call i32 @pthread_mutex_unlock(ptr @klang.runtime.lock)
+            \\  br label %loop
+            \\pop:
+            \\  %nextp = getelementptr %klang.runtime.job, ptr %head, i32 0, i32 3
+            \\  %next = load ptr, ptr %nextp
+            \\  store ptr %next, ptr @klang.runtime.head
+            \\  %tail = load ptr, ptr @klang.runtime.tail
+            \\  %is_same = icmp eq ptr %head, %tail
+            \\  %newtail = select i1 %is_same, ptr null, ptr %tail
+            \\  store ptr %newtail, ptr @klang.runtime.tail
+            \\  %ur = call i32 @pthread_mutex_unlock(ptr @klang.runtime.lock)
+            \\  store ptr %head, ptr @klang.runtime.current
+            \\  %cp = getelementptr %klang.runtime.job, ptr %head, i32 0, i32 0
+            \\  %ctx0 = load ptr, ptr %cp
+            \\  %hasctx = icmp ne ptr %ctx0, null
+            \\  br i1 %hasctx, label %runjob, label %preparejob
+            \\preparejob:
+            \\  call void @klang.runtime.job_prepare(ptr %head)
+            \\  br label %runjob
+            \\runjob:
+            \\  %ctx = load ptr, ptr %cp
+            \\  call void @klang.runtime.switch_to_job(ptr %ctx)
+            \\  store ptr null, ptr @klang.runtime.current
+            \\  br label %loop
+            \\}
+            \\
+            \\define i32 @klang.runtime.submit(ptr %tramp, ptr %arg) {
+            \\entry:
+            \\  %cur0 = load i32, ptr @klang.runtime.init
+            \\  %already = icmp eq i32 %cur0, 2
+            \\  br i1 %already, label %alloc, label %try_init
+            \\try_init:
+            \\  %old = atomicrmw xchg ptr @klang.runtime.init, i32 1 seq_cst
+            \\  %isinit = icmp eq i32 %old, 0
+            \\  br i1 %isinit, label %do_init, label %wait_init
+            \\do_init:
+            \\  %mr = call i32 @pthread_mutex_init(ptr @klang.runtime.lock, ptr null)
+            \\  %cr = call i32 @pthread_cond_init(ptr @klang.runtime.cond, ptr null)
+            \\
+            \\
+        );
+        try f.print(alloc, "  %ts = alloca {s}\n", .{self.pthreadType()});
+        try f.appendSlice(alloc,
+            \\  %wr = call i32 @pthread_create(ptr %ts, ptr null, ptr @klang.runtime.worker, ptr null)
+            \\  store i32 2, ptr @klang.runtime.init
+            \\  br label %alloc
+            \\wait_init:
+            \\  %cur1 = load i32, ptr @klang.runtime.init
+            \\  %ready = icmp eq i32 %cur1, 2
+            \\  br i1 %ready, label %alloc, label %wait_init
+            \\alloc:
+            \\
+            \\
+        );
+        try f.print(alloc, "  %job = call ptr @calloc({s} 1, {s} {d})\n", .{ ci, ci, job_bytes });
+        try f.appendSlice(alloc,
+            \\  %jnull = icmp eq ptr %job, null
+            \\  br i1 %jnull, label %fail, label %enqueue
+            \\fail:
+            \\  ret i32 1
+            \\enqueue:
+            \\  %tp = getelementptr %klang.runtime.job, ptr %job, i32 0, i32 1
+            \\  store ptr %tramp, ptr %tp
+            \\  %ap = getelementptr %klang.runtime.job, ptr %job, i32 0, i32 2
+            \\  store ptr %arg, ptr %ap
+            \\  %lr = call i32 @pthread_mutex_lock(ptr @klang.runtime.lock)
+            \\  call void @klang.runtime.enqueue_locked(ptr %job)
+            \\  %sig = call i32 @pthread_cond_signal(ptr @klang.runtime.cond)
+            \\  %ur = call i32 @pthread_mutex_unlock(ptr @klang.runtime.lock)
+            \\  ret i32 0
+            \\}
+            \\
+            \\
+        );
+        if (self.windows) {
+            try f.appendSlice(alloc,
+                \\define void @klang.runtime.job_prepare(ptr %job) {
+                \\entry:
+                \\  %f = call ptr @CreateFiber(i64 65536, ptr @klang.runtime.job_entry, ptr %job)
+                \\  %cp = getelementptr %klang.runtime.job, ptr %job, i32 0, i32 0
+                \\  store ptr %f, ptr %cp
+                \\  ret void
+                \\}
+                \\
+                \\
+            );
+        } else if (self.runtime_asm != 0) {
+            try f.print(alloc,
+                \\define void @klang.runtime.job_prepare(ptr %job) {{
+                \\entry:
+                \\  %ctx = call ptr @calloc({s} 1, {s} {d})
+                \\  %stack = call ptr @malloc(i64 65536)
+                \\  %top0 = getelementptr i8, ptr %stack, i64 65536
+                \\  %topi = ptrtoint ptr %top0 to i64
+                \\  %entryi = ptrtoint ptr @klang_ctx_entry to i64
+                \\  %jobi = ptrtoint ptr %job to i64
+                \\  %trampi = ptrtoint ptr @klang.runtime.job_entry to i64
+                \\
+                \\
+            , .{ ci, ci, ctx_bytes });
+            try self.appendCtxInitIR(&f);
+            try f.appendSlice(alloc,
+                \\  %cp = getelementptr %klang.runtime.job, ptr %job, i32 0, i32 0
+                \\  store ptr %ctx, ptr %cp
+                \\  ret void
+                \\}
+                \\
+                \\
+            );
+        } else {
+            try f.appendSlice(alloc,
+                \\define void @klang.runtime.job_prepare(ptr %job) {
+                \\entry:
+                \\  %ctx = call ptr @calloc(i64 1, i64 1024)
+                \\  %stack = call ptr @malloc(i64 65536)
+                \\  %ssp = getelementptr i8, ptr %ctx, i64 16
+                \\  store ptr %stack, ptr %ssp
+                \\  %sflags = getelementptr i8, ptr %ctx, i64 24
+                \\  store i32 0, ptr %sflags
+                \\  %ssize = getelementptr i8, ptr %ctx, i64 32
+                \\  store i64 65536, ptr %ssize
+                \\  %grc2 = call i32 @getcontext(ptr %ctx)
+                \\  %jobi = ptrtoint ptr %job to i64
+                \\  %lo = trunc i64 %jobi to i32
+                \\  %hi64 = lshr i64 %jobi, 32
+                \\  %hi = trunc i64 %hi64 to i32
+                \\  call void (ptr, ptr, i32, ...) @makecontext(ptr %ctx, ptr @klang.runtime.job_entry, i32 2, i32 %lo, i32 %hi)
+                \\  %cp = getelementptr %klang.runtime.job, ptr %job, i32 0, i32 0
+                \\  store ptr %ctx, ptr %cp
+                \\  ret void
+                \\}
+                \\
+                \\
+            );
+        }
+        try self.funcs.appendSlice(alloc, f.items);
+    }
+
+    fn appendCtxInitIR(self: *Gen, f: *std.ArrayList(u8)) !void {
+        const alloc = self.allocator;
+        if (self.runtime_asm == 2 or self.runtime_asm == 7) {
+            try f.appendSlice(alloc,
+                \\  %sp_ptr = getelementptr i8, ptr %ctx, i64 96
+                \\  store i64 %topi, ptr %sp_ptr
+                \\  %x30_ptr = getelementptr i8, ptr %ctx, i64 88
+                \\  store i64 %entryi, ptr %x30_ptr
+                \\  %x19_ptr = getelementptr i8, ptr %ctx, i64 0
+                \\  store i64 %jobi, ptr %x19_ptr
+                \\  %x20_ptr = getelementptr i8, ptr %ctx, i64 8
+                \\  store i64 %trampi, ptr %x20_ptr
+                \\
+                \\
+            );
+        } else if (self.runtime_asm == 3) {
+            try f.appendSlice(alloc,
+                \\  %sp_ptr = getelementptr i8, ptr %ctx, i64 104
+                \\  store i64 %topi, ptr %sp_ptr
+                \\  %ra_ptr = getelementptr i8, ptr %ctx, i64 96
+                \\  store i64 %entryi, ptr %ra_ptr
+                \\  %s0_ptr = getelementptr i8, ptr %ctx, i64 0
+                \\  store i64 %jobi, ptr %s0_ptr
+                \\  %s1_ptr = getelementptr i8, ptr %ctx, i64 8
+                \\  store i64 %trampi, ptr %s1_ptr
+                \\
+                \\
+            );
+        } else if (self.runtime_asm == 4) {
+            try f.appendSlice(alloc,
+                \\  %spi = and i64 %topi, -16
+                \\  %esp_ptr = getelementptr i8, ptr %ctx, i64 32
+                \\  store i64 %spi, ptr %esp_ptr
+                \\  %eip_ptr = getelementptr i8, ptr %ctx, i64 40
+                \\  store i64 %entryi, ptr %eip_ptr
+                \\  %esi_ptr = getelementptr i8, ptr %ctx, i64 8
+                \\  store i64 %jobi, ptr %esi_ptr
+                \\  %edi_ptr = getelementptr i8, ptr %ctx, i64 16
+                \\  store i64 %trampi, ptr %edi_ptr
+                \\
+                \\
+            );
+        } else if (self.runtime_asm == 5) {
+            try f.appendSlice(alloc,
+                \\  %spi = and i64 %topi, -8
+                \\  %sp_ptr = getelementptr i8, ptr %ctx, i64 64
+                \\  store i64 %spi, ptr %sp_ptr
+                \\  %lr_ptr = getelementptr i8, ptr %ctx, i64 72
+                \\  store i64 %entryi, ptr %lr_ptr
+                \\  %r4_ptr = getelementptr i8, ptr %ctx, i64 0
+                \\  store i64 %jobi, ptr %r4_ptr
+                \\  %r5_ptr = getelementptr i8, ptr %ctx, i64 8
+                \\  store i64 %trampi, ptr %r5_ptr
+                \\
+                \\
+            );
+        } else {
+            try f.appendSlice(alloc,
+                \\  %rsp_ptr = getelementptr i8, ptr %ctx, i64 48
+                \\  store i64 %topi, ptr %rsp_ptr
+                \\  %rip_ptr = getelementptr i8, ptr %ctx, i64 56
+                \\  store i64 %entryi, ptr %rip_ptr
+                \\  %r12_ptr = getelementptr i8, ptr %ctx, i64 16
+                \\  store i64 %jobi, ptr %r12_ptr
+                \\  %r13_ptr = getelementptr i8, ptr %ctx, i64 24
+                \\  store i64 %trampi, ptr %r13_ptr
+                \\
+                \\
+            );
+        }
+    }
+
     fn emitAsyncTrampCellSuffix(self: *Gen, tr: *std.ArrayList(u8), cell_reg: []const u8, state_reg: []const u8) !void {
         try tr.print(self.allocator,
             \\  %mptr = getelementptr i8, ptr {s}, i64 0
@@ -2161,10 +2648,8 @@ const Gen = struct {
     }
 
     fn emitAsyncSpawn(self: *Gen, state: []const u8, tramp_name: []const u8, ctx: []const u8, elem_lt: []const u8) !void {
-        const pt = self.pthreadType();
-        const tid_slot = try self.newAlloca(pt);
         const rc = try self.newTemp();
-        try self.emit("  {s} = call i32 @pthread_create(ptr {s}, ptr null, ptr @{s}, ptr {s})\n", .{ rc, tid_slot, tramp_name, ctx });
+        try self.emit("  {s} = call i32 @klang.runtime.submit(ptr @{s}, ptr {s})\n", .{ rc, tramp_name, ctx });
         const spawned = try self.newTemp();
         try self.emit("  {s} = icmp eq i32 {s}, 0\n", .{ spawned, rc });
         const ok_lbl = try self.newLabel();
@@ -2172,12 +2657,6 @@ const Gen = struct {
         const merge_lbl = try self.newLabel();
         try self.emit("  br i1 {s}, label %{s}, label %{s}\n", .{ spawned, ok_lbl, fail_lbl });
         self.startBlock(ok_lbl);
-        const tid_raw = try self.newTemp();
-        try self.emit("  {s} = load {s}, ptr {s}\n", .{ tid_raw, pt, tid_slot });
-        const tid = try self.tidFromPthread(tid_raw);
-        const tidp = try self.newTemp();
-        try self.emit("  {s} = getelementptr i8, ptr {s}, i64 152\n", .{ tidp, state });
-        try self.emit("  store i64 {s}, ptr {s}\n", .{ tid, tidp });
         try self.emit("  br label %{s}\n", .{merge_lbl});
         self.startBlock(fail_lbl);
         try self.emit("  call void @free(ptr {s})\n", .{ctx});
@@ -4987,7 +5466,7 @@ const Gen = struct {
                     try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i32 3\n", .{ hp, ctx_lt, ctx });
                     try self.emit("  store ptr {s}, ptr {s}\n", .{ state, hp });
                     const sub_rc = try self.newTemp();
-                    try self.emit("  {s} = call i32 @klang.task.submit(ptr {s})\n", .{ sub_rc, ctx });
+                    try self.emit("  {s} = call i32 @klang.runtime.submit(ptr @{s}, ptr {s})\n", .{ sub_rc, tramp_name, ctx });
                     const spawned = try self.newTemp();
                     try self.emit("  {s} = icmp eq i32 {s}, 0\n", .{ spawned, sub_rc });
                     try self.emit("  br i1 {s}, label %{s}, label %{s}\n", .{ spawned, ok_lbl, err_lbl });
@@ -5608,9 +6087,8 @@ const Gen = struct {
                 const stp = try self.newTemp();
                 try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i32 2\n", .{ stp, ctx_lt, ctx });
                 try self.emit("  store ptr {s}, ptr {s}\n", .{ state, stp });
-                const tid_slot = try self.newAlloca(self.pthreadType());
                 const rc = try self.newTemp();
-                try self.emit("  {s} = call i32 @pthread_create(ptr {s}, ptr null, ptr @{s}, ptr {s})\n", .{ rc, tid_slot, tramp_name, ctx });
+                try self.emit("  {s} = call i32 @klang.runtime.submit(ptr @{s}, ptr {s})\n", .{ rc, tramp_name, ctx });
                 const spawned = try self.newTemp();
                 try self.emit("  {s} = icmp eq i32 {s}, 0\n", .{ spawned, rc });
                 const ok_lbl = try self.newLabel();
@@ -5618,12 +6096,6 @@ const Gen = struct {
                 const merge_lbl = try self.newLabel();
                 try self.emit("  br i1 {s}, label %{s}, label %{s}\n", .{ spawned, ok_lbl, fail_lbl });
                 self.startBlock(ok_lbl);
-                const tid_raw = try self.newTemp();
-                try self.emit("  {s} = load {s}, ptr {s}\n", .{ tid_raw, self.pthreadType(), tid_slot });
-                const tid = try self.tidFromPthread(tid_raw);
-                const tidp = try self.newTemp();
-                try self.emit("  {s} = getelementptr i8, ptr {s}, i64 152\n", .{ tidp, state });
-                try self.emit("  store i64 {s}, ptr {s}\n", .{ tid, tidp });
                 try self.emit("  br label %{s}\n", .{merge_lbl});
                 self.startBlock(fail_lbl);
                 try self.emit("  call void @free(ptr {s})\n", .{ctx});
@@ -6993,31 +7465,7 @@ const Gen = struct {
                     try self.emit("  {s} = getelementptr {{ ptr, %klang.fn, ptr, ptr }}, ptr {s}, i32 0, i32 3\n", .{ sp, ctx });
                     const state = try self.newTemp();
                     try self.emit("  {s} = load ptr, ptr {s}\n", .{ state, sp });
-                    const mptr = try self.newTemp();
-                    try self.emit("  {s} = getelementptr i8, ptr {s}, i64 0\n", .{ mptr, state });
-                    const lrc = try self.newTemp();
-                    try self.emit("  {s} = call i32 @pthread_mutex_lock(ptr {s})\n", .{ lrc, mptr });
-                    const loop_lbl = try self.newLabel();
-                    const wait_lbl = try self.newLabel();
-                    const ready_lbl = try self.newLabel();
-                    try self.emit("  br label %{s}\n", .{loop_lbl});
-                    self.startBlock(loop_lbl);
-                    const donep = try self.newTemp();
-                    try self.emit("  {s} = getelementptr i8, ptr {s}, i64 144\n", .{ donep, state });
-                    const done = try self.newTemp();
-                    try self.emit("  {s} = load i32, ptr {s}\n", .{ done, donep });
-                    const isdone = try self.newTemp();
-                    try self.emit("  {s} = icmp ne i32 {s}, 0\n", .{ isdone, done });
-                    try self.emit("  br i1 {s}, label %{s}, label %{s}\n", .{ isdone, ready_lbl, wait_lbl });
-                    self.startBlock(wait_lbl);
-                    const condp = try self.newTemp();
-                    try self.emit("  {s} = getelementptr i8, ptr {s}, i64 64\n", .{ condp, state });
-                    const wrc = try self.newTemp();
-                    try self.emit("  {s} = call i32 @pthread_cond_wait(ptr {s}, ptr {s})\n", .{ wrc, condp, mptr });
-                    try self.emit("  br label %{s}\n", .{loop_lbl});
-                    self.startBlock(ready_lbl);
-                    const urc = try self.newTemp();
-                    try self.emit("  {s} = call i32 @pthread_mutex_unlock(ptr {s})\n", .{ urc, mptr });
+                    try self.emit("  call void @klang.runtime.await_state(ptr {s})\n", .{state});
                     const cellp = try self.newTemp();
                     try self.emit("  {s} = getelementptr i8, ptr {s}, i64 160\n", .{ cellp, state });
                     const cell = try self.newTemp();
@@ -7034,8 +7482,6 @@ const Gen = struct {
                     const cpay = try self.newTemp();
                     try self.emit("  {s} = load {s}, ptr {s}\n", .{ cpay, elem_lt, c1 });
                     try self.emit("  call void @free(ptr {s})\n", .{cell});
-                    try self.emit("  call void @free(ptr {s})\n", .{state});
-                    try self.emit("  call void @free(ptr {s})\n", .{ctx});
                     const res_ptr = try self.newAlloca(rlt);
                     const wok = try self.newTemp();
                     try self.emit("  {s} = icmp eq i8 {s}, 0\n", .{ wok, ctag });
@@ -9002,7 +9448,7 @@ fn isBuiltinRuntimeSymbol(name: []const u8) bool {
     return false;
 }
 
-pub fn emit(allocator: std.mem.Allocator, checked: *const sema.Checked, program: *const ast.Program, source_name: []const u8, lto: bool, windows: bool, ptr_bits: u8, file_names: []const []const u8, restricted: bool, coro_asm: u8) ![]u8 {
+pub fn emit(allocator: std.mem.Allocator, checked: *const sema.Checked, program: *const ast.Program, source_name: []const u8, lto: bool, windows: bool, ptr_bits: u8, file_names: []const []const u8, restricted: bool, coro_asm: u8, runtime_asm: u8) ![]u8 {
     _ = program;
     if (restricted) {
         var it = checked.call_targets.valueIterator();
@@ -9013,7 +9459,7 @@ pub fn emit(allocator: std.mem.Allocator, checked: *const sema.Checked, program:
             }
         }
     }
-    var gen = Gen{ .allocator = allocator, .checked = checked, .lto = lto, .windows = windows, .ptr_bits = ptr_bits, .file_names = file_names, .restricted = restricted, .coro_asm = coro_asm };
+    var gen = Gen{ .allocator = allocator, .checked = checked, .lto = lto, .windows = windows, .ptr_bits = ptr_bits, .file_names = file_names, .restricted = restricted, .coro_asm = coro_asm, .runtime_asm = runtime_asm };
     try gen.emitStructDefs();
     try gen.emitThreadLocals();
     try gen.emitInterfaceSupport();
@@ -9348,52 +9794,17 @@ pub fn emit(allocator: std.mem.Allocator, checked: *const sema.Checked, program:
     }
 
     if (gen.uses_async) {
-        const async_join = if (gen.ptr_bits == 32)
-            "  %tid32 = trunc i64 %tid to i32\n  %jrc = call i32 @pthread_join(i32 %tid32, ptr null)\n"
-        else
-            "  %jrc = call i32 @pthread_join(i64 %tid, ptr null)\n";
         try gen.funcs.appendSlice(allocator,
             \\define ptr @klang.async.resolve(ptr %cell, ptr %state) {
             \\entry:
             \\  %isnull = icmp eq ptr %state, null
-            \\  br i1 %isnull, label %sync, label %async
+            \\  br i1 %isnull, label %sync, label %wait
             \\sync:
             \\  ret ptr %cell
-            \\async:
-            \\  %mptr = getelementptr i8, ptr %state, i64 0
-            \\  %lrc = call i32 @pthread_mutex_lock(ptr %mptr)
-            \\  br label %wait_loop
-            \\wait_loop:
-            \\  %donep = getelementptr i8, ptr %state, i64 144
-            \\  %done = load i32, ptr %donep
-            \\  %isdone = icmp ne i32 %done, 0
-            \\  br i1 %isdone, label %ready, label %wait
             \\wait:
-            \\  %condp = getelementptr i8, ptr %state, i64 64
-            \\  %wrc = call i32 @pthread_cond_wait(ptr %condp, ptr %mptr)
-            \\  br label %wait_loop
-            \\ready:
+            \\  call void @klang.runtime.await_state(ptr %state)
             \\  %cellp = getelementptr i8, ptr %state, i64 160
             \\  %res = load ptr, ptr %cellp
-            \\  %joinedp = getelementptr i8, ptr %state, i64 148
-            \\  %joined = load i32, ptr %joinedp
-            \\  %isjoined = icmp ne i32 %joined, 0
-            \\  br i1 %isjoined, label %unlock_done, label %maybe_join
-            \\maybe_join:
-            \\  %tidp = getelementptr i8, ptr %state, i64 152
-            \\  %tid = load i64, ptr %tidp
-            \\  %hastid = icmp ne i64 %tid, 0
-            \\  br i1 %hastid, label %claim, label %unlock_done
-            \\claim:
-            \\  store i32 1, ptr %joinedp
-            \\  %urc0 = call i32 @pthread_mutex_unlock(ptr %mptr)
-            \\
-        );
-        try gen.funcs.appendSlice(allocator, async_join);
-        try gen.funcs.appendSlice(allocator,
-            \\  ret ptr %res
-            \\unlock_done:
-            \\  %urc1 = call i32 @pthread_mutex_unlock(ptr %mptr)
             \\  ret ptr %res
             \\}
             \\
@@ -9429,99 +9840,8 @@ pub fn emit(allocator: std.mem.Allocator, checked: *const sema.Checked, program:
         );
     }
 
-    if (gen.uses_task_pool) {
-        try gen.globals.appendSlice(allocator,
-            \\@klang.task.mutex = global [64 x i8] zeroinitializer, align 8
-            \\@klang.task.cond = global [80 x i8] zeroinitializer, align 8
-            \\@klang.task.init = global i32 0, align 4
-            \\@klang.task.count = global i32 0, align 4
-            \\@klang.task.head = global i32 0, align 4
-            \\@klang.task.tail = global i32 0, align 4
-            \\@klang.task.queue = global [1024 x ptr] zeroinitializer, align 8
-            \\
-            \\
-        );
-        try gen.funcs.appendSlice(allocator,
-            \\define i32 @klang.task.submit(ptr %ctx) {
-            \\entry:
-            \\  %cur0 = load i32, ptr @klang.task.init
-            \\  %already = icmp eq i32 %cur0, 2
-            \\  br i1 %already, label %enqueue, label %try_init
-            \\try_init:
-            \\  %old = atomicrmw xchg ptr @klang.task.init, i32 1 seq_cst
-            \\  %isinit = icmp eq i32 %old, 0
-            \\  br i1 %isinit, label %init, label %wait_init
-            \\init:
-            \\  %mr = call i32 @pthread_mutex_init(ptr @klang.task.mutex, ptr null)
-            \\  %cr = call i32 @pthread_cond_init(ptr @klang.task.cond, ptr null)
-            \\
-        );
-        try gen.funcs.print(allocator, "  %ts = alloca {s}\n", .{gen.pthreadType()});
-        try gen.funcs.appendSlice(allocator,
-            \\  %w0 = call i32 @pthread_create(ptr %ts, ptr null, ptr @klang.task.worker, ptr null)
-            \\  %w1 = call i32 @pthread_create(ptr %ts, ptr null, ptr @klang.task.worker, ptr null)
-            \\  %w2 = call i32 @pthread_create(ptr %ts, ptr null, ptr @klang.task.worker, ptr null)
-            \\  %w3 = call i32 @pthread_create(ptr %ts, ptr null, ptr @klang.task.worker, ptr null)
-            \\  store i32 2, ptr @klang.task.init
-            \\  br label %enqueue
-            \\wait_init:
-            \\  %cur = load i32, ptr @klang.task.init
-            \\  %ready = icmp eq i32 %cur, 2
-            \\  br i1 %ready, label %enqueue, label %wait_init
-            \\enqueue:
-            \\  %lk = call i32 @pthread_mutex_lock(ptr @klang.task.mutex)
-            \\  %cnt = load i32, ptr @klang.task.count
-            \\  %full = icmp sge i32 %cnt, 1024
-            \\  br i1 %full, label %full_lbl, label %do_enq
-            \\full_lbl:
-            \\  %ul0 = call i32 @pthread_mutex_unlock(ptr @klang.task.mutex)
-            \\  ret i32 1
-            \\do_enq:
-            \\  %tail = load i32, ptr @klang.task.tail
-            \\  %slotp = getelementptr [1024 x ptr], ptr @klang.task.queue, i32 0, i32 %tail
-            \\  store ptr %ctx, ptr %slotp
-            \\  %ntail = add i32 %tail, 1
-            \\  %wrap = icmp eq i32 %ntail, 1024
-            \\  %tail2 = select i1 %wrap, i32 0, i32 %ntail
-            \\  store i32 %tail2, ptr @klang.task.tail
-            \\  %ncnt = add i32 %cnt, 1
-            \\  store i32 %ncnt, ptr @klang.task.count
-            \\  %sig = call i32 @pthread_cond_signal(ptr @klang.task.cond)
-            \\  %ul1 = call i32 @pthread_mutex_unlock(ptr @klang.task.mutex)
-            \\  ret i32 0
-            \\}
-            \\
-            \\define ptr @klang.task.worker(ptr %arg) {
-            \\entry:
-            \\  br label %loop
-            \\loop:
-            \\  %lk = call i32 @pthread_mutex_lock(ptr @klang.task.mutex)
-            \\  br label %check
-            \\check:
-            \\  %cnt = load i32, ptr @klang.task.count
-            \\  %empty = icmp eq i32 %cnt, 0
-            \\  br i1 %empty, label %wait, label %pop
-            \\wait:
-            \\  %w = call i32 @pthread_cond_wait(ptr @klang.task.cond, ptr @klang.task.mutex)
-            \\  br label %check
-            \\pop:
-            \\  %head = load i32, ptr @klang.task.head
-            \\  %slotp = getelementptr [1024 x ptr], ptr @klang.task.queue, i32 0, i32 %head
-            \\  %ctx = load ptr, ptr %slotp
-            \\  %nhead = add i32 %head, 1
-            \\  %wrap = icmp eq i32 %nhead, 1024
-            \\  %head2 = select i1 %wrap, i32 0, i32 %nhead
-            \\  store i32 %head2, ptr @klang.task.head
-            \\  %ncnt = add i32 %cnt, -1
-            \\  store i32 %ncnt, ptr @klang.task.count
-            \\  %ul = call i32 @pthread_mutex_unlock(ptr @klang.task.mutex)
-            \\  %tramp = load ptr, ptr %ctx
-            \\  %rr = call ptr %tramp(ptr %ctx)
-            \\  br label %loop
-            \\}
-            \\
-            \\
-        );
+    if (gen.uses_task_pool or gen.uses_async) {
+        try gen.emitRuntimeSupport();
     }
 
     var out: std.ArrayList(u8) = .empty;
@@ -9535,11 +9855,16 @@ pub fn emit(allocator: std.mem.Allocator, checked: *const sema.Checked, program:
         try out.appendSlice(allocator, "declare i32 @usleep(i32)\ndeclare i32 @dup2(i32, i32)\n");
     }
     try out.appendSlice(allocator, "@klang.coro.main = internal global ptr null\n@klang.coro.cur = internal global ptr null\n@klang.coro.yield_target = internal global ptr null\n");
+    const uses_runtime = gen.uses_task_pool or gen.uses_async;
+    const asm_backend: u8 = if (gen.coro_asm != 0) gen.coro_asm else if (uses_runtime) gen.runtime_asm else 0;
+    if (!gen.windows and gen.coro_asm == 0) {
+        try out.appendSlice(allocator, "declare i32 @getcontext(ptr)\ndeclare void @makecontext(ptr, ptr, i32, ...)\ndeclare i32 @swapcontext(ptr, ptr)\n");
+    }
     if (gen.windows) {
         try out.appendSlice(allocator, "declare ptr @ConvertThreadToFiber(ptr)\ndeclare ptr @CreateFiber(i64, ptr, ptr)\ndeclare void @SwitchToFiber(ptr)\n");
-    } else if (gen.coro_asm != 0) {
+    } else if (asm_backend != 0) {
         try out.appendSlice(allocator, "declare void @klang_ctx_switch(ptr, ptr)\ndeclare void @klang_ctx_entry()\n");
-        if (gen.coro_asm == 2) {
+        if (asm_backend == 2) {
             try out.appendSlice(allocator,
                 \\module asm ".text\0A"
                 \\module asm ".globl klang_ctx_switch\0A"
@@ -9576,7 +9901,7 @@ pub fn emit(allocator: std.mem.Allocator, checked: *const sema.Checked, program:
                 \\module asm "brk #0\0A"
                 \\
             );
-        } else if (gen.coro_asm == 3) {
+        } else if (asm_backend == 3) {
             try out.appendSlice(allocator,
                 \\module asm ".text\0A"
                 \\module asm ".globl klang_ctx_switch\0A"
@@ -9641,7 +9966,7 @@ pub fn emit(allocator: std.mem.Allocator, checked: *const sema.Checked, program:
                 \\module asm "ebreak\0A"
                 \\
             );
-        } else if (gen.coro_asm == 4) {
+        } else if (asm_backend == 4) {
             try out.appendSlice(allocator,
                 \\module asm ".text\0A"
                 \\module asm ".globl klang_ctx_switch\0A"
@@ -9671,7 +9996,7 @@ pub fn emit(allocator: std.mem.Allocator, checked: *const sema.Checked, program:
                 \\module asm "ud2\0A"
                 \\
             );
-        } else if (gen.coro_asm == 5) {
+        } else if (asm_backend == 5) {
             try out.appendSlice(allocator,
                 \\module asm ".arm\0A"
                 \\module asm ".text\0A"
@@ -9710,7 +10035,7 @@ pub fn emit(allocator: std.mem.Allocator, checked: *const sema.Checked, program:
                 \\module asm "udf #0\0A"
                 \\
             );
-        } else if (gen.coro_asm == 6) {
+        } else if (asm_backend == 6) {
             try out.appendSlice(allocator,
                 \\module asm ".text\0A"
                 \\module asm ".p2align 4\0A"
@@ -9743,7 +10068,7 @@ pub fn emit(allocator: std.mem.Allocator, checked: *const sema.Checked, program:
                 \\module asm "ud2\0A"
                 \\
             );
-        } else if (gen.coro_asm == 7) {
+        } else if (asm_backend == 7) {
             try out.appendSlice(allocator,
                 \\module asm ".text\0A"
                 \\module asm ".p2align 2\0A"
@@ -9814,8 +10139,6 @@ pub fn emit(allocator: std.mem.Allocator, checked: *const sema.Checked, program:
                 \\
             );
         }
-    } else {
-        try out.appendSlice(allocator, "declare i32 @getcontext(ptr)\ndeclare void @makecontext(ptr, ptr, i32, ...)\ndeclare i32 @swapcontext(ptr, ptr)\n");
     }
     try out.appendSlice(allocator, "declare i32 @pthread_create(ptr, ptr, ptr, ptr)\n");
     try out.print(allocator, "declare i32 @pthread_join({s}, ptr)\n", .{gen.pthreadType()});

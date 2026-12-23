@@ -7380,7 +7380,7 @@ test "e2e: cross-target threads/tasks and Windows newline normalization" {
     try expectExit(linux_build, 0);
     const linux_ir = try tmp.dir.readFileAlloc(io, ll_rel, arena, .limited(1 << 20));
     try expectContains(linux_ir, "declare i32 @pthread_join(i64, ptr)");
-    try expectContains(linux_ir, "@klang.task.submit");
+    try expectContains(linux_ir, "@klang.runtime.submit");
     if (std.mem.indexOf(u8, linux_ir, "_setmode") != null) return error.TestUnexpectedResult;
 
     const x86_build = try runKlang(arena, tmp.dir, &.{ "build", "-Dtarget=x86-linux" });
@@ -12988,5 +12988,296 @@ test "e2e: reject invalid tagged union literals captures and field access" {
         defer gpa.free(res.stderr);
         try expectExit(res, 1);
         try expectContains(try normalizeNewlines(arena, res.stdout), "error: invalid union field access");
+    }
+}
+
+test "e2e: unified runtime task spawn join and isDone" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\const WorkerError = error{Failed}
+        \\fn compute(x: i32) Result(i32, WorkerError) {
+        \\    return .{ .ok = x * 2 }
+        \\}
+        \\fn fail(x: i32) Result(i32, WorkerError) {
+        \\    return .{ .err = .Failed }
+        \\}
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    const t : Result(Task(i32), TaskError) = std.task.spawn(compute, .{ 21 })
+        \\    const h : Task(i32) = switch (t) {
+        \\        .ok as hv => hv,
+        \\        .err as e => return .{ .ok = .{} },
+        \\    }
+        \\    const r : Result(i32, TaskError) = h.join()
+        \\    switch (r) {
+        \\        .ok as v => std.io.println(v),
+        \\        .err as e => std.io.println("join failed"),
+        \\    }
+        \\    std.io.println(h.isDone())
+        \\    const t2 : Result(Task(i32), TaskError) = std.task.spawn(fail, .{ 1 })
+        \\    const h2 : Task(i32) = switch (t2) {
+        \\        .ok as hv2 => hv2,
+        \\        .err as e => return .{ .ok = .{} },
+        \\    }
+        \\    const r2 : Result(i32, TaskError) = h2.join()
+        \\    switch (r2) {
+        \\        .ok as v => std.io.println(v),
+        \\        .err as e => std.io.println("worker failed"),
+        \\    }
+        \\    std.io.println(h2.isDone())
+        \\    const fut : std.async.Future(i32) = std.async.start(compute, .{ 20 })
+        \\    const rr : Result(i32, AsyncError) = std.async.run(fut)
+        \\    switch (rr) {
+        \\        .ok as v => std.io.println(v),
+        \\        .err as e => std.io.println("async failed"),
+        \\    }
+        \\    return .{ .ok = .{} }
+        \\}
+        \\
+    ;
+    try expectRunOutput(arena, &tmp, src,
+        \\42
+        \\true
+        \\worker failed
+        \\true
+        \\40
+        \\
+    );
+}
+
+test "e2e: reject invalid task worker signature" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const cases = [_]struct { src: []const u8, needle: []const u8 }{
+        .{
+            .src =
+            \\fn worker(a: i32) i32 {
+            \\    return a
+            \\}
+            \\fn main() Result(struct {}, ProcessError) {
+            \\    const t: Result(Task(i32), TaskError) = std.task.spawn(worker, .{ 1 })
+            \\    return .{ .ok = .{} }
+            \\}
+            \\
+            ,
+            .needle = "std.task.spawn worker must return Result(T, E)",
+        },
+        .{
+            .src =
+            \\const WorkerError = error{Failed}
+            \\fn worker(a: i32) Result(i32, WorkerError) {
+            \\    return .{ .ok = a }
+            \\}
+            \\fn main() Result(struct {}, ProcessError) {
+            \\    const t: Result(Task(i32), TaskError) = std.task.spawn(worker, .{ "x" })
+            \\    return .{ .ok = .{} }
+            \\}
+            \\
+            ,
+            .needle = "std.task.spawn arguments must match worker parameters",
+        },
+        .{
+            .src =
+            \\const WorkerError = error{Failed}
+            \\fn worker(a: i32) Result(i32, WorkerError) {
+            \\    return .{ .ok = a }
+            \\}
+            \\fn main() Result(struct {}, ProcessError) {
+            \\    const t: Result(Task(i32), TaskError) = std.task.spawn(worker, .{ 1, 2 })
+            \\    return .{ .ok = .{} }
+            \\}
+            \\
+            ,
+            .needle = "std.task.spawn arguments must match worker parameters",
+        },
+        .{
+            .src =
+            \\const WorkerError = error{Failed}
+            \\fn worker(a: i32) Result(i32, WorkerError) {
+            \\    return .{ .ok = a }
+            \\}
+            \\fn main() Result(struct {}, ProcessError) {
+            \\    const t: Result(Task(i32), TaskError) = std.task.spawn(worker, .{ 1 })
+            \\    const h: Task(i32) = switch (t) {
+            \\        .ok as h => h,
+            \\        .err as e => return .{ .ok = .{} },
+            \\    }
+            \\    const r: Result(i64, TaskError) = h.join()
+            \\    return .{ .ok = .{} }
+            \\}
+            \\
+            ,
+            .needle = "Task.join result type mismatch",
+        },
+    };
+    for (cases) |case| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try expectBuildError(arena, &tmp, case.src, case.needle);
+    }
+}
+
+test "e2e: std.async start map andThen join race run" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\const WorkerError = error{Failed}
+        \\fn compute(x: i32) Result(i32, WorkerError) {
+        \\    return .{ .ok = x * 2 }
+        \\}
+        \\fn failer(x: i32) Result(i32, WorkerError) {
+        \\    return .{ .err = .Failed }
+        \\}
+        \\fn addOne(v: i32) i32 {
+        \\    return v + 1
+        \\}
+        \\fn step(v: i32) std.async.Future(i32) {
+        \\    return std.async.start(compute, .{ v + 1 })
+        \\}
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    const direct : std.async.Future(i32) = std.async.start(compute, .{ 10 })
+        \\    const rd : Result(i32, AsyncError) = std.async.run(direct)
+        \\    switch (rd) {
+        \\        .ok as v => std.io.println(v),
+        \\        .err as e => std.io.println("direct failed"),
+        \\    }
+        \\    const fut : std.async.Future(i32) = std.async.start(compute, .{ 21 })
+        \\    const mapped : std.async.Future(i32) = std.async.map(fut, addOne)
+        \\    const rm : Result(i32, AsyncError) = std.async.run(mapped)
+        \\    switch (rm) {
+        \\        .ok as v => std.io.println(v),
+        \\        .err as e => std.io.println("map failed"),
+        \\    }
+        \\    const chained : std.async.Future(i32) = std.async.andThen(fut, step)
+        \\    const rc : Result(i32, AsyncError) = std.async.run(chained)
+        \\    switch (rc) {
+        \\        .ok as v => std.io.println(v),
+        \\        .err as e => std.io.println("andThen failed"),
+        \\    }
+        \\    const a : std.async.Future(i32) = std.async.start(compute, .{ 3 })
+        \\    const b : std.async.Future(i32) = std.async.start(compute, .{ 4 })
+        \\    const j : std.async.Future((i32, i32)) = std.async.join(a, b)
+        \\    const rj : Result((i32, i32), AsyncError) = std.async.run(j)
+        \\    switch (rj) {
+        \\        .ok as pair => {
+        \\            std.io.println(pair.0)
+        \\            std.io.println(pair.1)
+        \\        },
+        \\        .err as e => std.io.println("join failed"),
+        \\    }
+        \\    const bad : std.async.Future(i32) = std.async.start(failer, .{ 0 })
+        \\    const good : std.async.Future(i32) = std.async.start(compute, .{ 9 })
+        \\    const raced : std.async.Future(i32) = std.async.race(bad, good)
+        \\    const rr : Result(i32, AsyncError) = std.async.run(raced)
+        \\    switch (rr) {
+        \\        .ok as v => std.io.println(v),
+        \\        .err as e => std.io.println("race failed"),
+        \\    }
+        \\    const fm : std.async.Future(i32) = std.async.map(bad, addOne)
+        \\    const rfm : Result(i32, AsyncError) = std.async.run(fm)
+        \\    switch (rfm) {
+        \\        .ok as v => std.io.println(v),
+        \\        .err as e => std.io.println("failed"),
+        \\    }
+        \\    return .{ .ok = .{} }
+        \\}
+        \\
+    ;
+    try expectRunOutput(arena, &tmp, src,
+        \\20
+        \\43
+        \\86
+        \\6
+        \\8
+        \\18
+        \\failed
+        \\
+    );
+}
+
+test "e2e: reject invalid async combinator signatures" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const cases = [_]struct { src: []const u8, needle: []const u8 }{
+        .{
+            .src =
+            \\const WorkerError = error{Failed}
+            \\fn empty() Result(struct {}, WorkerError) {
+            \\    return .{ .ok = .{} }
+            \\}
+            \\fn main() Result(struct {}, ProcessError) {
+            \\    const f: std.async.Future(struct {}) = std.async.start(empty, .{})
+            \\    return .{ .ok = .{} }
+            \\}
+            \\
+            ,
+            .needle = "std.async.Future payload cannot be struct {}",
+        },
+        .{
+            .src =
+            \\const WorkerError = error{Failed}
+            \\fn compute() Result(i32, WorkerError) {
+            \\    return .{ .ok = 1 }
+            \\}
+            \\fn main() Result(struct {}, ProcessError) {
+            \\    const f: std.async.Future(i32) = std.async.start(compute, .{})
+            \\    const m: std.async.Future(i32) = std.async.map(f, fn(v: i32) struct {} { return })
+            \\    return .{ .ok = .{} }
+            \\}
+            \\
+            ,
+            .needle = "std.async.map function must not return struct {}",
+        },
+        .{
+            .src =
+            \\const WorkerError = error{Failed}
+            \\fn compute() Result(i32, WorkerError) {
+            \\    return .{ .ok = 1 }
+            \\}
+            \\fn main() Result(struct {}, ProcessError) {
+            \\    const f: std.async.Future(i32) = std.async.start(compute, .{})
+            \\    const c: std.async.Future(i32) = std.async.andThen(f, fn(v: i32) i32 { return v })
+            \\    return .{ .ok = .{} }
+            \\}
+            \\
+            ,
+            .needle = "std.async.andThen function must return Future(U)",
+        },
+        .{
+            .src =
+            \\const WorkerError = error{Failed}
+            \\fn a() Result(i32, WorkerError) {
+            \\    return .{ .ok = 1 }
+            \\}
+            \\fn b() Result(i64, WorkerError) {
+            \\    return .{ .ok = 2 }
+            \\}
+            \\fn main() Result(struct {}, ProcessError) {
+            \\    const f1: std.async.Future(i32) = std.async.start(a, .{})
+            \\    const f2: std.async.Future(i64) = std.async.start(b, .{})
+            \\    const r: std.async.Future(i32) = std.async.race(f1, f2)
+            \\    return .{ .ok = .{} }
+            \\}
+            \\
+            ,
+            .needle = "std.async.race futures must have the same element type",
+        },
+    };
+    for (cases) |case| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try expectBuildError(arena, &tmp, case.src, case.needle);
     }
 }
