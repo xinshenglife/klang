@@ -9396,6 +9396,39 @@ test "e2e: comptime local const evaluation" {
     , "not a compile-time constant");
 }
 
+test "e2e: posix coroutine backend cross build" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\const WorkerError = error{Boom}
+        \\fn worker() Result(void, WorkerError) {
+        \\    std.io.println(1)
+        \\    std.coroutine.yield()
+        \\    return .{ .ok = void }
+        \\}
+        \\fn main() void {
+        \\    const r = std.coroutine.start(worker, .{})
+        \\    const c = switch (r) { .ok => |h| h, .err => |e| return }
+        \\    c.resume()
+        \\    c.resume()
+        \\    std.io.println(c.isDone())
+        \\}
+        \\
+    ;
+    try writeProject(&tmp, src);
+    const build_res = try runKlang(arena, tmp.dir, &.{ "build", "-Dtarget=x86_64-linux-gnu" });
+    defer gpa.free(build_res.stdout);
+    defer gpa.free(build_res.stderr);
+    try expectExit(build_res, 0);
+    const ir = try tmp.dir.readFileAlloc(io, ".klang/out/myapp.ll", arena, .limited(1 << 20));
+    try expectContains(ir, "declare i32 @swapcontext(ptr, ptr)");
+    try expectContains(ir, "call void (ptr, ptr, i32, ...) @makecontext");
+}
+
 test "e2e: coroutine multi-instance and nested resume" {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
