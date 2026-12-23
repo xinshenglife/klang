@@ -24,7 +24,7 @@ fn needsSpace(prev: ?lexer.TokenKind, cur: lexer.TokenKind, prev_unary: bool) bo
         return !(p == .identifier or p == .r_paren or p == .r_bracket or p == .r_brace);
     }
     if (cur == .l_paren) {
-        return p == .keyword_if or p == .keyword_while or p == .keyword_switch or p == .keyword_for or p == .keyword_fn;
+        return p == .keyword_if or p == .keyword_while or p == .keyword_switch or p == .keyword_for or p == .keyword_fn or p == .string_literal;
     }
     if (cur == .r_paren or cur == .r_bracket) return false;
     if (p == .l_paren or p == .l_bracket) return false;
@@ -40,18 +40,6 @@ fn appendIndent(allocator: std.mem.Allocator, buf: *std.ArrayList(u8), depth: us
     var i: usize = 0;
     while (i < depth * 4) : (i += 1) {
         try buf.append(allocator, ' ');
-    }
-}
-
-fn sortStrings(items: [][]const u8) void {
-    var i: usize = 1;
-    while (i < items.len) : (i += 1) {
-        const key = items[i];
-        var j = i;
-        while (j > 0 and std.mem.order(u8, items[j - 1], key) == .gt) : (j -= 1) {
-            items[j] = items[j - 1];
-        }
-        items[j] = key;
     }
 }
 
@@ -81,124 +69,37 @@ pub fn format(allocator: std.mem.Allocator, source: []const u8) error{OutOfMemor
     var prev_unary = false;
     var prev_line: u32 = 0;
     var fn_header = false;
-    const ImportMode = enum { none, pending, single_path, group };
-    var import_mode: ImportMode = .none;
 
     var i: usize = 0;
     while (i < tokens.items.len) : (i += 1) {
         const tok = tokens.items[i];
-        if (tok.kind == .keyword_import) {
-            if (!at_line_start and tok.line > prev_line) {
-                try buf.append(allocator, '\n');
-                at_line_start = true;
+        if (tok.kind == .identifier and std.mem.eql(u8, tok.lexeme, "from") and (at_line_start or tok.line > prev_line)) {
+            var import_idx: ?usize = null;
+            var as_idx: ?usize = null;
+            var end_idx: usize = i;
+            var j = i + 1;
+            while (j < tokens.items.len and tokens.items[j].line == tok.line) : (j += 1) {
+                const inner = tokens.items[j];
+                if (inner.kind == .line_comment) break;
+                if (inner.kind == .keyword_import and import_idx == null) import_idx = j;
+                if (inner.kind == .keyword_as and import_idx != null and as_idx == null) as_idx = j;
+                end_idx = j;
             }
-            if (at_line_start) {
+            if (import_idx != null and as_idx != null and as_idx.? + 1 <= end_idx and tokens.items[as_idx.? + 1].kind == .identifier) {
+                if (!at_line_start) try buf.append(allocator, '\n');
                 if (prev_line != 0 and tok.line > prev_line + 1) try buf.append(allocator, '\n');
                 try appendIndent(allocator, &buf, depth);
+                try buf.appendSlice(allocator, "from ");
+                for (tokens.items[i + 1 .. import_idx.?]) |mt| try buf.appendSlice(allocator, mt.lexeme);
+                try buf.appendSlice(allocator, " import ");
+                for (tokens.items[import_idx.? + 1 .. as_idx.?]) |ft| try buf.appendSlice(allocator, ft.lexeme);
+                try buf.appendSlice(allocator, " as ");
+                for (tokens.items[as_idx.? + 1 .. end_idx + 1]) |at| try buf.appendSlice(allocator, at.lexeme);
+                prev = .identifier;
+                prev_unary = false;
+                prev_line = tok.line;
                 at_line_start = false;
-            } else if (needsSpace(prev, tok.kind, prev_unary)) {
-                try buf.append(allocator, ' ');
-            }
-            try buf.appendSlice(allocator, tok.lexeme);
-            prev = tok.kind;
-            prev_unary = false;
-            prev_line = tok.line;
-            import_mode = .pending;
-            continue;
-        }
-        if (import_mode == .pending) {
-            if (tok.kind == .l_paren) {
-                var entries: std.ArrayList([]const u8) = .empty;
-                var j = i + 1;
-                var current_line: u32 = 0;
-                var current_buf: std.ArrayList(u8) = .empty;
-                var sortable = true;
-                var found_close = false;
-                while (j < tokens.items.len) : (j += 1) {
-                    const inner = tokens.items[j];
-                    if (inner.kind == .r_paren) {
-                        found_close = true;
-                        break;
-                    }
-                    if (inner.kind == .line_comment or inner.kind == .keyword_import or inner.kind == .eof) {
-                        sortable = false;
-                        break;
-                    }
-                    if (current_line == 0) current_line = inner.line;
-                    if (inner.line != current_line) {
-                        if (current_buf.items.len > 0) {
-                            try entries.append(allocator, try allocator.dupe(u8, current_buf.items));
-                            current_buf.clearRetainingCapacity();
-                        }
-                        current_line = inner.line;
-                    }
-                    try current_buf.appendSlice(allocator, inner.lexeme);
-                }
-                if (found_close and current_buf.items.len > 0) {
-                    try entries.append(allocator, try allocator.dupe(u8, current_buf.items));
-                }
-                if (sortable and found_close) {
-                    sortStrings(entries.items);
-                    try buf.appendSlice(allocator, " (\n");
-                    depth += 1;
-                    for (entries.items) |entry| {
-                        try appendIndent(allocator, &buf, depth);
-                        try buf.appendSlice(allocator, entry);
-                        try buf.append(allocator, '\n');
-                    }
-                    depth -= 1;
-                    try appendIndent(allocator, &buf, depth);
-                    try buf.appendSlice(allocator, ")\n");
-                    at_line_start = true;
-                    prev = null;
-                    prev_unary = false;
-                    prev_line = tokens.items[j].line;
-                    import_mode = .none;
-                    i = j;
-                    continue;
-                }
-                try buf.appendSlice(allocator, " (\n");
-                depth += 1;
-                at_line_start = true;
-                prev = null;
-                prev_unary = false;
-                prev_line = tok.line;
-                import_mode = .group;
-                continue;
-            }
-            import_mode = .single_path;
-        }
-        if (import_mode == .single_path or import_mode == .group) {
-            if (import_mode == .group and tok.kind == .r_paren) {
-                if (!at_line_start) try buf.append(allocator, '\n');
-                if (depth > 0) depth -= 1;
-                try appendIndent(allocator, &buf, depth);
-                try buf.appendSlice(allocator, ")\n");
-                at_line_start = true;
-                prev = null;
-                prev_unary = false;
-                prev_line = tok.line;
-                import_mode = .none;
-                continue;
-            }
-            if (import_mode == .single_path and tok.line != prev_line) {
-                import_mode = .none;
-            } else {
-                if (import_mode == .group and tok.line > prev_line) {
-                    if (!at_line_start) try buf.append(allocator, '\n');
-                    at_line_start = true;
-                }
-                if (import_mode == .single_path and prev != null and prev.? == .keyword_import) {
-                    try buf.append(allocator, ' ');
-                }
-                if (at_line_start) {
-                    try appendIndent(allocator, &buf, depth);
-                    at_line_start = false;
-                }
-                try buf.appendSlice(allocator, tok.lexeme);
-                prev = tok.kind;
-                prev_unary = false;
-                prev_line = tok.line;
+                i = end_idx;
                 continue;
             }
         }
@@ -487,18 +388,15 @@ test "format pub declarations idempotent" {
     }
 }
 
-test "format sorts grouped imports idempotent" {
+test "format from-import lines idempotent" {
     const allocator = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const a = arena.allocator();
 
     const source =
-        \\import (
-        \\    "github.com/user1/pkg/tcp"
-        \\    "github.com/user1/pkg/http"
-        \\    "github.com/user1/pkg/net"
-        \\)
+        \\from self   import  net/http   as http
+        \\from   github.com/user1/http import client as client1 // trailing
         \\fn main() void {
         \\}
         \\
@@ -509,11 +407,8 @@ test "format sorts grouped imports idempotent" {
         .diagnostic => return error.TestUnexpectedResult,
     };
     try std.testing.expectEqualStrings(
-        \\import (
-        \\    "github.com/user1/pkg/http"
-        \\    "github.com/user1/pkg/net"
-        \\    "github.com/user1/pkg/tcp"
-        \\)
+        \\from self import net/http as http
+        \\from github.com/user1/http import client as client1 // trailing
         \\fn main() void {
         \\}
         \\

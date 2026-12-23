@@ -589,15 +589,40 @@ test "e2e: test discovery and pass" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.writeFile(io, .{ .sub_path = "klang.mod", .data = hello_mod });
-    try tmp.dir.writeFile(io, .{ .sub_path = "main.klang", .data = hello_src });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "main.klang",
+        .data =
+        \\test "embedded" {
+        \\    std.io.println("from main")
+        \\    return std.testing.expectTrue(true)
+        \\}
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    std.io.println("main ignored")
+        \\    return .{ .ok = .{} }
+        \\}
+        \\
+        ,
+    });
     try tmp.dir.writeFile(io, .{
         .sub_path = "a_test.klang",
-        .data = "fn main() Result(struct {}, ProcessError) {\n    std.io.println(\"from a\")\n    return .{ .ok = .{} }\n}\n",
+        .data =
+        \\test "a" {
+        \\    std.io.println("from a")
+        \\    return std.testing.expectEq(1, 1)
+        \\}
+        \\
+        ,
     });
     try tmp.dir.createDirPath(io, "test");
     try tmp.dir.writeFile(io, .{
         .sub_path = "test/b.klang",
-        .data = "fn main() Result(struct {}, ProcessError) {\n    std.io.println(\"from b\")\n    return .{ .ok = .{} }\n}\n",
+        .data =
+        \\test "b" {
+        \\    std.io.println("from b")
+        \\    return .{}
+        \\}
+        \\
+        ,
     });
     try tmp.dir.writeFile(io, .{
         .sub_path = "ignored.klang",
@@ -608,7 +633,10 @@ test "e2e: test discovery and pass" {
     defer gpa.free(res.stdout);
     defer gpa.free(res.stderr);
     try expectExit(res, 0);
-    try std.testing.expectEqualStrings("from a\nfrom b\nok a_test.klang\nok test/b.klang\n", try normalizeNewlines(arena, res.stdout));
+    try std.testing.expectEqualStrings(
+        "running 3 tests\nfrom a\ntest \"a\" ... ok\nfrom main\ntest \"embedded\" ... ok\nfrom b\ntest \"b\" ... ok\n3 passed, 0 failed\n",
+        try normalizeNewlines(arena, res.stdout),
+    );
     try std.testing.expectEqualStrings("", res.stderr);
 }
 
@@ -625,7 +653,7 @@ test "e2e: test no files" {
     defer gpa.free(res.stdout);
     defer gpa.free(res.stderr);
     try expectExit(res, 0);
-    try std.testing.expectEqualStrings("no test files found\n", res.stdout);
+    try std.testing.expectEqualStrings("no tests found\n", res.stdout);
     try std.testing.expectEqualStrings("", res.stderr);
 }
 
@@ -636,17 +664,22 @@ test "e2e: test failure" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.writeFile(io, .{ .sub_path = "klang.mod", .data = hello_mod });
-    try tmp.dir.writeFile(io, .{
-        .sub_path = "bad_test.klang",
-        .data = "fn main() Result(struct {}, ProcessError) {\n    std.io.eprintln(\"x\")\n    return .{ .ok = .{} }\n}\n",
+    try tmp.dir.writeFile(io, .{ .sub_path = "bad_test.klang", .data =
+        \\test "bad" {
+        \\    return std.testing.expectEq(1, 2)
+        \\}
+        \\
     });
 
     const res = try runKlang(arena, tmp.dir, &.{"test"});
     defer gpa.free(res.stdout);
     defer gpa.free(res.stderr);
     try expectExit(res, 1);
-    try expectContains(res.stdout, "FAIL bad_test.klang");
-    try expectContains(res.stderr, "unsupported call 'std.io.eprintln'");
+    try std.testing.expectEqualStrings(
+        "running 1 tests\ntest \"bad\" ... FAILED\n  error: ExpectFailed\n0 passed, 1 failed\n",
+        try normalizeNewlines(arena, res.stdout),
+    );
+    try std.testing.expectEqualStrings("error: Failed\n", res.stderr);
 }
 
 test "e2e: fmt missing path" {
@@ -2887,15 +2920,16 @@ test "e2e: run multi-file module with pub visibility" {
         \\
     ;
     const main_src =
+        \\from self import util as util
         \\fn main() Result(struct {}, ProcessError) {
-        \\    std.io.println(helper(21))
-        \\    std.io.println(callPrivate(41))
-        \\    var p: Point = .{ .x = 1 }
+        \\    std.io.println(util.helper(21))
+        \\    std.io.println(util.callPrivate(41))
+        \\    var p: util.Point = .{ .x = 1 }
         \\    p.bump(4)
         \\    std.io.println(p.x)
-        \\    const a: Adder = Adder.from(Point, &p)
+        \\    const a: util.Adder = util.Adder.from(util.Point, &p)
         \\    std.io.println(a.add(5))
-        \\    std.io.println(max(i32, 3, 7))
+        \\    std.io.println(util.max(i32, 3, 7))
         \\    return .{ .ok = .{} }
         \\}
         \\
@@ -2938,24 +2972,27 @@ test "e2e: build errors for private cross-file declarations" {
     try tmp.dir.writeFile(io, .{ .sub_path = "util.klang", .data = util_src });
 
     try expectBuildError(arena, &tmp,
+        \\from self import util as util
         \\fn main() Result(struct {}, ProcessError) {
-        \\    std.io.println(secret())
+        \\    std.io.println(util.secret())
         \\    return .{ .ok = .{} }
         \\}
         \\
     , "function 'secret' is private to its file");
 
     try expectBuildError(arena, &tmp,
+        \\from self import util as util
         \\fn main() Result(struct {}, ProcessError) {
-        \\    const s: Secret = .{ .x = 1 }
+        \\    const s: util.Secret = .{ .x = 1 }
         \\    return .{ .ok = .{} }
         \\}
         \\
     , "type 'Secret' is private to its file");
 
     try expectBuildError(arena, &tmp,
+        \\from self import util as util
         \\fn main() Result(struct {}, ProcessError) {
-        \\    var b: Box = .{ .x = 1 }
+        \\    var b: util.Box = .{ .x = 1 }
         \\    std.io.println(b.hidden())
         \\    return .{ .ok = .{} }
         \\}
@@ -2965,6 +3002,9 @@ test "e2e: build errors for private cross-file declarations" {
     try expectBuildError(arena, &tmp,
         \\fn helper() i32 {
         \\    return 2
+        \\}
+        \\fn helper() i32 {
+        \\    return 3
         \\}
         \\fn main() Result(struct {}, ProcessError) {
         \\    std.io.println(helper())
@@ -2988,19 +3028,18 @@ test "e2e: test command includes module pub declarations" {
         \\
     ;
     const main_src =
+        \\from self import util as util
         \\fn main() Result(struct {}, ProcessError) {
-        \\    std.io.println(twice(21))
+        \\    std.io.println(util.twice(21))
         \\    return .{ .ok = .{} }
         \\}
         \\
     ;
     const test_src =
-        \\fn main() Result(struct {}, ProcessError) {
-        \\    const v: i32 = twice(21)
-        \\    if (v != 42) {
-        \\        std.io.println("bad")
-        \\    }
-        \\    return .{ .ok = .{} }
+        \\from self import util as util
+        \\test "twice" {
+        \\    std.io.println(util.twice(21))
+        \\    return .{}
         \\}
         \\
     ;
@@ -3013,7 +3052,7 @@ test "e2e: test command includes module pub declarations" {
     defer gpa.free(res.stderr);
     try expectExit(res, 0);
     try std.testing.expectEqualStrings("", res.stderr);
-    try std.testing.expectEqualStrings("ok util_test.klang\n", try normalizeNewlines(arena, res.stdout));
+    try std.testing.expectEqualStrings("running 1 tests\n42\ntest \"twice\" ... ok\n1 passed, 0 failed\n", try normalizeNewlines(arena, res.stdout));
 }
 
 test "e2e: run custom iterator methods with while and reject for" {
@@ -3203,14 +3242,13 @@ test "e2e: run subpackage imports and pub declarations" {
         \\
     ;
     const http_src =
-        \\import (
-        \\    "github.com/user1/pkgrun/tcp"
-        \\)
+        \\from self import net/util as util
+        \\from self import tcp/calc as calc
         \\pub fn helper(x: i32) i32 {
-        \\    return double(x)
+        \\    return util.double(x)
         \\}
         \\pub fn combined(x: i32) i32 {
-        \\    return double(x) + tcp.calc.triple(x)
+        \\    return util.double(x) + calc.triple(x)
         \\}
         \\pub const Point = struct {
         \\    pub x: i32,
@@ -3246,18 +3284,18 @@ test "e2e: run subpackage imports and pub declarations" {
         \\
     ;
     const main_src =
-        \\import "github.com/user1/pkgrun/net"
-        \\import "github.com/user1/pkgrun/tcp"
+        \\from self import net/http as http
+        \\from self import tcp/calc as tcp
         \\fn main() Result(struct {}, ProcessError) {
-        \\    std.io.println(net.http.helper(21))
-        \\    std.io.println(net.http.combined(4))
-        \\    std.io.println(tcp.calc.triple(3))
-        \\    var p: net.http.Point = net.http.Point{ .x = 1 }
+        \\    std.io.println(http.helper(21))
+        \\    std.io.println(http.combined(4))
+        \\    std.io.println(tcp.triple(3))
+        \\    var p: http.Point = http.Point{ .x = 1 }
         \\    p.bump(4)
         \\    std.io.println(p.x)
-        \\    const g: net.http.Adder = net.http.Adder.from(net.http.Point, &p)
+        \\    const g: http.Adder = http.Adder.from(http.Point, &p)
         \\    std.io.println(g.add(5))
-        \\    std.io.println(net.http.max(i32, 3, 7))
+        \\    std.io.println(http.max(i32, 3, 7))
         \\    return .{ .ok = .{} }
         \\}
         \\
@@ -3276,13 +3314,14 @@ test "e2e: run subpackage imports and pub declarations" {
     try std.testing.expectEqualStrings("42\n20\n9\n5\n10\n7\n", try normalizeNewlines(arena, res.stdout));
 }
 
-test "e2e: quoted import paths allow keyword and digit segments" {
+test "e2e: import paths allow keyword and digit segments" {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.createDirPath(io, "net");
+    try tmp.dir.createDirPath(io, "for");
 
     const mod_src = "module github.com/1user/for\nversion v1.0.0\n";
     const http_src =
@@ -3291,16 +3330,25 @@ test "e2e: quoted import paths allow keyword and digit segments" {
         \\}
         \\
     ;
+    const extra_src =
+        \\pub fn extra() i32 {
+        \\    return 1
+        \\}
+        \\
+    ;
     const main_src =
-        \\import "github.com/1user/for/net"
+        \\from self import net/http as http
+        \\from self import for/1net as f
         \\fn main() Result(struct {}, ProcessError) {
-        \\    std.io.println(net.http.answer())
+        \\    std.io.println(http.answer())
+        \\    std.io.println(f.extra())
         \\    return .{ .ok = .{} }
         \\}
         \\
     ;
     try tmp.dir.writeFile(io, .{ .sub_path = "klang.mod", .data = mod_src });
     try tmp.dir.writeFile(io, .{ .sub_path = "net/http.klang", .data = http_src });
+    try tmp.dir.writeFile(io, .{ .sub_path = "for/1net.klang", .data = extra_src });
     try tmp.dir.writeFile(io, .{ .sub_path = "main.klang", .data = main_src });
 
     const res = try runKlang(arena, tmp.dir, &.{"run"});
@@ -3308,18 +3356,17 @@ test "e2e: quoted import paths allow keyword and digit segments" {
     defer gpa.free(res.stderr);
     try expectExit(res, 0);
     try std.testing.expectEqualStrings("", res.stderr);
-    try std.testing.expectEqualStrings("42\n", try normalizeNewlines(arena, res.stdout));
+    try std.testing.expectEqualStrings("42\n1\n", try normalizeNewlines(arena, res.stdout));
 
     var neg_tmp = std.testing.tmpDir(.{});
     defer neg_tmp.cleanup();
     try expectBuildError(arena, &neg_tmp,
-        \\import github.com/user1/http
+        \\import "github.com/user1/http"
         \\fn main() Result(struct {}, ProcessError) {
-        \\    std.io.println(net.http.answer())
         \\    return .{ .ok = .{} }
         \\}
         \\
-    , "expected import path string literal");
+    , "'import' declarations were replaced by 'from <module> import <file> as <alias>'");
 }
 
 test "e2e: build errors for subpackage private declarations" {
@@ -3350,27 +3397,27 @@ test "e2e: build errors for subpackage private declarations" {
     try tmp.dir.writeFile(io, .{ .sub_path = "net/http.klang", .data = http_src });
 
     try expectBuildError(arena, &tmp,
-        \\import "github.com/klang-lang/examples/myapp/net"
+        \\from self import net/http as http
         \\fn main() Result(struct {}, ProcessError) {
-        \\    std.io.println(net.http.secret())
+        \\    std.io.println(http.secret())
         \\    return .{ .ok = .{} }
         \\}
         \\
     , "function 'secret' is private to its file");
 
     try expectBuildError(arena, &tmp,
-        \\import "github.com/klang-lang/examples/myapp/net"
+        \\from self import net/http as http
         \\fn main() Result(struct {}, ProcessError) {
-        \\    const h: net.http.Hidden = .{ .x = 1 }
+        \\    const h: http.Hidden = .{ .x = 1 }
         \\    return .{ .ok = .{} }
         \\}
         \\
     , "type 'Hidden' is private to its file");
 
     try expectBuildError(arena, &tmp,
-        \\import "github.com/klang-lang/examples/myapp/net"
+        \\from self import net/http as http
         \\fn main() Result(struct {}, ProcessError) {
-        \\    var b: net.http.Box = .{ .x = 1 }
+        \\    var b: http.Box = .{ .x = 1 }
         \\    std.io.println(b.hidden())
         \\    return .{ .ok = .{} }
         \\}
@@ -3378,13 +3425,13 @@ test "e2e: build errors for subpackage private declarations" {
     , "function 'hidden' is private to its file");
 
     try expectBuildError(arena, &tmp,
-        \\import "github.com/klang-lang/examples/myapp/net"
+        \\from self import net/http as http
         \\fn main() Result(struct {}, ProcessError) {
-        \\    const x: i32 = net.http.missing
+        \\    const x: i32 = http.missing
         \\    return .{ .ok = .{} }
         \\}
         \\
-    , "unknown declaration 'net.http.missing'");
+    , "unknown declaration 'http.missing'");
 }
 
 test "e2e: build errors for subpackage import resolution" {
@@ -3396,7 +3443,7 @@ test "e2e: build errors for subpackage import resolution" {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         try writeProject(&tmp,
-            \\import "github.com/klang-lang/examples/myapp/missing"
+            \\from self import missing as missing
             \\fn main() Result(struct {}, ProcessError) {
             \\    return .{ .ok = .{} }
             \\}
@@ -3406,7 +3453,7 @@ test "e2e: build errors for subpackage import resolution" {
         defer gpa.free(res.stdout);
         defer gpa.free(res.stderr);
         try expectExit(res, 1);
-        try expectContains(res.stderr, "unknown package 'github.com/klang-lang/examples/myapp/missing'");
+        try expectContains(res.stderr, "file 'missing.klang' not found in module 'github.com/klang-lang/examples/myapp'");
     }
 
     {
@@ -3415,8 +3462,8 @@ test "e2e: build errors for subpackage import resolution" {
         try tmp.dir.createDirPath(io, "net");
         try tmp.dir.writeFile(io, .{ .sub_path = "net/http.klang", .data = "pub fn a() i32 {\n    return 1\n}\n" });
         try writeProject(&tmp,
-            \\import "github.com/klang-lang/examples/myapp/net"
-            \\import "github.com/klang-lang/examples/myapp/net"
+            \\from self import net/http as http
+            \\from self import net/http as http
             \\fn main() Result(struct {}, ProcessError) {
             \\    return .{ .ok = .{} }
             \\}
@@ -3426,14 +3473,14 @@ test "e2e: build errors for subpackage import resolution" {
         defer gpa.free(res.stdout);
         defer gpa.free(res.stderr);
         try expectExit(res, 1);
-        try expectContains(res.stderr, "duplicate import alias 'net'");
+        try expectContains(res.stderr, "import alias 'http' is already used");
     }
 
     {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         try writeProject(&tmp,
-            \\import "github.com/klang-lang/examples/myapp"
+            \\from github.com/klang-lang/examples/myapp import util as util
             \\fn main() Result(struct {}, ProcessError) {
             \\    return .{ .ok = .{} }
             \\}
@@ -3443,7 +3490,7 @@ test "e2e: build errors for subpackage import resolution" {
         defer gpa.free(res.stdout);
         defer gpa.free(res.stderr);
         try expectExit(res, 1);
-        try expectContains(res.stderr, "cannot import module root package 'github.com/klang-lang/examples/myapp'");
+        try expectContains(res.stderr, "unknown module 'github.com/klang-lang/examples/myapp'");
     }
 
     {
@@ -3452,15 +3499,239 @@ test "e2e: build errors for subpackage import resolution" {
         try tmp.dir.createDirPath(io, "net");
         try tmp.dir.createDirPath(io, "tcp");
         try tmp.dir.writeFile(io, .{ .sub_path = "klang.mod", .data = "module github.com/user1/cyclepkg\nversion v1.0.0\n" });
-        try tmp.dir.writeFile(io, .{ .sub_path = "net/http.klang", .data = "import \"github.com/user1/cyclepkg/tcp\"\npub fn a() i32 {\n    return 1\n}\n" });
-        try tmp.dir.writeFile(io, .{ .sub_path = "tcp/tcp.klang", .data = "import \"github.com/user1/cyclepkg/net\"\npub fn b() i32 {\n    return 2\n}\n" });
+        try tmp.dir.writeFile(io, .{ .sub_path = "net/http.klang", .data = "from self import tcp/tcp as tcp\npub fn a() i32 {\n    return 1\n}\n" });
+        try tmp.dir.writeFile(io, .{ .sub_path = "tcp/tcp.klang", .data = "from self import net/http as http\npub fn b() i32 {\n    return 2\n}\n" });
         try tmp.dir.writeFile(io, .{ .sub_path = "main.klang", .data = "fn main() Result(struct {}, ProcessError) {\n    return .{ .ok = .{} }\n}\n" });
         const res = try runKlang(arena, tmp.dir, &.{"build"});
         defer gpa.free(res.stdout);
         defer gpa.free(res.stderr);
         try expectExit(res, 1);
-        try expectContains(res.stderr, "circular module dependency: net -> tcp -> net");
+        try expectContains(res.stderr, "circular import dependency: net/http.klang -> tcp/tcp.klang -> net/http.klang");
     }
+}
+
+test "e2e: same-module explicit from-import and alias constraints" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeNested(tmp.dir, "klang.mod", hello_mod);
+    try writeNested(tmp.dir, "util.klang",
+        \\pub fn helper(x: i32) i32 {
+        \\    return x * 2
+        \\}
+        \\
+    );
+    try writeNested(tmp.dir, "other.klang",
+        \\pub fn x() i32 {
+        \\    return 1
+        \\}
+        \\
+    );
+
+    try writeNested(tmp.dir, "main.klang",
+        \\from self import util as u
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    std.io.println(u.helper(21))
+        \\    return .{ .ok = .{} }
+        \\}
+        \\
+    );
+    const res = try runKlang(arena, tmp.dir, &.{"run"});
+    defer gpa.free(res.stdout);
+    defer gpa.free(res.stderr);
+    try expectExit(res, 0);
+    try std.testing.expectEqualStrings("", res.stderr);
+    try std.testing.expectEqualStrings("42\n", try normalizeNewlines(arena, res.stdout));
+
+    try writeNested(tmp.dir, "main.klang",
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    std.io.println(util.helper(21))
+        \\    return .{ .ok = .{} }
+        \\}
+        \\
+    );
+    try expectProjectBuildError(arena, &tmp, "undefined identifier 'util'");
+
+    try writeNested(tmp.dir, "main.klang",
+        \\from self import main as m
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    return .{ .ok = .{} }
+        \\}
+        \\
+    );
+    try expectProjectBuildError(arena, &tmp, "file 'main.klang' cannot import itself");
+
+    try writeNested(tmp.dir, "main.klang",
+        \\from self import other as helper
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    std.io.println(helper.x())
+        \\    return .{ .ok = .{} }
+        \\}
+        \\
+    );
+    try expectProjectBuildError(arena, &tmp, "import alias 'helper' conflicts with pub declaration in util.klang");
+
+    var mod_tmp = std.testing.tmpDir(.{});
+    defer mod_tmp.cleanup();
+    try writeNested(mod_tmp.dir, "klang.mod",
+        \\module github.com/klang-lang/examples/myapp
+        \\version v1.0.0
+        \\alias (
+        \\    h1 = github.com/user1/http v1.2.3
+        \\)
+        \\
+    );
+    try writeNested(mod_tmp.dir, "main.klang", "fn main() Result(struct {}, ProcessError) {\n    return .{ .ok = .{} }\n}\n");
+    const mod_res = try runKlang(arena, mod_tmp.dir, &.{"build"});
+    defer gpa.free(mod_res.stdout);
+    defer gpa.free(mod_res.stderr);
+    try expectExit(mod_res, 1);
+    try expectContains(mod_res.stderr, "'alias' blocks are not supported in klang.mod; use 'require <module> <version> as <alias>'");
+}
+
+test "e2e: multi-version imports isolate types at compile time" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var cache = std.testing.tmpDir(.{});
+    defer cache.cleanup();
+    var path_buf: [4096]u8 = undefined;
+    const cache_len = try cache.dir.realPath(io, &path_buf);
+    const cache_path = try arena.dupe(u8, path_buf[0..cache_len]);
+
+    try writeNested(cache.dir, "pkg/mod/github.com/user1/point/v1.0.0/klang.mod",
+        \\module github.com/user1/point
+        \\version v1.0.0
+        \\
+    );
+    try writeNested(cache.dir, "pkg/mod/github.com/user1/point/v1.0.0/point.klang",
+        \\pub const Point = struct {
+        \\    pub x: i32,
+        \\}
+        \\
+    );
+    try writeNested(cache.dir, "pkg/mod/github.com/user1/point/v2.0.0/klang.mod",
+        \\module github.com/user1/point
+        \\version v2.0.0
+        \\
+    );
+    try writeNested(cache.dir, "pkg/mod/github.com/user1/point/v2.0.0/point.klang",
+        \\pub const Point = struct {
+        \\    pub x: i32,
+        \\}
+        \\
+    );
+    try writeNested(tmp.dir, "klang.mod",
+        \\module github.com/user1/app
+        \\version v1.0.0
+        \\require (
+        \\    github.com/user1/point v1.0.0
+        \\    github.com/user1/point v2.0.0 as point2
+        \\)
+        \\
+    );
+    try writeNested(tmp.dir, "main.klang",
+        \\from github.com/user1/point import point as p1
+        \\from point2 import point as p2
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    const a: p1.Point = p1.Point{ .x = 1 }
+        \\    const b: p2.Point = p2.Point{ .x = 2 }
+        \\    std.io.println(a.x + b.x)
+        \\    return .{ .ok = .{} }
+        \\}
+        \\
+    );
+    const res = try runKlangEnv(arena, tmp.dir, &.{"run"}, cache_path);
+    defer gpa.free(res.stdout);
+    defer gpa.free(res.stderr);
+    try expectExit(res, 0);
+    try std.testing.expectEqualStrings("", res.stderr);
+    try std.testing.expectEqualStrings("3\n", try normalizeNewlines(arena, res.stdout));
+
+    try writeNested(tmp.dir, "main.klang",
+        \\from github.com/user1/point import point as p1
+        \\from point2 import point as p2
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    const a: p1.Point = p1.Point{ .x = 1 }
+        \\    const b: p2.Point = a
+        \\    return .{ .ok = .{} }
+        \\}
+        \\
+    );
+    const bad = try runKlangEnv(arena, tmp.dir, &.{"build"}, cache_path);
+    defer gpa.free(bad.stdout);
+    defer gpa.free(bad.stderr);
+    try expectExit(bad, 1);
+    try expectContains(bad.stderr, "expected type");
+}
+
+test "e2e: cross-module circular dependency diagnostic" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var cache = std.testing.tmpDir(.{});
+    defer cache.cleanup();
+    var path_buf: [4096]u8 = undefined;
+    const cache_len = try cache.dir.realPath(io, &path_buf);
+    const cache_path = try arena.dupe(u8, path_buf[0..cache_len]);
+
+    try writeNested(cache.dir, "pkg/mod/github.com/user1/a/v1.0.0/klang.mod",
+        \\module github.com/user1/a
+        \\version v1.0.0
+        \\require (
+        \\    github.com/user1/b v1.0.0
+        \\)
+        \\
+    );
+    try writeNested(cache.dir, "pkg/mod/github.com/user1/a/v1.0.0/a.klang",
+        \\from github.com/user1/b import b as b
+        \\pub fn fa() i32 {
+        \\    return 1
+        \\}
+        \\
+    );
+    try writeNested(cache.dir, "pkg/mod/github.com/user1/b/v1.0.0/klang.mod",
+        \\module github.com/user1/b
+        \\version v1.0.0
+        \\require (
+        \\    github.com/user1/a v1.0.0
+        \\)
+        \\
+    );
+    try writeNested(cache.dir, "pkg/mod/github.com/user1/b/v1.0.0/b.klang",
+        \\from github.com/user1/a import a as a
+        \\pub fn fb() i32 {
+        \\    return 2
+        \\}
+        \\
+    );
+    try writeNested(tmp.dir, "klang.mod",
+        \\module github.com/user1/app
+        \\version v1.0.0
+        \\require (
+        \\    github.com/user1/a v1.0.0
+        \\)
+        \\
+    );
+    try writeNested(tmp.dir, "main.klang",
+        \\from github.com/user1/a import a as a
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    std.io.println(a.fa())
+        \\    return .{ .ok = .{} }
+        \\}
+        \\
+    );
+    const res = try runKlangEnv(arena, tmp.dir, &.{"build"}, cache_path);
+    defer gpa.free(res.stdout);
+    defer gpa.free(res.stderr);
+    try expectExit(res, 1);
+    try expectContains(res.stderr, "circular module dependency: github.com/user1/a -> github.com/user1/b -> github.com/user1/a");
 }
 
 test "e2e: test command includes subpackage pub declarations" {
@@ -3479,21 +3750,18 @@ test "e2e: test command includes subpackage pub declarations" {
         \\
     ;
     const main_src =
-        \\import "github.com/user1/testpkg/net"
+        \\from self import net/http as http
         \\fn main() Result(struct {}, ProcessError) {
-        \\    std.io.println(net.http.twice(21))
+        \\    std.io.println(http.twice(21))
         \\    return .{ .ok = .{} }
         \\}
         \\
     ;
     const test_src =
-        \\import "github.com/user1/testpkg/net"
-        \\fn main() Result(struct {}, ProcessError) {
-        \\    const v: i32 = net.http.twice(21)
-        \\    if (v != 42) {
-        \\        std.io.println("bad")
-        \\    }
-        \\    return .{ .ok = .{} }
+        \\from self import net/http as http
+        \\test "twice" {
+        \\    std.io.println(http.twice(21))
+        \\    return .{}
         \\}
         \\
     ;
@@ -3507,7 +3775,7 @@ test "e2e: test command includes subpackage pub declarations" {
     defer gpa.free(res.stderr);
     try expectExit(res, 0);
     try std.testing.expectEqualStrings("", res.stderr);
-    try std.testing.expectEqualStrings("ok util_test.klang\n", try normalizeNewlines(arena, res.stdout));
+    try std.testing.expectEqualStrings("running 1 tests\n42\ntest \"twice\" ... ok\n1 passed, 0 failed\n", try normalizeNewlines(arena, res.stdout));
 }
 
 test "e2e: fmt subpackage imports idempotent and runnable" {
@@ -3533,12 +3801,10 @@ test "e2e: fmt subpackage imports idempotent and runnable" {
         \\
     ;
     const main_src =
-        \\import "github.com/user1/fmtpkg/tcp"
-        \\import (
-        \\    "github.com/user1/fmtpkg/net"
-        \\)
+        \\from self import tcp/t as tcp
+        \\from   self import net/http as http
         \\fn main()Result(struct {}, ProcessError) {
-        \\std.io.println(net.http.answer()+tcp.t.two())
+        \\std.io.println(http.answer()+tcp.two())
         \\    return .{ .ok = .{} }
         \\}
         \\
@@ -3555,7 +3821,7 @@ test "e2e: fmt subpackage imports idempotent and runnable" {
     try std.testing.expectEqualStrings("", w.stderr);
 
     const formatted = try tmp.dir.readFileAlloc(io, "main.klang", arena, .limited(1 << 20));
-    try expectContains(formatted, "import \"github.com/user1/fmtpkg/tcp\"\nimport (\n    \"github.com/user1/fmtpkg/net\"\n)\n");
+    try expectContains(formatted, "from self import tcp/t as tcp\nfrom self import net/http as http\n");
 
     const d = try runKlang(arena, tmp.dir, &.{ "fmt", "-d", "main.klang" });
     defer gpa.free(d.stdout);
@@ -3589,7 +3855,7 @@ test "e2e: external dependency cache import and lock" {
         \\version v1.2.3
         \\
     );
-    try writeNested(cache.dir, "pkg/mod/github.com/user1/http/v1.2.3/src/client.klang",
+    try writeNested(cache.dir, "pkg/mod/github.com/user1/http/v1.2.3/client.klang",
         \\pub fn get() i32 {
         \\    return 7
         \\}
@@ -3602,7 +3868,7 @@ test "e2e: external dependency cache import and lock" {
         \\}
         \\
     );
-    try writeNested(cache.dir, "pkg/mod/github.com/user1/http/v1.2.3/src/net/inner.klang",
+    try writeNested(cache.dir, "pkg/mod/github.com/user1/http/v1.2.3/net/inner.klang",
         \\pub fn nested() i32 {
         \\    return 3
         \\}
@@ -3617,13 +3883,13 @@ test "e2e: external dependency cache import and lock" {
         \\
     );
     try writeNested(tmp.dir, "main.klang",
-        \\import "github.com/user1/http"
-        \\import "github.com/user1/http/net"
+        \\from github.com/user1/http import client as http
+        \\from github.com/user1/http import net/inner as inner
         \\fn main() Result(struct {}, ProcessError) {
         \\    std.io.println(http.get())
         \\    var c: http.Client = http.Client{ .id = 10 }
         \\    std.io.println(c.inc())
-        \\    std.io.println(net.nested())
+        \\    std.io.println(inner.nested())
         \\    return .{ .ok = .{} }
         \\}
         \\
@@ -3641,7 +3907,7 @@ test "e2e: external dependency cache import and lock" {
     try expectContains(lock_text, "module github.com/user1/app v1.0.0\n");
     try expectContains(lock_text, "github.com/user1/http v1.2.3 h1:");
 
-    try writeNested(cache.dir, "pkg/mod/github.com/user1/http/v1.2.3/src/client.klang",
+    try writeNested(cache.dir, "pkg/mod/github.com/user1/http/v1.2.3/client.klang",
         \\pub fn get() i32 {
         \\    return 7
         \\}
@@ -3691,7 +3957,7 @@ test "e2e: external dependency aliases multi-version and transitive" {
         \\version v0.1.0
         \\
     );
-    try writeNested(cache.dir, "pkg/mod/github.com/user1/core/v0.1.0/src/core.klang",
+    try writeNested(cache.dir, "pkg/mod/github.com/user1/core/v0.1.0/core.klang",
         \\pub fn base() i32 {
         \\    return 5
         \\}
@@ -3705,8 +3971,8 @@ test "e2e: external dependency aliases multi-version and transitive" {
         \\)
         \\
     );
-    try writeNested(cache.dir, "pkg/mod/github.com/user1/http/v1.2.3/src/client.klang",
-        \\import "github.com/user1/core"
+    try writeNested(cache.dir, "pkg/mod/github.com/user1/http/v1.2.3/client.klang",
+        \\from github.com/user1/core import core as core
         \\pub fn get() i32 {
         \\    return core.base() + 2
         \\}
@@ -3717,7 +3983,7 @@ test "e2e: external dependency aliases multi-version and transitive" {
         \\version v2.0.0
         \\
     );
-    try writeNested(cache.dir, "pkg/mod/github.com/user1/http/v2.0.0/src/client.klang",
+    try writeNested(cache.dir, "pkg/mod/github.com/user1/http/v2.0.0/client.klang",
         \\pub fn get() i32 {
         \\    return 8
         \\}
@@ -3730,19 +3996,14 @@ test "e2e: external dependency aliases multi-version and transitive" {
         \\    github.com/user1/http v1.2.3
         \\    github.com/user1/http v2.0.0 as http2
         \\)
-        \\alias (
-        \\    h1 = github.com/user1/http v1.2.3
-        \\)
         \\
     );
     try writeNested(tmp.dir, "main.klang",
-        \\import "github.com/user1/http"
-        \\import "http2"
-        \\import "h1"
+        \\from github.com/user1/http import client as h1
+        \\from http2 import client as h2
         \\fn main() Result(struct {}, ProcessError) {
-        \\    std.io.println(http.get())
-        \\    std.io.println(http2.get())
         \\    std.io.println(h1.get())
+        \\    std.io.println(h2.get())
         \\    return .{ .ok = .{} }
         \\}
         \\
@@ -3752,7 +4013,7 @@ test "e2e: external dependency aliases multi-version and transitive" {
     defer gpa.free(res.stderr);
     try expectExit(res, 0);
     try std.testing.expectEqualStrings("", res.stderr);
-    try std.testing.expectEqualStrings("7\n8\n7\n", try normalizeNewlines(arena, res.stdout));
+    try std.testing.expectEqualStrings("7\n8\n", try normalizeNewlines(arena, res.stdout));
 
     const lock_text = try tmp.dir.readFileAlloc(io, "klang.lock", arena, .limited(1 << 20));
     try expectContains(lock_text, "github.com/user1/core v0.1.0 h1:");
@@ -3826,7 +4087,7 @@ test "e2e: external dependency errors and test command" {
             \\version v1.2.3
             \\
         );
-        try writeNested(cache.dir, "pkg/mod/github.com/user1/http/v1.2.3/src/client.klang",
+        try writeNested(cache.dir, "pkg/mod/github.com/user1/http/v1.2.3/client.klang",
             \\pub fn twice(x: i32) i32 {
             \\    return x * 2
             \\}
@@ -3841,7 +4102,7 @@ test "e2e: external dependency errors and test command" {
             \\
         );
         try writeNested(tmp.dir, "main.klang",
-            \\import "github.com/user1/http"
+            \\from github.com/user1/http import client as http
             \\fn main() Result(struct {}, ProcessError) {
             \\    std.io.println(http.twice(21))
             \\    return .{ .ok = .{} }
@@ -3849,13 +4110,10 @@ test "e2e: external dependency errors and test command" {
             \\
         );
         try writeNested(tmp.dir, "app_test.klang",
-            \\import "github.com/user1/http"
-            \\fn main() Result(struct {}, ProcessError) {
-            \\    const v: i32 = http.twice(21)
-            \\    if (v != 42) {
-            \\        std.io.println("bad")
-            \\    }
-            \\    return .{ .ok = .{} }
+            \\from github.com/user1/http import client as http
+            \\test "twice" {
+            \\    std.io.println(http.twice(21))
+            \\    return .{}
             \\}
             \\
         );
@@ -3864,7 +4122,7 @@ test "e2e: external dependency errors and test command" {
         defer gpa.free(tested.stderr);
         try expectExit(tested, 0);
         try std.testing.expectEqualStrings("", tested.stderr);
-        try std.testing.expectEqualStrings("ok app_test.klang\n", try normalizeNewlines(arena, tested.stdout));
+        try std.testing.expectEqualStrings("running 1 tests\n42\ntest \"twice\" ... ok\n1 passed, 0 failed\n", try normalizeNewlines(arena, tested.stdout));
 
         try writeNested(tmp.dir, "klang.mod",
             \\module github.com/user1/app
@@ -4178,7 +4436,7 @@ test "e2e: list vet and mod download commands" {
         \\version v1.2.3
         \\
     );
-    try writeNested(cache.dir, "pkg/mod/github.com/user1/http/v1.2.3/src/client.klang",
+    try writeNested(cache.dir, "pkg/mod/github.com/user1/http/v1.2.3/client.klang",
         \\pub fn twice(x: i32) i32 {
         \\    return x * 2
         \\}
@@ -4193,7 +4451,7 @@ test "e2e: list vet and mod download commands" {
         \\
     );
     try writeNested(tmp.dir, "main.klang",
-        \\import "github.com/user1/http"
+        \\from github.com/user1/http import client as http
         \\fn main() Result(struct {}, ProcessError) {
         \\    std.io.println(http.twice(21))
         \\    return .{ .ok = .{} }
@@ -4897,7 +5155,7 @@ test "e2e: mod tidy removes unused dependencies" {
         \\version v1.2.3
         \\
     );
-    try writeNested(cache.dir, "pkg/mod/github.com/user1/http/v1.2.3/src/client.klang",
+    try writeNested(cache.dir, "pkg/mod/github.com/user1/http/v1.2.3/client.klang",
         \\pub fn twice(x: i32) i32 {
         \\    return x * 2
         \\}
@@ -4910,13 +5168,10 @@ test "e2e: mod tidy removes unused dependencies" {
         \\    github.com/user1/http v1.2.3
         \\    github.com/user1/unused v0.1.0
         \\)
-        \\alias (
-        \\    dead = github.com/user1/unused v0.1.0
-        \\)
         \\
     );
     try writeNested(tmp.dir, "main.klang",
-        \\import "github.com/user1/http"
+        \\from github.com/user1/http import client as http
         \\fn main() Result(struct {}, ProcessError) {
         \\    std.io.println(http.twice(21))
         \\    return .{ .ok = .{} }
@@ -6152,10 +6407,11 @@ test "e2e: pub struct fields and private field enforcement" {
         \\
     );
     try writeNested(tmp.dir, "main.klang",
+        \\from self import util as util
         \\fn main() Result(struct {}, ProcessError) {
-        \\    const p: Point = makePoint(3)
+        \\    const p: util.Point = util.makePoint(3)
         \\    std.io.println(p.x)
-        \\    std.io.println(sumPoint(p))
+        \\    std.io.println(util.sumPoint(p))
         \\    return .{ .ok = .{} }
         \\}
         \\
@@ -6167,8 +6423,9 @@ test "e2e: pub struct fields and private field enforcement" {
     try std.testing.expectEqualStrings("3\n7\n", try normalizeNewlines(arena, res.stdout));
 
     try writeNested(tmp.dir, "main.klang",
+        \\from self import util as util
         \\fn main() Result(struct {}, ProcessError) {
-        \\    const p: Point = makePoint(3)
+        \\    const p: util.Point = util.makePoint(3)
         \\    std.io.println(p.y)
         \\    return .{ .ok = .{} }
         \\}
@@ -6177,8 +6434,9 @@ test "e2e: pub struct fields and private field enforcement" {
     try expectProjectBuildError(arena, &tmp, "field 'y' of struct 'Point' is private to its file");
 
     try writeNested(tmp.dir, "main.klang",
+        \\from self import util as util
         \\fn main() Result(struct {}, ProcessError) {
-        \\    const p: Point = .{ .x = 1, .y = 2 }
+        \\    const p: util.Point = .{ .x = 1, .y = 2 }
         \\    std.io.println(p.x)
         \\    return .{ .ok = .{} }
         \\}
@@ -6187,8 +6445,9 @@ test "e2e: pub struct fields and private field enforcement" {
     try expectProjectBuildError(arena, &tmp, "field 'y' of struct 'Point' is private to its file");
 
     try writeNested(tmp.dir, "main.klang",
+        \\from self import util as util
         \\fn main() Result(struct {}, ProcessError) {
-        \\    var p: Point = makePoint(3)
+        \\    var p: util.Point = util.makePoint(3)
         \\    p.y = 9
         \\    std.io.println(p.x)
         \\    return .{ .ok = .{} }
@@ -6229,14 +6488,14 @@ test "e2e: cross-package static struct methods" {
         \\
     );
     try writeNested(tmp.dir, "main.klang",
-        \\import "github.com/user1/staticpkg/net"
+        \\from self import net/http as http
         \\fn main() Result(struct {}, ProcessError) {
-        \\    const p: net.http.Point = net.http.Point.origin()
+        \\    const p: http.Point = http.Point.origin()
         \\    std.io.println(p.x)
-        \\    var q: net.http.Point = net.http.Point.withX(5)
+        \\    var q: http.Point = http.Point.withX(5)
         \\    q.bump(2)
         \\    std.io.println(q.x)
-        \\    std.io.println(net.http.sumPoint(q))
+        \\    std.io.println(http.sumPoint(q))
         \\    return .{ .ok = .{} }
         \\}
         \\
@@ -6248,9 +6507,9 @@ test "e2e: cross-package static struct methods" {
     try std.testing.expectEqualStrings("0\n7\n13\n", try normalizeNewlines(arena, res.stdout));
 
     try writeNested(tmp.dir, "main.klang",
-        \\import "github.com/user1/staticpkg/net"
+        \\from self import net/http as http
         \\fn main() Result(struct {}, ProcessError) {
-        \\    const p: net.http.Point = net.http.Point.secret()
+        \\    const p: http.Point = http.Point.secret()
         \\    std.io.println(p.x)
         \\    return .{ .ok = .{} }
         \\}
@@ -6259,9 +6518,9 @@ test "e2e: cross-package static struct methods" {
     try expectProjectBuildError(arena, &tmp, "method 'secret' is private to its file");
 
     try writeNested(tmp.dir, "main.klang",
-        \\import "github.com/user1/staticpkg/net"
+        \\from self import net/http as http
         \\fn main() Result(struct {}, ProcessError) {
-        \\    const p: net.http.Point = net.http.Point.origin()
+        \\    const p: http.Point = http.Point.origin()
         \\    std.io.println(p.y)
         \\    return .{ .ok = .{} }
         \\}
@@ -6288,16 +6547,16 @@ test "e2e: subpackage imports root package" {
         \\
     );
     try writeNested(tmp.dir, "net/http.klang",
-        \\import "github.com/user1/rootimp"
+        \\from self import util as util
         \\pub fn value() i32 {
-        \\    return rootimp.base() + 2
+        \\    return util.base() + 2
         \\}
         \\
     );
     try writeNested(tmp.dir, "main.klang",
-        \\import "github.com/user1/rootimp/net"
+        \\from self import net/http as http
         \\fn main() Result(struct {}, ProcessError) {
-        \\    std.io.println(net.http.value())
+        \\    std.io.println(http.value())
         \\    return .{ .ok = .{} }
         \\}
         \\
@@ -6309,9 +6568,9 @@ test "e2e: subpackage imports root package" {
     try std.testing.expectEqualStrings("42\n", try normalizeNewlines(arena, res.stdout));
 
     try writeNested(tmp.dir, "net/http.klang",
-        \\import "github.com/user1/rootimp"
+        \\from self import util as util
         \\pub fn value() i32 {
-        \\    return rootimp.hidden()
+        \\    return util.hidden()
         \\}
         \\
     );
@@ -6777,12 +7036,12 @@ test "e2e: registry downloads with semver ranges, signatures, and concurrency" {
 
     const alpha_bundle = try makeBundle(arena, &.{
         .{ .path = "klang.mod", .content = "module github.com/user1/alpha\nversion v1.3.0\n" },
-        .{ .path = "src/lib.klang", .content = "pub fn value() i32 {\n    return 13\n}\n" },
+        .{ .path = "lib.klang", .content = "pub fn value() i32 {\n    return 13\n}\n" },
     });
     const alpha_sig = try hexLower(arena, &(try kp.sign(alpha_bundle, null)).toBytes());
     const beta_bundle = try makeBundle(arena, &.{
         .{ .path = "klang.mod", .content = "module github.com/user1/beta\nversion v1.2.5\n" },
-        .{ .path = "src/lib.klang", .content = "pub fn value() i32 {\n    return 25\n}\n" },
+        .{ .path = "lib.klang", .content = "pub fn value() i32 {\n    return 25\n}\n" },
     });
     const beta_sig = try hexLower(arena, &(try kp.sign(beta_bundle, null)).toBytes());
 
@@ -6812,8 +7071,8 @@ test "e2e: registry downloads with semver ranges, signatures, and concurrency" {
         \\
     );
     try writeNested(tmp.dir, "main.klang",
-        \\import "github.com/user1/alpha"
-        \\import "github.com/user1/beta"
+        \\from github.com/user1/alpha import lib as alpha
+        \\from github.com/user1/beta import lib as beta
         \\fn main() Result(struct {}, ProcessError) {
         \\    std.io.println(alpha.value())
         \\    std.io.println(beta.value())
@@ -6844,7 +7103,7 @@ test "e2e: registry downloads with semver ranges, signatures, and concurrency" {
 
     const gamma_bundle = try makeBundle(arena, &.{
         .{ .path = "klang.mod", .content = "module github.com/user1/gamma\nversion v1.0.0\n" },
-        .{ .path = "src/lib.klang", .content = "pub fn value() i32 {\n    return 1\n}\n" },
+        .{ .path = "lib.klang", .content = "pub fn value() i32 {\n    return 1\n}\n" },
     });
     const bad_sig = try hexLower(arena, &(try kp.sign("tampered", null)).toBytes());
     const bad_routes = [_]TestRoute{
@@ -6861,7 +7120,7 @@ test "e2e: registry downloads with semver ranges, signatures, and concurrency" {
         \\
     );
     try writeNested(tmp.dir, "main.klang",
-        \\import "github.com/user1/gamma"
+        \\from github.com/user1/gamma import lib as gamma
         \\fn main() Result(struct {}, ProcessError) {
         \\    std.io.println(gamma.value())
         \\    return .{ .ok = .{} }
@@ -6962,12 +7221,12 @@ test "e2e: transitive dependency version ranges" {
 
     const alpha_bundle = try makeBundle(arena, &.{
         .{ .path = "klang.mod", .content = "module github.com/user1/alpha\nversion v1.0.0\nrequire (\n    github.com/user1/beta ^1.0.0\n)\n" },
-        .{ .path = "src/lib.klang", .content = "import \"github.com/user1/beta\"\npub fn value() i32 {\n    return beta.value() + 1\n}\n" },
+        .{ .path = "lib.klang", .content = "from github.com/user1/beta import lib as beta\npub fn value() i32 {\n    return beta.value() + 1\n}\n" },
     });
     const alpha_sig = try hexLower(arena, &(try kp.sign(alpha_bundle, null)).toBytes());
     const beta_bundle = try makeBundle(arena, &.{
         .{ .path = "klang.mod", .content = "module github.com/user1/beta\nversion v1.2.5\n" },
-        .{ .path = "src/lib.klang", .content = "pub fn value() i32 {\n    return 25\n}\n" },
+        .{ .path = "lib.klang", .content = "pub fn value() i32 {\n    return 25\n}\n" },
     });
     const beta_sig = try hexLower(arena, &(try kp.sign(beta_bundle, null)).toBytes());
     const beta_versions = "v1.0.0\nv1.2.5\nv2.0.0\n";
@@ -6991,7 +7250,7 @@ test "e2e: transitive dependency version ranges" {
         \\
     );
     try writeNested(tmp.dir, "main.klang",
-        \\import "github.com/user1/alpha"
+        \\from github.com/user1/alpha import lib as alpha
         \\fn main() Result(struct {}, ProcessError) {
         \\    std.io.println(alpha.value())
         \\    return .{ .ok = .{} }
@@ -7033,12 +7292,12 @@ test "e2e: transitive dependency version conflict" {
 
     const alpha_bundle = try makeBundle(arena, &.{
         .{ .path = "klang.mod", .content = "module github.com/user1/alpha\nversion v1.0.0\nrequire (\n    github.com/user1/beta v1.2.5\n)\n" },
-        .{ .path = "src/lib.klang", .content = "pub fn value() i32 {\n    return 1\n}\n" },
+        .{ .path = "lib.klang", .content = "pub fn value() i32 {\n    return 1\n}\n" },
     });
     const alpha_sig = try hexLower(arena, &(try kp.sign(alpha_bundle, null)).toBytes());
     const gamma_bundle = try makeBundle(arena, &.{
         .{ .path = "klang.mod", .content = "module github.com/user1/gamma\nversion v1.0.0\nrequire (\n    github.com/user1/beta v1.3.0\n)\n" },
-        .{ .path = "src/lib.klang", .content = "pub fn value() i32 {\n    return 2\n}\n" },
+        .{ .path = "lib.klang", .content = "pub fn value() i32 {\n    return 2\n}\n" },
     });
     const gamma_sig = try hexLower(arena, &(try kp.sign(gamma_bundle, null)).toBytes());
     const routes = [_]TestRoute{
@@ -7059,8 +7318,8 @@ test "e2e: transitive dependency version conflict" {
         \\
     );
     try writeNested(tmp.dir, "main.klang",
-        \\import "github.com/user1/alpha"
-        \\import "github.com/user1/gamma"
+        \\from github.com/user1/alpha import lib as alpha
+        \\from github.com/user1/gamma import lib as gamma
         \\fn main() Result(struct {}, ProcessError) {
         \\    std.io.println(alpha.value() + gamma.value())
         \\    return .{ .ok = .{} }
@@ -7094,19 +7353,19 @@ test "e2e: dependency conflict resolution minimal version" {
 
     const alpha_bundle = try makeBundle(arena, &.{
         .{ .path = "klang.mod", .content = "module github.com/user1/alpha\nversion v1.0.0\nrequire (\n    github.com/user1/beta ^1.0.0\n)\n" },
-        .{ .path = "src/lib.klang", .content = "import \"github.com/user1/beta\"\npub fn value() i32 {\n    return beta.value() + 1\n}\n" },
+        .{ .path = "lib.klang", .content = "from github.com/user1/beta import lib as beta\npub fn value() i32 {\n    return beta.value() + 1\n}\n" },
     });
     const alpha_sig = try hexLower(arena, &(try kp.sign(alpha_bundle, null)).toBytes());
     const gamma_bundle = try makeBundle(arena, &.{
         .{ .path = "klang.mod", .content = "module github.com/user1/gamma\nversion v1.0.0\nrequire (\n    github.com/user1/beta >=1.1.0\n)\n" },
-        .{ .path = "src/lib.klang", .content = "import \"github.com/user1/beta\"\npub fn value() i32 {\n    return beta.value() + 2\n}\n" },
+        .{ .path = "lib.klang", .content = "from github.com/user1/beta import lib as beta\npub fn value() i32 {\n    return beta.value() + 2\n}\n" },
     });
     const gamma_sig = try hexLower(arena, &(try kp.sign(gamma_bundle, null)).toBytes());
     const beta_versions = "v1.1.0\nv1.2.5\nv1.3.0\n";
     const beta_versions_sig = try hexLower(arena, &(try kp.sign(beta_versions, null)).toBytes());
     const beta_bundle = try makeBundle(arena, &.{
         .{ .path = "klang.mod", .content = "module github.com/user1/beta\nversion v1.1.0\n" },
-        .{ .path = "src/lib.klang", .content = "pub fn value() i32 {\n    return 10\n}\n" },
+        .{ .path = "lib.klang", .content = "pub fn value() i32 {\n    return 10\n}\n" },
     });
     const beta_sig = try hexLower(arena, &(try kp.sign(beta_bundle, null)).toBytes());
     const routes = [_]TestRoute{
@@ -7131,8 +7390,8 @@ test "e2e: dependency conflict resolution minimal version" {
         \\
     );
     try writeNested(tmp.dir, "main.klang",
-        \\import "github.com/user1/alpha"
-        \\import "github.com/user1/gamma"
+        \\from github.com/user1/alpha import lib as alpha
+        \\from github.com/user1/gamma import lib as gamma
         \\fn main() Result(struct {}, ProcessError) {
         \\    std.io.println(alpha.value() + gamma.value())
         \\    return .{ .ok = .{} }
@@ -7176,7 +7435,7 @@ test "e2e: git dependency fetch via klang get" {
         \\version v1.0.0
         \\
     );
-    try writeNested(repo.dir, "src/lib.klang",
+    try writeNested(repo.dir, "lib.klang",
         \\pub fn answer() i32 {
         \\    return 42
         \\}
@@ -7202,7 +7461,7 @@ test "e2e: git dependency fetch via klang get" {
     , .{ repo_path, commit });
     try writeNested(tmp.dir, "klang.mod", manifest);
     try writeNested(tmp.dir, "main.klang",
-        \\import "github.com/user1/gitlib"
+        \\from github.com/user1/gitlib import lib as gitlib
         \\fn main() Result(struct {}, ProcessError) {
         \\    std.io.println(gitlib.answer())
         \\    return .{ .ok = .{} }
@@ -7216,7 +7475,7 @@ test "e2e: git dependency fetch via klang get" {
     try std.testing.expectEqualStrings("", got.stderr);
     const lock_text = try tmp.dir.readFileAlloc(io, "klang.lock", arena, .limited(1 << 20));
     try expectContains(lock_text, "github.com/user1/gitlib v1.0.0 h1:");
-    const cached_lib = try cache.dir.readFileAlloc(io, "pkg/mod/github.com/user1/gitlib/v1.0.0/src/lib.klang", arena, .limited(1 << 20));
+    const cached_lib = try cache.dir.readFileAlloc(io, "pkg/mod/github.com/user1/gitlib/v1.0.0/lib.klang", arena, .limited(1 << 20));
     try expectContains(cached_lib, "answer");
     const run_res = try runKlangEnv(arena, tmp.dir, &.{"run"}, cache_path);
     defer gpa.free(run_res.stdout);
@@ -7264,16 +7523,16 @@ test "e2e: git shallow clone with submodules" {
     try expectExit(try runTool(arena, sub.dir, &.{ "git", "-c", "user.name=klang", "-c", "user.email=klang@example.com", "commit", "-m", "sub" }), 0);
 
     try writeNested(repo.dir, "klang.mod", "module github.com/user1/gitsub\nversion v1.0.0\n");
-    try writeNested(repo.dir, "src/lib.klang", "pub fn answer() i32 {\n    return 42\n}\n");
+    try writeNested(repo.dir, "lib.klang", "pub fn answer() i32 {\n    return 42\n}\n");
     try expectExit(try runTool(arena, repo.dir, &.{ "git", "init" }), 0);
-    try expectExit(try runTool(arena, repo.dir, &.{ "git", "-c", "protocol.file.allow=always", "submodule", "add", sub_url, "src/vendor/sub" }), 0);
+    try expectExit(try runTool(arena, repo.dir, &.{ "git", "-c", "protocol.file.allow=always", "submodule", "add", sub_url, "vendor/sub" }), 0);
     try expectExit(try runTool(arena, repo.dir, &.{ "git", "add", "." }), 0);
     try expectExit(try runTool(arena, repo.dir, &.{ "git", "-c", "user.name=klang", "-c", "user.email=klang@example.com", "commit", "-m", "first" }), 0);
     const rev1 = try runTool(arena, repo.dir, &.{ "git", "rev-parse", "HEAD" });
     try expectExit(rev1, 0);
     const first_commit = try arena.dupe(u8, std.mem.trim(u8, rev1.stdout, " \t\r\n"));
 
-    try writeNested(repo.dir, "src/lib.klang", "pub fn answer() i32 {\n    return 99\n}\n");
+    try writeNested(repo.dir, "lib.klang", "pub fn answer() i32 {\n    return 99\n}\n");
     try expectExit(try runTool(arena, repo.dir, &.{ "git", "add", "." }), 0);
     try expectExit(try runTool(arena, repo.dir, &.{ "git", "-c", "user.name=klang", "-c", "user.email=klang@example.com", "commit", "-m", "second" }), 0);
 
@@ -7287,7 +7546,7 @@ test "e2e: git shallow clone with submodules" {
     , .{ repo_url, first_commit });
     try writeNested(tmp.dir, "klang.mod", manifest);
     try writeNested(tmp.dir, "main.klang",
-        \\import "github.com/user1/gitsub"
+        \\from github.com/user1/gitsub import lib as gitsub
         \\fn main() Result(struct {}, ProcessError) {
         \\    std.io.println(gitsub.answer())
         \\    return .{ .ok = .{} }
@@ -7298,11 +7557,11 @@ test "e2e: git shallow clone with submodules" {
     defer gpa.free(got.stdout);
     defer gpa.free(got.stderr);
     try expectExit(got, 0);
-    const cached_lib = try cache.dir.readFileAlloc(io, "pkg/mod/github.com/user1/gitsub/v1.0.0/src/lib.klang", arena, .limited(1 << 20));
+    const cached_lib = try cache.dir.readFileAlloc(io, "pkg/mod/github.com/user1/gitsub/v1.0.0/lib.klang", arena, .limited(1 << 20));
     try expectContains(cached_lib, "return 42");
-    const cached_sub = try cache.dir.readFileAlloc(io, "pkg/mod/github.com/user1/gitsub/v1.0.0/src/vendor/sub/note.txt", arena, .limited(1 << 20));
+    const cached_sub = try cache.dir.readFileAlloc(io, "pkg/mod/github.com/user1/gitsub/v1.0.0/vendor/sub/note.txt", arena, .limited(1 << 20));
     try std.testing.expectEqualStrings("submodule-data", cached_sub);
-    if (cache.dir.openDir(io, "pkg/mod/github.com/user1/gitsub/v1.0.0/src/vendor/sub/.git", .{})) |d| {
+    if (cache.dir.openDir(io, "pkg/mod/github.com/user1/gitsub/v1.0.0/vendor/sub/.git", .{})) |d| {
         var dir = d;
         dir.close(io);
         return error.TestUnexpectedResult;
@@ -9221,9 +9480,20 @@ test "e2e: get adds cached dependencies with alias" {
         \\version v1.2.3
         \\
     );
-    try writeNested(cache.dir, "pkg/mod/github.com/user1/http/v1.2.3/src/client.klang",
+    try writeNested(cache.dir, "pkg/mod/github.com/user1/http/v1.2.3/client.klang",
         \\pub fn twice(x: i32) i32 {
         \\    return x * 2
+        \\}
+        \\
+    );
+    try writeNested(cache.dir, "pkg/mod/github.com/user1/net/v0.9.0/klang.mod",
+        \\module github.com/user1/net
+        \\version v0.9.0
+        \\
+    );
+    try writeNested(cache.dir, "pkg/mod/github.com/user1/net/v0.9.0/net.klang",
+        \\pub fn port() i32 {
+        \\    return 70
         \\}
         \\
     );
@@ -9232,7 +9502,7 @@ test "e2e: get adds cached dependencies with alias" {
         \\version v1.0.0
         \\
     );
-    try writeNested(cache.dir, "pkg/mod/github.com/user1/net/v1.0.0/src/net.klang",
+    try writeNested(cache.dir, "pkg/mod/github.com/user1/net/v1.0.0/net.klang",
         \\pub fn port() i32 {
         \\    return 80
         \\}
@@ -9240,8 +9510,8 @@ test "e2e: get adds cached dependencies with alias" {
     );
     try writeNested(tmp.dir, "klang.mod", hello_mod);
     try writeNested(tmp.dir, "main.klang",
-        \\import "github.com/user1/http"
-        \\import "net2"
+        \\from github.com/user1/http import client as http
+        \\from net2 import net as net2
         \\fn main() Result(struct {}, ProcessError) {
         \\    std.io.println(http.twice(21))
         \\    std.io.println(net2.port())
@@ -9250,6 +9520,10 @@ test "e2e: get adds cached dependencies with alias" {
         \\
     );
 
+    const res0 = try runKlangEnv(arena, tmp.dir, &.{ "get", "github.com/user1/net@v0.9.0" }, cache_path);
+    defer gpa.free(res0.stdout);
+    defer gpa.free(res0.stderr);
+    try expectExit(res0, 0);
     const res1 = try runKlangEnv(arena, tmp.dir, &.{ "get", "github.com/user1/http@v1.2.3" }, cache_path);
     defer gpa.free(res1.stdout);
     defer gpa.free(res1.stderr);
@@ -9260,9 +9534,11 @@ test "e2e: get adds cached dependencies with alias" {
     try expectExit(res2, 0);
     const manifest_text = try tmp.dir.readFileAlloc(io, "klang.mod", arena, .limited(1 << 20));
     try expectContains(manifest_text, "github.com/user1/http v1.2.3");
+    try expectContains(manifest_text, "github.com/user1/net v0.9.0");
     try expectContains(manifest_text, "github.com/user1/net v1.0.0 as net2");
     const lock_text = try tmp.dir.readFileAlloc(io, "klang.lock", arena, .limited(1 << 20));
     try expectContains(lock_text, "github.com/user1/http v1.2.3 h1:");
+    try expectContains(lock_text, "github.com/user1/net v0.9.0 h1:");
     try expectContains(lock_text, "github.com/user1/net v1.0.0 h1:");
 
     const run_res = try runKlangEnv(arena, tmp.dir, &.{"run"}, cache_path);
@@ -12578,8 +12854,9 @@ test "spec rule format is machine checkable" {
     try std.testing.expect(std.mem.indexOf(u8, spec, "### R-CTRL-005 `unreachable` 不可达断言") != null);
     try std.testing.expect(std.mem.indexOf(u8, spec, "panic: reached unreachable") != null);
     try std.testing.expect(std.mem.indexOf(u8, spec, "### R-STD-008 `std.assert(cond, msg)` 运行时断言") != null);
-    try std.testing.expect(std.mem.indexOf(u8, spec, "### R-STD-009 `std.testing.expectEq(a, b)` 测试断言") != null);
-    try std.testing.expect(std.mem.indexOf(u8, spec, "TestError = error{ExpectFailed}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, spec, "### R-STD-009 `std.testing` 测试断言与收集器") != null);
+    try std.testing.expect(std.mem.indexOf(u8, spec, "TestError = error{ExpectFailed, UnexpectedError}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, spec, "### R-TEST-001 `test` 块与测试运行器") != null);
     try std.testing.expect(std.mem.indexOf(u8, spec, "| \"enum\" | \"union\" | \"unreachable\" ;") != null);
     try std.testing.expect(std.mem.indexOf(u8, spec, "### R-TYPE-009 `enum` 枚举") != null);
     try std.testing.expect(std.mem.indexOf(u8, spec, "### R-TYPE-010 `union` 无标签联合") != null);
@@ -12650,7 +12927,7 @@ test "tutorial document covers runoob-style klang chapters" {
         "## 17. klang 类型转换",
         "## 18. klang 标准库常用模块",
         "## 19. klang 并发",
-        "## 20. klang 模块与包",
+        "## 20. klang 模块与 import",
         "## 21. klang 构建与工具链",
         "## 22. 新手常见错误清单",
         "## 23. klang 与 Go 的对比",
@@ -12681,7 +12958,7 @@ test "tutorial document covers runoob-style klang chapters" {
         "[klang 类型转换](#17-klang-类型转换)",
         "[klang 标准库常用模块](#18-klang-标准库常用模块)",
         "[klang 并发](#19-klang-并发)",
-        "[klang 模块与包](#20-klang-模块与包)",
+        "[klang 模块与 import](#20-klang-模块与-import)",
         "[klang 构建与工具链](#21-klang-构建与工具链)",
         "[新手常见错误清单](#22-新手常见错误清单)",
         "[klang 与 Go 的对比](#23-klang-与-go-的对比)",
@@ -14021,15 +14298,15 @@ test "e2e: reject invalid assert calls" {
         },
         .{
             .src =
-            \\const P = struct { x: i32 }
             \\fn main() Result(struct {}, ProcessError) {
-            \\    const a: P = .{ .x = 1 }
-            \\    const r: Result(struct {}, TestError) = std.testing.expectEq(a, a)
+            \\    const n: i32 = 1
+            \\    const p: *const i32 = &n
+            \\    const r: Result(struct {}, TestError) = std.testing.expectEq(p, p)
             \\    return .{ .ok = .{} }
             \\}
             \\
             ,
-            .needle = "'std.testing.expectEq' does not support type 'P'",
+            .needle = "'std.testing.expectEq' does not support type '*const i32'",
         },
         .{
             .src =
@@ -14039,7 +14316,7 @@ test "e2e: reject invalid assert calls" {
             \\}
             \\
             ,
-            .needle = "std.testing has no method 'nope' (supported: expectEq)",
+            .needle = "std.testing has no method 'nope' (supported: expectEq, expectNe, expectTrue, expectFalse, expectOk, expectErr, expectSome, expectNone, all, unwrapOk)",
         },
         .{
             .src =
@@ -14118,6 +14395,618 @@ test "e2e: fmt formats unreachable and assert calls" {
             "        .ok = .{\n" ++
             "        }\n" ++
             "    }\n" ++
+            "}\n",
+        try normalizeNewlines(arena, res.stdout),
+    );
+}
+
+test "e2e: test blocks collect failures with t" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeProject(&tmp,
+        \\fn fail_result() Result(i32, TestError) {
+        \\    return .{ .err = .ExpectFailed }
+        \\}
+        \\
+        \\fn none_val() Optional(i32) {
+        \\    return .{ .none = .{} }
+        \\}
+        \\
+        \\test "collect" (t: *std.testing.T) {
+        \\    t.expectEq(1, 2)
+        \\    t.expectTrue(false)
+        \\    t.expectOk(fail_result())
+        \\    t.expectSome(none_val())
+        \\    t.expectEq(5, 5)
+        \\}
+        \\
+        \\test "collect ok" (t: *std.testing.T) {
+        \\    t.expectEq(5, 5)
+        \\    return
+        \\}
+        \\
+    );
+    const res = try runKlang(arena, tmp.dir, &.{"test"});
+    defer gpa.free(res.stdout);
+    defer gpa.free(res.stderr);
+    try expectExit(res, 1);
+    try std.testing.expectEqualStrings(
+        "running 2 tests\n" ++
+            "test \"collect\" ... FAILED\n" ++
+            "  at main.klang:10:5\n" ++
+            "    values are not equal\n" ++
+            "  at main.klang:11:5\n" ++
+            "    expected true, found false\n" ++
+            "  at main.klang:12:5\n" ++
+            "    expected ok, found err\n" ++
+            "  at main.klang:13:5\n" ++
+            "    expected some, found none\n" ++
+            "test \"collect ok\" ... ok\n" ++
+            "1 passed, 1 failed\n",
+        try normalizeNewlines(arena, res.stdout),
+    );
+    try std.testing.expectEqualStrings("error: Failed\n", try normalizeNewlines(arena, res.stderr));
+}
+
+test "e2e: test builtins all and unwrapOk" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeProject(&tmp,
+        \\fn fail_result() Result(i32, TestError) {
+        \\    return .{ .err = .ExpectFailed }
+        \\}
+        \\
+        \\fn ok_result() Result(i32, TestError) {
+        \\    return .{ .ok = 42 }
+        \\}
+        \\
+        \\fn some_val() Optional(i32) {
+        \\    return .{ .some = 7 }
+        \\}
+        \\
+        \\fn none_val() Optional(i32) {
+        \\    return .{ .none = .{} }
+        \\}
+        \\
+        \\fn print_and_false() bool {
+        \\    std.io.println("second evaluated")
+        \\    return false
+        \\}
+        \\
+        \\test "builtins" {
+        \\    return std.testing.all(.{
+        \\        std.testing.expectNe(1, 2),
+        \\        std.testing.expectTrue(true),
+        \\        std.testing.expectFalse(false),
+        \\        std.testing.expectOk(ok_result()),
+        \\        std.testing.expectErr(fail_result()),
+        \\        std.testing.expectSome(some_val()),
+        \\        std.testing.expectNone(none_val()),
+        \\    })
+        \\}
+        \\
+        \\test "unwrap ok" {
+        \\    const r: Result(i32, TestError) = std.testing.unwrapOk(ok_result())
+        \\    const v: i32 = switch (r) {
+        \\        .ok as val => val,
+        \\        .err as e => return .{ .err = e },
+        \\    }
+        \\    return std.testing.expectEq(v, 42)
+        \\}
+        \\
+        \\test "unwrap err" {
+        \\    const r: Result(i32, TestError) = std.testing.unwrapOk(fail_result())
+        \\    const v: i32 = switch (r) {
+        \\        .ok as val => val,
+        \\        .err as e => return .{ .err = e },
+        \\    }
+        \\    return std.testing.expectEq(v, 0)
+        \\}
+        \\
+        \\test "all stops" {
+        \\    return std.testing.all(.{
+        \\        std.testing.expectEq(1, 2),
+        \\        std.testing.expectTrue(print_and_false()),
+        \\    })
+        \\}
+        \\
+    );
+    const res = try runKlang(arena, tmp.dir, &.{"test"});
+    defer gpa.free(res.stdout);
+    defer gpa.free(res.stderr);
+    try expectExit(res, 1);
+    const out = try normalizeNewlines(arena, res.stdout);
+    try expectContains(out, "test \"builtins\" ... ok");
+    try expectContains(out, "test \"unwrap ok\" ... ok");
+    try expectContains(out, "test \"unwrap err\" ... FAILED\n  error: UnexpectedError");
+    try expectContains(out, "test \"all stops\" ... FAILED\n  error: ExpectFailed");
+    try expectContains(out, "2 passed, 2 failed\n");
+    try std.testing.expect(std.mem.indexOf(u8, out, "second evaluated") == null);
+    try std.testing.expectEqualStrings("error: Failed\n", try normalizeNewlines(arena, res.stderr));
+}
+
+test "e2e: test structural equality" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeProject(&tmp,
+        \\const Point = struct {
+        \\    pub x: i32,
+        \\    pub y: i32,
+        \\}
+        \\const Nested = struct {
+        \\    pub p: Point,
+        \\    pub name: []const u8,
+        \\    pub tags: [2]u8,
+        \\}
+        \\const Shape = union(enum) {
+        \\    pub dot,
+        \\    pub circle: i32,
+        \\}
+        \\const Color = enum { red, green }
+        \\
+        \\test "structural pass" {
+        \\    const a: Nested = .{ .p = .{ .x = 1, .y = 2 }, .name = "klang", .tags = .{ 65, 66 } }
+        \\    const b: Nested = .{ .p = .{ .x = 1, .y = 2 }, .name = "klang", .tags = .{ 65, 66 } }
+        \\    const xs1: []const u8 = "abc"
+        \\    const xs2: []const u8 = "abc"
+        \\    const sh1: Shape = .{ .circle = 3 }
+        \\    const sh2: Shape = .{ .circle = 3 }
+        \\    const sh3: Shape = .{ .dot }
+        \\    const c1: Color = .red
+        \\    const r1: Result(i32, TestError) = .{ .ok = 5 }
+        \\    const r2: Result(i32, TestError) = .{ .ok = 5 }
+        \\    const o1: Optional(i32) = .{ .some = 9 }
+        \\    const o2: Optional(i32) = .{ .some = 9 }
+        \\    const o3: Optional(i32) = .{ .none = .{} }
+        \\    const e1: TestError = .ExpectFailed
+        \\    const e2: TestError = .UnexpectedError
+        \\    return std.testing.all(.{
+        \\        std.testing.expectEq(a, b),
+        \\        std.testing.expectEq(xs1, xs2),
+        \\        std.testing.expectEq(sh1, sh2),
+        \\        std.testing.expectNe(sh1, sh3),
+        \\        std.testing.expectEq(c1, c1),
+        \\        std.testing.expectEq(r1, r2),
+        \\        std.testing.expectEq(o1, o2),
+        \\        std.testing.expectNe(o1, o3),
+        \\        std.testing.expectEq(o3, o3),
+        \\        std.testing.expectEq(e1, e1),
+        \\        std.testing.expectNe(e1, e2),
+        \\    })
+        \\}
+        \\
+        \\test "structural fail" {
+        \\    const a: Point = .{ .x = 1, .y = 2 }
+        \\    const b: Point = .{ .x = 1, .y = 3 }
+        \\    return std.testing.expectEq(a, b)
+        \\}
+        \\
+    );
+    const res = try runKlang(arena, tmp.dir, &.{"test"});
+    defer gpa.free(res.stdout);
+    defer gpa.free(res.stderr);
+    try expectExit(res, 1);
+    try std.testing.expectEqualStrings(
+        "running 2 tests\n" ++
+            "test \"structural pass\" ... ok\n" ++
+            "test \"structural fail\" ... FAILED\n" ++
+            "  error: ExpectFailed\n" ++
+            "1 passed, 1 failed\n",
+        try normalizeNewlines(arena, res.stdout),
+    );
+    try std.testing.expectEqualStrings("error: Failed\n", try normalizeNewlines(arena, res.stderr));
+}
+
+test "e2e: test cli flags" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "klang.mod", .data = hello_mod });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "main.klang",
+        .data =
+        \\test "parse valid" {
+        \\    return std.testing.expectEq(1, 1)
+        \\}
+        \\test "parse invalid" {
+        \\    return std.testing.expectTrue(true)
+        \\}
+        \\test "other" {
+        \\    return .{}
+        \\}
+        \\
+        ,
+    });
+    try tmp.dir.createDirPath(io, "test");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "test/extra.klang",
+        .data =
+        \\test "extra parse" {
+        \\    return .{}
+        \\}
+        \\
+        ,
+    });
+
+    {
+        const res = try runKlang(arena, tmp.dir, &.{ "test", "--list" });
+        defer gpa.free(res.stdout);
+        defer gpa.free(res.stderr);
+        try expectExit(res, 0);
+        try std.testing.expectEqualStrings(
+            "test \"parse valid\"\ntest \"parse invalid\"\ntest \"other\"\ntest \"extra parse\"\n",
+            try normalizeNewlines(arena, res.stdout),
+        );
+        try std.testing.expectEqualStrings("", res.stderr);
+    }
+    {
+        const res = try runKlang(arena, tmp.dir, &.{ "test", "--filter", "parse" });
+        defer gpa.free(res.stdout);
+        defer gpa.free(res.stderr);
+        try expectExit(res, 0);
+        try std.testing.expectEqualStrings(
+            "running 3 tests\ntest \"parse valid\" ... ok\ntest \"parse invalid\" ... ok\ntest \"extra parse\" ... ok\n3 passed, 0 failed\n",
+            try normalizeNewlines(arena, res.stdout),
+        );
+        try std.testing.expectEqualStrings("", res.stderr);
+    }
+    {
+        const res = try runKlang(arena, tmp.dir, &.{ "test", "--run", "parse invalid" });
+        defer gpa.free(res.stdout);
+        defer gpa.free(res.stderr);
+        try expectExit(res, 0);
+        try std.testing.expectEqualStrings(
+            "running 1 tests\ntest \"parse invalid\" ... ok\n1 passed, 0 failed\n",
+            try normalizeNewlines(arena, res.stdout),
+        );
+        try std.testing.expectEqualStrings("", res.stderr);
+    }
+    {
+        const res = try runKlang(arena, tmp.dir, &.{ "test", "--verbose", "--run", "other" });
+        defer gpa.free(res.stdout);
+        defer gpa.free(res.stderr);
+        try expectExit(res, 0);
+        try std.testing.expectEqualStrings(
+            "running 1 tests\nstarting test \"other\"\ntest \"other\" ... ok\n1 passed, 0 failed\n",
+            try normalizeNewlines(arena, res.stdout),
+        );
+        try std.testing.expectEqualStrings("", res.stderr);
+    }
+    {
+        const res = try runKlang(arena, tmp.dir, &.{ "test", "--run", "missing" });
+        defer gpa.free(res.stdout);
+        defer gpa.free(res.stderr);
+        try expectExit(res, 1);
+        try std.testing.expectEqualStrings("", res.stdout);
+        try std.testing.expectEqualStrings("error: test 'missing' not found\n", try normalizeNewlines(arena, res.stderr));
+    }
+    {
+        const res = try runKlang(arena, tmp.dir, &.{ "test", "--filter", "zzz" });
+        defer gpa.free(res.stdout);
+        defer gpa.free(res.stderr);
+        try expectExit(res, 0);
+        try std.testing.expectEqualStrings("no tests found\n", try normalizeNewlines(arena, res.stdout));
+        try std.testing.expectEqualStrings("", res.stderr);
+    }
+    {
+        const res = try runKlang(arena, tmp.dir, &.{ "test", "--filter" });
+        defer gpa.free(res.stdout);
+        defer gpa.free(res.stderr);
+        try expectExit(res, 2);
+        try std.testing.expectEqualStrings("", res.stdout);
+        try std.testing.expectEqualStrings("error: --filter requires a value\n", try normalizeNewlines(arena, res.stderr));
+    }
+    {
+        const res = try runKlang(arena, tmp.dir, &.{ "test", "--filter", "a", "--run", "b" });
+        defer gpa.free(res.stdout);
+        defer gpa.free(res.stderr);
+        try expectExit(res, 2);
+        try std.testing.expectEqualStrings("", res.stdout);
+        try std.testing.expectEqualStrings("error: --filter and --run cannot be used together\n", try normalizeNewlines(arena, res.stderr));
+    }
+    {
+        const res = try runKlang(arena, tmp.dir, &.{ "test", "--parallel" });
+        defer gpa.free(res.stdout);
+        defer gpa.free(res.stderr);
+        try expectExit(res, 2);
+        try std.testing.expectEqualStrings("", res.stdout);
+        try std.testing.expectEqualStrings("error: unknown test flag '--parallel'\n", try normalizeNewlines(arena, res.stderr));
+    }
+}
+
+test "e2e: test visibility rules" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "klang.mod", .data = hello_mod });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "util.klang",
+        .data =
+        \\pub fn yes() i32 { return 1 }
+        \\fn secret() i32 { return 2 }
+        \\test "embedded" {
+        \\    return std.testing.expectEq(secret(), 2)
+        \\}
+        \\
+        ,
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "util_test.klang",
+        .data =
+        \\from self import util as util
+        \\test "standalone" {
+        \\    return std.testing.expectEq(util.yes(), 1)
+        \\}
+        \\
+        ,
+    });
+    {
+        const res = try runKlang(arena, tmp.dir, &.{"test"});
+        defer gpa.free(res.stdout);
+        defer gpa.free(res.stderr);
+        try expectExit(res, 0);
+        try std.testing.expectEqualStrings(
+            "running 2 tests\ntest \"embedded\" ... ok\ntest \"standalone\" ... ok\n2 passed, 0 failed\n",
+            try normalizeNewlines(arena, res.stdout),
+        );
+        try std.testing.expectEqualStrings("", res.stderr);
+    }
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "util_test.klang",
+        .data =
+        \\from self import util as util
+        \\test "bad" {
+        \\    return std.testing.expectEq(util.secret(), 2)
+        \\}
+        \\
+        ,
+    });
+    {
+        const res = try runKlang(arena, tmp.dir, &.{"test"});
+        defer gpa.free(res.stdout);
+        defer gpa.free(res.stderr);
+        try expectExit(res, 1);
+        try std.testing.expectEqualStrings("", res.stdout);
+        try expectContains(try normalizeNewlines(arena, res.stderr), "function 'secret' is private to its file");
+    }
+}
+
+test "e2e: test build ignores test blocks" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeProject(&tmp,
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    std.io.println("hi")
+        \\    return .{ .ok = .{} }
+        \\}
+        \\test "broken" {
+        \\    return no_such_fn()
+        \\}
+        \\
+    );
+    {
+        const res = try runKlang(arena, tmp.dir, &.{"run"});
+        defer gpa.free(res.stdout);
+        defer gpa.free(res.stderr);
+        try expectExit(res, 0);
+        try std.testing.expectEqualStrings("hi\n", try normalizeNewlines(arena, res.stdout));
+        try std.testing.expectEqualStrings("", res.stderr);
+    }
+    {
+        const res = try runKlang(arena, tmp.dir, &.{"test"});
+        defer gpa.free(res.stdout);
+        defer gpa.free(res.stderr);
+        try expectExit(res, 1);
+        try std.testing.expectEqualStrings("", res.stdout);
+        try expectContains(try normalizeNewlines(arena, res.stderr), "undefined function 'no_such_fn'");
+    }
+}
+
+test "e2e: test syntax and semantic diagnostics" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const parse_cases = [_]struct { src: []const u8, needle: []const u8 }{
+        .{ .src = "test add {}\n", .needle = "expected test name string literal after 'test'" },
+        .{ .src = "test \"\" {}\n", .needle = "test name must not be empty" },
+        .{ .src = "test \"a\" (x: i32) {}\n", .needle = "test block parameter must be 't: *std.testing.T'" },
+        .{ .src = "test \"a\"\n", .needle = "expected '{' to start test block" },
+        .{ .src = "const test: i32 = 1\n", .needle = "expected type name" },
+    };
+    for (parse_cases) |case| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.writeFile(io, .{ .sub_path = "klang.mod", .data = hello_mod });
+        try tmp.dir.writeFile(io, .{ .sub_path = "main.klang", .data = case.src });
+        const res = try runKlang(arena, tmp.dir, &.{"test"});
+        defer gpa.free(res.stdout);
+        defer gpa.free(res.stderr);
+        try expectExit(res, 1);
+        try std.testing.expectEqualStrings("", res.stdout);
+        try expectContains(try normalizeNewlines(arena, res.stderr), case.needle);
+    }
+
+    const sema_cases = [_]struct { src: []const u8, needle: []const u8 }{
+        .{
+            .src =
+            \\test "bad" (t: *std.testing.T) {
+            \\    return std.testing.expectEq(1, 2)
+            \\}
+            \\
+            ,
+            .needle = "test block with 't' parameter must return 'struct {}'",
+        },
+        .{
+            .src =
+            \\test "bad" (t: *std.testing.T) {
+            \\    t.nope()
+            \\}
+            \\
+            ,
+            .needle = "std.testing.T has no method 'nope'",
+        },
+        .{
+            .src =
+            \\test "bad" {
+            \\    return 1
+            \\}
+            \\
+            ,
+            .needle = "integer literal cannot be used as type 'Result(struct {}, TestError)'",
+        },
+        .{
+            .src =
+            \\test "bad" {
+            \\    return std.testing.all(1)
+            \\}
+            \\
+            ,
+            .needle = "'std.testing.all' expects a tuple of assertion results",
+        },
+        .{
+            .src =
+            \\test "bad" {
+            \\    return std.testing.all(.{ 1 })
+            \\}
+            \\
+            ,
+            .needle = "'std.testing.all' elements must be 'Result(struct {}, TestError)', found 'i64'",
+        },
+        .{
+            .src =
+            \\test "bad" {
+            \\    return std.testing.expectTrue(1)
+            \\}
+            \\
+            ,
+            .needle = "'std.testing.expectTrue' expects a bool argument, found 'i64'",
+        },
+        .{
+            .src =
+            \\test "bad" {
+            \\    return std.testing.expectOk(1)
+            \\}
+            \\
+            ,
+            .needle = "'std.testing.expectOk' expects a Result value, found 'i64'",
+        },
+        .{
+            .src =
+            \\test "bad" {
+            \\    return std.testing.expectSome(1)
+            \\}
+            \\
+            ,
+            .needle = "'std.testing.expectSome' expects an Optional value, found 'i64'",
+        },
+        .{
+            .src =
+            \\test "bad" {
+            \\    return std.testing.unwrapOk(1)
+            \\}
+            \\
+            ,
+            .needle = "'std.testing.unwrapOk' expects a Result value, found 'i64'",
+        },
+    };
+    for (sema_cases) |case| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.writeFile(io, .{ .sub_path = "klang.mod", .data = hello_mod });
+        try tmp.dir.writeFile(io, .{ .sub_path = "main.klang", .data = case.src });
+        const res = try runKlang(arena, tmp.dir, &.{"test"});
+        defer gpa.free(res.stdout);
+        defer gpa.free(res.stderr);
+        try expectExit(res, 1);
+        try std.testing.expectEqualStrings("", res.stdout);
+        try expectContains(try normalizeNewlines(arena, res.stderr), case.needle);
+    }
+
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.writeFile(io, .{ .sub_path = "klang.mod", .data = hello_mod });
+        try tmp.dir.writeFile(io, .{ .sub_path = "main.klang", .data = "test \"dup\" {\n    return .{}\n}\n" });
+        try tmp.dir.writeFile(io, .{ .sub_path = "a_test.klang", .data = "test \"dup\" {\n    return .{}\n}\n" });
+        const res = try runKlang(arena, tmp.dir, &.{"test"});
+        defer gpa.free(res.stdout);
+        defer gpa.free(res.stderr);
+        try expectExit(res, 1);
+        try std.testing.expectEqualStrings("", res.stdout);
+        try expectContains(try normalizeNewlines(arena, res.stderr), "duplicate test name 'dup'");
+    }
+}
+
+test "e2e: test panic is not captured" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeProject(&tmp,
+        \\test "panic test" {
+        \\    std.assert(false, "boom")
+        \\    return .{}
+        \\}
+        \\test "after" {
+        \\    return .{}
+        \\}
+        \\
+    );
+    const res = try runKlang(arena, tmp.dir, &.{"test"});
+    defer gpa.free(res.stdout);
+    defer gpa.free(res.stderr);
+    try expectRuntimePanic(res, arena, "boom");
+    try std.testing.expect(std.mem.indexOf(u8, res.stdout, "test \"after\" ... ok") == null);
+    try std.testing.expect(std.mem.indexOf(u8, res.stdout, "passed, 0 failed") == null);
+}
+
+test "e2e: fmt formats test blocks" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "main.klang",
+        .data =
+        \\test   "add works"{
+        \\return std.testing.expectEq(1,2)
+        \\}
+        \\test "collect"(t:*std.testing.T){
+        \\t.expectEq(1,2)
+        \\}
+        \\
+        ,
+    });
+    const res = try runKlang(arena, tmp.dir, &.{ "fmt", "main.klang" });
+    defer gpa.free(res.stdout);
+    defer gpa.free(res.stderr);
+    try expectExit(res, 0);
+    try std.testing.expectEqualStrings("", res.stderr);
+    try std.testing.expectEqualStrings(
+        "test \"add works\" {\n" ++
+            "    return std.testing.expectEq(1, 2)\n" ++
+            "}\n" ++
+            "test \"collect\" (t: *std.testing.T) {\n" ++
+            "    t.expectEq(1, 2)\n" ++
             "}\n",
         try normalizeNewlines(arena, res.stdout),
     );

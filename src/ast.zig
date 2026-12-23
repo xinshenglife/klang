@@ -251,7 +251,10 @@ pub const InterfaceDecl = struct {
 };
 
 pub const ImportDecl = struct {
-    path: []const u8,
+    module: []const u8,
+    file: []const u8,
+    alias: []const u8,
+    is_self: bool = false,
     loc: Loc,
     file_id: u32 = 0,
 };
@@ -265,6 +268,14 @@ pub const ThreadLocalDecl = struct {
     file_id: u32 = 0,
 };
 
+pub const TestDecl = struct {
+    name: []const u8,
+    has_t: bool = false,
+    body: *Block,
+    loc: Loc,
+    file_id: u32 = 0,
+};
+
 pub const Program = struct {
     structs: []const StructDecl = &.{},
     enums: []const EnumDecl = &.{},
@@ -274,6 +285,7 @@ pub const Program = struct {
     funcs: []const Func = &.{},
     thread_locals: []const ThreadLocalDecl = &.{},
     imports: []const ImportDecl = &.{},
+    tests: []const TestDecl = &.{},
 };
 
 pub const ComptimeConst = struct {

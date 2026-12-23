@@ -362,8 +362,26 @@ fn isU8(t: Type) bool {
 
 fn expectEqSupported(t: Type) bool {
     return switch (t) {
-        .int, .float, .bool_t, .enum_t, .str => true,
-        .slice => |sl| isU8(sl.elem.*),
+        .void, .int, .float, .bool_t, .enum_t, .error_set, .str => true,
+        .slice => |sl| expectEqSupported(sl.elem.*),
+        .array => |a| expectEqSupported(a.elem.*),
+        .struct_t => |si| blk: {
+            for (si.fields) |f| {
+                if (!expectEqSupported(f.ty.*)) break :blk false;
+            }
+            break :blk true;
+        },
+        .union_t => |ui| blk: {
+            if (!ui.is_tagged) break :blk false;
+            for (ui.fields) |f| {
+                if (f.ty) |ft| {
+                    if (!expectEqSupported(ft.*)) break :blk false;
+                }
+            }
+            break :blk true;
+        },
+        .result_t => |ri| expectEqSupported(ri.ok.*) and expectEqSupported(ri.err.*),
+        .optional_t => |oi| expectEqSupported(oi.payload.*),
         else => false,
     };
 }
@@ -394,6 +412,18 @@ fn isPrintableValue(t: Type) bool {
     };
 }
 
+pub const TestingAssertKind = enum { eq, ne, true_, false_, ok, err, some, none };
+
+pub const LooseTestRet = enum { unit_only, unit_or_result };
+
+pub const TestInfo = struct {
+    name: []const u8,
+    symbol: []const u8,
+    has_t: bool,
+    file_id: u32,
+    loc: ast.Loc,
+};
+
 pub const CallTarget = union(enum) {
     user: []const u8,
     static_method: []const u8,
@@ -409,6 +439,16 @@ pub const CallTarget = union(enum) {
     builtin_panic,
     std_assert,
     testing_expect_eq,
+    testing_expect_ne,
+    testing_expect_true,
+    testing_expect_false,
+    testing_expect_ok,
+    testing_expect_err,
+    testing_expect_some,
+    testing_expect_none,
+    testing_all,
+    testing_unwrap_ok,
+    testing_t_expect: struct { kind: TestingAssertKind, loc: ast.Loc, file_id: u32 },
     interface_from: struct { vti: usize, by_value: bool },
     interface_method: struct { iface: *const InterfaceInfo, method_index: usize },
     int_conv: struct { op: IntConvOp, target: Type, source: Type },
@@ -609,6 +649,7 @@ pub const Checked = struct {
     func_asts: []const *const ast.Func = &.{},
     thread_locals: []const ThreadLocalInfo = &.{},
     build_script: bool = false,
+    tests: []const TestInfo = &.{},
     structs: []const *StructInfo = &.{},
     enums: []const *EnumInfo = &.{},
     unions: []const *UnionInfo = &.{},
@@ -967,6 +1008,11 @@ pub const Sema = struct {
     allow_self_type: bool = false,
     require_main: bool = true,
     build_script: bool = false,
+    test_mode: bool = false,
+    loose_test_ret: ?LooseTestRet = null,
+    testing_result_ty: ?Type = null,
+    test_failure_ty: ?Type = null,
+    testing_t_ty: ?Type = null,
     resolving_types: std.StringHashMapUnmanaged(void) = .empty,
     loop_depth: usize = 0,
     array_list_cache: std.StringHashMapUnmanaged(Type) = .empty,
@@ -1542,6 +1588,9 @@ pub const Sema = struct {
                 if (std.mem.eql(u8, name, "std.string.Text")) return self.getTextType();
                 if (std.mem.eql(u8, name, "std.string.CharsIterator")) return self.getCharsIterType();
                 if (std.mem.eql(u8, name, "std.string.Utf8Error")) return self.types.get("std.string.Utf8Error").?;
+                if (std.mem.eql(u8, name, "std.testing.T")) return self.getTestingTType();
+                if (std.mem.eql(u8, name, "std.testing.TestFailure")) return self.getTestFailureType();
+                if (std.mem.eql(u8, name, "std.testing.TestError")) return self.types.get("std.testing.TestError").?;
                 if (std.mem.eql(u8, name, "Thread") or std.mem.eql(u8, name, "std.thread.Thread")) return self.getThreadType();
                 if (std.mem.eql(u8, name, "Task") or std.mem.eql(u8, name, "std.task.Task")) return self.getTaskType();
                 if (std.mem.eql(u8, name, "Coroutine") or std.mem.eql(u8, name, "std.coroutine.Coroutine")) return self.getCoroutineType();
@@ -2152,9 +2201,11 @@ pub const Sema = struct {
         const async_err = try self.makeErrorSet("AsyncError", &.{"AsyncFailed"}, .{ .line = 1, .col = 1 });
         try self.types.put(self.allocator, "AsyncError", async_err);
         try self.type_vis.put(self.allocator, "AsyncError", .{ .file_id = 0, .is_pub = true });
-        const test_err = try self.makeErrorSet("TestError", &.{"ExpectFailed"}, .{ .line = 1, .col = 1 });
+        const test_err = try self.makeErrorSet("TestError", &.{ "ExpectFailed", "UnexpectedError" }, .{ .line = 1, .col = 1 });
         try self.types.put(self.allocator, "TestError", test_err);
         try self.type_vis.put(self.allocator, "TestError", .{ .file_id = 0, .is_pub = true });
+        try self.types.put(self.allocator, "std.testing.TestError", test_err);
+        try self.type_vis.put(self.allocator, "std.testing.TestError", .{ .file_id = 0, .is_pub = true });
         const proc_err_set = try self.makeErrorSet(null, &.{ "Usage", "NotFound", "Io", "Failed" }, .{ .line = 1, .col = 1 });
         const proc_fields = try self.allocator.alloc(StructField, 3);
         proc_fields[0] = .{ .name = "tag", .ty = try self.allocType(proc_err_set), .is_pub = true, .file_id = 0 };
@@ -2312,6 +2363,7 @@ pub const Sema = struct {
         // Pass 3: collect function signatures and generic templates.
         for (program.funcs) |*func| {
             self.current_file_id = func.file_id;
+            if (self.test_mode and !func.is_method and func.static_owner == null and std.mem.eql(u8, func.name, "main")) continue;
             if (func.return_type == .type_kw) {
                 try self.registerTypeFunc(func);
                 continue;
@@ -2597,6 +2649,73 @@ pub const Sema = struct {
             f.symbol = if (count == 1) f.name else try std.fmt.allocPrint(self.allocator, "{s}__{d}", .{ f.name, i });
         }
 
+        // Pass 3.4: register test blocks when compiling in test mode.
+        if (self.test_mode) {
+            var test_infos: std.ArrayList(TestInfo) = .empty;
+            const res_ty = try self.getTestingResultType();
+            const t_ptr_ty = Type{ .pointer = .{ .elem = try self.allocType(try self.getTestingTType()), .is_const = false } };
+            for (program.tests, 0..) |*td, ti| {
+                for (test_infos.items) |prev| {
+                    if (std.mem.eql(u8, prev.name, td.name)) {
+                        self.current_file_id = td.file_id;
+                        return self.fail(td.loc, "duplicate test name '{s}'", .{td.name});
+                    }
+                }
+                const symbol = try std.fmt.allocPrint(self.allocator, "__klang.test.{d}", .{ti});
+                const func = try self.allocator.create(ast.Func);
+                if (td.has_t) {
+                    const params = try self.allocator.alloc(ast.Param, 1);
+                    const te = try self.allocator.create(ast.TypeExpr);
+                    te.* = .{ .named = .{ .name = "std.testing.T", .loc = td.loc } };
+                    params[0] = .{
+                        .name = "t",
+                        .ty = .{ .pointer = .{ .elem = te, .is_const = false, .loc = td.loc } },
+                        .loc = td.loc,
+                    };
+                    func.* = .{
+                        .name = symbol,
+                        .params = params,
+                        .return_type = .{ .empty_struct = .{ .loc = td.loc } },
+                        .body = td.body,
+                        .loc = td.loc,
+                        .file_id = td.file_id,
+                    };
+                } else {
+                    func.* = .{
+                        .name = symbol,
+                        .params = &.{},
+                        .return_type = .{ .empty_struct = .{ .loc = td.loc } },
+                        .body = td.body,
+                        .loc = td.loc,
+                        .file_id = td.file_id,
+                    };
+                }
+                const ptypes = try self.allocator.alloc(Type, func.params.len);
+                if (td.has_t) {
+                    ptypes[0] = t_ptr_ty;
+                    try self.checked.param_types.put(self.allocator, &func.params[0], t_ptr_ty);
+                }
+                try self.funcs.append(self.allocator, .{
+                    .name = symbol,
+                    .params = ptypes,
+                    .ret = res_ty,
+                    .symbol = symbol,
+                    .is_method = false,
+                    .file_id = td.file_id,
+                    .is_pub = false,
+                });
+                try self.func_asts.append(self.allocator, func);
+                try test_infos.append(self.allocator, .{
+                    .name = td.name,
+                    .symbol = symbol,
+                    .has_t = td.has_t,
+                    .file_id = td.file_id,
+                    .loc = td.loc,
+                });
+            }
+            self.checked.tests = try test_infos.toOwnedSlice(self.allocator);
+        }
+
         // Pass 3.5: register top-level thread_local variables and check initializers.
         var tls: std.ArrayList(ThreadLocalInfo) = .empty;
         for (program.thread_locals) |*tl| {
@@ -2718,6 +2837,16 @@ pub const Sema = struct {
             self.current_generic_self = ctx;
         }
         defer self.current_generic_self = prev_ctx;
+        const is_test = std.mem.startsWith(u8, self.funcs.items[func_index].symbol, "__klang.test.");
+        const prev_loose = self.loose_test_ret;
+        if (is_test) {
+            var has_t = false;
+            for (self.checked.tests) |ti| {
+                if (std.mem.eql(u8, ti.symbol, self.funcs.items[func_index].symbol)) has_t = ti.has_t;
+            }
+            self.loose_test_ret = if (has_t) .unit_only else .unit_or_result;
+        }
+        defer self.loose_test_ret = prev_loose;
         try self.pushScope();
         for (func.params) |*param| {
             const pty = self.checked.param_types.get(param) orelse {
@@ -2727,8 +2856,37 @@ pub const Sema = struct {
         }
         const terminates = try self.checkStmts(func.body.stmts);
         self.popScope();
-        if (ret_ty != .void and !terminates) {
+        if (!is_test and ret_ty != .void and !terminates) {
             return self.fail(func.loc, "missing return in function '{s}'", .{func.name});
+        }
+    }
+
+    fn checkReturnValue(self: *Sema, loc: ast.Loc, maybe: ?*ast.Expr) error{ Semantic, OutOfMemory }!void {
+        if (self.loose_test_ret) |mode| {
+            const value = maybe orelse return;
+            if (value.kind == .composite and value.kind.composite.entries.len == 0) {
+                _ = try self.checkExprWith(value, .void);
+                return;
+            }
+            switch (mode) {
+                .unit_only => return self.fail(value.loc, "test block with 't' parameter must return 'struct {{}}'", .{}),
+                .unit_or_result => {
+                    const res_ty = try self.getTestingResultType();
+                    _ = try self.checkExprWith(value, res_ty);
+                },
+            }
+            return;
+        }
+        if (self.current_ret == .void) {
+            if (maybe) |value| {
+                _ = try self.checkExprWith(value, .void);
+            }
+        } else {
+            const value = maybe orelse {
+                const d = try self.typeDesc(self.current_ret);
+                return self.fail(loc, "missing return value in function returning '{s}'", .{d});
+            };
+            _ = try self.checkExprWith(value, self.current_ret);
         }
     }
 
@@ -3132,23 +3290,122 @@ pub const Sema = struct {
         return .void;
     }
 
-    fn checkTestingExpectEq(self: *Sema, expr: *const ast.Expr, args: []const *ast.Expr) error{ Semantic, OutOfMemory }!Type {
-        if (args.len != 2) return self.fail(expr.loc, "'std.testing.expectEq' expects 2 arguments, found {d}", .{args.len});
-        const ta = try self.checkExpr(args[0], null);
-        if (!expectEqSupported(ta)) {
-            const d = try self.typeDesc(ta);
-            return self.fail(args[0].loc, "'std.testing.expectEq' does not support type '{s}'", .{d});
+    fn checkTestingAssertArgs(self: *Sema, expr: *const ast.Expr, prefix: []const u8, kind: TestingAssertKind, args: []const *ast.Expr) error{ Semantic, OutOfMemory }!void {
+        switch (kind) {
+            .eq, .ne => {
+                const op_name = if (kind == .eq) "expectEq" else "expectNe";
+                const prefix_real = try std.fmt.allocPrint(self.allocator, "{s}{s}", .{ prefix, op_name });
+                if (args.len != 2) return self.fail(expr.loc, "'{s}' expects 2 arguments, found {d}", .{ prefix_real, args.len });
+                const ta = try self.checkExpr(args[0], null);
+                if (!expectEqSupported(ta)) {
+                    const d = try self.typeDesc(ta);
+                    return self.fail(args[0].loc, "'{s}' does not support type '{s}'", .{ prefix_real, d });
+                }
+                const tb = try self.checkExpr(args[1], ta);
+                if (!ta.eql(tb) and !(isStrLike(ta) and isStrLike(tb))) {
+                    const d1 = try self.typeDesc(ta);
+                    const d2 = try self.typeDesc(tb);
+                    return self.fail(args[1].loc, "'{s}' arguments must have the same type, found '{s}' and '{s}'", .{ prefix_real, d1, d2 });
+                }
+            },
+            .true_, .false_ => {
+                const op_name = if (kind == .true_) "expectTrue" else "expectFalse";
+                const prefix_real = try std.fmt.allocPrint(self.allocator, "{s}{s}", .{ prefix, op_name });
+                if (args.len != 1) return self.fail(expr.loc, "'{s}' expects 1 argument, found {d}", .{ prefix_real, args.len });
+                const at = try self.checkExpr(args[0], null);
+                if (at != .bool_t) {
+                    const d = try self.typeDesc(at);
+                    return self.fail(args[0].loc, "'{s}' expects a bool argument, found '{s}'", .{ prefix_real, d });
+                }
+            },
+            .ok, .err => {
+                const op_name = if (kind == .ok) "expectOk" else "expectErr";
+                const prefix_real = try std.fmt.allocPrint(self.allocator, "{s}{s}", .{ prefix, op_name });
+                if (args.len != 1) return self.fail(expr.loc, "'{s}' expects 1 argument, found {d}", .{ prefix_real, args.len });
+                const at = try self.checkExpr(args[0], null);
+                if (at != .result_t) {
+                    const d = try self.typeDesc(at);
+                    return self.fail(args[0].loc, "'{s}' expects a Result value, found '{s}'", .{ prefix_real, d });
+                }
+            },
+            .some, .none => {
+                const op_name = if (kind == .some) "expectSome" else "expectNone";
+                const prefix_real = try std.fmt.allocPrint(self.allocator, "{s}{s}", .{ prefix, op_name });
+                if (args.len != 1) return self.fail(expr.loc, "'{s}' expects 1 argument, found {d}", .{ prefix_real, args.len });
+                const at = try self.checkExpr(args[0], null);
+                if (at != .optional_t) {
+                    const d = try self.typeDesc(at);
+                    return self.fail(args[0].loc, "'{s}' expects an Optional value, found '{s}'", .{ prefix_real, d });
+                }
+            },
         }
-        const tb = try self.checkExpr(args[1], ta);
-        if (!ta.eql(tb) and !(isStrLike(ta) and isStrLike(tb))) {
-            const d1 = try self.typeDesc(ta);
-            const d2 = try self.typeDesc(tb);
-            return self.fail(args[1].loc, "'std.testing.expectEq' arguments must have the same type, found '{s}' and '{s}'", .{ d1, d2 });
+    }
+
+    fn checkTestingStatic(self: *Sema, expr: *const ast.Expr, name: []const u8, args: []const *ast.Expr) error{ Semantic, OutOfMemory }!Type {
+        const res_ty = try self.getTestingResultType();
+        if (std.mem.eql(u8, name, "expectEq") or std.mem.eql(u8, name, "expectNe")) {
+            const kind: TestingAssertKind = if (std.mem.eql(u8, name, "expectEq")) .eq else .ne;
+            try self.checkTestingAssertArgs(expr, "std.testing.", kind, args);
+            try self.checked.call_targets.put(self.allocator, expr, if (kind == .eq) .testing_expect_eq else .testing_expect_ne);
+            return res_ty;
         }
-        try self.checked.call_targets.put(self.allocator, expr, .testing_expect_eq);
-        const info = try self.allocator.create(ResultInfo);
-        info.* = .{ .ok = try self.allocType(.void), .err = try self.allocType(self.types.get("TestError").?) };
-        return .{ .result_t = info };
+        if (std.mem.eql(u8, name, "expectTrue") or std.mem.eql(u8, name, "expectFalse")) {
+            const kind: TestingAssertKind = if (std.mem.eql(u8, name, "expectTrue")) .true_ else .false_;
+            try self.checkTestingAssertArgs(expr, "std.testing.", kind, args);
+            try self.checked.call_targets.put(self.allocator, expr, if (kind == .true_) .testing_expect_true else .testing_expect_false);
+            return res_ty;
+        }
+        if (std.mem.eql(u8, name, "expectOk") or std.mem.eql(u8, name, "expectErr")) {
+            const kind: TestingAssertKind = if (std.mem.eql(u8, name, "expectOk")) .ok else .err;
+            try self.checkTestingAssertArgs(expr, "std.testing.", kind, args);
+            try self.checked.call_targets.put(self.allocator, expr, if (kind == .ok) .testing_expect_ok else .testing_expect_err);
+            return res_ty;
+        }
+        if (std.mem.eql(u8, name, "expectSome") or std.mem.eql(u8, name, "expectNone")) {
+            const kind: TestingAssertKind = if (std.mem.eql(u8, name, "expectSome")) .some else .none;
+            try self.checkTestingAssertArgs(expr, "std.testing.", kind, args);
+            try self.checked.call_targets.put(self.allocator, expr, if (kind == .some) .testing_expect_some else .testing_expect_none);
+            return res_ty;
+        }
+        if (std.mem.eql(u8, name, "all")) {
+            if (args.len != 1) return self.fail(expr.loc, "'std.testing.all' expects 1 argument, found {d}", .{args.len});
+            const arg = args[0];
+            if (arg.kind != .composite or arg.kind.composite.type_name != null) {
+                return self.fail(arg.loc, "'std.testing.all' expects a tuple of assertion results", .{});
+            }
+            const entries = arg.kind.composite.entries;
+            for (entries) |entry| {
+                if (entry.name != null) {
+                    return self.fail(entry.loc, "'std.testing.all' expects a tuple of assertion results", .{});
+                }
+                const et = try self.checkExpr(entry.value.?, null);
+                if (!et.eql(res_ty)) {
+                    const d = try self.typeDesc(et);
+                    return self.fail(entry.loc, "'std.testing.all' elements must be 'Result(struct {{}}, TestError)', found '{s}'", .{d});
+                }
+            }
+            try self.checked.expr_types.put(self.allocator, arg, res_ty);
+            try self.checked.call_targets.put(self.allocator, expr, .testing_all);
+            return res_ty;
+        }
+        if (std.mem.eql(u8, name, "unwrapOk")) {
+            if (args.len != 1) return self.fail(expr.loc, "'std.testing.unwrapOk' expects 1 argument, found {d}", .{args.len});
+            const at = try self.checkExpr(args[0], null);
+            if (at != .result_t) {
+                const d = try self.typeDesc(at);
+                return self.fail(args[0].loc, "'std.testing.unwrapOk' expects a Result value, found '{s}'", .{d});
+            }
+            try self.checked.call_targets.put(self.allocator, expr, .testing_unwrap_ok);
+            return self.makeStringResult(at.result_t.ok.*, self.types.get("TestError").?);
+        }
+        return self.fail(expr.loc, "std.testing has no method '{s}' (supported: expectEq, expectNe, expectTrue, expectFalse, expectOk, expectErr, expectSome, expectNone, all, unwrapOk)", .{name});
+    }
+
+    fn checkTestingTMethod(self: *Sema, expr: *const ast.Expr, name: []const u8, args: []const *ast.Expr) error{ Semantic, OutOfMemory }!Type {
+        const kind: TestingAssertKind = if (std.mem.eql(u8, name, "expectEq")) .eq else if (std.mem.eql(u8, name, "expectNe")) .ne else if (std.mem.eql(u8, name, "expectTrue")) .true_ else if (std.mem.eql(u8, name, "expectFalse")) .false_ else if (std.mem.eql(u8, name, "expectOk")) .ok else if (std.mem.eql(u8, name, "expectErr")) .err else if (std.mem.eql(u8, name, "expectSome")) .some else if (std.mem.eql(u8, name, "expectNone")) .none else return self.fail(expr.loc, "std.testing.T has no method '{s}' (supported: expectEq, expectNe, expectTrue, expectFalse, expectOk, expectErr, expectSome, expectNone)", .{name});
+        try self.checkTestingAssertArgs(expr, "std.testing.T.", kind, args);
+        try self.checked.call_targets.put(self.allocator, expr, .{ .testing_t_expect = .{ .kind = kind, .loc = expr.loc, .file_id = self.current_file_id } });
+        return .void;
     }
 
     fn checkStmt(self: *Sema, stmt: *const ast.Stmt) error{ Semantic, OutOfMemory }!bool {
@@ -3249,17 +3506,7 @@ pub const Sema = struct {
                 return false;
             },
             .return_stmt => |maybe| {
-                if (self.current_ret == .void) {
-                    if (maybe) |value| {
-                        _ = try self.checkExprWith(value, .void);
-                    }
-                } else {
-                    const value = maybe orelse {
-                        const d = try self.typeDesc(self.current_ret);
-                        return self.fail(stmt.loc, "missing return value in function returning '{s}'", .{d});
-                    };
-                    _ = try self.checkExprWith(value, self.current_ret);
-                }
+                try self.checkReturnValue(stmt.loc, maybe);
                 return true;
             },
             .if_stmt => |if_s| {
@@ -3930,7 +4177,9 @@ pub const Sema = struct {
                 const prev_ret = self.current_ret;
                 const prev_loop = self.loop_depth;
                 const prev_file = self.current_file_id;
+                const prev_loose = self.loose_test_ret;
                 self.current_ret = ret;
+                self.loose_test_ret = null;
                 self.loop_depth = 0;
                 self.current_file_id = fn_ast.file_id;
                 const outer_depth = self.scopes.items.len;
@@ -3943,6 +4192,7 @@ pub const Sema = struct {
                 var frame = self.capture_frames.pop().?;
                 self.popScope();
                 self.current_ret = prev_ret;
+                self.loose_test_ret = prev_loose;
                 self.loop_depth = prev_loop;
                 self.current_file_id = prev_file;
                 if (frame.captures.items.len > 0) {
@@ -4439,7 +4689,9 @@ pub const Sema = struct {
             var body_ty: Type = .void;
             switch (prong.body) {
                 .return_stmt => |maybe| {
-                    if (self.current_ret == .void) {
+                    if (self.loose_test_ret != null) {
+                        try self.checkReturnValue(prong.loc, maybe);
+                    } else if (self.current_ret == .void) {
                         if (maybe != null) return self.fail(prong.loc, "cannot return a value from a 'struct {{}}' function", .{});
                     } else {
                         const value = maybe orelse {
@@ -6406,8 +6658,7 @@ pub const Sema = struct {
                 return self.fail(expr.loc, "std.iter has no method '{s}' (supported: zip, enumerate, filter, map, take, skip, fold, any, all, count, find, position, last, nth)", .{name});
             }
             if (rf.base.kind == .ident and std.mem.eql(u8, rf.base.kind.ident, "std") and std.mem.eql(u8, rf.name, "testing")) {
-                if (std.mem.eql(u8, name, "expectEq")) return self.checkTestingExpectEq(expr, args);
-                return self.fail(expr.loc, "std.testing has no method '{s}' (supported: expectEq)", .{name});
+                return self.checkTestingStatic(expr, name, args);
             }
             if (rf.base.kind == .ident and std.mem.eql(u8, rf.base.kind.ident, "std") and std.mem.eql(u8, rf.name, "time")) {
                 if (std.mem.eql(u8, name, "timestamp")) {
@@ -6642,6 +6893,9 @@ pub const Sema = struct {
         }
 
         const recv_ty = try self.checkExpr(receiver, null);
+        if (recv_ty == .pointer and !recv_ty.pointer.is_const and recv_ty.pointer.elem.* == .struct_t and std.mem.eql(u8, recv_ty.pointer.elem.*.struct_t.name, "std.testing.T")) {
+            return self.checkTestingTMethod(expr, name, args);
+        }
         if (recv_ty == .struct_t and std.mem.eql(u8, recv_ty.struct_t.name, "__klang.string.String")) {
             const usize_ty = Type{ .int = .{ .signed = false, .bits = 64 } };
             if (std.mem.eql(u8, name, "asSlice")) {
@@ -8133,6 +8387,46 @@ pub const Sema = struct {
         self.checked.structs = self.struct_infos.items;
         const t = Type{ .struct_t = info };
         self.build_options_type = t;
+        return t;
+    }
+
+    fn getTestFailureType(self: *Sema) error{OutOfMemory}!Type {
+        if (self.test_failure_ty) |t| return t;
+        const u32_ty = Type{ .int = .{ .signed = false, .bits = 32 } };
+        const fields = try self.allocator.alloc(StructField, 4);
+        fields[0] = .{ .name = "message", .ty = try self.allocType(.str), .is_pub = true, .file_id = 0 };
+        fields[1] = .{ .name = "file", .ty = try self.allocType(.str), .is_pub = true, .file_id = 0 };
+        fields[2] = .{ .name = "line", .ty = try self.allocType(u32_ty), .is_pub = true, .file_id = 0 };
+        fields[3] = .{ .name = "col", .ty = try self.allocType(u32_ty), .is_pub = true, .file_id = 0 };
+        const info = try self.allocator.create(StructInfo);
+        info.* = .{ .name = "std.testing.TestFailure", .fields = fields, .loc = .{ .line = 1, .col = 1 }, .file_id = 0, .is_pub = true };
+        try self.struct_infos.append(self.allocator, info);
+        self.checked.structs = self.struct_infos.items;
+        const t = Type{ .struct_t = info };
+        self.test_failure_ty = t;
+        return t;
+    }
+
+    fn getTestingTType(self: *Sema) error{OutOfMemory}!Type {
+        if (self.testing_t_ty) |t| return t;
+        const tf_ty = try self.getTestFailureType();
+        const list_ty = try self.makeArrayListType(tf_ty);
+        const fields = try self.allocator.alloc(StructField, 2);
+        fields[0] = .{ .name = "failed", .ty = try self.allocType(.bool_t), .is_pub = true, .file_id = 0 };
+        fields[1] = .{ .name = "failures", .ty = try self.allocType(list_ty), .is_pub = true, .file_id = 0 };
+        const info = try self.allocator.create(StructInfo);
+        info.* = .{ .name = "std.testing.T", .fields = fields, .loc = .{ .line = 1, .col = 1 }, .file_id = 0, .is_pub = true };
+        try self.struct_infos.append(self.allocator, info);
+        self.checked.structs = self.struct_infos.items;
+        const t = Type{ .struct_t = info };
+        self.testing_t_ty = t;
+        return t;
+    }
+
+    fn getTestingResultType(self: *Sema) error{OutOfMemory}!Type {
+        if (self.testing_result_ty) |t| return t;
+        const t = try self.makeStringResult(.void, self.types.get("TestError").?);
+        self.testing_result_ty = t;
         return t;
     }
 

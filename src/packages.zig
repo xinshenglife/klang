@@ -6,14 +6,13 @@ pub const SourceFile = struct {
     name: []const u8,
     source: []const u8,
     module_id: u32 = 0,
-    rel_dir: ?[]const u8 = null,
+    rel_path: ?[]const u8 = null,
 };
 
 pub const ModuleSpec = struct {
     path: []const u8,
     version: []const u8 = "",
     requires: []const mod.Require = &.{},
-    aliases: []const mod.Alias = &.{},
 };
 
 const DeclKind = enum { struct_decl, enum_decl, union_decl, error_set, interface, function, thread_local };
@@ -33,26 +32,19 @@ const ImportEdge = struct {
     loc: ast.Loc,
 };
 
+const ModuleEdge = struct {
+    from: u32,
+    to: u32,
+    file_id: u32,
+    loc: ast.Loc,
+};
+
 const FileInfo = struct {
     name: []const u8,
     file_id: u32,
-    pkg_id: u32,
     module_id: u32,
-    stem: []const u8,
-    dir: []const u8,
-};
-
-const Package = struct {
-    id: u32,
-    module_id: u32,
-    dir: []const u8,
-    full_path: []const u8,
-    decls: std.StringHashMapUnmanaged(DeclInfo) = .empty,
-    file_decls: std.StringHashMapUnmanaged(DeclInfo) = .empty,
-};
-
-const FileImports = struct {
-    aliases: std.StringHashMapUnmanaged(u32) = .empty,
+    rel_path: []const u8,
+    import_key: []const u8,
 };
 
 const AliasTarget = struct {
@@ -60,17 +52,24 @@ const AliasTarget = struct {
     version: []const u8,
 };
 
+const PubDecl = struct {
+    file_rel: []const u8,
+};
+
 const ModuleInfo = struct {
     spec: ModuleSpec,
     alias_map: std.StringHashMapUnmanaged(AliasTarget) = .empty,
     default_versions: std.StringHashMapUnmanaged([]const u8) = .empty,
+    pub_decls: std.StringHashMapUnmanaged(PubDecl) = .empty,
+};
+
+const FileImports = struct {
+    aliases: std.StringHashMapUnmanaged(u32) = .empty,
 };
 
 const ImportResolution = struct {
-    module_id: u32,
-    rel_dir: []const u8,
-    namespace: []const u8,
-    pkg_id: u32,
+    target_file_id: u32,
+    target_module_id: u32,
 };
 
 const ImportLookup = union(enum) {
@@ -78,22 +77,17 @@ const ImportLookup = union(enum) {
     err: []const u8,
 };
 
-fn packageKey(arena: std.mem.Allocator, module_id: u32, dir: []const u8) ![]const u8 {
-    return std.fmt.allocPrint(arena, "{d}:{s}", .{ module_id, dir });
-}
-
 fn moduleKey(arena: std.mem.Allocator, path: []const u8, version: []const u8) ![]const u8 {
     return std.fmt.allocPrint(arena, "{s}@{s}", .{ path, version });
 }
 
-fn lastSegment(path: []const u8) []const u8 {
-    if (std.mem.lastIndexOfScalar(u8, path, '/')) |idx| return path[idx + 1 ..];
-    return path;
+fn fileKey(arena: std.mem.Allocator, module_id: u32, import_path: []const u8) ![]const u8 {
+    return std.fmt.allocPrint(arena, "{d}:{s}", .{ module_id, import_path });
 }
 
-fn packageLabel(pkg: *const Package) []const u8 {
-    if (pkg.module_id == 0) return if (pkg.dir.len == 0) "." else pkg.dir;
-    return pkg.full_path;
+fn importKeyOf(rel_path: []const u8) []const u8 {
+    if (std.mem.endsWith(u8, rel_path, ".klang")) return rel_path[0 .. rel_path.len - ".klang".len];
+    return rel_path;
 }
 
 fn printDiag(stderr: anytype, files: []const SourceFile, file_id: u32, loc: ast.Loc, msg: []const u8) !void {
@@ -101,108 +95,93 @@ fn printDiag(stderr: anytype, files: []const SourceFile, file_id: u32, loc: ast.
     try stderr.print("{s}:{d}:{d}: error: {s}\n", .{ name, loc.line, loc.col, msg });
 }
 
-fn dirOf(name: []const u8) []const u8 {
-    const idx = std.mem.lastIndexOfScalar(u8, name, '/') orelse return "";
-    return name[0..idx];
-}
-
-fn baseName(name: []const u8) []const u8 {
-    const idx = std.mem.lastIndexOfScalar(u8, name, '/') orelse return name;
-    return name[idx + 1 ..];
-}
-
-fn stemOf(name: []const u8) []const u8 {
-    const base = baseName(name);
-    if (std.mem.endsWith(u8, base, ".klang")) return base[0 .. base.len - ".klang".len];
-    return base;
-}
-
-fn packageIdForDir(dir: []const u8) []const u8 {
-    if (std.mem.eql(u8, dir, "test") or std.mem.startsWith(u8, dir, "test/")) return "";
-    return dir;
-}
-
-fn declKey(arena: std.mem.Allocator, stem: []const u8, name: []const u8) ![]const u8 {
-    return std.fmt.allocPrint(arena, "{s}.{s}", .{ stem, name });
-}
-
-fn mangledName(arena: std.mem.Allocator, pkg_id: u32, name: []const u8) ![]const u8 {
-    if (pkg_id == 0) return name;
-    return std.fmt.allocPrint(arena, "__pkg{d}${s}", .{ pkg_id, name });
-}
-
 fn resolveImport(
     arena: std.mem.Allocator,
-    modules: []const ModuleSpec,
     module_infos: []const ModuleInfo,
     module_lookup: *const std.StringHashMapUnmanaged(u32),
-    pkg_lookup: *const std.StringHashMapUnmanaged(u32),
-    from_module_id: u32,
-    from_pkg_id: u32,
-    import_path: []const u8,
+    file_lookup: *const std.StringHashMapUnmanaged(u32),
+    from_info: FileInfo,
+    imp: ast.ImportDecl,
 ) !ImportLookup {
-    const from_mod = &module_infos[from_module_id];
-    const slash_idx = std.mem.indexOfScalar(u8, import_path, '/');
-    const first = if (slash_idx) |idx| import_path[0..idx] else import_path;
-    const rest = if (slash_idx) |idx| import_path[idx + 1 ..] else "";
-
-    if (from_mod.alias_map.get(first)) |target| {
-        const key = try moduleKey(arena, target.module, target.version);
-        const target_mod_id = module_lookup.get(key) orelse {
-            return .{ .err = try std.fmt.allocPrint(arena, "unknown package '{s}'", .{import_path}) };
-        };
-        const rel = rest;
-        const namespace = if (rel.len > 0) lastSegment(rel) else first;
-        const pkg_id = pkg_lookup.get(try packageKey(arena, target_mod_id, rel)) orelse {
-            return .{ .err = try std.fmt.allocPrint(arena, "unknown package '{s}'", .{import_path}) };
-        };
-        return .{ .ok = .{ .module_id = target_mod_id, .rel_dir = rel, .namespace = namespace, .pkg_id = pkg_id } };
-    }
-
-    const own_path = from_mod.spec.path;
-    if (std.mem.eql(u8, import_path, own_path)) {
-        if (from_pkg_id == 0) {
-            return .{ .err = try std.fmt.allocPrint(arena, "cannot import module root package '{s}' from root", .{import_path}) };
+    const from_mod = &module_infos[from_info.module_id];
+    var target_mod_id = from_info.module_id;
+    if (!imp.is_self) {
+        if (from_mod.alias_map.get(imp.module)) |target| {
+            const key = try moduleKey(arena, target.module, target.version);
+            target_mod_id = module_lookup.get(key) orelse {
+                return .{ .err = try std.fmt.allocPrint(arena, "module '{s}@{s}' is not available", .{ target.module, target.version }) };
+            };
+        } else if (from_mod.default_versions.get(imp.module)) |ver| {
+            const key = try moduleKey(arena, imp.module, ver);
+            target_mod_id = module_lookup.get(key) orelse {
+                return .{ .err = try std.fmt.allocPrint(arena, "module '{s}@{s}' is not available", .{ imp.module, ver }) };
+            };
+        } else {
+            var required = false;
+            for (from_mod.spec.requires) |req| {
+                if (std.mem.eql(u8, req.module, imp.module)) required = true;
+            }
+            if (required) {
+                return .{ .err = try std.fmt.allocPrint(arena, "module '{s}' has no default version; import it via its alias", .{imp.module}) };
+            }
+            return .{ .err = try std.fmt.allocPrint(arena, "unknown module '{s}'", .{imp.module}) };
         }
-        const pkg_id = pkg_lookup.get(try packageKey(arena, from_module_id, "")) orelse {
-            return .{ .err = try std.fmt.allocPrint(arena, "unknown package '{s}'", .{import_path}) };
-        };
-        return .{ .ok = .{ .module_id = from_module_id, .rel_dir = "", .namespace = lastSegment(own_path), .pkg_id = pkg_id } };
     }
-    const own_prefix = try std.fmt.allocPrint(arena, "{s}/", .{own_path});
-    if (std.mem.startsWith(u8, import_path, own_prefix) and import_path.len > own_prefix.len) {
-        const rel = import_path[own_prefix.len..];
-        const pkg_id = pkg_lookup.get(try packageKey(arena, from_module_id, rel)) orelse {
-            return .{ .err = try std.fmt.allocPrint(arena, "unknown package '{s}'", .{import_path}) };
-        };
-        return .{ .ok = .{ .module_id = from_module_id, .rel_dir = rel, .namespace = lastSegment(rel), .pkg_id = pkg_id } };
+    const key = try fileKey(arena, target_mod_id, imp.file);
+    const target_file_id = file_lookup.get(key) orelse {
+        return .{ .err = try std.fmt.allocPrint(arena, "file '{s}.klang' not found in module '{s}'", .{ imp.file, module_infos[target_mod_id].spec.path }) };
+    };
+    if (target_file_id == from_info.file_id) {
+        return .{ .err = try std.fmt.allocPrint(arena, "file '{s}' cannot import itself", .{from_info.rel_path}) };
     }
+    return .{ .ok = .{ .target_file_id = target_file_id, .target_module_id = target_mod_id } };
+}
 
-    var best: ?mod.Require = null;
-    for (from_mod.spec.requires) |req| {
-        const matches = std.mem.eql(u8, import_path, req.module) or
-            (std.mem.startsWith(u8, import_path, req.module) and import_path.len > req.module.len and import_path[req.module.len] == '/');
-        if (!matches) continue;
-        if (best == null or req.module.len > best.?.module.len) best = req;
+fn registerDecl(
+    arena: std.mem.Allocator,
+    stderr: anytype,
+    files: []const SourceFile,
+    file_decls: []std.StringHashMapUnmanaged(DeclInfo),
+    module_infos: []ModuleInfo,
+    file_infos: []const FileInfo,
+    keep_raw: bool,
+    file_id: u32,
+    orig: []const u8,
+    loc: ast.Loc,
+    kind: DeclKind,
+    is_pub: bool,
+) !?[]const u8 {
+    if (file_decls[file_id].contains(orig)) {
+        const label: []const u8 = switch (kind) {
+            .function => "function",
+            .thread_local => "thread_local",
+            else => "type",
+        };
+        const msg = try std.fmt.allocPrint(arena, "duplicate {s} '{s}'", .{ label, orig });
+        try printDiag(stderr, files, file_id, loc, msg);
+        return null;
     }
-    if (best) |req| {
-        const version = from_mod.default_versions.get(req.module) orelse {
-            const msg = try std.fmt.allocPrint(arena, "module '{s}' has no default version; import it via alias", .{req.module});
-            return .{ .err = msg };
-        };
-        const key = try moduleKey(arena, req.module, version);
-        const target_mod_id = module_lookup.get(key) orelse {
-            return .{ .err = try std.fmt.allocPrint(arena, "unknown package '{s}'", .{import_path}) };
-        };
-        const rel = if (std.mem.eql(u8, import_path, req.module)) "" else import_path[req.module.len + 1 ..];
-        const namespace = if (rel.len > 0) lastSegment(rel) else lastSegment(req.module);
-        const pkg_id = pkg_lookup.get(try packageKey(arena, target_mod_id, rel)) orelse {
-            return .{ .err = try std.fmt.allocPrint(arena, "unknown package '{s}'", .{import_path}) };
-        };
-        return .{ .ok = .{ .module_id = target_mod_id, .rel_dir = rel, .namespace = namespace, .pkg_id = pkg_id } };
+    const mangled: []const u8 = if (keep_raw)
+        orig
+    else if (std.mem.eql(u8, orig, "main"))
+        orig
+    else
+        try std.fmt.allocPrint(arena, "__f{d}${s}", .{ file_id, orig });
+    const info: DeclInfo = .{
+        .name = orig,
+        .mangled = mangled,
+        .kind = kind,
+        .file_id = file_id,
+        .is_pub = is_pub,
+    };
+    try file_decls[file_id].put(arena, orig, info);
+    if (is_pub) {
+        const mod_info = &module_infos[file_infos[file_id].module_id];
+        if (!mod_info.pub_decls.contains(orig)) {
+            try mod_info.pub_decls.put(arena, orig, .{ .file_rel = file_infos[file_id].rel_path });
+        }
     }
-    _ = modules;
-    return .{ .err = try std.fmt.allocPrint(arena, "unknown package '{s}'", .{import_path}) };
+    return mangled;
 }
 
 pub fn prepare(
@@ -213,63 +192,31 @@ pub fn prepare(
     programs: []ast.Program,
 ) !?ast.Program {
     if (files.len == 0) return ast.Program{};
-    var pkg_lookup: std.StringHashMapUnmanaged(u32) = .empty;
-    var pkg_dirs: std.ArrayList([]const u8) = .empty;
-    var pkg_mods: std.ArrayList(u32) = .empty;
-    try pkg_lookup.put(arena, try packageKey(arena, 0, ""), 0);
-    try pkg_dirs.append(arena, "");
-    try pkg_mods.append(arena, 0);
-
+    var file_lookup: std.StringHashMapUnmanaged(u32) = .empty;
     var file_infos = try arena.alloc(FileInfo, files.len);
     for (files, 0..) |file, i| {
         const module_id: u32 = if (file.module_id < modules.len) file.module_id else 0;
-        const raw_dir = if (file.rel_dir) |rd| rd else dirOf(file.name);
-        const dir = if (module_id == 0) packageIdForDir(raw_dir) else raw_dir;
-        const key = try packageKey(arena, module_id, dir);
-        var pkg_id: u32 = 0;
-        if (pkg_lookup.get(key)) |existing| {
-            pkg_id = existing;
-        } else {
-            pkg_id = @intCast(pkg_dirs.items.len);
-            try pkg_lookup.put(arena, key, pkg_id);
-            try pkg_dirs.append(arena, dir);
-            try pkg_mods.append(arena, module_id);
-        }
+        const rel_path = file.rel_path orelse file.name;
+        const import_key = importKeyOf(rel_path);
         file_infos[i] = .{
             .name = file.name,
             .file_id = @intCast(i),
-            .pkg_id = pkg_id,
             .module_id = module_id,
-            .stem = stemOf(file.name),
-            .dir = dir,
+            .rel_path = rel_path,
+            .import_key = import_key,
         };
+        try file_lookup.put(arena, try fileKey(arena, module_id, import_key), @intCast(i));
     }
 
-    var packages = try arena.alloc(Package, pkg_dirs.items.len);
-    for (pkg_dirs.items, 0..) |dir, pi| {
-        const mod_path = modules[pkg_mods.items[pi]].path;
-        const full_path = if (dir.len == 0)
-            mod_path
-        else
-            try std.fmt.allocPrint(arena, "{s}/{s}", .{ mod_path, dir });
-        packages[pi] = .{
-            .id = @intCast(pi),
-            .module_id = pkg_mods.items[pi],
-            .dir = dir,
-            .full_path = full_path,
-        };
-    }
-
-    var module_infos = try arena.alloc(ModuleInfo, modules.len);
+    const module_infos = try arena.alloc(ModuleInfo, modules.len);
     for (modules, 0..) |spec, mi| {
         var info: ModuleInfo = .{ .spec = spec };
         for (spec.requires) |req| {
-            if (req.alias == null and !info.default_versions.contains(req.module)) {
+            if (req.alias) |a| {
+                try info.alias_map.put(arena, a, .{ .module = req.module, .version = req.version });
+            } else if (!info.default_versions.contains(req.module)) {
                 try info.default_versions.put(arena, req.module, req.version);
             }
-        }
-        for (spec.aliases) |al| {
-            try info.alias_map.put(arena, al.name, .{ .module = al.module, .version = al.version });
         }
         module_infos[mi] = info;
     }
@@ -278,98 +225,41 @@ pub fn prepare(
         try module_lookup.put(arena, try moduleKey(arena, spec.path, spec.version), @intCast(mi));
     }
 
+    const keep_raw = files.len == 1;
+    const file_decls = try arena.alloc(std.StringHashMapUnmanaged(DeclInfo), files.len);
+    for (file_decls) |*fd| fd.* = .empty;
+
     for (programs, 0..) |*program, i| {
-        const pkg = &packages[file_infos[i].pkg_id];
-        const stem = file_infos[i].stem;
+        const fid: u32 = @intCast(i);
         const structs = @constCast(program.structs);
         for (structs) |*sd| {
             const orig = sd.name;
-            const mangled = try mangledName(arena, pkg.id, orig);
-            sd.name = mangled;
-            const info: DeclInfo = .{
-                .name = orig,
-                .mangled = mangled,
-                .kind = .struct_decl,
-                .file_id = @intCast(i),
-                .is_pub = sd.is_pub,
-            };
-            try pkg.decls.put(arena, orig, info);
-            try pkg.file_decls.put(arena, try declKey(arena, stem, orig), info);
+            sd.name = (try registerDecl(arena, stderr, files, file_decls, module_infos, file_infos, keep_raw, fid, orig, sd.loc, .struct_decl, sd.is_pub)) orelse return null;
         }
         const enums = @constCast(program.enums);
         for (enums) |*ed| {
             const orig = ed.name;
-            const mangled = try mangledName(arena, pkg.id, orig);
-            ed.name = mangled;
-            const info: DeclInfo = .{
-                .name = orig,
-                .mangled = mangled,
-                .kind = .enum_decl,
-                .file_id = @intCast(i),
-                .is_pub = ed.is_pub,
-            };
-            try pkg.decls.put(arena, orig, info);
-            try pkg.file_decls.put(arena, try declKey(arena, stem, orig), info);
+            ed.name = (try registerDecl(arena, stderr, files, file_decls, module_infos, file_infos, keep_raw, fid, orig, ed.loc, .enum_decl, ed.is_pub)) orelse return null;
         }
         const unions = @constCast(program.unions);
         for (unions) |*ud| {
             const orig = ud.name;
-            const mangled = try mangledName(arena, pkg.id, orig);
-            ud.name = mangled;
-            const info: DeclInfo = .{
-                .name = orig,
-                .mangled = mangled,
-                .kind = .union_decl,
-                .file_id = @intCast(i),
-                .is_pub = ud.is_pub,
-            };
-            try pkg.decls.put(arena, orig, info);
-            try pkg.file_decls.put(arena, try declKey(arena, stem, orig), info);
+            ud.name = (try registerDecl(arena, stderr, files, file_decls, module_infos, file_infos, keep_raw, fid, orig, ud.loc, .union_decl, ud.is_pub)) orelse return null;
         }
         const error_sets = @constCast(program.error_sets);
         for (error_sets) |*es| {
             const orig = es.name;
-            const mangled = try mangledName(arena, pkg.id, orig);
-            es.name = mangled;
-            const info: DeclInfo = .{
-                .name = orig,
-                .mangled = mangled,
-                .kind = .error_set,
-                .file_id = @intCast(i),
-                .is_pub = es.is_pub,
-            };
-            try pkg.decls.put(arena, orig, info);
-            try pkg.file_decls.put(arena, try declKey(arena, stem, orig), info);
+            es.name = (try registerDecl(arena, stderr, files, file_decls, module_infos, file_infos, keep_raw, fid, orig, es.loc, .error_set, es.is_pub)) orelse return null;
         }
         const interfaces = @constCast(program.interfaces);
         for (interfaces) |*id| {
             const orig = id.name;
-            const mangled = try mangledName(arena, pkg.id, orig);
-            id.name = mangled;
-            const info: DeclInfo = .{
-                .name = orig,
-                .mangled = mangled,
-                .kind = .interface,
-                .file_id = @intCast(i),
-                .is_pub = id.is_pub,
-            };
-            try pkg.decls.put(arena, orig, info);
-            try pkg.file_decls.put(arena, try declKey(arena, stem, orig), info);
+            id.name = (try registerDecl(arena, stderr, files, file_decls, module_infos, file_infos, keep_raw, fid, orig, id.loc, .interface, id.is_pub)) orelse return null;
         }
         const thread_locals = @constCast(program.thread_locals);
         for (thread_locals) |*tl| {
             const orig = tl.name;
-            const mangled = try mangledName(arena, pkg.id, orig);
-            tl.name = mangled;
-            const info: DeclInfo = .{
-                .name = orig,
-                .mangled = mangled,
-                .kind = .thread_local,
-                .file_id = @intCast(i),
-                .is_pub = tl.is_pub,
-            };
-            try pkg.decls.put(arena, orig, info);
-            try pkg.file_decls.put(arena, try declKey(arena, stem, orig), info);
+            tl.name = (try registerDecl(arena, stderr, files, file_decls, module_infos, file_infos, keep_raw, fid, orig, tl.loc, .thread_local, tl.is_pub)) orelse return null;
         }
         const funcs = @constCast(program.funcs);
         for (funcs) |*func| {
@@ -378,35 +268,28 @@ pub fn prepare(
             const method_like = func.is_method or (func.params.len > 0 and std.mem.eql(u8, func.params[0].name, "self"));
             if (method_like) continue;
             const orig = func.name;
-            const mangled = if (std.mem.eql(u8, orig, "main")) orig else try mangledName(arena, pkg.id, orig);
-            func.name = mangled;
-            const info: DeclInfo = .{
-                .name = orig,
-                .mangled = mangled,
-                .kind = .function,
-                .file_id = @intCast(i),
-                .is_pub = func.is_pub,
-            };
-            try pkg.decls.put(arena, orig, info);
-            try pkg.file_decls.put(arena, try declKey(arena, stem, orig), info);
+            func.name = (try registerDecl(arena, stderr, files, file_decls, module_infos, file_infos, keep_raw, fid, orig, func.loc, .function, func.is_pub)) orelse return null;
         }
     }
 
     var file_imports = try arena.alloc(FileImports, files.len);
     for (file_imports) |*fi| fi.* = .{};
     var edges: std.ArrayList(ImportEdge) = .empty;
-    for (programs, 0..) |*program, i| {
+    var mod_edges: std.ArrayList(ModuleEdge) = .empty;
+    for (programs, 0..) |program, i| {
+        const fi = file_infos[i];
         for (program.imports) |imp| {
-            const lookup = try resolveImport(
-                arena,
-                modules,
-                module_infos,
-                &module_lookup,
-                &pkg_lookup,
-                file_infos[i].module_id,
-                file_infos[i].pkg_id,
-                imp.path,
-            );
+            if (file_imports[i].aliases.contains(imp.alias)) {
+                const msg = try std.fmt.allocPrint(arena, "import alias '{s}' is already used", .{imp.alias});
+                try printDiag(stderr, files, @intCast(i), imp.loc, msg);
+                return null;
+            }
+            if (module_infos[fi.module_id].pub_decls.get(imp.alias)) |pd| {
+                const msg = try std.fmt.allocPrint(arena, "import alias '{s}' conflicts with pub declaration in {s}", .{ imp.alias, pd.file_rel });
+                try printDiag(stderr, files, @intCast(i), imp.loc, msg);
+                return null;
+            }
+            const lookup = try resolveImport(arena, module_infos, &module_lookup, &file_lookup, fi, imp);
             const res = switch (lookup) {
                 .ok => |r| r,
                 .err => |msg| {
@@ -414,27 +297,40 @@ pub fn prepare(
                     return null;
                 },
             };
-            if (file_imports[i].aliases.contains(res.namespace)) {
-                const msg = try std.fmt.allocPrint(arena, "duplicate import alias '{s}'", .{res.namespace});
-                try printDiag(stderr, files, @intCast(i), imp.loc, msg);
-                return null;
+            try file_imports[i].aliases.put(arena, imp.alias, res.target_file_id);
+            if (res.target_module_id == fi.module_id) {
+                try edges.append(arena, .{
+                    .from = @intCast(i),
+                    .to = res.target_file_id,
+                    .file_id = @intCast(i),
+                    .loc = imp.loc,
+                });
+            } else {
+                try mod_edges.append(arena, .{
+                    .from = fi.module_id,
+                    .to = res.target_module_id,
+                    .file_id = @intCast(i),
+                    .loc = imp.loc,
+                });
             }
-            try file_imports[i].aliases.put(arena, res.namespace, res.pkg_id);
-            try edges.append(arena, .{
-                .from = file_infos[i].pkg_id,
-                .to = res.pkg_id,
-                .file_id = @intCast(i),
-                .loc = imp.loc,
-            });
         }
     }
 
-    const state = try arena.alloc(u8, packages.len);
+    const state = try arena.alloc(u8, files.len);
     @memset(state, 0);
     var path: std.ArrayList(u32) = .empty;
-    for (packages, 0..) |pkg, pi| {
-        if (state[pi] == 0) {
-            if (!try checkCycle(arena, stderr, files, packages, edges.items, state, &path, pkg.id)) return null;
+    for (files, 0..) |_, fi| {
+        if (state[fi] == 0) {
+            if (!try checkFileCycle(arena, stderr, files, file_infos, edges.items, state, &path, @intCast(fi))) return null;
+        }
+    }
+
+    const mstate = try arena.alloc(u8, modules.len);
+    @memset(mstate, 0);
+    var mpath: std.ArrayList(u32) = .empty;
+    for (modules, 0..) |_, mi| {
+        if (mstate[mi] == 0) {
+            if (!try checkModuleCycle(arena, stderr, files, module_infos, mod_edges.items, mstate, &mpath, @intCast(mi))) return null;
         }
     }
 
@@ -444,10 +340,9 @@ pub fn prepare(
             .stderr = stderr,
             .files = files,
             .file_infos = file_infos,
-            .packages = packages,
+            .file_decls = file_decls,
             .file_imports = file_imports,
             .file_idx = i,
-            .pkg_id = file_infos[i].pkg_id,
         };
         rw.rewriteProgram(program) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -462,6 +357,7 @@ pub fn prepare(
     var interfaces: std.ArrayList(ast.InterfaceDecl) = .empty;
     var funcs: std.ArrayList(ast.Func) = .empty;
     var thread_locals: std.ArrayList(ast.ThreadLocalDecl) = .empty;
+    var tests: std.ArrayList(ast.TestDecl) = .empty;
     for (programs) |program| {
         try structs.appendSlice(arena, program.structs);
         try enums.appendSlice(arena, program.enums);
@@ -470,6 +366,7 @@ pub fn prepare(
         try interfaces.appendSlice(arena, program.interfaces);
         try funcs.appendSlice(arena, program.funcs);
         try thread_locals.appendSlice(arena, program.thread_locals);
+        try tests.appendSlice(arena, program.tests);
     }
     return .{
         .structs = try structs.toOwnedSlice(arena),
@@ -479,26 +376,26 @@ pub fn prepare(
         .interfaces = try interfaces.toOwnedSlice(arena),
         .funcs = try funcs.toOwnedSlice(arena),
         .thread_locals = try thread_locals.toOwnedSlice(arena),
+        .tests = try tests.toOwnedSlice(arena),
     };
 }
 
-fn checkCycle(
+fn checkFileCycle(
     arena: std.mem.Allocator,
     stderr: anytype,
     files: []const SourceFile,
-    packages: []const Package,
+    file_infos: []const FileInfo,
     edges: []const ImportEdge,
     state: []u8,
     path: *std.ArrayList(u32),
-    pkg_id: u32,
+    file_id: u32,
 ) !bool {
-    state[pkg_id] = 1;
-    try path.append(arena, pkg_id);
+    state[file_id] = 1;
+    try path.append(arena, file_id);
     for (edges) |edge| {
-        if (edge.from != pkg_id) continue;
-        if (edge.to == 0) continue;
+        if (edge.from != file_id) continue;
         if (state[edge.to] == 0) {
-            if (!try checkCycle(arena, stderr, files, packages, edges, state, path, edge.to)) return false;
+            if (!try checkFileCycle(arena, stderr, files, file_infos, edges, state, path, edge.to)) return false;
         } else if (state[edge.to] == 1) {
             var buf: std.ArrayList(u8) = .empty;
             var start_idx: usize = 0;
@@ -510,17 +407,58 @@ fn checkCycle(
             }
             for (path.items[start_idx..], 0..) |p, idx| {
                 if (idx > 0) try buf.appendSlice(arena, " -> ");
-                try buf.appendSlice(arena, packageLabel(&packages[p]));
+                try buf.appendSlice(arena, file_infos[p].rel_path);
             }
             try buf.appendSlice(arena, " -> ");
-            try buf.appendSlice(arena, packageLabel(&packages[edge.to]));
+            try buf.appendSlice(arena, file_infos[edge.to].rel_path);
+            const msg = try std.fmt.allocPrint(arena, "circular import dependency: {s}", .{buf.items});
+            try printDiag(stderr, files, edge.file_id, edge.loc, msg);
+            return false;
+        }
+    }
+    _ = path.pop();
+    state[file_id] = 2;
+    return true;
+}
+
+fn checkModuleCycle(
+    arena: std.mem.Allocator,
+    stderr: anytype,
+    files: []const SourceFile,
+    module_infos: []const ModuleInfo,
+    edges: []const ModuleEdge,
+    state: []u8,
+    path: *std.ArrayList(u32),
+    module_id: u32,
+) !bool {
+    state[module_id] = 1;
+    try path.append(arena, module_id);
+    for (edges) |edge| {
+        if (edge.from != module_id) continue;
+        if (state[edge.to] == 0) {
+            if (!try checkModuleCycle(arena, stderr, files, module_infos, edges, state, path, edge.to)) return false;
+        } else if (state[edge.to] == 1) {
+            var buf: std.ArrayList(u8) = .empty;
+            var start_idx: usize = 0;
+            for (path.items, 0..) |p, idx| {
+                if (p == edge.to) {
+                    start_idx = idx;
+                    break;
+                }
+            }
+            for (path.items[start_idx..], 0..) |p, idx| {
+                if (idx > 0) try buf.appendSlice(arena, " -> ");
+                try buf.appendSlice(arena, module_infos[p].spec.path);
+            }
+            try buf.appendSlice(arena, " -> ");
+            try buf.appendSlice(arena, module_infos[edge.to].spec.path);
             const msg = try std.fmt.allocPrint(arena, "circular module dependency: {s}", .{buf.items});
             try printDiag(stderr, files, edge.file_id, edge.loc, msg);
             return false;
         }
     }
     _ = path.pop();
-    state[pkg_id] = 2;
+    state[module_id] = 2;
     return true;
 }
 
@@ -557,10 +495,9 @@ const Rewriter = struct {
     stderr: *std.Io.Writer,
     files: []const SourceFile,
     file_infos: []const FileInfo,
-    packages: []const Package,
+    file_decls: []const std.StringHashMapUnmanaged(DeclInfo),
     file_imports: []const FileImports,
     file_idx: usize,
-    pkg_id: u32,
     scopes: ScopeStack = .{ .allocator = undefined },
 
     fn initScopes(self: *Rewriter) void {
@@ -573,8 +510,8 @@ const Rewriter = struct {
         return error.PackageError;
     }
 
-    fn ownPkg(self: *const Rewriter) *const Package {
-        return &self.packages[self.pkg_id];
+    fn ownDecl(self: *const Rewriter, name: []const u8) ?DeclInfo {
+        return self.file_decls[self.file_idx].get(name);
     }
 
     fn imports(self: *const Rewriter) *const FileImports {
@@ -587,42 +524,35 @@ const Rewriter = struct {
         }
     }
 
-    fn lookupQualified(self: *const Rewriter, segs: []const []const u8) ?DeclInfo {
-        if (segs.len < 2) return null;
-        const alias = segs[0];
-        const pkg_id = self.imports().aliases.get(alias) orelse return null;
-        const pkg = &self.packages[pkg_id];
-        const rest = segs[1..];
-        if (rest.len == 1) return pkg.decls.get(rest[0]);
-        if (rest.len == 2) {
-            const key = std.fmt.allocPrint(self.arena, "{s}.{s}", .{ rest[0], rest[1] }) catch return null;
-            return pkg.file_decls.get(key);
-        }
-        return null;
+    fn lookupImportDecl(self: *const Rewriter, alias: []const u8, name: []const u8) ?DeclInfo {
+        const target_file_id = self.imports().aliases.get(alias) orelse return null;
+        return self.file_decls[target_file_id].get(name);
     }
 
     fn resolveTypeNameString(self: *Rewriter, name: []const u8, loc: ast.Loc) anyerror![]const u8 {
         if (std.mem.indexOfScalar(u8, name, '.') == null) {
-            if (self.ownPkg().decls.get(name)) |d| return d.mangled;
+            if (self.ownDecl(name)) |d| return d.mangled;
             return name;
         }
         const segs = try self.splitDotted(name);
         if (segs.len == 0) return name;
         if (!self.imports().aliases.contains(segs[0])) return name;
-        const d = self.lookupQualified(segs) orelse return self.fail(loc, "unknown type '{s}'", .{name});
+        if (segs.len != 2) return self.fail(loc, "unknown type '{s}'", .{name});
+        const d = self.lookupImportDecl(segs[0], segs[1]) orelse return self.fail(loc, "unknown type '{s}'", .{name});
         try self.checkQualifiedVisible(d, loc, "type");
         return d.mangled;
     }
 
     fn resolveConstraint(self: *Rewriter, name: []const u8, loc: ast.Loc) anyerror![]const u8 {
         if (std.mem.indexOfScalar(u8, name, '.') == null) {
-            if (self.ownPkg().decls.get(name)) |d| return d.mangled;
+            if (self.ownDecl(name)) |d| return d.mangled;
             return name;
         }
         const segs = try self.splitDotted(name);
         if (segs.len == 0) return name;
         if (!self.imports().aliases.contains(segs[0])) return name;
-        const d = self.lookupQualified(segs) orelse return self.fail(loc, "unknown interface '{s}' in where constraint", .{name});
+        if (segs.len != 2) return self.fail(loc, "unknown interface '{s}' in where constraint", .{name});
+        const d = self.lookupImportDecl(segs[0], segs[1]) orelse return self.fail(loc, "unknown interface '{s}' in where constraint", .{name});
         try self.checkQualifiedVisible(d, loc, "interface");
         return d.mangled;
     }
@@ -709,6 +639,16 @@ const Rewriter = struct {
             try self.rewriteBlock(func.body);
             self.scopes.pop();
         }
+        const tests = @constCast(program.tests);
+        for (tests) |*td| {
+            self.initScopes();
+            try self.scopes.push();
+            if (td.has_t) {
+                try self.scopes.define("t");
+            }
+            try self.rewriteBlock(td.body);
+            self.scopes.pop();
+        }
     }
 
     fn rewriteType(self: *Rewriter, te: *ast.TypeExpr) anyerror!void {
@@ -742,6 +682,7 @@ const Rewriter = struct {
                 try self.rewriteType(@constCast(eu.rhs));
             },
             .generic => |*g| {
+                g.name = try self.resolveTypeNameString(g.name, g.loc);
                 for (g.args) |arg| try self.rewriteType(@constCast(arg));
             },
             .fn_type => |*ft| {
@@ -828,13 +769,24 @@ const Rewriter = struct {
 
     fn rewriteExpr(self: *Rewriter, expr: *ast.Expr) anyerror!void {
         switch (expr.kind) {
-            .int_lit, .float_lit, .bool_lit, .string_lit, .enum_lit, .undefined_lit, .generic_type_value, .comptime_const => {},
+            .int_lit, .float_lit, .bool_lit, .string_lit, .enum_lit, .undefined_lit, .comptime_const => {},
             .comptime_expr => |e| try self.rewriteExpr(@constCast(e)),
             .type_expr => |te| try self.rewriteType(@constCast(te)),
+            .generic_type_value => {
+                const g = &expr.kind.generic_type_value;
+                g.name = try self.resolveTypeNameString(g.name, expr.loc);
+            },
+            .generic_composite => {
+                const gc = &expr.kind.generic_composite;
+                gc.name = try self.resolveTypeNameString(gc.name, expr.loc);
+                for (gc.entries) |*entry| {
+                    if (entry.value) |v| try self.rewriteExpr(@constCast(v));
+                }
+            },
             .ident => {
                 const id = &expr.kind.ident;
                 if (!self.scopes.isLocal(id.*)) {
-                    if (self.ownPkg().decls.get(id.*)) |d| {
+                    if (self.ownDecl(id.*)) |d| {
                         id.* = d.mangled;
                     }
                 }
@@ -848,12 +800,6 @@ const Rewriter = struct {
                     if (entry.value) |v| try self.rewriteExpr(@constCast(v));
                 }
             },
-            .generic_composite => {
-                const gc = &expr.kind.generic_composite;
-                for (gc.entries) |*entry| {
-                    if (entry.value) |v| try self.rewriteExpr(@constCast(v));
-                }
-            },
             .unary => try self.rewriteExpr(@constCast(expr.kind.unary.operand)),
             .binary => {
                 const b = &expr.kind.binary;
@@ -863,7 +809,7 @@ const Rewriter = struct {
             .call => {
                 const c = &expr.kind.call;
                 for (c.args) |arg| try self.rewriteExpr(@constCast(arg));
-                if (self.ownPkg().decls.get(c.callee)) |d| {
+                if (self.ownDecl(c.callee)) |d| {
                     if (d.kind == .function) c.callee = d.mangled;
                 }
             },
@@ -882,7 +828,11 @@ const Rewriter = struct {
                 const f = &expr.kind.field;
                 if (try self.pathSegments(expr)) |segs| {
                     if (segs.len >= 2 and !self.scopes.isLocal(segs[0]) and self.imports().aliases.contains(segs[0])) {
-                        if (self.lookupQualified(segs)) |d| {
+                        const target_file_id = self.imports().aliases.get(segs[0]).?;
+                        if (segs.len == 2) {
+                            const d = self.lookupImportDecl(segs[0], segs[1]) orelse {
+                                return self.fail(expr.loc, "unknown declaration '{s}'", .{try self.joinSegs(segs)});
+                            };
                             const kind_label: []const u8 = switch (d.kind) {
                                 .function => "function",
                                 .thread_local => "thread_local",
@@ -892,16 +842,17 @@ const Rewriter = struct {
                             expr.kind = .{ .ident = d.mangled };
                             return;
                         }
-                        if (segs.len >= 3) {
-                            const d = self.lookupQualified(segs[0 .. segs.len - 1]) orelse {
-                                return self.fail(expr.loc, "unknown declaration '{s}'", .{try self.joinSegs(segs)});
+                        if (segs.len == 3) {
+                            const d = self.lookupImportDecl(segs[0], segs[1]) orelse {
+                                return self.fail(expr.loc, "unknown declaration '{s}'", .{try self.joinSegs(segs[0..2])});
                             };
                             try self.checkQualifiedVisible(d, expr.loc, "type");
                             const base_expr = try self.arena.create(ast.Expr);
                             base_expr.* = .{ .loc = expr.loc, .kind = .{ .ident = d.mangled } };
-                            expr.kind = .{ .field = .{ .base = base_expr, .name = segs[segs.len - 1] } };
+                            expr.kind = .{ .field = .{ .base = base_expr, .name = segs[2] } };
                             return;
                         }
+                        _ = target_file_id;
                         return self.fail(expr.loc, "unknown declaration '{s}'", .{try self.joinSegs(segs)});
                     }
                 }
@@ -962,66 +913,33 @@ const Rewriter = struct {
         method_name: []const u8,
         args: []const *ast.Expr,
     ) anyerror!void {
-        const pkg_id = self.imports().aliases.get(segs[0]).?;
-        const pkg = &self.packages[pkg_id];
-        const rest = segs[1..];
-        if (rest.len == 0) {
-            const d = pkg.decls.get(method_name) orelse {
-                return self.fail(expr.loc, "unknown declaration '{s}' in package '{s}'", .{ method_name, pkg.full_path });
+        if (segs.len == 1) {
+            const d = self.lookupImportDecl(segs[0], method_name) orelse {
+                const joined = try std.fmt.allocPrint(self.arena, "{s}.{s}", .{ segs[0], method_name });
+                return self.fail(expr.loc, "unknown declaration '{s}'", .{joined});
             };
             if (d.kind != .function) {
-                return self.fail(expr.loc, "declaration '{s}' in package '{s}' is not callable", .{ method_name, pkg.full_path });
+                const joined = try std.fmt.allocPrint(self.arena, "{s}.{s}", .{ segs[0], method_name });
+                return self.fail(expr.loc, "declaration '{s}' is not callable", .{joined});
             }
             try self.checkQualifiedVisible(d, expr.loc, "function");
             for (args) |arg| try self.rewriteExpr(@constCast(arg));
             expr.kind = .{ .call = .{ .callee = d.mangled, .args = args } };
             return;
         }
-        if (rest.len == 1) {
-            const key = try declKey(self.arena, rest[0], method_name);
-            if (pkg.file_decls.get(key)) |d| {
-                if (d.kind != .function) {
-                    return self.fail(expr.loc, "declaration '{s}' in package '{s}' is not callable", .{ method_name, pkg.full_path });
-                }
-                try self.checkQualifiedVisible(d, expr.loc, "function");
+        if (segs.len == 2) {
+            const d = self.lookupImportDecl(segs[0], segs[1]) orelse {
+                const joined = try std.fmt.allocPrint(self.arena, "{s}.{s}", .{ segs[0], segs[1] });
+                return self.fail(expr.loc, "unknown declaration '{s}'", .{joined});
+            };
+            if (d.kind == .struct_decl or d.kind == .enum_decl or d.kind == .union_decl or d.kind == .interface) {
+                try self.checkQualifiedVisible(d, expr.loc, "type");
+                expr.kind.method_call.receiver.kind = .{ .ident = d.mangled };
                 for (args) |arg| try self.rewriteExpr(@constCast(arg));
-                expr.kind = .{ .call = .{ .callee = d.mangled, .args = args } };
                 return;
             }
-            if (pkg.decls.get(rest[0])) |d| {
-                if (d.kind == .struct_decl or d.kind == .enum_decl or d.kind == .union_decl or d.kind == .interface) {
-                    try self.checkQualifiedVisible(d, expr.loc, "type");
-                    expr.kind.method_call.receiver.kind = .{ .ident = d.mangled };
-                    for (args) |arg| try self.rewriteExpr(@constCast(arg));
-                    return;
-                }
-            }
-            return self.fail(expr.loc, "unknown declaration '{s}' in package '{s}'", .{ try self.joinSegs(segs), pkg.full_path });
+            return self.fail(expr.loc, "unknown declaration '{s}.{s}'", .{ try self.joinSegs(segs), method_name });
         }
-        if (rest.len == 2) {
-            const key = try declKey(self.arena, rest[0], rest[1]);
-            if (pkg.file_decls.get(key)) |d| {
-                if (d.kind == .struct_decl or d.kind == .enum_decl or d.kind == .union_decl or d.kind == .interface) {
-                    try self.checkQualifiedVisible(d, expr.loc, "type");
-                    expr.kind.method_call.receiver.kind = .{ .ident = d.mangled };
-                    for (args) |arg| try self.rewriteExpr(@constCast(arg));
-                    return;
-                }
-            }
-            if (pkg.decls.get(rest[0])) |d| {
-                if (d.kind == .struct_decl or d.kind == .enum_decl or d.kind == .union_decl or d.kind == .interface) {
-                    try self.checkQualifiedVisible(d, expr.loc, "type");
-                    const base_expr = try self.arena.create(ast.Expr);
-                    base_expr.* = .{ .loc = expr.loc, .kind = .{ .ident = d.mangled } };
-                    const recv_expr = try self.arena.create(ast.Expr);
-                    recv_expr.* = .{ .loc = expr.loc, .kind = .{ .field = .{ .base = base_expr, .name = rest[1] } } };
-                    expr.kind.method_call.receiver = recv_expr;
-                    for (args) |arg| try self.rewriteExpr(@constCast(arg));
-                    return;
-                }
-            }
-            return self.fail(expr.loc, "unknown declaration '{s}' in package '{s}'", .{ try self.joinSegs(segs), pkg.full_path });
-        }
-        return self.fail(expr.loc, "unknown declaration '{s}' in package '{s}'", .{ try self.joinSegs(segs), pkg.full_path });
+        return self.fail(expr.loc, "unknown declaration '{s}.{s}'", .{ try self.joinSegs(segs), method_name });
     }
 };

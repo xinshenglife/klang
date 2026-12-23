@@ -24,12 +24,21 @@ pub const FmtMode = enum { print, diff, write };
 
 pub const OptimizeMode = enum { debug, release_safe, release_fast, release_small };
 
+pub const TestOptions = struct {
+    enabled: bool = false,
+    list: bool = false,
+    filter: ?[]const u8 = null,
+    run_name: ?[]const u8 = null,
+    verbose: bool = false,
+};
+
 pub const BuildOptions = struct {
     target: ?[]const u8 = null,
     optimize: OptimizeMode = .debug,
     optimize_explicit: bool = false,
     lto: bool = false,
     link_libs: []const []const u8 = &.{},
+    test_opts: TestOptions = .{},
 };
 
 const ResolvedTarget = struct {
@@ -135,7 +144,7 @@ const SourceFile = struct {
     name: []const u8,
     source: []const u8,
     module_id: u32 = 0,
-    rel_dir: ?[]const u8 = null,
+    rel_path: ?[]const u8 = null,
 };
 
 const ParsedModule = struct {
@@ -170,7 +179,7 @@ fn parseModule(
             .name = file.name,
             .source = file.source,
             .module_id = file.module_id,
-            .rel_dir = file.rel_dir,
+            .rel_path = file.rel_path,
         };
     }
     const merged = (try packages.prepare(arena, stderr, modules, pkg_files, programs)) orelse return null;
@@ -263,8 +272,8 @@ fn targetPtrBits(resolved: ?ResolvedTarget) u8 {
     return @bitSizeOf(usize);
 }
 
-fn compileParsed(arena: std.mem.Allocator, stderr: *Io.Writer, parsed: *const ParsedModule, require_main: bool, lto: bool, windows: bool, ptr_bits: u8, restricted: bool, coro_asm: u8, runtime_asm: u8) !?[]const u8 {
-    var s = sema.Sema{ .allocator = arena, .require_main = require_main };
+fn compileParsed(arena: std.mem.Allocator, stderr: *Io.Writer, parsed: *const ParsedModule, require_main: bool, lto: bool, windows: bool, ptr_bits: u8, restricted: bool, coro_asm: u8, runtime_asm: u8, test_opts: TestOptions) !?[]const u8 {
+    var s = sema.Sema{ .allocator = arena, .require_main = require_main, .test_mode = test_opts.enabled };
     s.check(&parsed.program) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Semantic => {
@@ -274,7 +283,7 @@ fn compileParsed(arena: std.mem.Allocator, stderr: *Io.Writer, parsed: *const Pa
             return null;
         },
     };
-    return codegen.emit(arena, &s.checked, &parsed.program, parsed.file_names[0], lto, windows, ptr_bits, parsed.file_names, restricted, coro_asm, runtime_asm) catch |err| switch (err) {
+    return codegen.emit(arena, &s.checked, &parsed.program, parsed.file_names[0], lto, windows, ptr_bits, parsed.file_names, restricted, coro_asm, runtime_asm, .{ .enabled = test_opts.enabled, .filter = test_opts.filter, .run_name = test_opts.run_name, .verbose = test_opts.verbose }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.UnsupportedTarget => {
             try stderr.print("module: error: threading/async/sync features are not supported on wasm32/freestanding targets\n", .{});
@@ -331,7 +340,8 @@ fn loadSourceFiles(
             try stderr.print("error: cannot read '{s}': file not found\n", .{path});
             return null;
         };
-        files[i] = .{ .name = try normalizeSlashes(arena, path), .source = source };
+        const rel = try normalizeSlashes(arena, path);
+        files[i] = .{ .name = rel, .source = source, .rel_path = rel };
     }
     return files;
 }
@@ -390,6 +400,18 @@ fn computeBuildFingerprint(
     sha.update(optimizeName(options.optimize));
     sha.update("\n");
     sha.update(if (options.lto) "lto=1\n" else "lto=0\n");
+    sha.update(if (options.test_opts.enabled) "test=1\n" else "test=0\n");
+    if (options.test_opts.filter) |f| {
+        sha.update("test-filter:");
+        sha.update(f);
+        sha.update("\n");
+    }
+    if (options.test_opts.run_name) |r| {
+        sha.update("test-run:");
+        sha.update(r);
+        sha.update("\n");
+    }
+    sha.update(if (options.test_opts.verbose) "test-verbose=1\n" else "test-verbose=0\n");
     if (resolved_target) |rt| {
         sha.update("target=");
         sha.update(rt.zig_target);
@@ -476,7 +498,7 @@ fn compileAndLink(
     }
 
     const parsed = (try parseModule(arena, stderr, files, modules)) orelse return error.Reported;
-    const ir = (try compileParsed(arena, stderr, &parsed, true, options.lto, targetIsWindows(resolved_target), targetPtrBits(resolved_target), targetRestricted(resolved_target), targetCoroAsm(resolved_target), targetRuntimeAsm(resolved_target))) orelse return error.Reported;
+    const ir = (try compileParsed(arena, stderr, &parsed, !options.test_opts.enabled, options.lto, targetIsWindows(resolved_target), targetPtrBits(resolved_target), targetRestricted(resolved_target), targetCoroAsm(resolved_target), targetRuntimeAsm(resolved_target), options.test_opts)) orelse return error.Reported;
 
     cwd_dir.createDirPath(io, out_dir) catch |err| {
         try stderr.print("error: cannot create output directory '{s}': {s}\n", .{ out_dir, @errorName(err) });
@@ -555,7 +577,7 @@ fn compileLibrary(
     if (try cacheHit(io, cwd_dir, arena, cache_rel, fingerprint, artifacts)) return;
 
     const parsed = (try parseModule(arena, stderr, files, modules)) orelse return error.Reported;
-    const ir = (try compileParsed(arena, stderr, &parsed, false, options.lto, targetIsWindows(resolved_target), targetPtrBits(resolved_target), targetRestricted(resolved_target), targetCoroAsm(resolved_target), targetRuntimeAsm(resolved_target))) orelse return error.Reported;
+    const ir = (try compileParsed(arena, stderr, &parsed, false, options.lto, targetIsWindows(resolved_target), targetPtrBits(resolved_target), targetRestricted(resolved_target), targetCoroAsm(resolved_target), targetRuntimeAsm(resolved_target), .{})) orelse return error.Reported;
 
     cwd_dir.createDirPath(io, out_dir) catch |err| {
         try stderr.print("error: cannot create output directory '{s}': {s}\n", .{ out_dir, @errorName(err) });
@@ -1007,22 +1029,10 @@ fn resolveManifestRanges(
         });
     }
     if (!changed) return manifest;
-    var aliases: std.ArrayList(mod.Alias) = .empty;
-    for (manifest.aliases) |al| {
-        var new_version = al.version;
-        for (manifest.requires, 0..) |req, ri| {
-            if (std.mem.eql(u8, req.module, al.module) and std.mem.eql(u8, req.version, al.version)) {
-                new_version = requires.items[ri].version;
-                break;
-            }
-        }
-        try aliases.append(arena, .{ .name = al.name, .module = al.module, .version = new_version });
-    }
     return .{
         .module_path = manifest.module_path,
         .version = manifest.version,
         .requires = try requires.toOwnedSlice(arena),
-        .aliases = try aliases.toOwnedSlice(arena),
     };
 }
 
@@ -1063,7 +1073,6 @@ fn prepareDependenciesInner(
         .path = manifest.module_path,
         .version = manifest.version,
         .requires = manifest.requires,
-        .aliases = manifest.aliases,
     });
     var module_map: std.StringHashMapUnmanaged(u32) = .empty;
     try module_map.put(arena, try std.fmt.allocPrint(arena, "{s}@{s}", .{ manifest.module_path, manifest.version }), 0);
@@ -1128,7 +1137,6 @@ fn prepareDependenciesInner(
             .path = dep_manifest.module_path,
             .version = dep_manifest.version,
             .requires = resolved_dep_requires,
-            .aliases = dep_manifest.aliases,
         });
         for (resolved_dep_requires) |req| {
             try queue.append(arena, .{ .module = req.module, .version = req.version, .git_url = req.git_url, .git_ref = req.git_ref });
@@ -1137,11 +1145,7 @@ fn prepareDependenciesInner(
         var hash_entries: std.ArrayList(lock_mod.FileEntry) = .empty;
         try hash_entries.append(arena, .{ .rel_path = "klang.mod", .content = dep_manifest_source });
 
-        var src_dir_opt = dir.openDir(io, "src", .{ .iterate = true }) catch null;
-        const has_src = src_dir_opt != null;
-        const walk_root = if (src_dir_opt) |*sd| sd else &dir;
-        defer if (src_dir_opt) |*sd| sd.close(io);
-        var walker = try walk_root.walk(arena);
+        var walker = try dir.walk(arena);
         defer walker.deinit();
         while (true) {
             const maybe_entry = walker.next(io) catch |err| {
@@ -1155,7 +1159,7 @@ fn prepareDependenciesInner(
             if (!std.mem.endsWith(u8, entry.path, ".klang")) continue;
             if (std.mem.endsWith(u8, entry.path, "_test.klang")) continue;
             const rel = try normalizeSlashes(arena, entry.path);
-            const source = walk_root.readFileAlloc(io, entry.path, arena, .limited(max_file_bytes)) catch |err| {
+            const source = dir.readFileAlloc(io, entry.path, arena, .limited(max_file_bytes)) catch |err| {
                 try stderr.print("error: cannot read package '{s}@{s}' file '{s}': {s}\n", .{ item.module, item.version, rel, @errorName(err) });
                 return null;
             };
@@ -1164,10 +1168,9 @@ fn prepareDependenciesInner(
                 .name = display,
                 .source = source,
                 .module_id = mod_id,
-                .rel_dir = dirOf(rel),
+                .rel_path = rel,
             });
-            const hash_rel = if (has_src) try std.fmt.allocPrint(arena, "src/{s}", .{rel}) else rel;
-            try hash_entries.append(arena, .{ .rel_path = hash_rel, .content = source });
+            try hash_entries.append(arena, .{ .rel_path = rel, .content = source });
         }
         sortFileEntries(hash_entries.items);
         const hash = try lock_mod.hashFiles(arena, hash_entries.items);
@@ -1550,7 +1553,7 @@ pub fn vet(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, stderr: *Io.Wri
     const sources = (try loadBuildSources(arena, io, cwd_dir, stderr)) orelse return 1;
     const files = try appendExternalFiles(arena, sources.files, deps.files);
     const parsed = (try parseModule(arena, stderr, files, deps.modules)) orelse return 1;
-    _ = (try compileParsed(arena, stderr, &parsed, !sources.is_library, false, builtin.os.tag == .windows, @bitSizeOf(usize), false, targetCoroAsm(null), targetRuntimeAsm(null))) orelse return 1;
+    _ = (try compileParsed(arena, stderr, &parsed, !sources.is_library, false, builtin.os.tag == .windows, @bitSizeOf(usize), false, targetCoroAsm(null), targetRuntimeAsm(null), .{})) orelse return 1;
     return 0;
 }
 
@@ -1568,9 +1571,6 @@ pub fn listDependencies(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, st
         } else {
             try stdout.print("require {s} {s}\n", .{ req.module, req.version });
         }
-    }
-    for (manifest.aliases) |a| {
-        try stdout.print("alias {s} = {s} {s}\n", .{ a.name, a.module, a.version });
     }
     return 0;
 }
@@ -1881,10 +1881,7 @@ pub fn doc(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, stderr: *Io.Wri
             };
             defer dir.close(io);
             var files: std.ArrayList([]const u8) = .empty;
-            var src_dir_opt = dir.openDir(io, "src", .{ .iterate = true }) catch null;
-            const walk_root = if (src_dir_opt) |*sd| sd else &dir;
-            defer if (src_dir_opt) |*sd| sd.close(io);
-            var walker = walk_root.walk(arena) catch |err| {
+            var walker = dir.walk(arena) catch |err| {
                 try stderr.print("error: cannot walk package '{s}@{s}': {s}\n", .{ req.module, req.version, @errorName(err) });
                 return 1;
             };
@@ -1901,7 +1898,7 @@ pub fn doc(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, stderr: *Io.Wri
             sortStrings(files.items);
             try stdout.print("package {s}\n\n", .{name});
             for (files.items) |rel| {
-                const source = walk_root.readFileAlloc(io, rel, arena, .limited(max_file_bytes)) catch |err| {
+                const source = dir.readFileAlloc(io, rel, arena, .limited(max_file_bytes)) catch |err| {
                     try stderr.print("error: cannot read package '{s}@{s}' file '{s}': {s}\n", .{ req.module, req.version, rel, @errorName(err) });
                     return 1;
                 };
@@ -1971,18 +1968,10 @@ fn collectTidySourceFiles(arena: std.mem.Allocator, io: Io, cwd_dir: Io.Dir, std
     return list;
 }
 
-fn importFirstSegment(path: []const u8) []const u8 {
-    if (std.mem.indexOfScalar(u8, path, '/')) |idx| return path[0..idx];
-    return path;
-}
-
-fn importUsesRequire(path: []const u8, req: mod.Require) bool {
-    if (req.alias) |a| {
-        if (std.mem.eql(u8, importFirstSegment(path), a)) return true;
-    }
-    if (std.mem.eql(u8, path, req.module)) return true;
-    if (std.mem.startsWith(u8, path, req.module) and path.len > req.module.len and path[req.module.len] == '/') return true;
-    return false;
+fn importUsesRequire(imp: ast.ImportDecl, req: mod.Require) bool {
+    if (imp.is_self) return false;
+    if (req.alias) |a| return std.mem.eql(u8, imp.module, a);
+    return std.mem.eql(u8, imp.module, req.module);
 }
 
 pub fn modTidy(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, stderr: *Io.Writer, klang_path: []const u8) !u8 {
@@ -1995,8 +1984,6 @@ pub fn modTidy(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, stderr: *Io
     const paths = (try collectTidySourceFiles(arena, io, cwd_dir, stderr)) orelse return 1;
     const used_reqs = try arena.alloc(bool, manifest.requires.len);
     @memset(used_reqs, false);
-    const used_aliases = try arena.alloc(bool, manifest.aliases.len);
-    @memset(used_aliases, false);
     for (paths.items) |path| {
         const source = (try readFile(io, cwd_dir, path, arena)) orelse {
             try stderr.print("error: cannot read '{s}': file not found\n", .{path});
@@ -2013,11 +2000,7 @@ pub fn modTidy(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, stderr: *Io
         };
         for (program.imports) |imp| {
             for (manifest.requires, 0..) |req, ri| {
-                if (importUsesRequire(imp.path, req)) used_reqs[ri] = true;
-            }
-            const first = importFirstSegment(imp.path);
-            for (manifest.aliases, 0..) |al, ai| {
-                if (std.mem.eql(u8, first, al.name)) used_aliases[ai] = true;
+                if (importUsesRequire(imp, req)) used_reqs[ri] = true;
             }
         }
     }
@@ -2025,23 +2008,10 @@ pub fn modTidy(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, stderr: *Io
     for (manifest.requires, 0..) |req, ri| {
         if (used_reqs[ri]) try kept_requires.append(arena, req);
     }
-    var kept_aliases: std.ArrayList(mod.Alias) = .empty;
-    for (manifest.aliases, 0..) |al, ai| {
-        if (!used_aliases[ai]) continue;
-        var target_kept = false;
-        for (kept_requires.items) |req| {
-            if (std.mem.eql(u8, req.module, al.module) and std.mem.eql(u8, req.version, al.version)) {
-                target_kept = true;
-                break;
-            }
-        }
-        if (target_kept) try kept_aliases.append(arena, al);
-    }
     const new_manifest = mod.Manifest{
         .module_path = manifest.module_path,
         .version = manifest.version,
         .requires = kept_requires.items,
-        .aliases = kept_aliases.items,
     };
     const resolved_manifest = (try resolveManifestRanges(arena, io, stderr, new_manifest)) orelse return 1;
     const rendered = try mod.render(arena, resolved_manifest);
@@ -2143,11 +2113,17 @@ pub fn getPackage(
             try stderr.print("error: alias '{s}' must differ from module path last segment\n", .{a});
             return 1;
         }
+        if (std.mem.eql(u8, a, "self")) {
+            try stderr.writeAll("error: module alias cannot be 'self'\n");
+            return 1;
+        }
+        if (mod.isKlangKeyword(a)) {
+            try stderr.writeAll("error: module alias cannot be a keyword\n");
+            return 1;
+        }
     }
     var requires: std.ArrayList(mod.Require) = .empty;
     try requires.appendSlice(arena, manifest.requires);
-    var aliases: std.ArrayList(mod.Alias) = .empty;
-    try aliases.appendSlice(arena, manifest.aliases);
     var found_same = false;
     for (manifest.requires) |req| {
         if (std.mem.eql(u8, req.module, module) and std.mem.eql(u8, req.version, pkg_version)) {
@@ -2166,20 +2142,25 @@ pub fn getPackage(
         }
     }
     if (!found_same) {
+        var module_seen = false;
+        for (manifest.requires) |req| {
+            if (std.mem.eql(u8, req.module, module)) module_seen = true;
+        }
         if (alias) |a| {
-            for (aliases.items) |al| {
-                if (std.mem.eql(u8, al.name, a)) {
-                    try stderr.print("error: duplicate alias name '{s}'\n", .{a});
-                    return 1;
+            if (!module_seen) {
+                try stderr.print("error: first require for module '{s}' must not use 'as alias'\n", .{module});
+                return 1;
+            }
+            for (manifest.requires) |req| {
+                if (req.alias) |existing| {
+                    if (std.mem.eql(u8, existing, a)) {
+                        try stderr.print("error: duplicate alias name '{s}'\n", .{a});
+                        return 1;
+                    }
                 }
             }
             try requires.append(arena, .{ .module = module, .version = pkg_version, .alias = a });
-            try aliases.append(arena, .{ .name = a, .module = module, .version = pkg_version });
         } else {
-            var module_seen = false;
-            for (manifest.requires) |req| {
-                if (std.mem.eql(u8, req.module, module)) module_seen = true;
-            }
             if (module_seen) {
                 try stderr.print("error: second require for module '{s}' must use 'as alias'\n", .{module});
                 return 1;
@@ -2191,7 +2172,6 @@ pub fn getPackage(
         .module_path = manifest.module_path,
         .version = manifest.version,
         .requires = requires.items,
-        .aliases = aliases.items,
     };
     const rendered = try mod.render(arena, new_manifest);
     var check_mp = mod.Parser{ .allocator = arena };
@@ -2255,6 +2235,18 @@ fn sourceHasMain(arena: std.mem.Allocator, source: []const u8) bool {
     return false;
 }
 
+const DiscoveredTest = struct {
+    name: []const u8,
+    file: []const u8,
+    loc: ast.Loc,
+};
+
+fn testMatchesOptions(name: []const u8, opts: TestOptions) bool {
+    if (opts.run_name) |rn| return std.mem.eql(u8, name, rn);
+    if (opts.filter) |f| return std.mem.indexOf(u8, name, f) != null;
+    return true;
+}
+
 pub fn runTests(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, stderr: *Io.Writer, klang_path: []const u8, options: BuildOptions) !u8 {
     const cwd_dir = Io.Dir.cwd();
     const manifest = loadManifest(arena, io, cwd_dir, stderr) catch |err| switch (err) {
@@ -2269,7 +2261,7 @@ pub fn runTests(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, stderr: *I
     };
     defer walk_dir.close(io);
 
-    var test_files: std.ArrayList([]const u8) = .empty;
+    var project_files: std.ArrayList([]const u8) = .empty;
     var walker = walk_dir.walk(arena) catch |err| {
         try stderr.print("error: cannot walk project directory: {s}\n", .{@errorName(err)});
         return 1;
@@ -2284,57 +2276,72 @@ pub fn runTests(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, stderr: *I
         if (entry.kind != .file) continue;
         const path = entry.path;
         if (isBuildOutputDir(path)) continue;
-        const base = std.fs.path.basename(path);
-        if (!std.mem.endsWith(u8, base, ".klang")) continue;
-        const is_test_name = std.mem.endsWith(u8, base, "_test.klang");
-        const is_test_dir = pathStartsWithDir(path, "test");
-        if (!is_test_name and !is_test_dir) continue;
-        try test_files.append(arena, try arena.dupe(u8, path));
+        if (!std.mem.endsWith(u8, path, ".klang")) continue;
+        const rel = try normalizeSlashes(arena, path);
+        if (std.mem.eql(u8, rel, "build.klang")) continue;
+        try project_files.append(arena, rel);
     }
-    sortStrings(test_files.items);
+    sortStrings(project_files.items);
 
-    if (test_files.items.len == 0) {
-        try stdout.writeAll("no test files found\n");
+    var discovered: std.ArrayList(DiscoveredTest) = .empty;
+    for (project_files.items) |rel| {
+        const source = (try readFile(io, cwd_dir, rel, arena)) orelse {
+            try stderr.print("error: cannot read '{s}': file not found\n", .{rel});
+            return 1;
+        };
+        var p = parser.Parser.init(arena, source);
+        const program = p.parse() catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Syntax => {
+                const d = p.diagnostic.?;
+                try stderr.print("{s}:{d}:{d}: error: {s}\n", .{ rel, d.line, d.col, d.message });
+                return 1;
+            },
+        };
+        for (program.tests) |td| {
+            for (discovered.items) |prev| {
+                if (std.mem.eql(u8, prev.name, td.name)) {
+                    try stderr.print("{s}:{d}:{d}: error: duplicate test name '{s}'\n", .{ rel, td.loc.line, td.loc.col, td.name });
+                    return 1;
+                }
+            }
+            try discovered.append(arena, .{ .name = td.name, .file = rel, .loc = td.loc });
+        }
+    }
+
+    var selected: std.ArrayList(DiscoveredTest) = .empty;
+    for (discovered.items) |dt| {
+        if (testMatchesOptions(dt.name, options.test_opts)) try selected.append(arena, dt);
+    }
+    if (options.test_opts.list) {
+        for (selected.items) |dt| try stdout.print("test \"{s}\"\n", .{dt.name});
+        return 0;
+    }
+    if (options.test_opts.run_name != null and selected.items.len == 0) {
+        try stderr.print("error: test '{s}' not found\n", .{options.test_opts.run_name.?});
+        return 1;
+    }
+    if (selected.items.len == 0) {
+        try stdout.writeAll("no tests found\n");
         return 0;
     }
 
-    const root_paths = (try collectRootModuleFiles(arena, io, cwd_dir, stderr)) orelse return 1;
-    var failed = false;
-    for (test_files.items, 0..) |path, idx| {
-        const display = try normalizeSlashes(arena, path);
-        var module_paths: std.ArrayList([]const u8) = .empty;
-        for (root_paths.items) |root_path| {
-            if (std.mem.eql(u8, root_path, "main.klang")) continue;
-            const root_source = (try readFile(io, cwd_dir, root_path, arena)) orelse continue;
-            if (sourceHasMain(arena, root_source)) continue;
-            try module_paths.append(arena, root_path);
-        }
-        try module_paths.append(arena, path);
-        const root_files = (try loadSourceFiles(arena, io, cwd_dir, stderr, module_paths.items)) orelse {
-            try stdout.print("FAIL {s}\n", .{display});
-            failed = true;
-            continue;
-        };
-        const files = try appendExternalFiles(arena, root_files, deps.files);
-        const base_name = try std.fmt.allocPrint(arena, "test_{d}", .{idx});
-        const artifacts = compileAndLink(arena, io, cwd_dir, stderr, files, deps.modules, base_name, options) catch |err| switch (err) {
-            error.Reported => {
-                try stdout.print("FAIL {s}\n", .{display});
-                failed = true;
-                continue;
-            },
-            else => return err,
-        };
-        const maybe_code = try runExecutable(io, cwd_dir, artifacts.exe_abs);
-        const ok = if (maybe_code) |code| code == 0 else false;
-        if (ok) {
-            try stdout.print("ok {s}\n", .{display});
-        } else {
-            try stdout.print("FAIL {s}\n", .{display});
-            failed = true;
-        }
-    }
-    return if (failed) 1 else 0;
+    const root_files = (try loadSourceFiles(arena, io, cwd_dir, stderr, project_files.items)) orelse return 1;
+    const files = try appendExternalFiles(arena, root_files, deps.files);
+    var test_options = options;
+    test_options.test_opts = .{
+        .enabled = true,
+        .list = options.test_opts.list,
+        .filter = options.test_opts.filter,
+        .run_name = options.test_opts.run_name,
+        .verbose = options.test_opts.verbose,
+    };
+    const artifacts = compileAndLink(arena, io, cwd_dir, stderr, files, deps.modules, "test_runner", test_options) catch |err| switch (err) {
+        error.Reported => return 1,
+        else => return err,
+    };
+    const maybe_code = try runExecutable(io, cwd_dir, artifacts.exe_abs);
+    return if (maybe_code) |code| (if (code == 0) @as(u8, 0) else @as(u8, 1)) else 1;
 }
 
 fn collectKlangFiles(

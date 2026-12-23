@@ -49,8 +49,8 @@
 
 - **值绑定**：`var name: T = expr` 与 `const name: T = expr`，必须显式写类型。
 - **类型声明**：顶层 `const Name = struct/error/interface/...`，不是值绑定。
-- **模块**：项目根目录全部非测试 `.klang` 文件组成的编译单元。
-- **子包**：项目根目录下除 `test/`、构建产物目录外的子目录。
+- **模块**：项目根目录（含子目录）全部非测试 `.klang` 文件组成的编译单元；目录只是文件路径组成部分，不再单独构成子包。
+- **文件**：模块内的导入单位，通过 `from <模块> import <文件路径> as <文件别名>` 显式导入。
 - **接口值**：`Interface.from(T, value)` 产生的 `{ptr data, ptr vtable}` 运行时值。
 
 ---
@@ -141,7 +141,7 @@
   field_decl  = [ "pub" ] IDENT ":" type_expr ","? ;
   iface_item  = fn_signature | "type" IDENT ;
   ```
-- **静态语义**：顶层声明在同一模块共享命名空间，重名报错；`import` 只能出现在顶层；`pub` 修饰声明对模块内其他文件与子包可见；非 `pub` 仅定义文件可见。
+- **静态语义**：每个文件拥有独立顶层命名空间，同文件内重名报错、不同文件允许同名 `pub` 声明；`from`-import 只能出现在顶层且每行一条；`pub` 修饰声明仅对显式 import 了该文件的代码可见，经 `文件别名.<声明>` 访问；非 `pub` 仅定义文件可见。
 - **动态语义**：无
 - **ABI/降级**：顶层函数生成模块级 LLVM 函数；`pub` 不改变内部 klang ABI，`extern` 不生成隐藏 env 参数。
 - **诊断**：
@@ -477,16 +477,17 @@
 
 - **级别**：必须
 - **语法**：`[ "pub" ]` 可修饰顶层 `fn`、`const` 类型声明、`interface`、结构体 `extern` 声明、结构体字段与静态方法。
-- **静态语义**：同一模块内 `pub` 顶层声明自动可见，不需要 `import`；非 `pub` 顶层声明仅在定义文件内可见；同一子包内跨文件访问遵循同样的 `pub` 规则；跨包访问必须使用 `别名.<文件>.<声明>` 且声明必须 `pub`；非 `pub` 字段/方法在定义文件外访问报错；模块内顶层声明共享命名空间且重名报错。
+- **静态语义**：同模块与跨模块一致：文件必须显式 `from <模块> import <文件> as <文件别名>` 才能访问目标文件的 `pub` 声明，并经 `文件别名.<声明>` 访问；非 `pub` 顶层声明仅在定义文件内可见，import 也看不到；非 `pub` 字段/方法在定义文件外访问报错；不同文件允许同名 `pub` 声明，同一文件内重名报错；文件别名不能重复、不能与同模块任一 `pub` 顶层声明同名、不能是关键字或 `self`。
 - **动态语义**：无
 - **ABI/降级**：`pub` 不改变 ABI；`extern` 声明按 C ABI 导出/导入，见 R-ABI-004。
 - **诊断**：
-  - `private function '<name>' is not accessible from this file`：跨文件访问非 `pub` 函数。
-  - `field '<name>' of struct '<S>' is private`：访问非 `pub` 字段。
-  - `private declaration '<name>' is not accessible from package`：跨包访问非 `pub` 声明。
+  - `function '<name>' is private to its file` / `type '<name>' is private to its file`：访问导入文件非 `pub` 声明。
+  - `field '<name>' of struct '<S>' is private to its file`：访问非 `pub` 字段。
+  - `import alias '<alias>' is already used`：文件别名重复。
+  - `import alias '<alias>' conflicts with pub declaration in <file>`：文件别名与同模块 `pub` 声明同名。
 - **验收**：
-  - 正向：`e2e: same module pub auto visibility`（待新增）。
-  - 负向：`e2e: private declaration cross-file access rejected`（待新增）。
+  - 正向：`e2e: same-module explicit from-import and alias constraints`。
+  - 负向：`e2e: build errors for subpackage private declarations`。
 - **实现**：`src/sema.zig`、`src/packages.zig`
 - **状态**：冻结
 
@@ -533,7 +534,7 @@
   static_method = [ "pub" ] "fn" IDENT "." IDENT "(" param_list ")" [ "where_clause" ] [ type_expr ] block ;
   comptime_static_method = [ "pub" ] "comptime" "fn" IDENT "." IDENT "(" param_list ")" [ type_expr ] block ;
   ```
-- **静态语义**：`fn Type.name(...)` 声明静态方法，以 `Type.name(args...)` 或跨包 `alias.file.Type.name(args...)` 调用；类型可为当前文件、子包或导入包的类型或泛型结构体名；跨包调用要求方法 `pub`；静态方法可带 `comptime` 参数成为泛型静态方法，支持显式类型实参与类型推断；泛型结构体静态方法必须带 `comptime` 参数；`comptime fn Type.name(...)` 只能在 comptime 上下文调用，运行期调用报错；未知静态方法报错。
+- **静态语义**：`fn Type.name(...)` 声明静态方法，以 `Type.name(args...)` 或跨文件 `alias.Type.name(args...)` 调用；类型可为当前文件或其他（同模块/跨模块）文件的类型或泛型结构体名；跨文件调用要求方法 `pub` 且类型已显式 import；静态方法可带 `comptime` 参数成为泛型静态方法，支持显式类型实参与类型推断；泛型结构体静态方法必须带 `comptime` 参数；`comptime fn Type.name(...)` 只能在 comptime 上下文调用，运行期调用报错；未知静态方法报错。
 - **动态语义**：普通静态方法按普通函数调用；comptime 静态方法在语义分析阶段求值，不生成运行时函数。
 - **ABI/降级**：普通静态方法符号为 `Type.name` 对应的内部函数符号，带隐藏 `ptr %env`；comptime 静态方法不生成 IR。
 - **诊断**：
@@ -1376,33 +1377,36 @@
   ```ebnf
   klang_mod = { line } ; (* 语法见 R-PKG-001 *)
   ```
-- **静态语义**：项目根目录即模块根，无 `src/` 强制目录；`main.klang` 存在 → 构建可执行文件；`lib.klang` 存在 → 构建库，可与 `main.klang` 共存；可执行产物名默认取模块路径最后一段；测试文件为 `*_test.klang` 或 `test/` 目录下 `.klang`（排除根目录同名非测试语义）；同一模块非测试 `.klang` 文件合并为同一模块；`build.klang` 不属于模块源文件；产物目录固定为 `.klang/out/`，可执行项目生成 `<name>.ll`、`<name>.obj`、`<name>.exe`（非 Windows 无 `.exe`）；仅含 `lib.klang` 且无 `main.klang` 时生成 `<name>.ll`、`<name>.obj` 与静态库 `<name>.lib`（Windows）或 `<name>.a`（其他平台），不要求 `main` 函数，`klang run` 仍要求 `main.klang`。
-- **动态语义**：`klang test` 将每个测试文件按独立 klang 程序编译运行，退出码 0 即通过，任一失败使整体非零退出；`klang run` 构建并运行项目可执行文件。
+- **静态语义**：项目根目录即模块根，无 `src/` 强制目录；`main.klang` 存在 → 构建可执行文件；`lib.klang` 存在 → 构建库，可与 `main.klang` 共存；可执行产物名默认取模块路径最后一段；测试发现来源为 `*_test.klang`、`test/` 目录下任意 `.klang` 与任意源码文件内嵌的顶层 `test` 块；`klang build` 忽略 `test` 块、`*_test.klang` 与 `test/` 目录，不把它们编译进生产二进制；`klang test` 编译项目全部 `.klang`（排除构建产物目录与 `build.klang`）并运行其 `test` 块；同一模块全部 `.klang` 文件合并为同一模块；`build.klang` 不属于模块源文件；产物目录固定为 `.klang/out/`，可执行项目生成 `<name>.ll`、`<name>.obj`、`<name>.exe`（非 Windows 无 `.exe`）；仅含 `lib.klang` 且无 `main.klang` 时生成 `<name>.ll`、`<name>.obj` 与静态库 `<name>.lib`（Windows）或 `<name>.a`（其他平台），不要求 `main` 函数，`klang run` 仍要求 `main.klang`。
+- **动态语义**：`klang test` 以 R-TEST-001 的测试块运行器执行测试：按项目相对路径排序后按文件内声明顺序运行，`--filter`/`--run`/`--list`/`--verbose` 控制筛选与输出，任一测试失败时整体退出码非 0；`klang run` 构建并运行项目可执行文件。
 - **ABI/降级**：库产物导出 `pub extern fn` 的 C ABI 符号与 `pub fn` 的内部 klang ABI 符号（见 R-ABI-004），静态库归档使用 `zig ar rcs` 或等价工具。
 - **诊断**：
   - `klang.mod not found in current directory`：项目根缺少 `klang.mod`。
   - `main.klang not found in current directory`：`klang run` 缺少入口。
-  - `missing main function`：可执行项目缺少 `main`。
+  - `missing main function`：可执行项目缺少 `main`（测试模式忽略 `main`）。
 - **验收**：
   - 正向：`e2e: build library and executable in same project`（待新增）。
   - 负向：`e2e: run rejects missing main.klang`（既有断言）。
 - **实现**：`src/driver.zig`、`src/packages.zig`
 - **状态**：冻结
 
-### R-MOD-002 模块与子包可见性
+### R-MOD-002 模块与文件可见性
 
 - **级别**：必须
 - **语法**：无
-- **静态语义**：同一模块内 `pub` 顶层声明自动可见，不需要 `import`；非 `pub` 声明仅定义文件内可见；同模块顶层声明共享命名空间，重名报错；根目录下除 `test/`、构建产物目录与 `*_test.klang` 外的子目录各自为独立子包，子包有自己的可见性边界；子包不需要自己的 `klang.mod`，继承根模块路径；子包内同包 `pub` 声明跨文件可见、非 `pub` 仅文件内可见；子包可通过 `import "<根模块路径>"` 导入根包（别名取模块路径最后一段）访问根包 `pub` 声明，根包与子包相互引用不作为循环依赖；未知包、重复别名、根包导入根包、子包间循环依赖与跨包私有访问报错。
+- **静态语义**：项目根目录即模块根，全部非测试 `.klang` 文件（含子目录文件）属于同一模块；导入单位为文件而非目录，子目录仅作为文件路径的一部分，不再单独构成子包；同模块内也必须在文件顶部显式写 `from self import <file> as <alias>`；`pub` 顶层声明仅对显式 import 了该文件的文件可见，非 `pub` 声明仅定义文件内可见，import 后仍不可见；每个文件拥有独立顶层命名空间，不同文件允许同名 `pub` 声明（通过文件别名区分），同一文件内重名报错；文件别名必须显式书写且作用域为当前文件；文件路径相对模块根、可含 `/` 子目录、不含 `.klang` 扩展名；同模块内与跨模块均检测循环引用；根目录 `test/` 目录、构建产物目录与 `*_test.klang` 仍按 R-MOD-001 处理。
 - **动态语义**：无
-- **ABI/降级**：子包模块路径用于符号与类型身份限定；同模块多文件合并后统一生成模块化 IR。
+- **ABI/降级**：多文件模块中声明符号按文件身份改写内部名称避免冲突，`main` 保留原名；单文件编译保持原符号名；同模块多文件合并后统一生成模块化 IR。
 - **诊断**：
-  - `duplicate alias '<alias>'`：重复别名。
-  - `circular module dependency`：循环依赖。
-  - `package '<name>' not found`：未知包。
+  - `file '<file>.klang' not found in module '<module>'`：目标文件不存在。
+  - `file '<file>' cannot import itself`：文件导入自身。
+  - `import alias '<alias>' is already used`：同一文件重复文件别名。
+  - `import alias '<alias>' conflicts with pub declaration in <file>`：文件别名与同模块 `pub` 声明同名。
+  - `unknown declaration '<alias>.<name>'`：导入文件中不存在该声明。
+  - `circular import dependency: a.klang -> b.klang -> a.klang`：同模块文件循环。
 - **验收**：
-  - 正向：`e2e: subpackage import and visibility`（待新增）。
-  - 负向：`e2e: reject circular subpackage dependency`（既有断言）。
+  - 正向：`e2e: same-module explicit from-import and alias constraints`、`e2e: run subpackage imports and pub declarations`。
+  - 负向：`e2e: build errors for subpackage private declarations`、`e2e: same-module explicit from-import and alias constraints`。
 - **实现**：`src/packages.zig`、`src/driver.zig`
 - **状态**：冻结
 
@@ -1415,25 +1419,25 @@
   mod_line    = "module" module_path
               | "version" version
               | "require" require_entry
-              | "require" "(" { require_entry } ")"
-              | "alias" alias_entry
-              | "alias" "(" { alias_entry } ")" ;
+              | "require" "(" { require_entry } ")" ;
   require_entry = module_path version_range [ "as" IDENT ] [ "git" url [ "ref" ref ] ] ;
-  alias_entry = IDENT "=" module_path version_range ;
   version_range = "^" version | "~" version | ( ">=" | ">" | "<=" | "<" ) version
                 | version "." "x" | version "." version "." "x" | "*" | version ;
   ```
-- **静态语义**：`module` 是模块路径，全局唯一，必须与仓库地址一致；`version` 是本模块版本；`require` 列出直接依赖；同一模块第一次出现可用默认版本与完整模块路径导入，第二次及以后必须写 `as <alias>`；`alias` 显式声明别名到「模块路径 + 版本」映射；别名在项目内唯一，不得与模块路径最后一段冲突，且只能指向 `require` 中已出现的模块版本；行注释仅识别行首或空白后的 `//`，保留 URL 中的 `://`；未知指令、重复 `module`/`version`、非法模块路径/别名/版本格式均报错；`require` 支持单行与块形式；`git <url> [ref <ref>]` 指定 Git 源。
+- **静态语义**：`klang.mod` 只有 `module`、`version`、`require` 三种指令，无 `alias` 块（出现 `alias` 即报错）；`module` 是模块逻辑名，全局唯一，必须与仓库地址一致；`version` 是本模块版本；`require` 列出直接依赖；模块别名只在 `require` 行的 `as <alias>` 中定义，单一来源；同一模块第一次出现为默认版本且不得写 `as`，第二次及以后必须写 `as <alias>`，否则报错；模块别名在项目内唯一、不得与目标模块逻辑名最后一段冲突、不得是语言关键字或 `self`、只对当前项目有效不传播给依赖方；行注释仅识别行首或空白后的 `//`，保留 URL 中的 `://`；未知指令、重复 `module`/`version`、非法模块路径/别名/版本格式均报错；`require` 支持单行与块形式；`git <url> [ref <ref>]` 指定 Git 源。
 - **动态语义**：无
 - **ABI/降级**：无
 - **诊断**：
-  - `invalid module path in require`：模块路径非法。
-  - `duplicate alias in require entry`：同一 require 行重复 `as`。
-  - `alias '<name>' conflicts with module path last segment`：别名冲突。
-  - `unknown directive '<d>' in klang.mod`：未知指令。
+  - `'alias' blocks are not supported in klang.mod; use 'require <module> <version> as <alias>'`：出现已移除的 alias 块。
+  - `first require for a module must not use 'as alias'`：首次 require 写了 as。
+  - `second require for a module must use 'as alias'`：同模块后续 require 未写 as。
+  - `alias must differ from module path last segment`：模块别名与最后一段冲突。
+  - `duplicate alias name`：模块别名重复。
+  - `module alias cannot be a keyword` / `module alias cannot be 'self'`：非法模块别名。
+  - `unsupported klang.mod directive (supported: module, version, require)`：未知指令。
 - **验收**：
-  - 正向：`e2e: parse klang.mod block and single line forms`（待新增）。
-  - 负向：`e2e: reject alias conflicting with module path`（既有断言）。
+  - 正向：`parse klang.mod require module aliases`、`render klang.mod roundtrip`。
+  - 负向：`reject invalid klang.mod dependency declarations`、`e2e: same-module explicit from-import and alias constraints`。
 - **实现**：`src/mod.zig`
 - **状态**：冻结
 
@@ -1445,7 +1449,7 @@
   lock_file = "version" "1" { "module" module_path version } { "require" "(" { lock_entry } ")" } ;
   lock_entry = module_path version "h1:" hex_hash ;
   ```
-- **静态语义**：`klang.lock` 由工具链自动生成，不手写；记录模块路径、版本与依赖文件集合 SHA-256 哈希（`h1:` 前缀）；构建时校验哈希，不匹配即失败；锁文件提交到版本库；`klang get` 无参数校验本地缓存并重写锁文件；`klang.mod` 依赖变更后锁文件刷新。`klang_path` 默认 `~/.klang`，缓存目录 `${KLANG_PATH}/pkg/mod/<module>/<version>/`，每个版本独立目录互不覆盖；缓存源码根为版本目录下 `src/`（存在时）或版本目录本身；内容哈希校验通过后才写入缓存。
+- **静态语义**：`klang.lock` 由工具链自动生成，不手写；记录「模块逻辑名 + 版本 + 文件集合 SHA-256 哈希」（`h1:` 前缀），不记录模块别名；构建时校验哈希，不匹配即失败；锁文件提交到版本库；`klang get` 无参数校验本地缓存并重写锁文件；`klang.mod` 依赖变更后锁文件刷新。`klang_path` 默认 `~/.klang`，缓存布局 `${KLANG_PATH}/pkg/mod/<module>/<version>/`，每个版本独立目录互不覆盖，同一模块多个版本可共存；缓存源码根即版本目录本身（不再支持 `src/` 优先），文件相对路径与模块内 import 路径一致（如 `client.klang`、`net/tcp.klang`）；内容哈希校验通过后才写入缓存。
 - **动态语义**：构建/运行时读取锁文件选择精确版本；哈希不符报告校验失败并终止；缓存缺失且离线时报 `missing package '<module>@<version>' in klang_path`。
 - **ABI/降级**：哈希计算覆盖依赖版本目录内全部文件（相对路径与内容，按确定性顺序），具体清单格式由 `src/lock.zig` 定义并在所有平台一致。
 - **诊断**：
@@ -1479,36 +1483,43 @@
 - **级别**：必须
 - **语法**：
   ```ebnf
-  import_decl = "import" string_literal | "import" "(" { string_literal } ")" ;
+  import_line = "from" module_ref "import" file_path "as" IDENT ;
+  module_ref  = "self" | module_alias | module_path ;
+  file_path   = segment { "/" segment } ;
   ```
-- **静态语义**：import 路径必须为双引号字符串字面量，完整模块路径与别名统一加引号；无引号路径报 `expected import path string literal`；空串报 `import path must not be empty`；含转义序列报 `import path must not contain escape sequences`；路径不能带版本段（如 `/v1/` 或 `@v2`）；解析顺序：先查当前项目 `alias`，命中别名解析为「模块路径 + 版本」去缓存查找；不命中视为完整模块路径取默认版本；若模块在 `require` 中只有别名版本无默认版本，完整路径 import 报错，必须用别名；缓存缺失触发 `klang get` 并校验 `klang.lock` 哈希；不同版本类型不互通（类型系统带版本身份），跨版本传递值必须显式转换或通过适配接口。
+- **静态语义**：import 语法唯一为 `from <模块> import <文件> as <文件别名>`，每行一条、不支持分组、旧 `import "path"` 与 `import (...)` 语法彻底移除并报错；`from` 与 `self` 是上下文关键字（仅在语句开头的 from-import 上下文识别，`T.from`/`Interface.from` 与 `self` 参数不受影响），`as`、`import` 为词法关键字；`<模块>` 三选一：`self` 表示当前模块；`klang.mod` `require ... as` 定义的模块别名解析为「模块逻辑名 + 版本」；否则视为完整模块逻辑名并取 `require` 默认版本；`<文件>` 是相对模块根/缓存版本目录根的文件路径，可含 `/` 子目录，不含 `.klang` 扩展名，支持关键字段与数字开头段；`as <文件别名>` 必写，作为文件内本地访问名；访问成员统一写 `文件别名.<pub声明>`（模块别名不直接访问成员，无 `别名.文件stem.声明` 形式）；文件别名不能重复、不能与同模块任一声明为 `pub` 的顶层声明同名、不能是关键字、不能是 `self`；跨模块解析位置为 `$KLANG_PATH/pkg/mod/<模块逻辑名>/<版本>/<文件路径>.klang`；缓存缺失触发 `klang get` 并校验 `klang.lock` 哈希；不同版本类型不互通（类型系统带版本身份），跨版本传递值必须显式转换或通过适配接口。
 - **动态语义**：无
-- **ABI/降级**：不同版本模块符号在内部名称改写中带版本限定，避免链接冲突；子包导入别名取相对目录最后一段，用 `别名.<文件stem>.<声明>` 或 `别名.<声明>` 访问。
+- **ABI/降级**：多文件模块内声明按文件身份改写内部名称（不同版本天然隔离），单文件编译保留原名；import 仅改写引用，不改变被导入文件的 `pub`/非 `pub` 可见性。
 - **诊断**：
-  - `expected import path string literal`：路径未加引号。
-  - `import path must not be empty`：空路径。
-  - `import path must not contain escape sequences`：含转义。
-  - `import path must not include version`：路径带版本。
-  - `module '<m>' has no default version; use alias`：只有别名版本。
+  - `'import' declarations were replaced by 'from <module> import <file> as <alias>'`：旧 import 语法。
+  - `expected 'import' in from-import declaration` / `expected 'as <alias>' in from-import declaration`：缺少 `import`/`as`。
+  - `import file path must not include the '.klang' extension`：文件路径含扩展名。
+  - `import alias cannot be 'self'`：文件别名为 `self`。
+  - `unknown module '<m>'`：模块既非 `self`、非模块别名、也非已要求的完整逻辑名。
+  - `module '<m>' has no default version; import it via its alias`：只有别名版本。
+  - `file '<file>.klang' not found in module '<module>'`：文件不存在。
+  - `unknown declaration '<alias>.<name>'`：声明不存在。
+  - `function '<name>' is private to its file` / `type '<name>' is private to its file`：导入文件私有声明。
 - **验收**：
-  - 正向：`e2e: quoted import paths allow keyword and digit segments`（既有断言）。
-  - 负向：`parse import requires string literal path`（既有断言）。
-- **实现**：`src/parser.zig`、`src/packages.zig`、`src/driver.zig`
+  - 正向：`e2e: import paths allow keyword and digit segments`、`e2e: multi-version imports isolate types at compile time`、`e2e: external dependency aliases multi-version and transitive`。
+  - 负向：`parse import paths with keyword and digit segments`、`e2e: build errors for subpackage import resolution`。
+- **实现**：`src/lexer.zig`、`src/parser.zig`、`src/packages.zig`、`src/driver.zig`
 - **状态**：冻结
 
 ### R-IMPORT-002 循环依赖禁止
 
 - **级别**：禁止
 - **语法**：无
-- **静态语义**：模块间依赖图（A 依赖 B）不得出现直接或间接环；子包间依赖同样禁止；同模块内文件无需 import、`pub` 自动可见，不产生模块级循环；编译期检测并给出循环路径；根包与子包相互引用按 R-MOD-002 例外处理，不计为循环依赖。
+- **静态语义**：同模块内文件通过 `from self import ...` 显式依赖，文件级依赖图不得出现直接或间接环，否则报 `circular import dependency` 并给出 `a.klang -> b.klang -> a.klang` 路径；跨模块依赖图（A 依赖 B）不得出现直接或间接环，否则报 `circular module dependency` 并给出 `A -> B -> A` 路径；检测在编译期进行，不等到运行时。
 - **动态语义**：无
 - **ABI/降级**：无
 - **诊断**：
-  - `circular module dependency`：循环依赖，输出 `A -> B -> A` 路径。
+  - `circular import dependency: <file> -> <file> -> <file>`：同模块文件循环。
+  - `circular module dependency: <module> -> <module> -> <module>`：跨模块循环。
 - **验收**：
-  - 正向：`e2e: sibling subpackages import each other`（待新增）。
-  - 负向：`e2e: reject circular module dependency`（既有断言）。
-- **实现**：`src/packages.zig`、`src/driver.zig`
+  - 正向：`e2e: build errors for subpackage import resolution`（同模块文件循环断言）。
+  - 负向：`e2e: cross-module circular dependency diagnostic`。
+- **实现**：`src/packages.zig`
 - **状态**：冻结
 
 ## 12. 构建系统与工具链
@@ -1569,12 +1580,15 @@
   cli = "klang" ( "build" | "run" | "test" | "fmt" | "vet" | "get" | "mod"
                 | "doc" | "version" | "list" ) { arg } ;
   ```
-- **静态语义**：`klang build` 构建当前项目并输出 `.klang/out/` 产物；`klang run` 构建并运行可执行文件；`klang test` 发现并运行测试文件；`klang fmt` 格式化，`-d` 显示差异、`-w` 写回；`klang vet` 对当前项目（含依赖）执行解析与语义检查但不写产物；`klang get` 无参数校验本地缓存并重写锁文件，`klang get <module>@<version> [as <alias>]` 拉取/校验指定版本并更新 `klang.mod` 与 `klang.lock`；`klang mod tidy` 清理未使用 `require`/`alias`，补齐缺失依赖并规范化重写 `klang.mod` 与 `klang.lock`；`klang mod download` 预下载 `klang.mod`/`klang.lock` 中全部依赖到缓存（配置 `KLANG_REGISTRY` 时可联网，未配置时仅校验本地缓存并报缺失）；`klang doc [pkg]` 输出当前项目、子包或依赖包声明签名；`klang version` 输出版本信息；`klang list` 列出依赖树与别名映射；未知命令报 `unknown command '<cmd>'`；`klang.mod` 缺失报 `error: klang.mod not found in current directory`；CLI 错误输出到 stderr 并以非零退出。
+- **静态语义**：`klang build` 构建当前项目并输出 `.klang/out/` 产物；`klang run` 构建并运行可执行文件；`klang test` 发现并运行全部 `test` 块，支持 `--filter <text>`（名称包含子串）、`--run <name>`（精确名称）、`--list`（仅列出不编译运行）、`--verbose`（每个测试前打印开始行）与构建参数 `-Doptimize`/`-Dtarget`/`--release`；`klang fmt` 格式化，`-d` 显示差异、`-w` 写回；`klang vet` 对当前项目（含依赖）执行解析与语义检查但不写产物；`klang get` 无参数校验本地缓存并重写锁文件，`klang get <module>@<version> [as <alias>]` 拉取/校验指定版本并更新 `klang.mod` 与 `klang.lock`；`klang mod tidy` 清理未使用 `require`/`alias`，补齐缺失依赖并规范化重写 `klang.mod` 与 `klang.lock`；`klang mod download` 预下载 `klang.mod`/`klang.lock` 中全部依赖到缓存（配置 `KLANG_REGISTRY` 时可联网，未配置时仅校验本地缓存并报缺失）；`klang doc [pkg]` 输出当前项目、子包或依赖包声明签名；`klang version` 输出版本信息；`klang list` 列出依赖树与别名映射；未知命令报 `unknown command '<cmd>'`；`klang.mod` 缺失报 `error: klang.mod not found in current directory`；CLI 错误输出到 stderr 并以非零退出。
 - **动态语义**：命令按上述行为执行并以退出码 0 表示成功、非零表示失败；`klang vet` 不修改磁盘；`klang fmt` 无 `-w` 时不修改文件，`-d` 输出 unified diff 风格差异，`-w` 原子写回；`klang get <module>@<version>` 在本地缓存基本命中时不联网，缺失时按 R-PKG-003 拉取；`klang doc` 输出声明签名（函数、结构体、接口、错误集、常量）。
 - **ABI/降级**：无
 - **诊断**：
   - `unknown command '<cmd>'`：未知子命令。
   - `klang.mod not found in current directory`：缺少清单。
+  - `unknown test flag '<arg>'` / `--filter requires a value` / `--run requires a value` / `duplicate flag '--filter'` / `duplicate flag '--run'` / `--filter and --run cannot be used together`：`klang test` 参数错误（退出码 2）。
+  - `test '<name>' not found`：`--run` 未匹配任何测试（退出码 1）。
+  - `duplicate test name '<name>'`：跨项目重复测试名（附文件、行、列）。
 - **验收**：
   - 正向：`e2e: vet doc list and version commands`（待新增）。
   - 负向：`e2e: unknown command exits nonzero`（既有断言 `error: unknown command 'nope'`）。
@@ -1585,13 +1599,13 @@
 
 - **级别**：必须
 - **语法**：无
-- **静态语义**：输出唯一标准格式；缩进 4 空格；左花括号不换行；运算符两侧空格；逗号后空格；最大行宽 100 列，超宽表达式/参数列表/复合字面量/链式调用必须按确定性规则折行（优先在顶层逗号、二元运算符后折行，续行缩进 4 空格，无法在不切分 token 的情况下满足时允许超过 100 列但不得引入/删除语义）；无分号；import 分组并按字典序排序（重复导入去重或报错按 R-IMPORT-001 执行）；不接受任何风格选项；`klang fmt -d` 显示差异，`klang fmt -w` 写回；格式化必须幂等（`fmt(fmt(x)) == fmt(x)`）。
+- **静态语义**：输出唯一标准格式；缩进 4 空格；左花括号不换行；运算符两侧空格；逗号后空格；最大行宽 100 列，超宽表达式/参数列表/复合字面量/链式调用必须按确定性规则折行（优先在顶层逗号、二元运算符后折行，续行缩进 4 空格，无法在不切分 token 的情况下满足时允许超过 100 列但不得引入/删除语义）；无分号；from-import 每行一条并规范化为 `from <模块> import <文件> as <别名>`（不分组、不排序、模块与文件路径内无空格）；不接受任何风格选项；`klang fmt -d` 显示差异，`klang fmt -w` 写回；格式化必须幂等（`fmt(fmt(x)) == fmt(x)`）。
 - **动态语义**：`klang fmt -w` 原地重写文件并保持换行/文件权限语义；`-d` 对已格式化文件无输出且退出码 0；存在差异时输出差异并以约定退出码报告。
 - **ABI/降级**：无
 - **诊断**：
   - `format diff requires canonical form`：内部格式化失败。
 - **验收**：
-  - 正向：`format sorts grouped imports idempotent`（既有单元测试）与 `e2e: fmt wraps lines at 100 columns`（待新增）。
+  - 正向：`format from-import lines idempotent`（既有单元测试）、`e2e: fmt subpackage imports idempotent and runnable`。
   - 负向：`e2e: fmt -d reports diff for unformatted file`（既有断言）。
 - **实现**：`src/fmt.zig`（100 列折行待实现）
 - **状态**：实现中
@@ -1783,7 +1797,7 @@
 
 - **级别**：必须
 - **语法**：无
-- **静态语义**：`src/std/prelude.klang` 提供 `Result` 与 `Optional` 的类型函数定义（见 R-ERR-003/R-OPT-001）；内建错误类型固定为：`ProcessError = struct { tag: error{Usage, NotFound, Io, Failed}, code: u8, message: []const u8 }`、`CastError = error{Overflow}`、`AllocError = error{OutOfMemory}`、`ThreadError = error{SpawnFailed}`、`TaskError = error{SpawnFailed}`、`CoroutineError = error{CreateFailed}`、`AsyncError = error{AsyncFailed}`、`TestError = error{ExpectFailed}`；`Result` 组合子：`Result.isOk(r)`/`Result.isErr(r)` 返回 `bool`；`Result.unwrapOr(r, default)` 要求 ok 类型非 `struct {}`，成功返回载荷否则返回 `default`；`Result.toOptional(r)` 要求 ok 类型非 `struct {}`，ok 转 `.some`、err 转 `.none`；`Result.map(r, f)` 对 ok 调用 `f` 并包装结果、err 透传；`Result.map_err(r, f)` 对 err 调用 `f` 并返回新错误、ok 透传；`Result.or_else(r, f)` 在 ok 时转换错误类型并保持成功、err 时调用 `f: fn(E) Result(T, F)`；`Result.context(r, ctx)` 在 err 时以 `ctx`（错误集值、字符串或带 payload 错误结构）替换错误并返回 `Result(T, CtxType)`；`Optional` 组合子见 R-OPT-001；对要求非 `struct {}` 的函数返回 `struct {}` 报错。
+- **静态语义**：`src/std/prelude.klang` 提供 `Result` 与 `Optional` 的类型函数定义（见 R-ERR-003/R-OPT-001）；内建错误类型固定为：`ProcessError = struct { tag: error{Usage, NotFound, Io, Failed}, code: u8, message: []const u8 }`、`CastError = error{Overflow}`、`AllocError = error{OutOfMemory}`、`ThreadError = error{SpawnFailed}`、`TaskError = error{SpawnFailed}`、`CoroutineError = error{CreateFailed}`、`AsyncError = error{AsyncFailed}`、`TestError = error{ExpectFailed, UnexpectedError}`；`Result` 组合子：`Result.isOk(r)`/`Result.isErr(r)` 返回 `bool`；`Result.unwrapOr(r, default)` 要求 ok 类型非 `struct {}`，成功返回载荷否则返回 `default`；`Result.toOptional(r)` 要求 ok 类型非 `struct {}`，ok 转 `.some`、err 转 `.none`；`Result.map(r, f)` 对 ok 调用 `f` 并包装结果、err 透传；`Result.map_err(r, f)` 对 err 调用 `f` 并返回新错误、ok 透传；`Result.or_else(r, f)` 在 ok 时转换错误类型并保持成功、err 时调用 `f: fn(E) Result(T, F)`；`Result.context(r, ctx)` 在 err 时以 `ctx`（错误集值、字符串或带 payload 错误结构）替换错误并返回 `Result(T, CtxType)`；`Optional` 组合子见 R-OPT-001；对要求非 `struct {}` 的函数返回 `struct {}` 报错。
 - **动态语义**：组合子仅在对应标签下调用用户函数，避免访问无效载荷；`map_err`/`or_else`/`context` 的返回错误类型由函数返回或上下文类型确定。
 - **ABI/降级**：组合子为静态单态化的普通函数，内联或直接调用；Result/Optional 布局遵循 R-ERR-003/R-OPT-001；错误集扩展遵循 R-ERR-001。
 - **诊断**：
@@ -1911,22 +1925,51 @@
 - **实现**：`src/sema.zig`、`src/codegen.zig`
 - **状态**：冻结
 
-### R-STD-009 `std.testing.expectEq(a, b)` 测试断言
+### R-STD-009 `std.testing` 测试断言与收集器
 
 - **级别**：必须
-- **语法**：无（方法调用 `std.testing.expectEq(a, b)`）
-- **静态语义**：`std.testing.expectEq(a, b)` 是测试框架标准库断言，固定接受 2 个参数并返回 `Result(struct {}, TestError)`，其中 `TestError = error{ExpectFailed}`；支持的比较类型为整数、浮点、`bool`、`enum`、字符串 `str` 与 `u8` 字节切片（`[]const u8`/`[]u8`）；两参数类型必须一致，但字符串与 `u8` 字节切片之间允许混合，且第二个参数为字面量时按第一个参数的类型推断；其他类型报不支持诊断；测试断言失败只返回 `.err = .ExpectFailed` 记录失败，不 panic、不输出 stderr、不终止进程，调用方在测试流程中通过 `switch` 或 `Result` 组合子检查并汇总失败；测试断言层与语言内建 `unreachable`、运行时断言 `std.assert` 的失败行为严格分离。
-- **动态语义**：求值两个参数并按各自类型比较（互不修改）：整数与 `enum` 按其底层整数位相等比较，`bool` 比较真假，浮点按 `oeq` 比较（NaN 与自身不相等），字符串与字节切片先比较长度再逐字节 `memcmp`；相等时返回 `.ok = .{}`，不相等时返回 `.err = .ExpectFailed`；函数正常返回，不中断调用方控制流。
-- **ABI/降级**：返回 `Result(struct {}, TestError)` 布局 `{ i8 tag, i8 ok_payload, i32 err_payload }`；相等时 tag 为 `0` 且 err 载荷置 `0`，不相等时 tag 为 `1` 且 err 载荷为 `fnv1a32("ExpectFailed")`；字符串比较通过长度比较与 `memcmp` 实现；不引用 `@klang.panic` 或 `abort`。
+- **语法**：无（静态方法调用 `std.testing.<断言>(...)`；实例方法调用 `t.<断言>(...)`，其中 `t: *std.testing.T`）
+- **静态语义**：`TestError = error{ExpectFailed, UnexpectedError}`；以下断言全部返回 `Result(struct {}, TestError)`，不 panic、不输出 stderr、不终止进程：`expectEq(actual, expected)` / `expectNe(actual, expected)` 接受 2 个参数且类型一致（字符串与 `u8` 字节切片之间允许混合），支持整数、浮点、`bool`、`enum`、错误集、字符串与 `u8` 字节切片、切片、数组、空结构体、字段均受支持的命名结构体、`union(enum)`（各载荷均受支持）、`Result`（ok/err 载荷均受支持）与 `Optional`（载荷受支持），其他类型报不支持诊断；`expectTrue(cond)` / `expectFalse(cond)` 要求 `cond: bool`；`expectOk(r)` / `expectErr(r)` 要求 `r` 为 `Result`；`expectSome(opt)` / `expectNone(opt)` 要求 `opt` 为 `Optional`；`all(results)` 只接受位置项一元元组字面量 `.{ ... }`，每项必须为 `Result(struct {}, TestError)`，按从左到右求值遇首个 `.err` 短路返回；`unwrapOk(r)` 接受 `Result(T, E)` 并返回 `Result(T, TestError)`（`.ok` 返回载荷，`.err` 映射为 `.UnexpectedError`）；`std.testing.T` 结构体字段为 `failed: bool` 与 `failures: std.ArrayList(TestFailure)`，`TestFailure` 字段为 `message: []const u8`、`file: []const u8`、`line: u32`、`col: u32`；`T` 的 `expectEq`/`expectNe`/`expectTrue`/`expectFalse`/`expectOk`/`expectErr`/`expectSome`/`expectNone` 方法返回 `struct {}`，记录失败但不中断执行；`file`/`line`/`col` 由编译器在调用点填入（文件为项目相对路径且以 `/` 分隔，行列从 1 开始）；断言层与语言内建 `unreachable`、运行时断言 `std.assert` 的失败行为严格分离。
+- **动态语义**：求值参数并按类型比较（互不修改）：整数/enum/错误集按底层位相等比较，`bool` 比较真假，浮点按 `oeq`（NaN 与自身不相等），字符串与字节切片先比长度再逐字节 `memcmp`，其他切片先比长度再逐元素比较，数组逐元素、结构体逐字段、`union(enum)` 比 tag 与活跃载荷、`Result` 比 tag 与活跃 `.ok`/`.err` 载荷（不比较非活跃槽）、`Optional` 比 tag 且 `.some` 时比载荷；相等返回 `.ok = .{}`，否则返回 `.err = .ExpectFailed`（`expectNe` 相等时返回 `.err = .ExpectFailed`）；失败消息固定为 `values are not equal`/`values are equal`/`expected true, found false`/`expected false, found true`/`expected ok, found err`/`expected err, found ok`/`expected some, found none`/`expected none, found some`；`T` 方法失败时向 `failures` 追加一条 `TestFailure` 并把 `failed` 置 `true`，成功时无副作用。
+- **ABI/降级**：`Result(struct {}, TestError)` 布局 `{ i8 tag, i8 ok_payload, i32 err_payload }`；`ExpectFailed`/`UnexpectedError` 错误 ID 分别为 `fnv1a32("ExpectFailed")`/`fnv1a32("UnexpectedError")`；`TestFailure` 布局 `{ %klang.slice, %klang.slice, i32, i32 }`；`std.testing.T` 布局为 `{ i8 failed, %klang.ArrayList(TestFailure) }`；`all` 与 `unwrapOk` 降级为内联控制流；不引用 `@klang.panic` 或 `abort`。
 - **诊断**：
-  - `'std.testing.expectEq' expects 2 arguments, found <n>`：参数数量不为 2。
-  - `'std.testing.expectEq' does not support type '<T>'`：首参数类型不在支持集合。
+  - `'std.testing.expectEq' expects 2 arguments, found <n>`：eq/ne 参数数量不为 2（`expectNe` 与 `std.testing.T.` 前缀同理）。
+  - `'std.testing.expectEq' does not support type '<T>'`：比较类型不在支持集合。
   - `'std.testing.expectEq' arguments must have the same type, found '<A>' and '<B>'`：两参数类型不一致且不是字符串/字节切片组合。
-  - `std.testing has no method '<name>' (supported: expectEq)`：调用未支持的方法。
+  - `'std.testing.expectTrue' expects a bool argument, found '<T>'`：bool 断言参数类型不符（`expectFalse` 同理）。
+  - `'std.testing.expectOk' expects a Result value, found '<T>'` / `'std.testing.expectSome' expects an Optional value, found '<T>'`：结果/可选断言类型不符。
+  - `'std.testing.all' expects 1 argument, found <n>` / `'std.testing.all' expects a tuple of assertion results` / `'std.testing.all' elements must be 'Result(struct {}, TestError)', found '<T>'`：`all` 调用形态错误。
+  - `'std.testing.unwrapOk' expects 1 argument, found <n>` / `'std.testing.unwrapOk' expects a Result value, found '<T>'`：`unwrapOk` 调用形态错误。
+  - `std.testing has no method '<name>' (supported: expectEq, expectNe, expectTrue, expectFalse, expectOk, expectErr, expectSome, expectNone, all, unwrapOk)`：未知静态方法。
+  - `std.testing.T has no method '<name>' (supported: expectEq, expectNe, expectTrue, expectFalse, expectOk, expectErr, expectSome, expectNone)`：未知 `T` 方法。
 - **验收**：
-  - 正向：`e2e: std.testing.expectEq reports mismatch without panic`。
-  - 负向：`e2e: reject invalid assert calls`。
+  - 正向：`e2e: std.testing.expectEq reports mismatch without panic`、`e2e: test builtins all and unwrapOk`、`e2e: test structural equality`、`e2e: test blocks collect failures with t`。
+  - 负向：`e2e: reject invalid assert calls`、`e2e: test syntax and semantic diagnostics`。
 - **实现**：`src/sema.zig`、`src/codegen.zig`
+- **状态**：冻结
+
+### R-TEST-001 `test` 块与测试运行器
+
+- **级别**：必须
+- **语法**：
+  ```ebnf
+  test_decl = "test" string_literal [ "(" "t" ":" "*" "std" "." "testing" "." "T" ")" ] block ;
+  ```
+- **静态语义**：`test` 是关键字，不能作标识符，也不存在 `#[test]` 等属性/宏标记；测试名必须是非空字符串字面量；可选参数只允许精确形式 `(t: *std.testing.T)`；测试块无参时返回 `struct {}` 或 `Result(struct {}, TestError)`（`return;` 等价 `return .{};`，无隐式 fallthrough 时返回成功），带 `t` 参数时只能返回 `struct {}`（返回其他值报 `test block with 't' parameter must return 'struct {}'`）；同文件内测试可访问该文件全部 `pub` 与非 `pub` 声明，跨文件只能经 `from ... import ... as ...` 访问 `pub` 声明；测试名在项目内必须唯一，重复报 `duplicate test name '<name>'`；测试编译时忽略所有 `main` 函数且不要求 `main`；`klang build` 忽略全部 `test` 块（测试块内语义错误不影响 `klang build`）；`klang fmt` 按普通声明格式化 `test` 块并保持幂等。
+- **动态语义**：`klang test` 收集项目内全部 `.klang`（排除构建输出目录与 `build.klang`，含 `*_test.klang`、`test/` 与任意源码内嵌 `test` 块），按项目相对路径（`/` 分隔）排序后按文件内声明顺序执行；测试逐个运行，无 `t` 测试返回 `.err` 或带 `t` 测试结束后 `t.failed` 为真则标记失败并继续执行其余测试；**不捕获 panic**：测试内 panic 直接终止进程；默认顺序执行，`--parallel` 后置阶段 2；输出：stdout 先打印 `running <N> tests`，每个测试打印 `test "<name>" ... ok` 或 `test "<name>" ... FAILED`；带 `t` 失败打印每个 `  at <file>:<line>:<col>` 与 `    <message>`；直接返回 `.err` 打印 `  error: <tag>`；末尾打印 `<P> passed, <F> failed`；存在失败时 stdout 汇总后 stderr 打印 `error: Failed` 且退出码 1，成功退出码 0 且 stderr 为空；`--verbose` 在每个测试前打印 `starting test "<name>"`；`--list` 仅按发现顺序每行打印 `test "<name>"` 且不编译不运行；`--filter <substr>` 运行名称包含子串的测试；`--run <exact>` 仅运行精确同名测试，未找到时 stderr 报 `error: test '<name>' not found` 并退出 1；过滤后无测试时 stdout 打印 `no tests found` 并退出 0；`--filter` 与 `--run` 互斥；参数错误（缺值/重复/互斥/未知 flag）stderr 报对应错误并退出 2。
+- **ABI/降级**：每个测试生成内部符号 `__klang.test.<i>`，返回布局同 `Result(struct {}, TestError)`（带 `t` 测试返回 `struct {}`）；运行器由 codegen 生成 `define i32 @main()`，在测试模式下跳过全部用户 `main`。
+- **诊断**：
+  - `expected test name string literal after 'test'` / `test name must not be empty`：测试名缺失或为空。
+  - `test block parameter must be 't: *std.testing.T'`：参数形式错误。
+  - `expected '{' to start test block`：缺少测试块体。
+  - `test block with 't' parameter must return 'struct {}'`：带 `t` 测试返回非 `struct {}`。
+  - `duplicate test name '<name>'`：跨文件/文件内重复测试名（附 `<file>:<line>:<col>`）。
+  - `unknown test flag '<arg>'` / `--filter requires a value` / `--run requires a value` / `duplicate flag '--filter'` / `duplicate flag '--run'` / `--filter and --run cannot be used together`：测试命令行参数错误。
+  - `error: test '<name>' not found`：`--run` 未匹配。
+- **验收**：
+  - 正向：`e2e: test discovery and pass`、`e2e: test builtins all and unwrapOk`、`e2e: test blocks collect failures with t`、`e2e: test structural equality`、`e2e: test cli flags`、`e2e: test visibility rules`、`e2e: test build ignores test blocks`、`e2e: fmt formats test blocks`。
+  - 负向：`e2e: test failure`、`e2e: test no files`、`e2e: test syntax and semantic diagnostics`、`e2e: test panic is not captured`。
+- **实现**：`src/lexer.zig`、`src/ast.zig`、`src/parser.zig`、`src/fmt.zig`、`src/packages.zig`、`src/sema.zig`、`src/codegen.zig`、`src/driver.zig`、`src/main.zig`
 - **状态**：冻结
 
 ### R-STD-010 `std.string.String` 拥有缓冲区字符串

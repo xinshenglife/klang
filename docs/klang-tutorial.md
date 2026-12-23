@@ -27,7 +27,7 @@ klang 是一门底层系统编程语言，核心口号是：**显式优先，隐
 17. [klang 类型转换](#17-klang-类型转换)
 18. [klang 标准库常用模块](#18-klang-标准库常用模块)
 19. [klang 并发](#19-klang-并发)
-20. [klang 模块与包](#20-klang-模块与包)
+20. [klang 模块与 import](#20-klang-模块与-import)
 21. [klang 构建与工具链](#21-klang-构建与工具链)
 22. [新手常见错误清单](#22-新手常见错误清单)
 23. [klang 与 Go 的对比](#23-klang-与-go-的对比)
@@ -115,7 +115,7 @@ Hello, klang!
 ```bash
 klang run                                  # 构建并运行
 klang build                                # 只构建，产物在 .klang/out/
-klang test                                 # 运行测试文件
+klang test                                 # 运行测试块
 klang fmt                                  # 格式化代码
 klang build -Doptimize=ReleaseFast         # 选择优化级别
 klang build -Dtarget=aarch64-linux         # 交叉构建
@@ -1462,7 +1462,7 @@ fn main() Result(struct {}, ProcessError) {
 }
 ```
 
-### 三层断言：unreachable、std.assert 与 std.testing.expectEq
+### 三层断言：unreachable、std.assert 与 std.testing
 
 klang 把“这里必须成立”的断言分成三层，归属和失败行为都不同，不要混成一个 `assert`：
 
@@ -1470,7 +1470,7 @@ klang 把“这里必须成立”的断言分成三层，归属和失败行为�
 |---|---|---|---|---|
 | 1. 不可达断言 | 语言内建 | `unreachable` | 触发 panic 并终止 | 编译器或人可证明走不到的控制流 |
 | 2. 运行时断言 | 标准库 | `std.assert(cond, msg)` | 触发 panic 并终止 | 不变量检查、参数前置条件 |
-| 3. 测试断言 | 测试框架标准库 | `std.testing.expectEq(a, b)` | 返回 `Result(struct {}, TestError)`，不 panic | 测试流程中记录失败并汇总 |
+| 3. 测试断言 | 测试框架标准库 | `std.testing.expectEq(a, b)` 等 | 返回 `Result(struct {}, TestError)`，不 panic | 测试流程中记录失败并汇总 |
 
 `unreachable` 是独立语句，也可作为 `switch` 分支体：
 
@@ -1498,7 +1498,7 @@ fn divide(a: i32, b: i32) i32 {
 }
 ```
 
-`std.testing.expectEq(a, b)` 返回 `Result(struct {}, TestError)`，失败只返回 `.err = .ExpectFailed`，不终止进程，适合在测试代码里显式检查并汇总：
+`std.testing.expectEq(a, b)` 返回 `Result(struct {}, TestError)`，失败只返回 `.err = .ExpectFailed`，不终止进程，适合在测试代码里显式检查并汇总。`TestError = error{ExpectFailed, UnexpectedError}`，除 `expectEq` 外还提供 `expectNe`、`expectTrue`/`expectFalse`、`expectOk`/`expectErr`、`expectSome`/`expectNone`、`all` 组合子与 `unwrapOk`；`expectEq`/`expectNe` 支持基础类型、错误集、字符串与字节切片、切片、数组、结构体、`union(enum)`、`Result` 与 `Optional` 的结构化等价比较（`Result` 只比较标签与活跃载荷）：
 
 ```klang
 fn main() Result(struct {}, ProcessError) {
@@ -1516,6 +1516,40 @@ fn main() Result(struct {}, ProcessError) {
 ```text
 passed
 ```
+
+### 测试块与 `klang test`
+
+`test` 是关键字，顶层 `test "<名称>" { ... }` 声明一个测试（无宏、无属性），可选参数 `(t: *std.testing.T)` 用于收集全部失败。`test` 块内可访问同文件 `pub` 与非 `pub` 声明；独立测试文件遵守普通 import 规则：
+
+```klang
+// util.klang
+pub fn add(a: i32, b: i32) i32 {
+    return a + b
+}
+
+test "add works" {
+    return std.testing.expectEq(add(1, 2), 3)
+}
+
+test "collect failures" (t: *std.testing.T) {
+    t.expectEq(add(2, 2), 4)
+    t.expectTrue(add(0, 0) == 0)
+}
+```
+
+无参测试块返回 `struct {}` 或 `Result(struct {}, TestError)`，`return;` 等价 `return .{}`；带 `t` 参数时返回 `struct {}`，运行器在测试结束后检查 `t.failed` 并打印所有 `failures`（`  at <file>:<line>:<col>` 与 `    <message>`）。多断言可用 `std.testing.all(.{ ... })` 按从左到右求值遇首个失败短路。`Result` 解包用显式 `switch` 或 `std.testing.unwrapOk(r)`，没有 `try`/`?`。
+
+`klang test` 自动发现 `*_test.klang`、`test/` 下的 `.klang` 以及任意源码内嵌的 `test` 块，按相对路径排序后顺序运行；`klang build` 忽略测试块与测试文件。常用选项：
+
+```bash
+klang test                         # 运行全部测试
+klang test --filter "parse"        # 只运行名字包含 parse 的测试
+klang test --run "parse valid"     # 运行精确名字的测试
+klang test --list                  # 列出所有测试，不运行
+klang test --verbose               # 打印每个测试的开始行
+```
+
+输出格式为 `running N tests`、每个测试 `test "<name>" ... ok` 或 `FAILED`、末尾 `P passed, F failed`；有失败时 stderr 输出 `error: Failed` 且退出码为 1，过滤后没有测试时输出 `no tests found` 且退出码为 0。测试内 `panic` 不被运行器捕获，会直接终止进程。
 
 ### 实例：Result 与 Optional
 
@@ -2107,7 +2141,7 @@ true
 
 ---
 
-## 20. klang 模块与包
+## 20. klang 模块与 import
 
 ### 目录结构
 
@@ -2116,60 +2150,63 @@ myapp/
   klang.mod            # 项目清单
   klang.lock           # 自动生成的锁文件（不要手写）
   main.klang           # 可执行入口
-  lib.klang            # 可选库文件，可与 main.klang 共存
-  helper.klang         # 同模块的其他源文件
+  util.klang           # 同模块的其他源文件（需显式 from self import）
+  net/
+    tcp.klang          # 按文件导入：from self import net/tcp as tcp
   test/
     math_test.klang    # 测试文件
-  net/
-    http.klang         # 子包 net
   .klang/out/          # 构建产物目录（自动生成）
 ```
 
-- 根目录所有非测试 `.klang` 文件属于同一个模块，共享顶层命名空间，重名会报错。
-- 同一模块里 `pub` 顶层声明自动相互可见，**不需要 import**；非 `pub` 只在定义文件内可见。
-- 根目录下的普通子目录（排除 `test/` 和产物目录）各自是一个子包，子包不需要自己的 `klang.mod`。
-- 跨文件/跨包访问要求声明带 `pub`，否则报私有访问错误。
-- 测试文件是 `*_test.klang` 或 `test/` 下的 `.klang`，`klang test` 会逐个编译运行。
+- 根目录（含子目录）所有非测试 `.klang` 文件属于同一个模块；目录只是文件路径的一部分，不再单独构成子包。
+- 同模块内也必须显式 import：`from self import util as util`，通过 `util.helper(...)` 访问 `pub` 声明。
+- 不同文件可有同名 `pub` 声明，通过文件别名区分；同一文件内重名报错。
+- 非 `pub` 声明仅定义文件内可见，import 也看不到。
+- `klang test` 发现三类测试：`*_test.klang`、`test/` 下的 `.klang` 与任意源码内嵌的 `test` 块，按相对路径排序运行；`klang build` 忽略测试块与测试文件。源码内嵌测试可访问同文件 `pub` 与非 `pub` 声明，跨文件只能访问 `pub` 声明。
 
-### 同模块多文件示例
+### import 语法
 
-`helper.klang`：
+唯一语法为 `from <模块> import <文件> as <文件别名>`，每行一条，不支持分组：
 
 ```klang
-pub fn twice(x: i32) i32 {
+from self import util as util
+from self import net/tcp as tcp
+from github.com/user1/http import client as client1
+from http2 import client as client2
+```
+
+- `<模块>` 三选一：`self`（当前模块）、模块别名（`klang.mod` 的 `require ... as` 定义）、完整模块逻辑名（取 `require` 默认版本）。
+- `<文件>` 是相对模块根（跨模块时为缓存版本目录根）的路径，可含 `/` 子目录，不含 `.klang` 扩展名。
+- `<文件别名>` 必写，是本地访问名；成员访问写 `文件别名.<pub声明>`，例如 `util.helper(21)`、`client1.Client.init()`。
+- 模块别名只用于 import 的 `from`，不能直接访问成员。
+- 文件别名不能重复、不能与同模块任一 `pub` 声明同名、不能是关键字或 `self`。
+- 重复导入、旧 `import "path"` 与 `import (...)` 语法都会报错。
+
+`util.klang`：
+
+```klang
+pub fn helper(x: i32) i32 {
     return x * 2
 }
 ```
 
-`main.klang`（需要与 helper.klang 一起编译）：
+`main.klang`：
 
 ```klang
+from self import util as util
 fn main() Result(struct {}, ProcessError) {
-    std.io.println(twice(21))
+    std.io.println(util.helper(21))
     return .{ .ok = .{} }
 }
 ```
 
-输出结果（与 helper.klang 同目录运行）：
+输出：`42`。
 
-```text
-42
-```
+### 循环引用与多版本
 
-### 子包与 import
-
-子包的别名取目录名最后一段，文件按文件名访问：
-
-```klang
-import "my.net"
-import "my.net.http.client"
-
-const timeout: i32 = net.http.client.getTimeout()
-```
-
-- 路径必须用双引号字符串字面量，不能为空、不能带转义、不能带版本段。
-- 先查 `klang.mod` 的 `alias`；不命中则把路径当完整模块路径取默认版本。
-- 依赖图不能出现环，否则报 `circular module dependency`。
+- 同模块文件循环 import 报 `circular import dependency: a.klang -> b.klang -> a.klang`。
+- 跨模块循环依赖报 `circular module dependency: A -> B -> A`。
+- 不同版本的类型不互通，如 `client1.Client` 与 `client2.Client` 是不同类型；跨版本传递需显式转换/适配。
 
 ### klang.mod
 
@@ -2181,16 +2218,14 @@ require (
     github.com/user1/http v1.2.3
     github.com/user1/http v2.0.0 as http2
 )
-
-alias (
-    http2 = github.com/user1/http v2.0.0
-)
 ```
 
-- `require` 支持精确版本，也支持版本范围：`^1.2.3`、`~1.2.3`、`>=1.0.0`、`<2.0.0`、`1.x`、`1.2.x`、`*`。
-- 依赖可以指定 Git 源：`git <url>` 或 `git <url> ref <ref>`。
-- `klang.lock` 由工具链自动生成并校验哈希，缓存被改过会报 `lock hash mismatch`。
-- 缓存默认在 `~/.klang`，可用环境变量 `KLANG_PATH` 修改位置。
+- 只有 `module`、`version`、`require` 三种指令，没有 `alias` 块。
+- 同一模块第一次出现是默认版本，不写 `as`；第二次及以后必须写 `as <模块别名>`。
+- 模块别名只在 `require ... as` 定义：项目内唯一、不得与模块逻辑名最后一段冲突、非关键字、非 `self`、只对当前项目有效。
+- `require` 支持精确版本与版本范围（`^1.2.3`、`~1.2.3`、`>=1.0.0`、`1.x`、`*` 等），也支持 Git 源 `git <url> [ref <ref>]`。
+- `klang.lock` 记录模块逻辑名、版本与 `h1:` 哈希，不记录模块别名；缓存被改过会报 `lock hash mismatch`。
+- 依赖缓存布局为 `$KLANG_PATH/pkg/mod/<module>/<version>/<文件路径>.klang`（默认 `KLANG_PATH=~/.klang`）。
 - 需要拉远程依赖时设置 `KLANG_REGISTRY` 与 `KLANG_REGISTRY_PUBKEY`（Ed25519 公钥校验签名）。
 
 ---
@@ -2203,6 +2238,10 @@ alias (
 klang build                                  # 默认 Debug
 klang run
 klang test
+klang test --filter "parse"
+klang test --run "parse valid"
+klang test --list
+klang test --verbose
 klang build -Doptimize=ReleaseSafe
 klang build -Doptimize=ReleaseFast
 klang build -Doptimize=ReleaseSmall
@@ -2220,7 +2259,7 @@ klang build -Dlto                           # 启用 LTO
 |---|---|
 | `klang build` | 构建当前项目到 `.klang/out/` |
 | `klang run` | 构建并运行可执行文件 |
-| `klang test` | 发现并运行测试文件 |
+| `klang test [--filter <text>] [--run <name>] [--list] [--verbose]` | 发现并运行全部 `test` 块 |
 | `klang fmt` / `klang fmt -d` / `klang fmt -w` | 格式化 / 显示差异 / 写回 |
 | `klang vet` | 只做解析和语义检查，不写产物 |
 | `klang get` | 校验本地缓存并重写锁文件 |
@@ -2318,7 +2357,7 @@ klang build -Dlto                           # 启用 LTO
 8. **泛型与 comptime**：写一个带 `where` 约束的泛型函数，再写一个 `comptime fn` 平方函数并用于数组长度。
 9. **分配器与 `defer`**：用 `std.heap.page_allocator` 分配一段 `[]u8`，写入内容并打印，用 `defer allocator.free` 释放。
 10. **类型转换**：分别演示 `i64.from`、`u8.truncate`、`u32.bitCast`、`u8.wrap` 的成功与失败路径。
-11. **模块与包**：建一个带 `klang.mod` 的项目，写 `helper.klang`、子包目录和测试文件，运行 `klang test`。
+11. **模块与 import**：建一个带 `klang.mod` 的项目，写 `helper.klang`、子目录文件和测试文件，用 `from self import helper as helper` 显式导入后运行 `klang test`。
 12. **并发**：用 `std.task.spawn` 启动任务并取回结果，用 `std.coroutine` 体验 `yield`/`resume`。
 
 常用验证命令：

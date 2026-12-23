@@ -127,6 +127,7 @@ pub const Parser = struct {
         var funcs: std.ArrayList(ast.Func) = .empty;
         var thread_locals: std.ArrayList(ast.ThreadLocalDecl) = .empty;
         var imports: std.ArrayList(ast.ImportDecl) = .empty;
+        var tests: std.ArrayList(ast.TestDecl) = .empty;
         errdefer {
             structs.deinit(self.allocator);
             enums.deinit(self.allocator);
@@ -136,6 +137,7 @@ pub const Parser = struct {
             funcs.deinit(self.allocator);
             thread_locals.deinit(self.allocator);
             imports.deinit(self.allocator);
+            tests.deinit(self.allocator);
         }
         while (true) {
             const tok = self.peek();
@@ -144,36 +146,62 @@ pub const Parser = struct {
                 return self.fail(locOf(tok), "semicolons are not allowed in klang");
             }
             if (tok.kind == .keyword_import) {
-                _ = self.nextToken();
-                if (self.peek().kind == .l_paren) {
-                    _ = self.nextToken();
-                    while (self.peek().kind != .r_paren) {
-                        if (self.peek().kind == .eof) {
-                            return self.fail(locOf(tok), "unterminated import group: expected ')'");
-                        }
-                        if (self.peek().kind == .semicolon) {
-                            return self.fail(locOf(self.peek()), "semicolons are not allowed in klang");
-                        }
-                        const path_tok = self.peek();
-                        const path = try self.parseImportPath();
-                        try imports.append(self.allocator, .{
-                            .path = path,
-                            .loc = locOf(path_tok),
-                            .file_id = self.file_id,
-                        });
+                return self.fail(locOf(tok), "'import' declarations were replaced by 'from <module> import <file> as <alias>'");
+            }
+            if (tok.kind == .identifier and std.mem.eql(u8, tok.lexeme, "from")) {
+                const from_tok = self.nextToken();
+                const mod_start = self.pos;
+                while (true) {
+                    const t = self.peek();
+                    if (t.kind == .keyword_import) break;
+                    if (t.kind == .eof or t.line != from_tok.line or t.kind == .semicolon) {
+                        return self.fail(locOf(t), "expected 'import' in from-import declaration");
                     }
                     _ = self.nextToken();
-                    try self.checkNoSemicolon();
-                } else {
-                    const path_tok = self.peek();
-                    const path = try self.parseImportPath();
-                    try imports.append(self.allocator, .{
-                        .path = path,
-                        .loc = locOf(path_tok),
-                        .file_id = self.file_id,
-                    });
-                    try self.checkNoSemicolon();
                 }
+                if (self.pos == mod_start) {
+                    return self.fail(locOf(self.peek()), "expected module name after 'from'");
+                }
+                const module_text = try self.joinTokenLexemes(mod_start, self.pos);
+                _ = self.nextToken();
+                const file_start = self.pos;
+                while (true) {
+                    const t = self.peek();
+                    if (t.kind == .keyword_as) break;
+                    if (t.kind == .eof or t.line != from_tok.line or t.kind == .semicolon or t.kind == .keyword_import) {
+                        return self.fail(locOf(t), "expected 'as <alias>' in from-import declaration");
+                    }
+                    _ = self.nextToken();
+                }
+                if (self.pos == file_start) {
+                    return self.fail(locOf(self.peek()), "expected file path after 'import'");
+                }
+                const file_text = try self.joinTokenLexemes(file_start, self.pos);
+                if (std.mem.endsWith(u8, file_text, ".klang")) {
+                    return self.fail(locOf(tok), "import file path must not include the '.klang' extension");
+                }
+                _ = self.nextToken();
+                const alias_tok = self.peek();
+                if (alias_tok.kind != .identifier or alias_tok.line != from_tok.line) {
+                    return self.fail(locOf(alias_tok), "expected import alias identifier after 'as'");
+                }
+                _ = self.nextToken();
+                if (std.mem.eql(u8, alias_tok.lexeme, "self")) {
+                    return self.fail(locOf(alias_tok), "import alias cannot be 'self'");
+                }
+                try imports.append(self.allocator, .{
+                    .module = module_text,
+                    .file = file_text,
+                    .alias = alias_tok.lexeme,
+                    .is_self = std.mem.eql(u8, module_text, "self"),
+                    .loc = locOf(from_tok),
+                    .file_id = self.file_id,
+                });
+                try self.checkNoSemicolon();
+                continue;
+            }
+            if (tok.kind == .keyword_test) {
+                try tests.append(self.allocator, try self.parseTestDecl());
                 continue;
             }
             var is_pub = false;
@@ -240,7 +268,7 @@ pub const Parser = struct {
                 try self.checkNoSemicolon();
                 continue;
             }
-            return self.fail(locOf(decl_tok), "expected 'fn' or top-level 'const' declaration");
+            return self.fail(locOf(decl_tok), "expected 'fn', top-level 'const', or 'test' declaration");
         }
         return .{
             .structs = try structs.toOwnedSlice(self.allocator),
@@ -251,6 +279,56 @@ pub const Parser = struct {
             .funcs = try funcs.toOwnedSlice(self.allocator),
             .thread_locals = try thread_locals.toOwnedSlice(self.allocator),
             .imports = try imports.toOwnedSlice(self.allocator),
+            .tests = try tests.toOwnedSlice(self.allocator),
+        };
+    }
+
+    fn expectTestParamPart(self: *Parser, kind: lexer.TokenKind, expected_text: []const u8) error{ Syntax, OutOfMemory }!void {
+        const t = self.peek();
+        if (t.kind != kind or (kind == .identifier and !std.mem.eql(u8, t.lexeme, expected_text))) {
+            return self.fail(locOf(t), "test block parameter must be 't: *std.testing.T'");
+        }
+        _ = self.nextToken();
+    }
+
+    fn parseTestDecl(self: *Parser) error{ Syntax, OutOfMemory }!ast.TestDecl {
+        const test_tok = try self.expect(.keyword_test, "expected 'test'");
+        const name_tok = self.peek();
+        if (name_tok.kind != .string_literal) {
+            return self.fail(locOf(name_tok), "expected test name string literal after 'test'");
+        }
+        _ = self.nextToken();
+        const name = lexer.decodeString(self.allocator, name_tok.lexeme) catch {
+            return self.fail(locOf(name_tok), "invalid string literal in test name");
+        };
+        if (name.len == 0) {
+            return self.fail(locOf(name_tok), "test name must not be empty");
+        }
+        var has_t = false;
+        if (self.peek().kind == .l_paren) {
+            _ = self.nextToken();
+            try self.expectTestParamPart(.identifier, "t");
+            _ = try self.expect(.colon, "test block parameter must be 't: *std.testing.T'");
+            try self.expectTestParamPart(.star, "");
+            try self.expectTestParamPart(.identifier, "std");
+            try self.expectTestParamPart(.dot, "");
+            try self.expectTestParamPart(.identifier, "testing");
+            try self.expectTestParamPart(.dot, "");
+            try self.expectTestParamPart(.identifier, "T");
+            _ = try self.expect(.r_paren, "expected ')' after test block parameter");
+            has_t = true;
+        }
+        if (self.peek().kind != .l_brace) {
+            return self.fail(locOf(self.peek()), "expected '{' to start test block");
+        }
+        const body = try self.parseBlock();
+        try self.checkNoSemicolon();
+        return .{
+            .name = name,
+            .has_t = has_t,
+            .body = body,
+            .loc = locOf(test_tok),
+            .file_id = self.file_id,
         };
     }
 
@@ -277,16 +355,14 @@ pub const Parser = struct {
         };
     }
 
-    fn parseImportPath(self: *Parser) error{ Syntax, OutOfMemory }![]const u8 {
-        const tok = try self.expect(.string_literal, "expected import path string literal");
-        const inner = tok.lexeme[1 .. tok.lexeme.len - 1];
-        if (inner.len == 0) {
-            return self.fail(locOf(tok), "import path must not be empty");
+    fn joinTokenLexemes(self: *Parser, start: usize, end: usize) error{OutOfMemory}![]const u8 {
+        var buf: std.ArrayList(u8) = .empty;
+        errdefer buf.deinit(self.allocator);
+        var i = start;
+        while (i < end) : (i += 1) {
+            try buf.appendSlice(self.allocator, self.tokens[i].lexeme);
         }
-        if (std.mem.indexOfScalar(u8, inner, '\\') != null) {
-            return self.fail(locOf(tok), "import path must not contain escape sequences");
-        }
-        return inner;
+        return buf.toOwnedSlice(self.allocator);
     }
 
     fn parseDottedName(self: *Parser, first: lexer.Token) error{ Syntax, OutOfMemory }![]const u8 {
@@ -2110,65 +2186,81 @@ test "parse generic function where constraint and if statement" {
     try std.testing.expectEqualStrings("if is a statement and cannot be used as an expression", bp.diagnostic.?.message);
 }
 
-test "parse import statements and dotted types" {
+test "parse from-import statements and dotted types" {
     const allocator = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const a = arena.allocator();
 
     const src =
-        \\import "github.com/user1/app/net"
-        \\import (
-        \\    "github.com/user1/app/tcp"
-        \\)
+        \\from github.com/user1/app import net/http as http
+        \\from self import tcp as tcp
+        \\from http2 import client as client2
         \\fn main() struct {} {
-        \\    var p: net.http.Point = net.http.Point{ .x = 1 }
+        \\    var p: http.Point = http.Point{ .x = 1 }
         \\}
         \\
     ;
     var p = Parser.init(a, src);
     p.file_id = 2;
     const program = try p.parse();
-    try std.testing.expectEqual(@as(usize, 2), program.imports.len);
-    try std.testing.expectEqualStrings("github.com/user1/app/net", program.imports[0].path);
-    try std.testing.expectEqualStrings("github.com/user1/app/tcp", program.imports[1].path);
+    try std.testing.expectEqual(@as(usize, 3), program.imports.len);
+    try std.testing.expectEqualStrings("github.com/user1/app", program.imports[0].module);
+    try std.testing.expectEqualStrings("net/http", program.imports[0].file);
+    try std.testing.expectEqualStrings("http", program.imports[0].alias);
+    try std.testing.expect(!program.imports[0].is_self);
+    try std.testing.expectEqualStrings("self", program.imports[1].module);
+    try std.testing.expect(program.imports[1].is_self);
+    try std.testing.expectEqualStrings("tcp", program.imports[1].file);
+    try std.testing.expectEqualStrings("http2", program.imports[2].module);
+    try std.testing.expectEqualStrings("client", program.imports[2].file);
+    try std.testing.expectEqualStrings("client2", program.imports[2].alias);
     try std.testing.expectEqual(@as(u32, 2), program.imports[0].file_id);
     const main_fn = program.funcs[0];
     const var_decl = main_fn.body.stmts[0].kind.var_decl;
-    try std.testing.expectEqualStrings("net.http.Point", var_decl.ty.?.named.name);
-    try std.testing.expectEqualStrings("net.http.Point", var_decl.init.kind.composite.type_name.?);
+    try std.testing.expectEqualStrings("http.Point", var_decl.ty.?.named.name);
+    try std.testing.expectEqualStrings("http.Point", var_decl.init.kind.composite.type_name.?);
 }
 
-test "parse import requires string literal path" {
+test "parse import paths with keyword and digit segments" {
     const allocator = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const a = arena.allocator();
 
-    const quoted =
-        \\import "github.com/1user/for"
-        \\import (
-        \\    "http2/client"
-        \\)
+    const src =
+        \\from github.com/1user/for import net/http as http
+        \\from self import for as forfile
         \\
     ;
-    var ok = Parser.init(a, quoted);
+    var ok = Parser.init(a, src);
     const program = try ok.parse();
     try std.testing.expectEqual(@as(usize, 2), program.imports.len);
-    try std.testing.expectEqualStrings("github.com/1user/for", program.imports[0].path);
-    try std.testing.expectEqualStrings("http2/client", program.imports[1].path);
+    try std.testing.expectEqualStrings("github.com/1user/for", program.imports[0].module);
+    try std.testing.expectEqualStrings("net/http", program.imports[0].file);
+    try std.testing.expectEqualStrings("http", program.imports[0].alias);
+    try std.testing.expectEqualStrings("for", program.imports[1].file);
+    try std.testing.expectEqualStrings("forfile", program.imports[1].alias);
 
-    var bare = Parser.init(a, "import github.com/user1/http\n");
-    try std.testing.expectError(error.Syntax, bare.parse());
-    try std.testing.expectEqualStrings("expected import path string literal", bare.diagnostic.?.message);
+    var old = Parser.init(a, "import \"github.com/user1/http\"\n");
+    try std.testing.expectError(error.Syntax, old.parse());
+    try std.testing.expectEqualStrings("'import' declarations were replaced by 'from <module> import <file> as <alias>'", old.diagnostic.?.message);
 
-    var empty = Parser.init(a, "import \"\"\n");
-    try std.testing.expectError(error.Syntax, empty.parse());
-    try std.testing.expectEqualStrings("import path must not be empty", empty.diagnostic.?.message);
+    var old_group = Parser.init(a, "import (\n    \"github.com/user1/http\"\n)\n");
+    try std.testing.expectError(error.Syntax, old_group.parse());
+    try std.testing.expectEqualStrings("'import' declarations were replaced by 'from <module> import <file> as <alias>'", old_group.diagnostic.?.message);
 
-    var escaped = Parser.init(a, "import \"github.com/user1/http\\nx\"\n");
-    try std.testing.expectError(error.Syntax, escaped.parse());
-    try std.testing.expectEqualStrings("import path must not contain escape sequences", escaped.diagnostic.?.message);
+    var missing_as = Parser.init(a, "from self import util\n");
+    try std.testing.expectError(error.Syntax, missing_as.parse());
+    try std.testing.expectEqualStrings("expected 'as <alias>' in from-import declaration", missing_as.diagnostic.?.message);
+
+    var with_ext = Parser.init(a, "from self import util.klang as util\n");
+    try std.testing.expectError(error.Syntax, with_ext.parse());
+    try std.testing.expectEqualStrings("import file path must not include the '.klang' extension", with_ext.diagnostic.?.message);
+
+    var self_alias = Parser.init(a, "from self import util as self\n");
+    try std.testing.expectError(error.Syntax, self_alias.parse());
+    try std.testing.expectEqualStrings("import alias cannot be 'self'", self_alias.diagnostic.?.message);
 }
 
 test "parse pub declarations and file id" {

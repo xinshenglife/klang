@@ -25,8 +25,9 @@ const usage =
     \\                          build current project
     \\  run [-Dtarget=...] [-Doptimize=...] [-Dlto]
     \\                          build and run current project
-    \\  test [-Dtarget=...] [-Doptimize=...] [-Dlto]
-    \\                          discover and run test files
+    \\  test [--filter <text>] [--run <name>] [--list] [--verbose]
+    \\       [-Dtarget=...] [-Doptimize=...] [-Dlto]
+    \\                          discover and run test blocks
     \\  get [<module>@<version> [as <alias>]]
     \\                          validate local cache and update klang.lock or add dependency
     \\  doc [package]           show declarations of the project or package
@@ -38,49 +39,105 @@ const usage =
     \\
 ;
 
+fn parseBuildOptionArg(opts: *driver.BuildOptions, arg: []const u8, stderr: *Io.Writer) !?bool {
+    if (std.mem.startsWith(u8, arg, "-Dtarget=")) {
+        const val = arg["-Dtarget=".len..];
+        if (val.len == 0) {
+            try stderr.writeAll("error: -Dtarget requires a value\n");
+            return null;
+        }
+        opts.target = val;
+        return true;
+    }
+    if (std.mem.eql(u8, arg, "-Dlto") or std.mem.startsWith(u8, arg, "-Dlto=")) {
+        if (std.mem.eql(u8, arg, "-Dlto")) {
+            opts.lto = true;
+        } else {
+            const val = arg["-Dlto=".len..];
+            if (std.mem.eql(u8, val, "true")) {
+                opts.lto = true;
+            } else if (std.mem.eql(u8, val, "false")) {
+                opts.lto = false;
+            } else {
+                try stderr.print("error: invalid lto value '{s}' (expected true or false)\n", .{val});
+                return null;
+            }
+        }
+        return true;
+    }
+    if (std.mem.startsWith(u8, arg, "-Doptimize=")) {
+        const val = arg["-Doptimize=".len..];
+        if (std.mem.eql(u8, val, "Debug")) {
+            opts.optimize = .debug;
+        } else if (std.mem.eql(u8, val, "ReleaseSafe")) {
+            opts.optimize = .release_safe;
+        } else if (std.mem.eql(u8, val, "ReleaseFast")) {
+            opts.optimize = .release_fast;
+        } else if (std.mem.eql(u8, val, "ReleaseSmall")) {
+            opts.optimize = .release_small;
+        } else {
+            try stderr.print("error: invalid optimize mode '{s}' (expected Debug, ReleaseSafe, ReleaseFast, ReleaseSmall)\n", .{val});
+            return null;
+        }
+        opts.optimize_explicit = true;
+        return true;
+    }
+    return false;
+}
+
 fn parseBuildOptions(args: []const []const u8, stderr: *Io.Writer) !?driver.BuildOptions {
     var opts = driver.BuildOptions{};
     for (args) |arg| {
-        if (std.mem.startsWith(u8, arg, "-Dtarget=")) {
-            const val = arg["-Dtarget=".len..];
-            if (val.len == 0) {
-                try stderr.writeAll("error: -Dtarget requires a value\n");
-                return null;
-            }
-            opts.target = val;
-        } else if (std.mem.eql(u8, arg, "-Dlto") or std.mem.startsWith(u8, arg, "-Dlto=")) {
-            if (std.mem.eql(u8, arg, "-Dlto")) {
-                opts.lto = true;
-            } else {
-                const val = arg["-Dlto=".len..];
-                if (std.mem.eql(u8, val, "true")) {
-                    opts.lto = true;
-                } else if (std.mem.eql(u8, val, "false")) {
-                    opts.lto = false;
-                } else {
-                    try stderr.print("error: invalid lto value '{s}' (expected true or false)\n", .{val});
-                    return null;
-                }
-            }
-        } else if (std.mem.startsWith(u8, arg, "-Doptimize=")) {
-            const val = arg["-Doptimize=".len..];
-            if (std.mem.eql(u8, val, "Debug")) {
-                opts.optimize = .debug;
-            } else if (std.mem.eql(u8, val, "ReleaseSafe")) {
-                opts.optimize = .release_safe;
-            } else if (std.mem.eql(u8, val, "ReleaseFast")) {
-                opts.optimize = .release_fast;
-            } else if (std.mem.eql(u8, val, "ReleaseSmall")) {
-                opts.optimize = .release_small;
-            } else {
-                try stderr.print("error: invalid optimize mode '{s}' (expected Debug, ReleaseSafe, ReleaseFast, ReleaseSmall)\n", .{val});
-                return null;
-            }
-            opts.optimize_explicit = true;
-        } else {
+        const handled = (try parseBuildOptionArg(&opts, arg, stderr)) orelse return null;
+        if (!handled) {
             try stderr.print("error: unknown build flag '{s}'\n", .{arg});
             return null;
         }
+    }
+    return opts;
+}
+
+fn parseTestOptions(args: []const []const u8, stderr: *Io.Writer) !?driver.BuildOptions {
+    var opts = driver.BuildOptions{};
+    opts.test_opts.enabled = true;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (std.mem.eql(u8, arg, "--list")) {
+            opts.test_opts.list = true;
+        } else if (std.mem.eql(u8, arg, "--verbose")) {
+            opts.test_opts.verbose = true;
+        } else if (std.mem.eql(u8, arg, "--filter") or std.mem.eql(u8, arg, "--run")) {
+            const is_filter = std.mem.eql(u8, arg, "--filter");
+            if (i + 1 >= args.len) {
+                try stderr.print("error: {s} requires a value\n", .{arg});
+                return null;
+            }
+            if (is_filter and opts.test_opts.filter != null) {
+                try stderr.writeAll("error: duplicate flag '--filter'\n");
+                return null;
+            }
+            if (!is_filter and opts.test_opts.run_name != null) {
+                try stderr.writeAll("error: duplicate flag '--run'\n");
+                return null;
+            }
+            i += 1;
+            if (is_filter) {
+                opts.test_opts.filter = args[i];
+            } else {
+                opts.test_opts.run_name = args[i];
+            }
+        } else {
+            const handled = (try parseBuildOptionArg(&opts, arg, stderr)) orelse return null;
+            if (!handled) {
+                try stderr.print("error: unknown test flag '{s}'\n", .{arg});
+                return null;
+            }
+        }
+    }
+    if (opts.test_opts.filter != null and opts.test_opts.run_name != null) {
+        try stderr.writeAll("error: --filter and --run cannot be used together\n");
+        return null;
     }
     return opts;
 }
@@ -152,7 +209,7 @@ fn dispatch(
         return driver.run(arena, io, stdout, stderr, klang_path, opts);
     }
     if (std.mem.eql(u8, cmd, "test")) {
-        const opts = (try parseBuildOptions(args[2..], stderr)) orelse return 2;
+        const opts = (try parseTestOptions(args[2..], stderr)) orelse return 2;
         return driver.runTests(arena, io, stdout, stderr, klang_path, opts);
     }
     if (std.mem.eql(u8, cmd, "get")) {

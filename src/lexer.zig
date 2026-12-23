@@ -28,6 +28,7 @@ pub const TokenKind = enum {
     keyword_union,
     keyword_thread_local,
     keyword_unreachable,
+    keyword_test,
     identifier,
     int_literal,
     float_literal,
@@ -127,6 +128,7 @@ fn keywordKind(lexeme: []const u8) ?TokenKind {
         .{ "union", TokenKind.keyword_union },
         .{ "thread_local", TokenKind.keyword_thread_local },
         .{ "unreachable", TokenKind.keyword_unreachable },
+        .{ "test", TokenKind.keyword_test },
     };
     inline for (table) |entry| {
         if (std.mem.eql(u8, lexeme, entry[0])) return entry[1];
@@ -315,6 +317,14 @@ pub const Lexer = struct {
                     } };
                 }
                 continue;
+            }
+            if (isIdentStart(c) and valid_digits == isDigit and !is_float and digits > 0) {
+                // Unquoted module and file paths may contain digit-prefixed segments
+                // such as github.com/1user/for. Lex those as identifiers.
+                while (self.pos < self.source.len and isIdentContinue(self.source[self.pos])) {
+                    self.advance();
+                }
+                return self.single(.identifier, start_pos, start_line, start_col);
             }
             if (isIdentStart(c) or isDigit(c)) {
                 return .{ .diagnostic = .{
@@ -843,9 +853,9 @@ test "lex pub keyword" {
     }
 }
 
-test "lex import keyword" {
-    var lex = Lexer.init("import \"github.com/user1/app/net\"");
-    const expected = [_]TokenKind{ .keyword_import, .string_literal };
+test "lex from-import tokens and digit-leading identifier" {
+    var lex = Lexer.init("from self import for/1user as u");
+    const expected = [_]TokenKind{ .identifier, .identifier, .keyword_import, .keyword_for, .slash, .identifier, .keyword_as, .identifier };
     for (expected) |kind| {
         switch (lex.next()) {
             .token => |tok| try std.testing.expectEqual(kind, tok.kind),
