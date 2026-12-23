@@ -11123,6 +11123,15 @@ test "spec rule format is machine checkable" {
     try std.testing.expect(std.mem.indexOf(u8, spec, "&= |= ^= <<= >>=") != null);
     try std.testing.expect(std.mem.indexOf(u8, spec, "v0.1 不提供位运算与移位运算符") == null);
     try std.testing.expect(std.mem.indexOf(u8, spec, "bitwise operators are not supported") == null);
+    try std.testing.expect(std.mem.indexOf(u8, spec, "### R-CTRL-004 `if` 只能作语句") != null);
+    try std.testing.expect(std.mem.indexOf(u8, spec, "if is a statement and cannot be used as an expression") != null);
+    try std.testing.expect(std.mem.indexOf(u8, spec, "### R-TYPE-009 `enum` 枚举") != null);
+    try std.testing.expect(std.mem.indexOf(u8, spec, "### R-TYPE-010 `union` 无标签联合") != null);
+    try std.testing.expect(std.mem.indexOf(u8, spec, "### R-TYPE-011 `union(enum)` 带标签联合") != null);
+    try std.testing.expect(std.mem.indexOf(u8, spec, "union(enum(u8))") != null);
+    try std.testing.expect(std.mem.indexOf(u8, spec, "EnumName.fromInt(x)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, spec, "parse generic function where constraint and if expression") == null);
+    try std.testing.expect(std.mem.indexOf(u8, spec, "`if`/`while`/`switch` 表达式按控制流合并生成值") == null);
 
     try std.testing.expectError(
         error.MissingSpecField,
@@ -11200,4 +11209,14 @@ test "beginner guide document covers core language topics" {
     for (snippets) |snippet| {
         try std.testing.expect(std.mem.indexOf(u8, guide, snippet) != null);
     }
+    try std.testing.expect(std.mem.indexOf(u8, guide, "### 4.8 `enum` 枚举（学 Zig）") != null);
+    try std.testing.expect(std.mem.indexOf(u8, guide, "### 4.9 `union` 无标签联合（学 Zig）") != null);
+    try std.testing.expect(std.mem.indexOf(u8, guide, "### 4.10 `union(enum)` 带标签联合（学 Zig）") != null);
+    try std.testing.expect(std.mem.indexOf(u8, guide, "### 5.1 `if`：只能当语句") != null);
+    try std.testing.expect(std.mem.indexOf(u8, guide, "### 5.1 `if`：既能当语句，也能当表达式") == null);
+    try std.testing.expect(std.mem.indexOf(u8, guide, "当表达式用，两边类型一致") == null);
+    try std.testing.expect(std.mem.indexOf(u8, guide, "return if (a.gt(b)) a else b") == null);
+    try std.testing.expect(std.mem.indexOf(u8, guide, "error: invalid union field access") != null);
+    try std.testing.expect(std.mem.indexOf(u8, guide, "Color.fromInt") != null);
+    try std.testing.expect(std.mem.indexOf(u8, guide, "union(enum(u8))") != null);
 }

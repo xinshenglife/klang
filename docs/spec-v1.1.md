@@ -42,6 +42,8 @@
 | 后端降级 | §21 改为具体 ABI 与目标矩阵；`thread_local` 定义为顶层存储限定符 | 消除“需要确定”等非规范措辞 |
 | 字符串与字面量 | 字符串字面量类型为 `[]const u8`；无期望类型整数字面量默认 `i64`，浮点默认 `f64` | 与已冻结实现约定一致 |
 | 位运算与移位 | 支持位运算 `& | ^ ~`、移位 `<< >>` 及复合赋值 `&= |= ^= <<= >>=`；当前实现缺失，标记为 `实现中` | 见 R-EXPR-002 |
+| `if` 形态 | `if` 只能作语句，禁止作表达式；需要值时先在分支里赋值或改用 `switch` 表达式 | 减少表达式类型合并与求值顺序歧义，见 R-CTRL-004 |
+| `enum` / `union` / `union(enum)` | 参照 Zig 语义新增枚举值、无标签联合与带标签联合；当前实现未支持，标记为 `实现中` | 见 R-TYPE-009～R-TYPE-011 |
 
 ### 0.3 术语
 
@@ -65,7 +67,8 @@
   keyword     = "fn" | "const" | "var" | "return" | "if" | "else" | "while"
               | "defer" | "true" | "false" | "struct" | "error" | "switch"
               | "for" | "as" | "break" | "continue" | "interface"
-              | "comptime" | "where" | "pub" | "import" | "extern" | "thread_local" ;
+              | "comptime" | "where" | "pub" | "import" | "extern" | "thread_local"
+              | "enum" | "union" ;
   ```
 - **静态语义**：源文件编码为 UTF-8；标识符仅允许 ASCII 字母、数字、下划线且不得以数字开头；保留字不得作为标识符；`usize`、`isize`、`bool`、`i8`、`u8` 等基础类型名与 `str` 不是保留字，而是预声明名称。
 - **动态语义**：无
@@ -76,8 +79,8 @@
 - **验收**：
   - 正向：`e2e: lex keywords and identifiers`（待新增）。
   - 负向：`lex rejects invalid character`（待新增）。
-- **实现**：`src/lexer.zig`
-- **状态**：冻结
+- **实现**：`src/lexer.zig`（当前尚未把 `enum`/`union` 设为保留字）
+- **状态**：实现中
 
 ### R-LEX-002 注释
 
@@ -184,8 +187,11 @@
                 | "(" type_expr { "," type_expr } ")"
                 | "fn" "(" [ type_expr { "," type_expr } ] ")" [ type_expr ]
                 | "error" "{" { IDENT } "}"
+                | "enum" [ "(" INT_STR ")" ] "{" { IDENT [ "=" INT ] ","? } "}"
+                | "union" [ "(" "enum" [ "(" INT_STR ")" ] ")" ] "{" { union_field ","? } "}"
                 | IDENT [ "(" type_args ")" ] { "." IDENT }
                 | "Self" [ "." IDENT ] ;
+  union_field   = [ "pub" ] IDENT [ ":" type_expr ] ;
   int_str       = "i8" | "i16" | "i32" | "i64" | "i128"
                 | "u8" | "u16" | "u32" | "u64" | "u128" ;
   float_str     = "f16" | "f32" | "f64" | "f128" ;
@@ -269,7 +275,7 @@
   empty_struct_type    = "struct" "{" "}" ;
   empty_struct_literal = ".{" "}" ;
   ```
-- **静态语义**：`struct {}` 是空结构体类型，其唯一值写作 `.{}`，字面量不得携带字段；`struct {}` 允许作为变量类型、函数返回值、`Result` 的 ok 载荷（`Result(struct {}, E)`）以及接口方法返回值；禁止作为命名结构体字段、函数参数、数组/切片/指针/元组元素、`Optional` 载荷、泛型实参或容器元素类型；`const x: struct {} = undefined` 合法，但读取前必须初始化。
+- **静态语义**：`struct {}` 是空结构体类型，其唯一值写作 `.{}`，字面量不得携带字段；`struct {}` 允许作为变量类型、函数返回值、`Result` 的 ok 载荷（`Result(struct {}, E)`）以及接口方法返回值；禁止作为命名结构体字段、函数参数、数组/切片/指针/元组元素、`enum`/`union` 字段、`Optional` 载荷、泛型实参或容器元素类型；`const x: struct {} = undefined` 合法，但读取前必须初始化。
 - **动态语义**：空结构体值不携带数据，复制与比较无运行时开销；`std.io.println` 打印空结构体值输出 `struct {}`。
 - **ABI/降级**：`struct {}` 降级为 LLVM 空结构体 `{}`，大小 0、对齐 1；在 `Result`/`Optional` 中作为载荷位置时使用 `i8` 占位（不携带数据）。
 - **诊断**：
@@ -541,6 +547,27 @@
 
 ## 4. 控制流
 
+### R-CTRL-004 `if` 只能作语句
+
+- **级别**：必须
+- **语法**：
+  ```ebnf
+  if_stmt = "if" "(" expr ")" block [ "else" ( if_stmt | block ) ] ;
+  block   = "{" { stmt } "}" ;
+  ```
+- **静态语义**：`if` 是语句，不是表达式；条件表达式必须是 `bool`；两个分支必须是块，`else if` 是 `else` 后接另一个 `if` 语句的语法糖；禁止把 `if` 用在任何需要值的位置：变量初始化右值、赋值右值、函数实参、`return` 表达式、二元/一元运算操作数、数组/结构体/元组字面量元素、函数返回值等均报 `if is a statement and cannot be used as an expression`；`if` 分支不产生值，也不要求两个分支类型一致；分支内对变量的赋值按普通块语句处理，`undefined` 初始化检查按 R-DECL-005 的路径规则执行；需要按条件得到值时，使用在分支中给显式类型变量赋值，或使用 `switch` 表达式。
+- **动态语义**：先求值条件，为 `true` 执行 `then` 块，否则执行 `else` 块（没有 `else` 则跳过）；分支块引入独立作用域；离开分支时执行其中的 `defer`。
+- **ABI/降级**：按 LLVM 基本块条件分支（`cond` + 两个后继块，可选合并块）降级；不生成值合并 phi，除非分支内赋值经普通变量 SSA 化产生。
+- **诊断**：
+  - `if condition must be bool`：条件类型不是 `bool`。
+  - `if is a statement and cannot be used as an expression`：把 `if` 放进表达式位置。
+  - `expected block after if condition`：条件后缺失 `{ ... }` 分支体。
+- **验收**：
+  - 正向：`e2e: if else and else if statements`（待新增）。
+  - 负向：`e2e: reject if expression in value position`（待新增）。
+- **实现**：`src/parser.zig`、`src/sema.zig`、`src/codegen.zig`（当前实现仍允许 `if` 作表达式，需按本规则限制并同步修改调用点）
+- **状态**：实现中
+
 ### R-CTRL-001 `while`、`break` 与 `continue`
 
 - **级别**：必须
@@ -613,18 +640,108 @@
   prong       = ( INT [ "..." INT ] | "." IDENT | "else" )
                 [ "=>" ( "|" IDENT "|" )? ( expr | block | "return" [ expr ] ) ] ;
   ```
-- **静态语义**：整数 `switch` 支持字面量分支与闭区间 `a...b`，必须有 `else`；错误集/`Result`/`Optional` 标签分支必须穷尽或写 `else`；重复或重叠分支报错；`=> |name|` 捕获 payload 并绑定为该标签载荷类型；分支体可为表达式、块或 `return`；`switch` 可作表达式与语句，作表达式时所有非 `return` 分支类型一致；`switch` 标签分支匹配错误标签值、`Result` 的 `ok`/`err`、`Optional` 的 `some`/`none`。
-- **动态语义**：按书写顺序求值分支条件并匹配第一个命中分支；整数范围匹配包含两端；标签匹配读取 `Result`/`Optional` 的第一个 `i8` tag 字段并比对；无匹配且无 `else` 为未定义，但穷尽检查禁止其通过编译。
-- **ABI/降级**：整数分支降级为条件比较链；标签分支降级为读取 tag 与载荷提取（`Result` tag `0=ok, 1=err`，`Optional` tag `0=none, 1=some`）。
+- **静态语义**：整数 `switch` 支持字面量分支与闭区间 `a...b`，必须有 `else`；错误集/`Result`/`Optional`/`enum`/`union(enum)` 的标签分支必须穷尽或写 `else`；`switch` 只允许用于整数、错误集、`Result`、`Optional`、`enum` 与 `union(enum)`，对普通结构体、`struct {}`、无标签 `union` 使用报错；重复或重叠分支报错；`=> |name|` 捕获 payload 并绑定为该标签载荷类型，只能用于带载荷的 `Result`/`Optional`/`union(enum)` 分支，无载荷标签捕获报 `cannot capture payload of unit variant`；`enum` 分支标签可写 `.field` 或 `EnumName.field`，`union(enum)` 分支标签可写 `.field` 或 `UnionName.field`；分支体可为表达式、块或 `return`；`switch` 可作表达式与语句，作表达式时所有非 `return` 分支类型一致；`switch` 标签分支匹配错误标签值、`enum` 标签值、`Result` 的 `ok`/`err`、`Optional` 的 `some`/`none`、`union(enum)` 的变体标签。
+- **动态语义**：按书写顺序求值分支条件并匹配第一个命中分支；整数范围匹配包含两端；`Result`/`Optional` 标签匹配读取第一个 `i8` tag 字段（`Result` tag `0=ok, 1=err`；`Optional` tag `0=none, 1=some`）；`enum` 匹配比较其底层整数标签；`union(enum)` 匹配比较偏移 0 的标签字段并仅在命中带载荷变体时读取载荷区；无匹配且无 `else` 为未定义，但穷尽检查禁止其通过编译。
+- **ABI/降级**：整数分支降级为条件比较链；`enum` 分支降级为其底层整数标签比较；`union(enum)` 分支降级为读取 tag 字段并做值比较，命中载荷变体时从 payload 区偏移提取；`Result`/`Optional` 标签分支按 R-ABI-003 读取 tag 与载荷。
 - **诊断**：
   - `switch on integer requires else branch`：整数分支缺少 `else`。
   - `duplicate switch case`：重复分支。
-  - `non-exhaustive switch`：标签分支不穷尽。
+  - `non-exhaustive switch`：标签分支不穷尽（含 `enum` 与 `union(enum)`）。
+  - `cannot switch on untagged union`：对无标签 `union` 使用 `switch`。
+  - `cannot capture payload of unit variant`：对无载荷标签使用 `|name|` 捕获。
 - **验收**：
   - 正向：`e2e: switch integer ranges and tag captures`（待新增）。
   - 负向：`sema rejects non-exhaustive switch`（待新增）。
-- **实现**：`src/parser.zig`、`src/sema.zig`、`src/codegen.zig`
-- **状态**：冻结
+- **实现**：`src/parser.zig`、`src/sema.zig`、`src/codegen.zig`（当前未支持 `enum`/`union(enum)` 分支与穷尽检查）
+- **状态**：实现中
+
+### R-TYPE-009 `enum` 枚举
+
+- **级别**：必须
+- **语法**：
+  ```ebnf
+  enum_decl   = "enum" [ "(" int_str ")" ] "{" enum_field { "," enum_field } ","? "}" ;
+  enum_field  = IDENT [ "=" INT ] ;
+  enum_value  = IDENT "." IDENT | "." IDENT ;
+  ```
+- **静态语义**：`enum` 声明具名枚举类型，至少有一个字段且字段名唯一；可选底层整数类型 `(int_str)`，缺省为 `u32`，底层类型必须是内置整数类型（`i8..i128`、`u8..u128`、`usize`、`isize`）；字段可写显式整数字面量值，省略时首字段为 `0`、后续为前一字段值 + 1；所有字段值必须是编译期整数、落在底层整数类型范围内且互不相同，否则报错；枚举值构造写作 `Color.red`，在期望枚举类型的上下文中也允许 `.red` 简写（`.field` 的期望类型为错误集时表示错误标签，为 `enum`/`union(enum)` 时表示对应标签值）；枚举类型与整数类型、不同枚举类型之间不允许隐式转换；同类型枚举支持 `==`/`!=` 返回 `bool`，不支持大小比较；`switch` 枚举必须穷尽或写 `else`；枚举可作为变量、参数、返回值、结构体/联合字段、数组/切片/元组/指针/接口/泛型实参类型，可在其上定义方法；提供内建显式转换：`v.toInt() BackingInt` 返回底层整数值，`EnumName.fromInt(x) Result(EnumName, CastError)` 在 `x` 不是任何已声明字段值时返回 `.err = .Overflow`；`EnumName.toInt(v)` 与 `EnumName.fromInt(x)` 亦可按普通调用书写。
+- **动态语义**：枚举值在运行时就是底层整数标签；`==`/`!=` 比较标签值；`toInt()` 返回标签；`fromInt(x)` 按声明字段值查找并返回 `.ok` 或 `.err = .Overflow`；`switch` 按标签匹配；打印输出 `EnumName.field` 形式。
+- **ABI/降级**：枚举值布局等于底层整数类型（默认 `u32`，大小 4、对齐 4；显式底层类型按其大小/对齐）；降级为 LLVM `iN`；枚举字面量降级为对应整型常量；`toInt` 为位级无操作转换；`fromInt` 降级为标签值比较链并返回 `Result(EnumName, CastError)`；枚举值不生成运行时类型元数据。
+- **诊断**：
+  - `enum backing type must be an integer type`：底层类型非整数。
+  - `enum must have at least one field`：空枚举。
+  - `duplicate enum field '<name>'`：字段重名。
+  - `duplicate enum value <n> for field '<name>'`：标签值重复。
+  - `enum value <n> is out of range for type '<T>'`：标签值超出底层类型范围。
+  - `enum '<E>' has no field '<f>'`：访问不存在的字段。
+  - `expected enum or error set type for '.field' literal`：`.field` 简写缺少可判定期望类型。
+  - `cannot compare enum '<A>' with '<B>'`：不同枚举类型或枚举与整数比较。
+  - `non-exhaustive switch`：`switch` 未覆盖所有枚举字段且无 `else`。
+- **验收**：
+  - 正向：`e2e: run enum declaration switch and conversions`（待新增）。
+  - 负向：`e2e: reject duplicate or out of range enum values`（待新增）。
+- **实现**：`src/lexer.zig`、`src/parser.zig`、`src/sema.zig`、`src/codegen.zig`（当前未实现 `enum` 类型，需补齐）
+- **状态**：实现中
+
+### R-TYPE-010 `union` 无标签联合
+
+- **级别**：必须
+- **语法**：
+  ```ebnf
+  union_decl    = "union" "{" union_field { "," union_field } ","? "}" ;
+  union_field   = [ "pub" ] IDENT ":" type_expr ;
+  union_literal = IDENT "{" "." IDENT "=" expr "}" | ".{" "." IDENT "=" expr "}" ;
+  ```
+- **静态语义**：`union` 声明无标签联合类型，至少有一个字段且字段名唯一；每个字段必须写类型且不能是 `struct {}`；不能直接递归包含自身，必须通过指针或切片间接；字段按声明顺序参与可见性检查，支持 `pub` 修饰（非 `pub` 字段仅定义文件可访问）；联合字面量必须且只能初始化一个字段，字段名和值类型必须匹配；无标签联合没有运行时 tag，也没有可 `switch` 的标签：对其使用 `switch` 报 `cannot switch on untagged union`，`==`/`!=` 报 `cannot compare untagged unions`；初值和赋值建立的“当前活动字段”是逻辑语义，只有最近初始化或写入的字段是有效字段，读取其他字段是未定义行为（需要安全判别时改用 `union(enum)`）；字段赋值 `u.field = expr` 写入该字段并成为活动字段；可在联合类型上定义方法。
+- **动态语义**：所有字段共享同一块存储，起始偏移均为 0；写入活动字段后读取它得到写入值；读取非活动字段未定义；值复制按联合整体存储字节复制；`undefined` 只允许作为 `var u: U = undefined` 的占位，读取前必须整体或字段初始化。
+- **ABI/降级**：布局为所有字段共享偏移 0 的存储区：对齐 = 字段最大对齐，大小 = `alignUp(max(字段大小), 对齐)`；降级为同样大小与对齐的字节存储（如 `[size x i8]` 或等大聚合）；字段读写在该存储起始处按字段类型加载/存储；目标 C ABI 的对应 `extern` 联合布局一致。
+- **诊断**：
+  - `union must have at least one field`：空联合。
+  - `duplicate union field '<name>'`：字段重名。
+  - `union field '<name>' cannot be struct {}`：空结构体作为联合字段。
+  - `recursive union '<U>' must be indirected through pointer or slice`：非法递归联合。
+  - `union literal must initialize exactly one field`：字面量缺字段或多字段。
+  - `union literal has no field '<name>'`：字段不存在。
+  - `cannot switch on untagged union`：对无标签联合使用 `switch`。
+  - `cannot compare untagged unions`：对无标签联合使用 `==`/`!=`。
+- **验收**：
+  - 正向：`e2e: run untagged union literal field access and layout`（待新增）。
+  - 负向：`e2e: reject invalid union literal and switch on untagged union`（待新增）。
+- **实现**：`src/lexer.zig`、`src/parser.zig`、`src/sema.zig`、`src/codegen.zig`（当前未实现 `union` 类型，需补齐）
+- **状态**：实现中
+
+### R-TYPE-011 `union(enum)` 带标签联合
+
+- **级别**：必须
+- **语法**：
+  ```ebnf
+  tagged_union_decl = "union" "(" "enum" [ "(" int_str ")" ] ")" "{" tagged_field { "," tagged_field } ","? "}" ;
+  tagged_field      = [ "pub" ] IDENT [ ":" type_expr ] ;
+  tagged_literal    = IDENT "{" "." IDENT [ "=" expr ] "}" | ".{" "." IDENT [ "=" expr ] "}" ;
+  ```
+- **静态语义**：`union(enum)` 声明带自动枚举标签的联合，至少有一个变体且变体名唯一；每个变体是一个标签，`name: type_expr` 为带载荷变体（载荷类型不能是 `struct {}`），只写 `name` 为无载荷变体（单元变体，不占载荷空间）；自动标签的字段顺序等于变体声明顺序、标签值从 0 依次递增；可选标签底层整数类型写作 `union(enum(u8))`，缺省为 `u32`；变体名不能在联合声明中写显式标签值（`= n` 报错）；字面量必须且只能初始化一个变体：带载荷变体写 `U{ .field = expr }`，单元变体写 `U{ .field }`（不允许给单元变体写 `= expr`，也不允许给带载荷变体省略 `= expr`）；`switch` 必须穷尽所有变体或写 `else`，载荷变体可用 `=> |v|` 捕获载荷，单元变体不允许捕获（报 `cannot capture payload of unit variant`）；读取 `u.field` 时检查当前活动标签是否等于 `field`，不等时运行时失败并输出 `error: invalid union field access`、退出码 1，相等时返回载荷（单元变体返回 `struct {}`）；对带载荷字段赋值 `u.field = expr` 会写入载荷并把标签切换为该字段，对单元变体字段赋值报错；不支持 `==`/`!=`（`cannot compare tagged unions`）；不能直接递归包含自身，须经指针/切片间接；可定义方法；`Result(T, E)` 与 `Optional(T)` 定义使用 `union(enum)` 语法表示，但作为 prelude 内建泛型保持 R-ERR-003/R-OPT-001 的专用布局（`i8` 标签与固定载荷偏移），其它用户声明的 `union(enum)` 使用本规则通用布局。
+- **动态语义**：每个值包含一个活动标签与最多一个变体载荷；构造只写入选中变体并设置标签；`switch` 读取标签并仅在命中带载荷变体时读取载荷；字段读取校验标签，失败路径输出 `error: invalid union field access` 并 `exit(1)`；字段赋值切换标签并写入载荷；值复制复制标签与完整载荷存储。
+- **ABI/降级**：布局为 `{ tag: BackingInt, payload: union 存储区 }`：标签固定在偏移 0，大小/对齐等于底层整数类型（默认 `u32` 为 4 字节/对齐 4）；载荷区偏移为 `alignUp(tag_size, max_payload_align)`，载荷区大小按 R-TYPE-010 的联合布局计算最大字段大小并对齐；若所有变体均为单元变体则省略载荷区，联合整体大小/对齐等于标签；整体对齐 = `max(tag_align, payload_align)`；降级为聚合结构体 `{ iN, [payload_size x i8] }`（或对应最大载荷类型）；字段访问先读取标签比较，再按载荷偏移加载/存储；`switch` 降级为标签比较与载荷提取；`Result`/`Optional` 按 R-ABI-003 单独降级。
+- **诊断**：
+  - `union(enum) must have at least one variant`：空带标签联合。
+  - `duplicate union variant '<name>'`：变体重名。
+  - `union payload cannot be struct {}`：载荷为空结构体。
+  - `tagged union variant cannot have an explicit tag value`：变体写了 `= n`。
+  - `union(enum) backing type must be an integer type`：标签底层类型非整数。
+  - `tagged union literal must initialize exactly one variant`：字面量缺变体或多变体。
+  - `tagged union literal has no variant '<name>'`：变体不存在。
+  - `payload variant '<name>' requires a value`：带载荷变体省略 `= expr`。
+  - `unit variant '<name>' does not accept a payload value`：单元变体写了 `= expr`。
+  - `cannot capture payload of unit variant`：单元变体使用 `|name|` 捕获。
+  - `non-exhaustive switch`：`switch` 未覆盖所有变体且无 `else`。
+  - `cannot compare tagged unions`：对带标签联合使用 `==`/`!=`。
+  - 运行期：`error: invalid union field access`（字段读取时标签不匹配，退出码 1）。
+  - `recursive union '<U>' must be indirected through pointer or slice`：非法递归联合。
+- **验收**：
+  - 正向：`e2e: run tagged union construction switch field access and layout`（待新增）。
+  - 负向：`e2e: reject invalid tagged union literals captures and field access`（待新增）。
+- **实现**：`src/lexer.zig`、`src/parser.zig`、`src/sema.zig`、`src/codegen.zig`（当前未实现通用 `union(enum)` 类型，需补齐；`Result`/`Optional` 已有专用 lowering）
+- **状态**：实现中
 
 ## 5. 错误与可选
 
@@ -962,7 +1079,7 @@
   - `'where' constraint must refer to the preceding parameter`：约束名与前一参数不一致。
   - `expected interface name in 'where' constraint`：约束目标不是接口。
 - **验收**：
-  - 正向：`parse generic function where constraint and if expression`（既有单元测试）。
+  - 正向：`parse generic function where constraint and if statement`（既有单元测试改名为 if statement 后）。
   - 负向：`parse rejects invalid where constraint target`（待新增）。
 - **实现**：`src/parser.zig`、`src/sema.zig`
 - **状态**：冻结
@@ -992,9 +1109,8 @@
   comptime_fn   = [ "pub" ] "comptime" "fn" IDENT "(" [ param_list ] ")" type_expr block ;
   comptime_expr = "comptime" expr ;
   type_expr_fn  = "pub" "fn" IDENT "(" param_list ")" "type" block ;
-  union_enum    = "union" "(" "enum" ")" "{" union_fields "}" ;
   ```
-- **静态语义**：`comptime fn` 只能在 comptime 上下文调用，运行期调用报错；`comptime <expr>` 在语义分析阶段求值并替换为常量；`type` 可作为 comptime 函数返回类型；`union(enum) { ok: T, err: E }` / `{ some: T, none }` 由编译器内建泛型 lowering 识别为 `Result`/`Optional` 表示；`Result`/`Optional` 定义来自 `src/std/prelude.klang`，不在类型解析中按名称硬编码；comptime 求值在代码生成之前完成，是部分求值而非宏系统，不生成字符串拼接代码；运行时局部变量初始化为 comptime 可求值表达式且未取址/捕获时可在后续 comptime 上下文引用其常量值。
+- **静态语义**：`comptime fn` 只能在 comptime 上下文调用，运行期调用报错；`comptime <expr>` 在语义分析阶段求值并替换为常量；`type` 可作为 comptime 函数返回类型；`Result`/`Optional` 在 `src/std/prelude.klang` 中以 `union(enum)` 语法定义（分别为 `ok: T, err: E` 与 `some: T, none`），由编译器识别为内建泛型并采用 R-ERR-003/R-OPT-001 的专用布局，不在类型解析中按名称硬编码；用户声明的普通 `enum`/`union`/`union(enum)` 按 R-TYPE-009～R-TYPE-011 处理；comptime 求值在代码生成之前完成，是部分求值而非宏系统，不生成字符串拼接代码；运行时局部变量初始化为 comptime 可求值表达式且未取址/捕获时可在后续 comptime 上下文引用其常量值。
 - **动态语义**：编译期已完成求值的表达式在运行时无指令（使用常量）；comptime 函数不生成运行时函数体。
 - **ABI/降级**：comptime 值降级为 LLVM 常量；类型函数仅影响类型解析与单态化，不生成 IR。
 - **诊断**：
@@ -1010,7 +1126,7 @@
 
 - **级别**：必须
 - **语法**：无
-- **静态语义**：comptime 解释器必须支持：整型/布尔/浮点/字符串字面量；局部变量与赋值/复合赋值；`if`/`while`/`for`（整数范围与数组/字符串源）/`switch`/`return`/`break`/`continue`/`defer`；算术/位运算/移位/比较/逻辑（短路）；数组/结构体/元组字面量、索引、字段访问、`.len` 与 `for` 迭代；comptime 函数与纯函数递归调用；comptime 泛型函数调用与值参数；`comptime` 整数范围检查、除零/溢出诊断；局部 `const`/`var` 可求值初始化、简单/复合赋值常量传播、聚合字段/索引路径（含嵌套路径）与元组解构赋值传播、取址后自身赋值传播、闭包不可变/可变捕获只读传播；循环迭代上限为 100000 次，超过报 `comptime loop iteration limit exceeded`；运行时赋值、对捕获变量赋值、指针写入、运行时调用、路径/右值不可编译期求值时使相关常量失效，后续引用报 `not a compile-time constant`。
+- **静态语义**：comptime 解释器必须支持：整型/布尔/浮点/字符串字面量、枚举值与联合值字面量；局部变量与赋值/复合赋值；`if` 语句（只能作语句）/`while`/`for`（整数范围与数组/字符串源）/`switch`/`return`/`break`/`continue`/`defer`；算术/位运算/移位/比较/逻辑（短路）；数组/结构体/元组/枚举/联合字面量、索引、字段访问、枚举转换、`.len` 与 `for` 迭代；comptime 函数与纯函数递归调用；comptime 泛型函数调用与值参数；`comptime` 整数范围检查、除零/溢出诊断；局部 `const`/`var` 可求值初始化、简单/复合赋值常量传播、聚合字段/索引路径（含嵌套路径）与元组解构赋值传播、取址后自身赋值传播、闭包不可变/可变捕获只读传播；循环迭代上限为 100000 次，超过报 `comptime loop iteration limit exceeded`；运行时赋值、对捕获变量赋值、指针写入、运行时调用、路径/右值不可编译期求值时使相关常量失效，后续引用报 `not a compile-time constant`。
 - **动态语义**：无（均在编译期求值）。
 - **ABI/降级**：comptime 求值结果直接作为常量进入 IR；常量失效时不生成错误 IR，而是使后续 comptime 引用编译失败。
 - **诊断**：
@@ -1471,7 +1587,7 @@
 
 - **级别**：必须
 - **语法**：无
-- **静态语义**：命名结构体与元组均为按声明顺序的字段序列，不重排；每个字段偏移为 `alignUp(prev_end, align(field))`，结构体大小 `alignUp(last_end, max_field_align)`；空结构体/零字段结构体大小 0、对齐 1；数组 `[N]T` 元素连续，元素步长 `alignUp(size(T), align(T))`，数组对齐 `align(T)`，大小 `N * stride`（`N=0` 大小 0）；嵌套聚合递归应用本规则；C ABI `extern` 结构体使用同一规则，且字段顺序、对齐与大小必须与目标平台 C 编译器布局一致。
+- **静态语义**：命名结构体与元组均为按声明顺序的字段序列，不重排；每个字段偏移为 `alignUp(prev_end, align(field))`，结构体大小 `alignUp(last_end, max_field_align)`；空结构体/零字段结构体大小 0、对齐 1；数组 `[N]T` 元素连续，元素步长 `alignUp(size(T), align(T))`，数组对齐 `align(T)`，大小 `N * stride`（`N=0` 大小 0）；`enum` 布局等于其底层整数类型（R-TYPE-009）；无标签 `union` 字段共享偏移 0，大小 `alignUp(max(字段大小), 最大对齐)`（R-TYPE-010）；`union(enum)` 布局为标签在偏移 0、载荷区按最大载荷对齐偏移（R-TYPE-011）；嵌套聚合递归应用本规则；C ABI `extern` 结构体使用同一规则，且字段顺序、对齐与大小必须与目标平台 C 编译器布局一致。
 - **动态语义**：值复制按结构体字节大小与对齐进行（可由 LLVM 聚合 load/store 完成）。
 - **ABI/降级**：命名结构体降级为 `%struct.<Name> = type { F0, F1, ... }`；元组降级为等价匿名/字面结构体；数组降级为 `[N x T]`；填充由 LLVM 按目标数据布局自然产生；跨模块同名结构体必须得到相同字段顺序与类型。
 - **诊断**：
@@ -1479,8 +1595,8 @@
 - **验收**：
   - 正向：`e2e: struct tuple and array layout offsets`（待新增）。
   - 负向：`e2e: C ABI structs extern function values and asm operands`（既有断言，覆盖布局检查）。
-- **实现**：`src/codegen.zig`、`src/llvm_c.zig`
-- **状态**：冻结
+- **实现**：`src/codegen.zig`、`src/llvm_c.zig`（当前未支持 `enum`/`union`/`union(enum)` 布局）
+- **状态**：实现中
 
 ### R-ABI-003 标记联合、接口与函数值布局
 
@@ -1543,7 +1659,7 @@
 
 - **级别**：必须
 - **语法**：无
-- **静态语义**：前端产出语义检查完成的 AST 与类型信息后，由 `src/codegen.zig` 生成 LLVM IR：`return .{ .err = e }`/`.ok = v` 构造对应标记联合值；`switch` 降级为 tag/取值条件分支并提取载荷；`defer` 在所有退出路径（`ret`、`break`、`continue`、错误返回、块末尾、`switch` 分支退出）前插入 cleanup 基本块，嵌套作用域按逆序链式清理；`for` 仅降级为内建源（数组/切片/字符串/整数范围）的索引循环，不生成 `iterate()`/`next()` 调用或协议分发；`if`/`while`/`switch` 表达式按控制流合并生成值；`std.task`/`std.async` 等标准库原语通过对应运行时辅助与 @klang.* 内建降级，语言层不暴露协程关键字。
+- **静态语义**：前端产出语义检查完成的 AST 与类型信息后，由 `src/codegen.zig` 生成 LLVM IR：`return .{ .err = e }`/`.ok = v` 构造对应标记联合值；`switch` 降级为 tag/取值条件分支并提取载荷；`defer` 在所有退出路径（`ret`、`break`、`continue`、错误返回、块末尾、`switch` 分支退出）前插入 cleanup 基本块，嵌套作用域按逆序链式清理；`for` 仅降级为内建源（数组/切片/字符串/整数范围）的索引循环，不生成 `iterate()`/`next()` 调用或协议分发；`if` 仅作为语句降级为条件分支（不产生值合并），`while` 按循环降级，`switch` 表达式按控制流合并生成值；`std.task`/`std.async` 等标准库原语通过对应运行时辅助与 @klang.* 内建降级，语言层不暴露协程关键字。
 - **动态语义**：生成的 IR 必须保持源语义求值顺序与 `defer` 清理；错误标签分支与载荷提取结果与前端类型一致。
 - **ABI/降级**：Result/Optional 按 R-ABI-003 构造与解包；switch 整数范围降级为比较链，标签分支读取偏移 0 的 `i8` tag；defer 清理块终结后跳转原目标基本块；for 索引循环变量与绑定使用独立 SSA 值，按源长度边界检查。
 - **诊断**：
@@ -1640,16 +1756,16 @@
 
 - **级别**：必须
 - **语法**：无
-- **静态语义**：`std.io.print(x)` 不追加换行，`std.io.println(x)` 追加换行 `\n`；两者支持相同类型集合：字符串/字节切片、`bool`、全部整数（含 `i128`/`u128`）、`f16`/`f32`/`f64`/`f128`、错误集（打印标签名）、命名结构体（递归 `Name{ .f = v, ... }`，空结构体 `Name{}`）、空结构体 `struct {}`、元组 `(a, b)`、`Optional(T)`（`some(v)`/`none`）、`Result(T, E)`（`ok(v)`/`err(e)`）、非 `u8` 数组/切片 `[a, b, ...]`、指针 `0x<hex>`、函数值 `fn@0x<hex>`、接口 `Name@0x<hex>`、`Allocator`（`Allocator`）；嵌套字符串加双引号并转义换行/制表/回车/引号/反斜杠；嵌套原始值复用无换行格式；`U*` 字符串 `println` 输出原字节加换行；其他未支持类型报 `unsupported type for std.io printing`。
-- **动态语义**：字符串经 `printf("%.*s\n")`（`print` 无换行）输出；`bool` 经 `puts`/`printf`；≤64 位整数经 `printf` 格式；`i128`/`u128` 经 IR 辅助 `@klang.print.i128`/`@klang.print.u128` 逐位输出；`f16`/`f32` 经 `fpext` 转 `double` 后按 `%.6f` 风格输出；`f128` 按 IEEE binary128 位级转换为十进制（极大/极小/特殊值回退 `double` `%.20f`）；错误集通过标签 ID 选择标签名输出；结构体/元组/可选/结果递归打印；指针/函数值/接口打印十六进制地址；空结构体输出 `struct {}`；所有输出以 `\n` 结尾（`print` 除外）。
+- **静态语义**：`std.io.print(x)` 不追加换行，`std.io.println(x)` 追加换行 `\n`；两者支持相同类型集合：字符串/字节切片、`bool`、全部整数（含 `i128`/`u128`）、`f16`/`f32`/`f64`/`f128`、错误集（打印标签名）、命名结构体（递归 `Name{ .f = v, ... }`，空结构体 `Name{}`）、`enum`（打印 `EnumName.field`）、`union` 与 `union(enum)`（带载荷变体打印 `Name{ .field = value }`，单元变体打印 `Name{ .field }`）、空结构体 `struct {}`、元组 `(a, b)`、`Optional(T)`（`some(v)`/`none`）、`Result(T, E)`（`ok(v)`/`err(e)`）、非 `u8` 数组/切片 `[a, b, ...]`、指针 `0x<hex>`、函数值 `fn@0x<hex>`、接口 `Name@0x<hex>`、`Allocator`（`Allocator`）；嵌套字符串加双引号并转义换行/制表/回车/引号/反斜杠；嵌套原始值复用无换行格式；`U*` 字符串 `println` 输出原字节加换行；其他未支持类型报 `unsupported type for std.io printing`。
+- **动态语义**：字符串经 `printf("%.*s\n")`（`print` 无换行）输出；`bool` 经 `puts`/`printf`；≤64 位整数经 `printf` 格式；`i128`/`u128` 经 IR 辅助 `@klang.print.i128`/`@klang.print.u128` 逐位输出；`f16`/`f32` 经 `fpext` 转 `double` 后按 `%.6f` 风格输出；`f128` 按 IEEE binary128 位级转换为十进制（极大/极小/特殊值回退 `double` `%.20f`）；错误集通过标签 ID 选择标签名输出；结构体/元组/枚举/联合/可选/结果递归打印；指针/函数值/接口打印十六进制地址；空结构体输出 `struct {}`；所有输出以 `\n` 结尾（`print` 除外）。
 - **ABI/降级**：`println`/`print` 降级为对 `printf`/`puts`/`putchar` 及 IR 打印辅助函数的调用；字符串输出保持原始字节（不截断 NUL，长度用 `%.*s`）；Windows 二进制模式保证 `\n` 不转为 `\r\n`。
 - **诊断**：
   - `unsupported type for std.io printing`：打印不支持的类型。
 - **验收**：
   - 正向：`e2e: println formats primitives containers optionals results and aggregates`（既有断言）。
   - 负向：`e2e: reject unsupported println type`（待新增）。
-- **实现**：`src/sema.zig`、`src/codegen.zig`
-- **状态**：冻结
+- **实现**：`src/sema.zig`、`src/codegen.zig`（当前未支持 `enum`/`union`/`union(enum)` 打印）
+- **状态**：实现中
 
 ### R-STD-003 容器 `std.ArrayList` 与 `std.ArrayListUnmanaged`
 
@@ -1749,6 +1865,9 @@
 | R-CTRL-002 | `for` 当前支持自定义 `iterate`/`next` 源及 `std.iter` 组合子直接迭代 | 移除自定义源支持，仅保留数组/切片/字符串/整数范围，非内建源报 `is not a builtin iterable` |
 | R-STD-006 | `std.iter` 当前返回可被 `for` 展开的迭代器并支持自定义协议源 | 改为 `std.iter.Iterator(T)` + `while` 显式 `next()` 消费，新增 `toSlice(allocator, it)` 物化，禁止 `for` 直接迭代 |
 | R-EXPR-002 | 当前词法/解析/语义/代码生成不支持 `~`、`^`、`<<`、`>>`、`&=`、`|=`、`^=`、`<<=`、`>>=` 与位运算/移位语义 | 按 R-EXPR-002 补齐词法最长匹配、优先级、整数类型检查、LLVM 位运算/移位降级、移位量范围检查与验收用例 |
+| R-LEX-001 | 当前 `enum`/`union` 仍作为普通标识符而非保留字 | 词法器将 `enum`/`union` 识别为关键字并补充词法用例 |
+| R-CTRL-004 | 当前解析/语义/代码生成仍允许 `if` 作表达式 | 限制 `if` 只能作语句，表达式位置报 `if is a statement and cannot be used as an expression`，同步修改所有调用点与测试 |
+| R-TYPE-009～R-TYPE-011 | 当前未实现 `enum`、`union`、`union(enum)` 类型 | 按规则补齐词法/语法/语义/ABI 降级/打印/switch 穷尽/诊断与验收用例 |
 
 ### 15.2 验收总清单
 

@@ -13,7 +13,7 @@
 - 想照着写代码：重点看第 3～15 章的例子，每段代码都可以复制到 `.klang` 文件里试。
 - 遇到报错：先看第 17 章“新手常见错误清单”，再回正式规范查具体规则。
 
-**版本提醒**：规范已定稿但当前编译器还在实现中的功能，本文会用“（实现中）”标出来。主要包括：`thread_local`、统一调度器 `std.runtime` 与栈式 `std.task`、`build.klang` 的 `std.Build` API、`klang mod download` 联网预下载、`klang fmt` 100 列折行、错误标签哈希 ID、位运算与移位、`for` 仅内建源与 `std.iter` 新消费方式。看到这些内容时先理解语义，不要惊讶于当前编译器还没全部支持。
+**版本提醒**：规范已定稿但当前编译器还在实现中的功能，本文会用“（实现中）”标出来。主要包括：`thread_local`、统一调度器 `std.runtime` 与栈式 `std.task`、`build.klang` 的 `std.Build` API、`klang mod download` 联网预下载、`klang fmt` 100 列折行、错误标签哈希 ID、位运算与移位、`for` 仅内建源与 `std.iter` 新消费方式、`if` 只能作语句（第 5.1 节）、`enum`/`union`/`union(enum)` 类型（第 4.8～4.10 节）。看到这些内容时先理解语义，不要惊讶于当前编译器还没全部支持。
 
 klang 的核心性格可以用一句话记住：
 
@@ -109,7 +109,7 @@ const no: bool = false
 
 ### 2.4 关键字
 
-`fn`、`const`、`var`、`return`、`if`、`else`、`while`、`defer`、`true`、`false`、`struct`、`error`、`switch`、`for`、`as`、`break`、`continue`、`interface`、`comptime`、`where`、`pub`、`import`、`extern`，以及（实现中）`thread_local`。
+`fn`、`const`、`var`、`return`、`if`、`else`、`while`、`defer`、`true`、`false`、`struct`、`error`、`switch`、`for`、`as`、`break`、`continue`、`interface`、`comptime`、`where`、`pub`、`import`、`extern`、`enum`、`union`，以及（实现中）`thread_local`。
 
 ### 2.5 类型写法速览
 
@@ -127,6 +127,9 @@ struct {}      // 空结构体，唯一值写 .{}
 (T1, T2)       // 元组
 fn(T1, T2) R   // 函数类型
 error{A, B}    // 错误集
+enum { red, green }            // 枚举
+union { a: i32, b: f32 }       // 无标签联合
+union(enum) { none, some: i32 } // 带标签联合
 ```
 
 记住：**数组是 `[N]T`，不是 `[T; N]`**；**没有 `void`**，空的东西统一写 `struct {}` 和 `.{}`。
@@ -337,11 +340,117 @@ fn makeAdder(base: i32) fn(i32) i32 {
 - 闭包按**引用**捕获外层局部变量；捕获可变变量后，闭包里赋值会写回外层；捕获不可变变量后赋值会报错 `cannot assign to captured constant`。
 - 泛型函数当函数值时必须显式写出类型实参，例如 `f(i32)`，且函数要有运行时参数。
 
+### 4.8 `enum` 枚举（学 Zig）
+
+（实现中：当前编译器尚未实现 `enum` 类型。）
+
+```klang
+const Color = enum {
+    red,
+    green,
+    blue,
+}
+
+const c: Color = Color.red
+std.io.println(c)                          // Color.red
+
+const n: u32 = c.toInt()                   // 显式取底层整数
+const back: Result(Color, CastError) = Color.fromInt(1)
+```
+
+带底层类型和显式值：
+
+```klang
+const Status = enum(u8) {
+    ok = 0,
+    warn = 10,
+    err,           // 自动接在 warn 后面：11
+}
+```
+
+规则：
+
+- `enum` 至少一个字段；字段名不能重复；可选底层整数类型，缺省是 `u32`。
+- 字段值可写 `= 整数`；不写时第一个是 0，后面每个是前一个 + 1；值必须在底层类型范围内且不能重复。
+- 构造值写 `Color.red`；在已知期望是枚举类型的位置也可简写 `.red`（`.field` 的期望类型是错误集时仍表示错误标签）。
+- 枚举与整数之间、不同枚举之间都不能隐式转换；需要转换就调 `c.toInt()` 和 `Color.fromInt(n)`，后者返回 `Result(Color, CastError)`，未声明的值返回 `.err = .Overflow`。
+- 同一种枚举可以 `==`、`!=`，不能比大小；`switch` 枚举必须穷尽所有字段或写 `else`。
+- 枚举可以当结构体字段、数组元素、参数、返回值，也可以写方法。
+
+### 4.9 `union` 无标签联合（学 Zig）
+
+（实现中：当前编译器尚未实现 `union` 类型。）
+
+```klang
+const Value = union {
+    int: i64,
+    float: f64,
+}
+
+var v: Value = Value{ .int = 42 }
+std.io.println(v.int)
+
+v = Value{ .float = 3.5 }
+std.io.println(v.float)
+```
+
+要点：
+
+- `union` 至少一个字段；每个字段必须写类型；字段不能是 `struct {}`；字段可以有 `pub`，可见性规则和结构体一样。
+- 无标签联合没有运行时标签：所有字段共用同一块存储，谁最近被初始化或赋值，谁就是“活动字段”。
+- 初始化 `U{ .field = value }` 必须且只能写一个字段；写入 `u.field = value` 会切换活动字段。
+- 读取不是当前活动字段 = 未定义行为，编译器不会帮你检查。需要安全判断请用下一节的 `union(enum)`。
+- 不能对无标签联合 `switch`，也不能用 `==` / `!=` 比较。
+- 递归包含自己时必须经过指针或切片。
+- 布局：字段都在偏移 0，大小按最大字段算（按最大对齐向上取整），适合和 C 的 union 对齐。
+
+### 4.10 `union(enum)` 带标签联合（学 Zig）
+
+（实现中：当前编译器尚未实现通用 `union(enum)` 类型；`Result`/`Optional` 是 prelude 的专用内建形式。）
+
+```klang
+const Shape = union(enum) {
+    none,
+    circle: f64,
+    rect: (f64, f64),
+}
+
+fn area(s: Shape) f64 {
+    return switch (s) {
+        .none => 0.0,
+        .circle => |r| 3.14159 * r * r,
+        .rect => |p| p.0 * p.1,
+    }
+}
+```
+
+构造与字段访问：
+
+```klang
+var s: Shape = Shape{ .circle = 2.0 }
+const r: f64 = s.circle             // 当前标签是 circle，读取成功
+s = Shape{ .rect = (3.0, 4.0) }     // 切换标签为 rect
+std.io.println(s.rect.0)
+```
+
+规则：
+
+- `union(enum)` 自动生成一个枚举标签，变体声明顺序就是标签顺序（默认标签值从 0 开始）；默认标签底层类型 `u32`，也可以写 `union(enum(u8))`。
+- 变体分两种：`name: T` 是带载荷变体（`T` 不能是 `struct {}`）；只写 `name` 是单元变体（没有载荷）。
+- 字面量必须且只能初始化一个变体：带载荷写 `U{ .field = value }`，单元变体写 `U{ .field }`；给单元变体写 `= value` 或给带载荷变体漏写 `= value` 都会报错。
+- `switch` 必须穷尽所有变体或写 `else`；带载荷变体用 `=> |v|` 捕获载荷，单元变体不能捕获。
+- 直接读 `s.field` 会在运行时检查当前标签；标签不匹配输出 `error: invalid union field access` 并以退出码 1 结束。给带载荷字段赋值会把标签切换成该字段；单元字段不能赋值。
+- 不能对带标签联合用 `==` / `!=`；需要比较就用 `switch` 展开。
+- 布局：标签在偏移 0，载荷区按最大载荷对齐放在标签后面；全部是单元变体时没有载荷区；递归必须经过指针或切片。
+- `Result(T, E)` 和 `Optional(T)` 在规范里用 `union(enum)` 语法描述，但由编译器使用专用布局（标签是 `i8`，偏移固定），其它自己声明的 `union(enum)` 使用上面的通用布局。
+
 ---
 
 ## 5. 控制流：if、while、for、switch、defer
 
-### 5.1 `if`：既能当语句，也能当表达式
+### 5.1 `if`：只能当语句
+
+（实现中：当前编译器仍允许 `if` 作表达式，规范要求改成只能作语句。）
 
 ```klang
 const flag: bool = true
@@ -353,10 +462,28 @@ if (flag) {
 }
 
 var n: i32 = -5
-const abs: i32 = if (n < 0) -n else n    // 当表达式用，两边类型一致
+var abs: i32 = 0
+if (n < 0) {
+    abs = -n
+} else {
+    abs = n
+}
 ```
 
-条件必须是 `bool`；作为表达式时，所有非 `return` 分支的类型必须一致。
+规则：
+
+- `if` **只能作语句**，不能作表达式，也没有三元运算符。
+- 条件必须是 `bool`；两个分支必须是 `{ ... }` 块，`else if` 就是 `else` 后面再接一个 `if` 语句。
+- 下面这些写法全部非法：
+
+```klang
+const abs: i32 = if (n < 0) -n else n      // 错误：if 不能在表达式位置
+return if (a > b) a else b                 // 错误：if 不能直接返回
+std.io.println(if (flag) 1 else 2)         // 错误：if 不能当参数
+```
+
+- 需要根据条件得到一个值时：要么像上面一样先声明带类型的 `var` 再在分支里赋值，要么使用可以作表达式的 `switch`。
+- 分支不产生值，所以不需要两个分支类型一致；分支块内声明的变量和 `defer` 只在该分支作用域生效。
 
 ### 5.2 `while`、`break`、`continue`
 
@@ -739,7 +866,10 @@ fn (self: Score) gt(other: Score) bool {
 }
 
 fn max(comptime T: type where T: Ordered, a: T, b: T) T {
-    return if (a.gt(b)) a else b
+    if (a.gt(b)) {
+        return a
+    }
+    return b
 }
 ```
 
@@ -1330,6 +1460,7 @@ pub fn build(b: *std.Build) struct {} {
 - 基础类型：`bool` 内存占 1 字节；`usize`/`isize` 在所有平台上固定 64 位；指针宽度跟目标平台走；切片和 `str` 是 `{ptr, i64}`。
 - 结构体/元组：字段按声明顺序排列、不重排，按自然对齐插入填充；空结构体大小 0、对齐 1；C ABI 的 `extern` 结构体布局与目标平台 C 编译器一致。
 - `Result(T, E)`：两个载荷位 + 一个 `i8` tag，`0=ok`、`1=err`；`Optional(T)` 是 `i8` tag + 载荷，`0=none`、`1=some`；空载荷位置用 `i8` 占位。
+- `enum`/`union`/`union(enum)`：`enum` 大小等于底层整数（默认 `u32`）；无标签 `union` 所有字段共享偏移 0，大小按最大字段对齐向上取整；`union(enum)` 标签在偏移 0，载荷区按最大载荷对齐接在后面，全部为单元变体时省略载荷区。
 - 接口值：`{ptr data, ptr vtable}`；vtable 按接口声明顺序放方法函数指针；关联类型绑定到具体类型后生成对应 vtable/thunk。
 - 函数值：`{ptr code, ptr env}`；内部 klang 函数带一个隐藏的 `env` 首参，`main` 和 `extern fn` 没有。
 - `std.mem.Allocator` 是 `{ctx, alloc_fn, free_fn, realloc_fn}` 四个指针。
@@ -1346,6 +1477,11 @@ pub fn build(b: *std.Build) struct {} {
 | 现象/报错 | 原因 | 怎么改 |
 |---|---|---|
 | `semicolons are not allowed in klang` | 行尾写了 `;` | 删掉分号，用换行分隔语句 |
+| `if is a statement and cannot be used as an expression` | 把 `if` 当表达式用（赋值右值、`return`、函数参数等） | 改成 `if` 语句在分支里给 `var` 赋值，或改用 `switch` 表达式 |
+| `duplicate enum value` / `enum value out of range` | 枚举字段值重复或超出底层类型范围 | 改显式标签值或改底层整数类型 |
+| `cannot switch on untagged union` | 对无标签 `union` 用了 `switch` | 改用 `union(enum)`，或用普通 `if` / 字段判断 |
+| `error: invalid union field access` | 读取 `union(enum)` 字段时当前标签不是该字段 | 先用 `switch` 匹配变体再取载荷 |
+| `unit variant '...' does not accept a payload value` | 给单元变体写了 `= value` | 单元变体只写 `U{ .field }` |
 | `variable declaration '...' requires an explicit type annotation` | `var x = 1` / `const x = 1` | 写成 `var x: i32 = 1` / `const x: i32 = 1` |
 | `tuple destructuring requires an explicit type annotation` | `const (a, b) = pair` | 写成 `const (a, b): (i32, i32) = pair` |
 | `for item binding '...' requires an explicit type` | `for xs as x` 或 `for xs as _: i32` | 写 `for xs as x: i32`，不要用 `_` |
@@ -1400,6 +1536,7 @@ pub fn build(b: *std.Build) struct {} {
 11. **位运算与移位**：用 `&`、`|`、`^`、`~`、`<<`、`>>` 实现一个简单的掩码提取；观察移位越界报错（规范实现中）。
 12. **模块与包**：建一个带 `klang.mod` 的项目，写 `helper.klang`、子包目录和测试文件，运行 `klang test`。
 13. **并发**：用 `std.thread.spawn` 启动两个线程，用 `std.sync.Mutex` 保护共享计数器；用 `std.coroutine` 体验 `yield`/`resume`。
+14. **枚举与联合（学 Zig）**：定义 `Color` 枚举并用 `switch` 穷尽打印颜色名；定义 `Value = union { int: i64, float: f64 }` 体验无标签联合；定义 `Shape = union(enum) { none, circle: f64, rect: (f64, f64) }`，写 `area` 函数用 `switch` 捕获载荷，并故意读取非活动字段观察运行时错误。
 
 常用验证命令：
 
@@ -1419,7 +1556,8 @@ klang fmt -d
 | 表达式、优先级、位运算与移位 | `R-EXPR-001`、`R-EXPR-002` |
 | 基础类型、空结构体、结构体、数组/切片、指针、元组、函数值 | `R-TYPE-001`～`R-TYPE-008` |
 | 变量、类型声明、可见性、作用域、`undefined`、静态方法 | `R-DECL-001`～`R-DECL-006` |
-| `while`、`for`、`defer`、`switch` | `R-CTRL-001`～`R-CTRL-003`、`R-SWITCH-001` |
+| `if` 语句、`while`、`for`、`defer`、`switch` | `R-CTRL-004`、`R-CTRL-001`～`R-CTRL-003`、`R-SWITCH-001` |
+| `enum`、无标签 `union`、`union(enum)` | `R-TYPE-009`～`R-TYPE-011` |
 | 错误集、错误载荷、`Result`、`Optional` | `R-ERR-001`～`R-ERR-003`、`R-OPT-001` |
 | 函数、`main`、方法糖 | `R-FN-001`、`R-FN-002`、`R-METH-001` |
 | 接口、动态接口值、vtable、关联类型、`where`、运行时校验、嵌套 `Self` | `R-IFACE-001`～`R-IFACE-008` |
