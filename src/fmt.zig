@@ -280,6 +280,21 @@ pub fn format(allocator: std.mem.Allocator, source: []const u8) error{OutOfMemor
                 }
             },
             .l_brace => {
+                if (prev != null and prev.? == .keyword_struct and i + 1 < tokens.items.len and tokens.items[i + 1].kind == .r_brace) {
+                    if (at_line_start) {
+                        try appendIndent(allocator, &buf, depth);
+                    } else if (needsSpace(prev, .l_brace, prev_unary)) {
+                        try buf.append(allocator, ' ');
+                    }
+                    try buf.appendSlice(allocator, "{}");
+                    i += 1;
+                    at_line_start = false;
+                    prev = .r_brace;
+                    prev_unary = false;
+                    prev_line = tokens.items[i].line;
+                    fn_header = false;
+                    continue;
+                }
                 if (at_line_start) {
                     try appendIndent(allocator, &buf, depth);
                 } else if (prev != null and prev.? == .identifier and !fn_header) {

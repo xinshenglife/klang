@@ -645,7 +645,7 @@ fn comptimeTypeName(a: std.mem.Allocator, ty: Type) error{OutOfMemory}![]const u
         .int => |it| try std.fmt.allocPrint(a, "{s}{d}", .{ if (it.signed) "i" else "u", it.bits }),
         .float => |ft| try std.fmt.allocPrint(a, "f{d}", .{ft.bits}),
         .str => "str",
-        else => "void",
+        else => "struct {}",
     };
 }
 
@@ -761,7 +761,7 @@ pub const Sema = struct {
 
     fn typeDesc(self: *Sema, t: Type) error{OutOfMemory}![]const u8 {
         return switch (t) {
-            .void => "void",
+            .void => "struct {}",
             .bool_t => "bool",
             .str => "[]const u8",
             .int => |it| try std.fmt.allocPrint(self.allocator, "{s}{d}", .{ if (it.signed) "i" else "u", it.bits }),
@@ -853,7 +853,7 @@ pub const Sema = struct {
     }
 
     fn isBuiltinTypeName(name: []const u8) bool {
-        const fixed = [_][]const u8{ "void", "bool", "usize", "isize", "f16", "f32", "f64", "f128", "Result", "Optional" };
+        const fixed = [_][]const u8{ "bool", "usize", "isize", "f16", "f32", "f64", "f128", "Result", "Optional" };
         for (fixed) |n| {
             if (std.mem.eql(u8, name, n)) return true;
         }
@@ -902,6 +902,7 @@ pub const Sema = struct {
 
     fn resolveTypeCtx(self: *Sema, te: ast.TypeExpr, behind: bool) error{ Semantic, OutOfMemory }!Type {
         switch (te) {
+            .empty_struct => return .void,
             .named => |n| {
                 const name = n.name;
                 var si = self.type_subst_frames.items.len;
@@ -933,7 +934,6 @@ pub const Sema = struct {
                     }
                     return self.fail(n.loc, "unknown type '{s}'", .{name});
                 }
-                if (std.mem.eql(u8, name, "void")) return .void;
                 if (std.mem.eql(u8, name, "bool")) return .bool_t;
                 if (std.mem.eql(u8, name, "usize")) return .{ .int = .{ .signed = false, .bits = 64 } };
                 if (std.mem.eql(u8, name, "isize")) return .{ .int = .{ .signed = true, .bits = 64 } };
@@ -972,7 +972,7 @@ pub const Sema = struct {
             .type_kw => return self.fail(te.type_kw.loc, "'type' is only allowed as a comptime parameter type", .{}),
             .slice => |s| {
                 const elem = try self.resolveTypeCtx(s.elem.*, true);
-                if (elem == .void) return self.fail(s.loc, "slice element type cannot be 'void'", .{});
+                if (elem == .void) return self.fail(s.loc, "slice element type cannot be 'struct {{}}'", .{});
                 if (s.is_const and isU8(elem)) return .str;
                 return .{ .slice = .{ .elem = try self.allocType(elem), .is_const = s.is_const } };
             },
@@ -986,12 +986,12 @@ pub const Sema = struct {
                 if (len_i > std.math.maxInt(u32)) return self.fail(a.loc, "array length too large", .{});
                 const len: u64 = @intCast(len_i);
                 const elem = try self.resolveTypeCtx(a.elem.*, behind);
-                if (elem == .void) return self.fail(a.loc, "array element type cannot be 'void'", .{});
+                if (elem == .void) return self.fail(a.loc, "array element type cannot be 'struct {{}}'", .{});
                 return .{ .array = .{ .len = len, .elem = try self.allocType(elem) } };
             },
             .pointer => |p| {
                 const elem = try self.resolveTypeCtx(p.elem.*, true);
-                if (elem == .void) return self.fail(p.loc, "pointer element type cannot be 'void'", .{});
+                if (elem == .void) return self.fail(p.loc, "pointer element type cannot be 'struct {{}}'", .{});
                 return .{ .pointer = .{ .elem = try self.allocType(elem), .is_const = p.is_const } };
             },
             .error_set => |es| return self.makeErrorSet(null, es.tags, es.loc),
@@ -1008,7 +1008,7 @@ pub const Sema = struct {
                 for (ft.params, 0..) |param, i| {
                     const pty = try self.resolveType(param.*);
                     if (pty == .void) {
-                        return self.fail(ft.loc, "function type parameter cannot be 'void'", .{});
+                        return self.fail(ft.loc, "function type parameter cannot be 'struct {{}}'", .{});
                     }
                     params[i] = pty;
                 }
@@ -1022,7 +1022,7 @@ pub const Sema = struct {
                 for (tp.elems, 0..) |elem, i| {
                     const ety = try self.resolveType(elem.*);
                     if (ety == .void) {
-                        return self.fail(tp.loc, "tuple element type cannot be 'void'", .{});
+                        return self.fail(tp.loc, "tuple element type cannot be 'struct {{}}'", .{});
                     }
                     elems[i] = ety;
                 }
@@ -1035,7 +1035,7 @@ pub const Sema = struct {
                     }
                     const ok = try self.resolveType(g.args[0].*);
                     const err = try self.resolveType(g.args[1].*);
-                    if (err == .void) return self.fail(g.loc, "Result error type cannot be 'void'", .{});
+                    if (err == .void) return self.fail(g.loc, "Result error type cannot be 'struct {{}}'", .{});
                     const info = try self.allocator.create(ResultInfo);
                     info.* = .{ .ok = try self.allocType(ok), .err = try self.allocType(err) };
                     return .{ .result_t = info };
@@ -1045,7 +1045,7 @@ pub const Sema = struct {
                         return self.fail(g.loc, "'Optional' expects 1 type argument, found {d}", .{g.args.len});
                     }
                     const payload = try self.resolveType(g.args[0].*);
-                    if (payload == .void) return self.fail(g.loc, "Optional payload type cannot be 'void'", .{});
+                    if (payload == .void) return self.fail(g.loc, "Optional payload type cannot be 'struct {{}}'", .{});
                     const info = try self.allocator.create(OptionalInfo);
                     info.* = .{ .payload = try self.allocType(payload) };
                     return .{ .optional_t = info };
@@ -1055,7 +1055,7 @@ pub const Sema = struct {
                         return self.fail(g.loc, "'ArrayList' expects 1 type argument, found {d}", .{g.args.len});
                     }
                     const elem = try self.resolveType(g.args[0].*);
-                    if (elem == .void) return self.fail(g.loc, "ArrayList element type cannot be 'void'", .{});
+                    if (elem == .void) return self.fail(g.loc, "ArrayList element type cannot be 'struct {{}}'", .{});
                     return self.makeArrayListType(elem);
                 }
                 if (std.mem.eql(u8, g.name, "std.ArrayListUnmanaged") or std.mem.eql(u8, g.name, "ArrayListUnmanaged")) {
@@ -1063,7 +1063,7 @@ pub const Sema = struct {
                         return self.fail(g.loc, "'ArrayListUnmanaged' expects 1 type argument, found {d}", .{g.args.len});
                     }
                     const elem = try self.resolveType(g.args[0].*);
-                    if (elem == .void) return self.fail(g.loc, "ArrayListUnmanaged element type cannot be 'void'", .{});
+                    if (elem == .void) return self.fail(g.loc, "ArrayListUnmanaged element type cannot be 'struct {{}}'", .{});
                     return self.makeArrayListUnmanagedType(elem);
                 }
                 if (std.mem.eql(u8, g.name, "std.sync.Atomic")) {
@@ -1234,6 +1234,7 @@ pub const Sema = struct {
             .array => |a| a.loc,
             .pointer => |p| p.loc,
             .error_set => |e| e.loc,
+            .empty_struct => |e| e.loc,
             .error_union => |u| u.loc,
             .generic => |g| g.loc,
             .fn_type => |f| f.loc,
@@ -1261,7 +1262,7 @@ pub const Sema = struct {
                 try self.type_subst_frames.items[self.type_subst_frames.items.len - 1].map.put(self.allocator, p.name, ty);
             } else {
                 const vt = try self.resolveType(p.ty);
-                if (vt == .void) return self.fail(p.loc, "comptime value parameter '{s}' cannot have type 'void'", .{p.name});
+                if (vt == .void) return self.fail(p.loc, "comptime value parameter '{s}' cannot have type 'struct {{}}'", .{p.name});
                 const val = try self.evalGenericValueArg(arg, vt, typeExprLoc(arg.*));
                 const cc = try self.coerceComptimeConst(val, vt, typeExprLoc(arg.*));
                 out[i] = .{ .value_arg = cc };
@@ -1348,7 +1349,7 @@ pub const Sema = struct {
             for (m.params[1..], 0..) |*param, pi| {
                 const pty = try self.resolveType(param.ty);
                 if (pty == .void) {
-                    return self.fail(param.loc, "parameter '{s}' cannot have type 'void'", .{param.name});
+                    return self.fail(param.loc, "parameter '{s}' cannot have type 'struct {{}}'", .{param.name});
                 }
                 params[pi] = pty;
                 try self.checked.param_types.put(self.allocator, param, pty);
@@ -1397,7 +1398,7 @@ pub const Sema = struct {
                 return self.fail(fd.loc, "duplicate field '{s}' in struct '{s}'", .{ fd.name, name });
             }
             const fty = try self.resolveType(fd.ty);
-            if (fty == .void) return self.fail(fd.loc, "struct field '{s}' cannot have type 'void'", .{fd.name});
+            if (fty == .void) return self.fail(fd.loc, "struct field '{s}' cannot have type 'struct {{}}'", .{fd.name});
             try fields.append(self.allocator, .{ .name = fd.name, .ty = try self.allocType(fty), .is_pub = fd.is_pub, .file_id = decl.file_id });
         }
         self.current_file_id = prev_file;
@@ -1500,7 +1501,7 @@ pub const Sema = struct {
                         tps[pi] = .{ .name = p.name, .kind = .value_param, .value_ty_expr = p.ty };
                     } else {
                         const vt = try self.resolveType(p.ty);
-                        if (vt == .void) return self.fail(p.loc, "comptime parameter '{s}' cannot have type 'void'", .{p.name});
+                        if (vt == .void) return self.fail(p.loc, "comptime parameter '{s}' cannot have type 'struct {{}}'", .{p.name});
                         tps[pi] = .{ .name = p.name, .kind = .value_param, .value_ty = vt };
                     }
                 }
@@ -1586,7 +1587,7 @@ pub const Sema = struct {
                     return self.fail(fd.loc, "duplicate field '{s}' in struct '{s}'", .{ fd.name, sd.name });
                 }
                 const fty = try self.resolveType(fd.ty);
-                if (fty == .void) return self.fail(fd.loc, "struct field '{s}' cannot have type 'void'", .{fd.name});
+                if (fty == .void) return self.fail(fd.loc, "struct field '{s}' cannot have type 'struct {{}}'", .{fd.name});
                 try fields.append(self.allocator, .{ .name = fd.name, .ty = try self.allocType(fty), .is_pub = fd.is_pub, .file_id = sd.file_id });
             }
             _ = self.resolving_types.remove(sd.name);
@@ -1669,7 +1670,7 @@ pub const Sema = struct {
                     }
                     const pty = try self.resolveType(param.ty);
                     if (pty == .void) {
-                        return self.fail(param.loc, "parameter '{s}' cannot have type 'void'", .{param.name});
+                        return self.fail(param.loc, "parameter '{s}' cannot have type 'struct {{}}'", .{param.name});
                     }
                     param_types[i] = pty;
                     try self.checked.param_types.put(self.allocator, param, pty);
@@ -1722,7 +1723,7 @@ pub const Sema = struct {
                             return self.fail(param.loc, "comptime function parameters cannot be comptime", .{});
                         }
                         const pty = try self.resolveType(param.ty);
-                        if (pty == .void) return self.fail(param.loc, "parameter '{s}' cannot have type 'void'", .{param.name});
+                        if (pty == .void) return self.fail(param.loc, "parameter '{s}' cannot have type 'struct {{}}'", .{param.name});
                     }
                     _ = try self.resolveType(func.return_type);
                     try self.comptime_funcs.put(self.allocator, key, .{
@@ -1766,7 +1767,7 @@ pub const Sema = struct {
                 for (func.params, 0..) |*param, i| {
                     const pty = try self.resolveType(param.ty);
                     if (pty == .void) {
-                        return self.fail(param.loc, "parameter '{s}' cannot have type 'void'", .{param.name});
+                        return self.fail(param.loc, "parameter '{s}' cannot have type 'struct {{}}'", .{param.name});
                     }
                     param_types[i] = pty;
                     try self.checked.param_types.put(self.allocator, param, pty);
@@ -1809,7 +1810,7 @@ pub const Sema = struct {
                         return self.fail(param.loc, "comptime function parameters cannot be comptime", .{});
                     }
                     const pty = try self.resolveType(param.ty);
-                    if (pty == .void) return self.fail(param.loc, "parameter '{s}' cannot have type 'void'", .{param.name});
+                    if (pty == .void) return self.fail(param.loc, "parameter '{s}' cannot have type 'struct {{}}'", .{param.name});
                 }
                 const cret = try self.resolveType(func.return_type);
                 _ = cret;
@@ -1858,7 +1859,7 @@ pub const Sema = struct {
             for (func.params, 0..) |*param, i| {
                 const pty = try self.resolveType(param.ty);
                 if (pty == .void) {
-                    return self.fail(param.loc, "parameter '{s}' cannot have type 'void'", .{param.name});
+                    return self.fail(param.loc, "parameter '{s}' cannot have type 'struct {{}}'", .{param.name});
                 }
                 param_types[i] = pty;
                 try self.checked.param_types.put(self.allocator, param, pty);
@@ -1908,14 +1909,14 @@ pub const Sema = struct {
             const main_ret = try self.resolveType(main.return_type);
             if (main_ret == .result_t) {
                 if (main_ret.result_t.ok.* != .void) {
-                    return self.fail(main.loc, "main 'Result' ok type must be 'void'", .{});
+                    return self.fail(main.loc, "main 'Result' ok type must be 'struct {{}}'", .{});
                 }
                 const err_ty = main_ret.result_t.err.*;
                 if (err_ty != .struct_t or !std.mem.eql(u8, err_ty.struct_t.name, "ProcessError")) {
                     return self.fail(main.loc, "main 'Result' error type must be 'ProcessError'", .{});
                 }
             } else if (main_ret != .void) {
-                return self.fail(main.loc, "main must return void or 'Result(void, ProcessError)'", .{});
+                return self.fail(main.loc, "main must return struct {{}} or 'Result(struct {{}}, ProcessError)'", .{});
             }
         } else if (self.require_main) {
             return self.fail(.{ .line = 1, .col = 1 }, "missing main function", .{});
@@ -2285,7 +2286,16 @@ pub const Sema = struct {
                             abstract_task_result = true;
                         }
                     }
-                    if (abstract_iterator) {
+                    if (d.init.kind == .undefined_lit) {
+                        if (d.is_const) {
+                            return self.fail(stmt.loc, "'undefined' is only allowed as uninitialized placeholder of a 'var' declaration", .{});
+                        }
+                        if (abstract_iterator or abstract_task or abstract_task_result) {
+                            return self.fail(stmt.loc, "'undefined' cannot be used with abstract type annotation", .{});
+                        }
+                        ty = try self.resolveType(te);
+                        try self.checked.expr_types.put(self.allocator, d.init, ty);
+                    } else if (abstract_iterator) {
                         ty = try self.checkExpr(d.init, null);
                         if (ty != .struct_t or !std.mem.startsWith(u8, ty.struct_t.name, "__klang.iter.")) {
                             return self.fail(stmt.loc, "expected type 'std.iter.iterator'", .{});
@@ -2302,7 +2312,6 @@ pub const Sema = struct {
                         }
                     } else {
                         ty = try self.resolveType(te);
-                        if (ty == .void) return self.fail(stmt.loc, "variable cannot have type 'void'", .{});
                         const actual = try self.checkExprWith(d.init, ty);
                         if (ty == .interface_t and actual == .interface_t) {
                             if (actual.interface_t.base_iface) |base| {
@@ -2311,9 +2320,10 @@ pub const Sema = struct {
                         }
                     }
                 } else {
-                    if (d.synthetic) {
+                    if (d.synthetic and d.init.kind != .undefined_lit) {
                         ty = try self.checkExpr(d.init, null);
-                        if (ty == .void) return self.fail(stmt.loc, "variable initializer cannot be void", .{});
+                    } else if (d.synthetic) {
+                        return self.fail(stmt.loc, "'undefined' is only allowed as uninitialized placeholder of a 'var' declaration", .{});
                     } else {
                         return self.fail(stmt.loc, "variable declaration '{s}' requires an explicit type annotation", .{d.name});
                     }
@@ -2343,8 +2353,8 @@ pub const Sema = struct {
             },
             .return_stmt => |maybe| {
                 if (self.current_ret == .void) {
-                    if (maybe != null) {
-                        return self.fail(stmt.loc, "cannot return a value from a void function", .{});
+                    if (maybe) |value| {
+                        _ = try self.checkExprWith(value, .void);
                     }
                 } else {
                     const value = maybe orelse {
@@ -2819,7 +2829,7 @@ pub const Sema = struct {
                 var ctx = EvalCtx{};
                 defer self.deinitEvalCtx(&ctx);
                 const val = try self.evalComptimeExpr(&ctx, inner);
-                if (val == .void_val) return self.fail(expr.loc, "comptime expression cannot have type 'void'", .{});
+                if (val == .void_val) return self.fail(expr.loc, "comptime expression cannot have type 'struct {{}}'", .{});
                 const target: Type = if (expected) |exp| exp else switch (val) {
                     .int => Type{ .int = .{ .signed = true, .bits = 64 } },
                     .bool_t => .bool_t,
@@ -2846,7 +2856,6 @@ pub const Sema = struct {
                     info.* = .{ .params = fi.params, .ret = fi.ret };
                     break :blk Type{ .func_t = info };
                 }
-                if (std.mem.eql(u8, name, "void")) break :blk .void;
                 return self.fail(expr.loc, "undefined identifier '{s}'", .{name});
             },
             .generic_type_value => |g| blk: {
@@ -2873,10 +2882,8 @@ pub const Sema = struct {
                 }
                 break :blk try self.makeArrayListType(elem);
             },
-            .undefined_lit => blk: {
-                const exp = expected orelse return self.fail(expr.loc, "cannot infer type of 'undefined'", .{});
-                if (exp == .void) return self.fail(expr.loc, "'undefined' cannot have type 'void'", .{});
-                break :blk exp;
+            .undefined_lit => {
+                return self.fail(expr.loc, "'undefined' is only allowed as uninitialized placeholder of a 'var' declaration", .{});
             },
             .enum_lit => |tag| blk: {
                 const exp = expected orelse return self.fail(expr.loc, "cannot infer error set for '.{s}'", .{tag});
@@ -2938,7 +2945,7 @@ pub const Sema = struct {
                     }
                     const pty = try self.resolveType(param.ty);
                     if (pty == .void) {
-                        return self.fail(param.loc, "parameter '{s}' cannot have type 'void'", .{param.name});
+                        return self.fail(param.loc, "parameter '{s}' cannot have type 'struct {{}}'", .{param.name});
                     }
                     param_types[i] = pty;
                     try self.checked.param_types.put(self.allocator, param, pty);
@@ -3013,7 +3020,7 @@ pub const Sema = struct {
                 for (tl.elems, 0..) |el, i| {
                     const ety = try self.checkExpr(el, null);
                     if (ety == .void) {
-                        return self.fail(el.loc, "tuple element cannot have type 'void'", .{});
+                        return self.fail(el.loc, "tuple element cannot have type 'struct {{}}'", .{});
                     }
                     elems[i] = ety;
                 }
@@ -3192,7 +3199,16 @@ pub const Sema = struct {
             try self.checkStructLiteral(expr.loc, named.struct_t, comp.entries);
             return named;
         }
-        const exp = expected orelse return self.fail(expr.loc, "cannot infer type of composite literal", .{});
+        const exp = expected orelse {
+            if (comp.entries.len == 0) return .void;
+            return self.fail(expr.loc, "cannot infer type of composite literal", .{});
+        };
+        if (comp.entries.len == 0) {
+            switch (exp) {
+                .struct_t, .result_t, .optional_t, .array, .error_set => {},
+                else => return if (exp == .void) exp else .void,
+            }
+        }
         switch (exp) {
             .struct_t => |si| {
                 if (std.mem.startsWith(u8, si.name, "__klang.tuple.")) {
@@ -3259,10 +3275,16 @@ pub const Sema = struct {
                     const v = entry.value orelse return self.fail(entry.loc, "Optional 'some' entry requires a value", .{});
                     _ = try self.checkExprWith(v, oi.payload.*);
                 } else if (std.mem.eql(u8, nm, "none")) {
-                    if (entry.value != null) return self.fail(entry.loc, "Optional 'none' entry does not take a value", .{});
+                    if (entry.value) |v| {
+                        _ = try self.checkExprWith(v, .void);
+                    }
                 } else {
                     return self.fail(entry.loc, "Optional literal has no variant '{s}'", .{nm});
                 }
+                return exp;
+            },
+            .void => {
+                if (comp.entries.len != 0) return self.fail(expr.loc, "'struct {{}}' literal cannot have fields", .{});
                 return exp;
             },
             else => {
@@ -3385,7 +3407,7 @@ pub const Sema = struct {
             switch (prong.body) {
                 .return_stmt => |maybe| {
                     if (self.current_ret == .void) {
-                        if (maybe != null) return self.fail(prong.loc, "cannot return a value from a void function", .{});
+                        if (maybe != null) return self.fail(prong.loc, "cannot return a value from a 'struct {{}}' function", .{});
                     } else {
                         const value = maybe orelse {
                             const d = try self.typeDesc(self.current_ret);
@@ -4093,7 +4115,7 @@ pub const Sema = struct {
             var params = try self.allocator.alloc(Type, cloned.params.len);
             for (cloned.params, 0..) |*p, pi| {
                 const pt = try self.resolveType(p.ty);
-                if (pt == .void) return self.fail(p.loc, "parameter '{s}' cannot have type 'void'", .{p.name});
+                if (pt == .void) return self.fail(p.loc, "parameter '{s}' cannot have type 'struct {{}}'", .{p.name});
                 params[pi] = pt;
                 try self.checked.param_types.put(self.allocator, p, pt);
             }
@@ -5236,7 +5258,7 @@ pub const Sema = struct {
                                 return self.fail(args[0].loc, "'{s}' does not support type '{s}'", .{ api, d });
                             }
                         },
-                        .void => return self.fail(args[0].loc, "'{s}' cannot print a void value", .{api}),
+                        .void => return self.fail(args[0].loc, "'{s}' cannot print a 'struct {{}}' value", .{api}),
                         else => {
                             const d = try self.typeDesc(t);
                             return self.fail(args[0].loc, "'{s}' does not support type '{s}'", .{ api, d });
@@ -5951,7 +5973,6 @@ pub const Sema = struct {
 
     fn lookupTypeByName(self: *Sema, name: []const u8) ?Type {
         if (self.types.get(name)) |t| return t;
-        if (std.mem.eql(u8, name, "void")) return .void;
         if (std.mem.eql(u8, name, "bool")) return .bool_t;
         if (std.mem.eql(u8, name, "str")) return .str;
         if (std.mem.eql(u8, name, "usize")) return .{ .int = .{ .signed = false, .bits = 64 } };
@@ -6004,7 +6025,7 @@ pub const Sema = struct {
                 return self.fail(args[2].loc, "'Optional.mapOr' function must take exactly one argument of type '{s}'", .{d1});
             }
             if (ft.ret == .void) {
-                return self.fail(args[2].loc, "'Optional.mapOr' function cannot return 'void'", .{});
+                return self.fail(args[2].loc, "'Optional.mapOr' function cannot return 'struct {{}}'", .{});
             }
             _ = try self.checkExprWith(args[1], ft.ret);
             try self.checked.call_targets.put(self.allocator, expr, .optional_map_or);
@@ -6029,7 +6050,7 @@ pub const Sema = struct {
                 return self.fail(args[1].loc, "'Optional.map' function must take exactly one argument of type '{s}'", .{d1});
             }
             if (ft.ret == .void) {
-                return self.fail(args[1].loc, "'Optional.map' function cannot return 'void'", .{});
+                return self.fail(args[1].loc, "'Optional.map' function cannot return 'struct {{}}'", .{});
             }
             const info = try self.allocator.create(OptionalInfo);
             info.* = .{ .payload = try self.allocType(ft.ret) };
@@ -6126,7 +6147,7 @@ pub const Sema = struct {
                 return self.fail(args[1].loc, "'Result.map_err' function must take exactly one argument of type '{s}'", .{d1});
             }
             if (ft.ret == .void) {
-                return self.fail(args[1].loc, "'Result.map_err' function cannot return 'void'", .{});
+                return self.fail(args[1].loc, "'Result.map_err' function cannot return 'struct {{}}'", .{});
             }
             const info = try self.allocator.create(ResultInfo);
             info.* = .{ .ok = try self.allocType(ok_ty), .err = try self.allocType(ft.ret) };
@@ -6233,7 +6254,7 @@ pub const Sema = struct {
             return self.fail(args[0].loc, "type '{s}' is private to its file", .{tname});
         }
         if (elem == .void) {
-            return self.fail(args[0].loc, "'Allocator.alloc' cannot allocate 'void'", .{});
+            return self.fail(args[0].loc, "'Allocator.alloc' cannot allocate 'struct {{}}'", .{});
         }
         _ = try self.checkExprWith(args[1], .{ .int = .{ .signed = false, .bits = 64 } });
         const slice_ty = Type{ .slice = .{ .elem = try self.allocType(elem), .is_const = false } };
@@ -6253,7 +6274,7 @@ pub const Sema = struct {
         if (self.types.contains(tname) and !self.typeVisible(tname)) {
             return self.fail(args[0].loc, "type '{s}' is private to its file", .{tname});
         }
-        if (elem == .void) return self.fail(args[0].loc, "'Allocator' cannot allocate 'void'", .{});
+        if (elem == .void) return self.fail(args[0].loc, "'Allocator' cannot allocate 'struct {{}}'", .{});
         return elem;
     }
 
@@ -6576,7 +6597,7 @@ pub const Sema = struct {
     }
 
     fn makeChannelType(self: *Sema, elem: Type, loc: ast.Loc) error{ Semantic, OutOfMemory }!Type {
-        if (elem == .void) return self.fail(loc, "'std.sync.Channel' element type cannot be 'void'", .{});
+        if (elem == .void) return self.fail(loc, "'std.sync.Channel' element type cannot be 'struct {{}}'", .{});
         const key = try self.typeDesc(elem);
         if (self.channel_cache.get(key)) |t| return t;
         const u8_ty = Type{ .int = .{ .signed = false, .bits = 8 } };
@@ -6594,7 +6615,7 @@ pub const Sema = struct {
     }
 
     fn makeFutureType(self: *Sema, elem: Type, loc: ast.Loc) error{ Semantic, OutOfMemory }!Type {
-        if (elem == .void) return self.fail(loc, "'std.async.Future' element type cannot be 'void'", .{});
+        if (elem == .void) return self.fail(loc, "'std.async.Future' element type cannot be 'struct {{}}'", .{});
         const key = try self.typeDesc(elem);
         if (self.future_cache.get(key)) |t| return t;
         const u8_ty = Type{ .int = .{ .signed = false, .bits = 8 } };
@@ -6860,7 +6881,7 @@ pub const Sema = struct {
         }
         if (ft.ret != .result_t or ft.ret.result_t.ok.* != .void) {
             const d = try self.typeDesc(ft.ret);
-            return self.fail(args[0].loc, "'{s}' worker must return 'Result(void, E)', found '{s}'", .{ api, d });
+            return self.fail(args[0].loc, "'{s}' worker must return 'Result(struct {{}}, E)', found '{s}'", .{ api, d });
         }
         const handle_ty = try self.getCoroutineType();
         const err_ty = self.types.get("CoroutineError").?;
@@ -6897,7 +6918,7 @@ pub const Sema = struct {
             if (is_task) {
                 return self.fail(args[0].loc, "'{s}' worker must return 'Result(T, E)', found '{s}'", .{ api, d });
             }
-            return self.fail(args[0].loc, "'{s}' worker must return 'Result(void, E)', found '{s}'", .{ api, d });
+            return self.fail(args[0].loc, "'{s}' worker must return 'Result(struct {{}}, E)', found '{s}'", .{ api, d });
         }
         const handle_ty = if (is_task) try self.makeTaskType(ft.ret.result_t.ok.*, expr.loc) else try self.getThreadType();
         const err_ty = self.types.get(if (is_task) "TaskError" else "ThreadError").?;
@@ -6979,7 +7000,7 @@ pub const Sema = struct {
             return self.fail(args[1].loc, "'std.iter.map' function must take exactly one argument of type '{s}'", .{d1});
         }
         if (ft.ret == .void) {
-            return self.fail(args[1].loc, "'std.iter.map' function must not return 'void'", .{});
+            return self.fail(args[1].loc, "'std.iter.map' function must not return 'struct {{}}'", .{});
         }
         const iter_ty = try self.makeIterType(.map, sa, null, ft_val, ft.ret);
         try self.checked.call_targets.put(self.allocator, expr, .iter_map);
@@ -7017,7 +7038,7 @@ pub const Sema = struct {
             return self.fail(args[0].loc, "'std.iter.fold' expects an array, slice, or string argument, found '{s}'", .{d});
         };
         const init_ty = try self.checkExpr(args[1], null);
-        if (init_ty == .void) return self.fail(args[1].loc, "'std.iter.fold' initial value cannot be 'void'", .{});
+        if (init_ty == .void) return self.fail(args[1].loc, "'std.iter.fold' initial value cannot be 'struct {{}}'", .{});
         const ft_val = try self.checkExpr(args[2], null);
         if (ft_val != .func_t) {
             const d = try self.typeDesc(ft_val);
@@ -7662,7 +7683,7 @@ fn expectSemaError(source: []const u8, expected_message: []const u8) !void {
 
 test "sema accepts hello world" {
     var ts = try TestSema.run(std.testing.allocator,
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    std.io.println("hi")
         \\}
     );
@@ -7676,7 +7697,7 @@ test "sema accepts functions control flow and arithmetic" {
         \\    return a + b * 2
         \\}
         \\
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    var x: i32 = add(1, 2)
         \\    x += 3
         \\    if (x > 4 && !false) {
@@ -7705,7 +7726,7 @@ test "sema rejects missing main" {
 
 test "sema rejects type mismatch" {
     try expectSemaError(
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    const x: i32 = true
         \\}
         \\
@@ -7714,7 +7735,7 @@ test "sema rejects type mismatch" {
 
 test "sema rejects undefined identifier" {
     try expectSemaError(
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    const x: i32 = y
         \\}
         \\
@@ -7723,7 +7744,7 @@ test "sema rejects undefined identifier" {
 
 test "sema rejects assign to const" {
     try expectSemaError(
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    const x: i32 = 1
         \\    x = 2
         \\}
@@ -7736,7 +7757,7 @@ test "sema rejects missing return" {
         \\fn f() i32 {
         \\    const x: i32 = 1
         \\}
-        \\fn main() void {
+        \\fn main() struct {} {
         \\}
         \\
     , "missing return in function 'f'");
@@ -7744,7 +7765,7 @@ test "sema rejects missing return" {
 
 test "sema rejects out of range literal" {
     try expectSemaError(
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    const x: u8 = 300
         \\}
         \\
@@ -7753,7 +7774,7 @@ test "sema rejects out of range literal" {
 
 test "sema accepts -128 for i8" {
     var ts = try TestSema.run(std.testing.allocator,
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    const x: i8 = -128
         \\}
     );
@@ -7763,7 +7784,7 @@ test "sema accepts -128 for i8" {
 
 test "sema supports float types" {
     var ts = try TestSema.run(std.testing.allocator,
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    const x: f64 = 1.5
         \\    const y: f32 = -2.25
         \\    const z : f64 = x + 0.5
@@ -7777,7 +7798,7 @@ test "sema supports float types" {
 
 test "sema rejects integer literal as float" {
     try expectSemaError(
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    const x: f64 = 1
         \\}
         \\
@@ -7786,7 +7807,7 @@ test "sema rejects integer literal as float" {
 
 test "sema rejects mixed float and integer operands" {
     try expectSemaError(
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    const x: i64 = 1
         \\    const y: f64 = 1.0
         \\    const z: f64 = x + y
@@ -7797,7 +7818,7 @@ test "sema rejects mixed float and integer operands" {
 
 test "sema rejects float literal as integer" {
     try expectSemaError(
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    const x: i64 = 1.5
         \\}
         \\
@@ -7806,7 +7827,7 @@ test "sema rejects float literal as integer" {
 
 test "sema accepts println for f128" {
     var ts = try TestSema.run(std.testing.allocator,
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    const x: f128 = 1.5
         \\    std.io.println(x)
         \\}
@@ -7818,7 +7839,7 @@ test "sema accepts println for f128" {
 
 test "sema accepts allocator alloc and free" {
     var ts = try TestSema.run(std.testing.allocator,
-        \\fn fill(allocator: std.mem.Allocator) void {
+        \\fn fill(allocator: std.mem.Allocator) struct {} {
         \\    const r : Result([]u8, AllocError) = allocator.alloc(u8, 4)
         \\    switch (r) {
         \\        .ok => |buf| {
@@ -7836,7 +7857,7 @@ test "sema accepts allocator alloc and free" {
         \\        .err => |e| std.io.println(e),
         \\    }
         \\}
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    const a : std.mem.Allocator = std.heap.page_allocator
         \\    fill(a)
         \\}
@@ -7848,7 +7869,7 @@ test "sema accepts allocator alloc and free" {
 
 test "sema accepts ArrayList methods and rejects invalid usage" {
     var ts = try TestSema.run(std.testing.allocator,
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    const a : std.mem.Allocator = std.heap.page_allocator
         \\    var list : std.ArrayList(u8) = std.ArrayList(u8).init(a)
         \\    defer list.deinit()
@@ -7880,7 +7901,7 @@ test "sema accepts ArrayList methods and rejects invalid usage" {
     defer ts.deinit();
     try std.testing.expect(ts.sema.diagnostic == null);
     try expectSemaError(
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    const a : std.mem.Allocator = std.heap.page_allocator
         \\    var list : std.ArrayList(u8) = std.ArrayList(u8).init(a)
         \\    list.append(1.5)
@@ -7898,7 +7919,7 @@ test "sema accepts implicit array decay and rejects mismatched elements" {
         \\    }
         \\    return s
         \\}
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    const nums: [3]i32 = .{ 1, 2, 3 }
         \\    std.io.println(total(nums))
         \\    const msg: [3]u8 = .{ 65, 66, 67 }
@@ -7914,7 +7935,7 @@ test "sema accepts implicit array decay and rejects mismatched elements" {
         \\fn total(xs: []const i32) i32 {
         \\    return 0
         \\}
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    const nums: [3]u8 = .{ 1, 2, 3 }
         \\    std.io.println(total(nums))
         \\}
@@ -7924,7 +7945,7 @@ test "sema accepts implicit array decay and rejects mismatched elements" {
 
 test "sema accepts undefined with expected type and rejects inference" {
     var ts = try TestSema.run(std.testing.allocator,
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    var buf: [4]u8 = undefined
         \\    var x: i32 = undefined
         \\    x = 1
@@ -7935,30 +7956,104 @@ test "sema accepts undefined with expected type and rejects inference" {
     defer ts.deinit();
     try std.testing.expect(ts.sema.diagnostic == null);
     try expectSemaError(
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    const x = undefined
         \\}
         \\
     , "variable declaration 'x' requires an explicit type annotation");
 }
 
+test "sema accepts empty struct value and rejects void type and value" {
+    var ts = try TestSema.run(std.testing.allocator,
+        \\fn main() struct {} {
+        \\    const v: struct {} = .{}
+        \\    var w: struct {} = .{}
+        \\    w = v
+        \\}
+        \\
+    );
+    defer ts.deinit();
+    try std.testing.expect(ts.sema.diagnostic == null);
+    try expectSemaError(
+        \\fn main() struct {} {
+        \\    const v: void = .{}
+        \\}
+        \\
+    , "unknown type 'void'");
+    try expectSemaError(
+        \\fn main() struct {} {
+        \\    const v: struct {} = void
+        \\}
+        \\
+    , "undefined identifier 'void'");
+}
+
+test "sema rejects undefined outside var uninitialized placeholder" {
+    try expectSemaError(
+        \\fn main() struct {} {
+        \\    const x: i32 = undefined
+        \\}
+        \\
+    , "'undefined' is only allowed as uninitialized placeholder of a 'var' declaration");
+    try expectSemaError(
+        \\fn main() struct {} {
+        \\    var x: i32 = 1
+        \\    x = undefined
+        \\}
+        \\
+    , "'undefined' is only allowed as uninitialized placeholder of a 'var' declaration");
+    try expectSemaError(
+        \\fn id(x: i32) i32 { return x }
+        \\fn main() struct {} {
+        \\    std.io.println(id(undefined))
+        \\}
+        \\
+    , "'undefined' is only allowed as uninitialized placeholder of a 'var' declaration");
+    try expectSemaError(
+        \\fn make() i32 {
+        \\    return undefined
+        \\}
+        \\fn main() struct {} {
+        \\    std.io.println(make())
+        \\}
+        \\
+    , "'undefined' is only allowed as uninitialized placeholder of a 'var' declaration");
+    try expectSemaError(
+        \\const S = struct {
+        \\    x: i32,
+        \\}
+        \\fn main() struct {} {
+        \\    const s: S = .{ .x = undefined }
+        \\    std.io.println(s.x)
+        \\}
+        \\
+    , "'undefined' is only allowed as uninitialized placeholder of a 'var' declaration");
+    try expectSemaError(
+        \\fn main() struct {} {
+        \\    var x: i32 = 1 + undefined
+        \\    std.io.println(x)
+        \\}
+        \\
+    , "'undefined' is only allowed as uninitialized placeholder of a 'var' declaration");
+}
+
 test "sema rejects invalid allocator calls" {
     try expectSemaError(
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    const a : std.mem.Allocator = std.heap.page_allocator
         \\    const r: Result([]u8, AllocError) = a.alloc(Nope, 1)
         \\}
         \\
     , "unknown type 'Nope'");
     try expectSemaError(
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    const a : std.mem.Allocator = std.heap.page_allocator
         \\    a.free(1)
         \\}
         \\
     , "'Allocator.free' expects a slice or pointer, found 'i64'");
     try expectSemaError(
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    const a : std.mem.Allocator = std.heap.page_allocator
         \\    const r: Result([]u8, AllocError) = a.alloc(u8)
         \\}
@@ -7969,7 +8064,7 @@ test "sema rejects invalid allocator calls" {
 test "sema accepts println for error sets" {
     var ts = try TestSema.run(std.testing.allocator,
         \\const E = error{A, B}
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    const e: E = .A
         \\    std.io.println(e)
         \\}
@@ -7981,7 +8076,7 @@ test "sema accepts println for error sets" {
 
 test "sema accepts println for 128-bit integers" {
     var ts = try TestSema.run(std.testing.allocator,
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    const a: i128 = 1
         \\    const b: u128 = 2
         \\    std.io.println(a)
@@ -7995,7 +8090,7 @@ test "sema accepts println for 128-bit integers" {
 
 test "sema accepts float conversions" {
     var ts = try TestSema.run(std.testing.allocator,
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    const a: Result(f64, CastError) = f64.from(42)
         \\    const b: Result(i32, CastError) = i32.from(3.5)
         \\    const c: f32 = f32.truncate(1.5)
@@ -8012,7 +8107,7 @@ test "sema accepts float conversions" {
 
 test "sema rejects float truncate to wider type" {
     try expectSemaError(
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    const x: f32 = 1.5
         \\    const y: f64 = f64.truncate(x)
         \\}
@@ -8022,7 +8117,7 @@ test "sema rejects float truncate to wider type" {
 
 test "sema rejects float truncate mixed kind" {
     try expectSemaError(
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    const x: i32 = 1
         \\    const y: f32 = f32.truncate(x)
         \\}
@@ -8032,7 +8127,7 @@ test "sema rejects float truncate mixed kind" {
 
 test "sema rejects float bitCast width mismatch" {
     try expectSemaError(
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    const x: i64 = 1
         \\    const y: f32 = f32.bitCast(x)
         \\}
@@ -8042,7 +8137,7 @@ test "sema rejects float bitCast width mismatch" {
 
 test "sema rejects float wrap" {
     try expectSemaError(
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    const x: f64 = 1.5
         \\    const y: f32 = f32.wrap(x)
         \\}
@@ -8052,7 +8147,7 @@ test "sema rejects float wrap" {
 
 test "sema rejects unsupported call" {
     try expectSemaError(
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    std.io.eprintln("hi")
         \\}
         \\
@@ -8061,7 +8156,7 @@ test "sema rejects unsupported call" {
 
 test "sema rejects NUL literal" {
     try expectSemaError(
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    std.io.println("a\0b")
         \\}
         \\
@@ -8070,11 +8165,11 @@ test "sema rejects NUL literal" {
 
 test "sema rejects duplicate function" {
     try expectSemaError(
-        \\fn f() void {
+        \\fn f() struct {} {
         \\}
-        \\fn f() void {
+        \\fn f() struct {} {
         \\}
-        \\fn main() void {
+        \\fn main() struct {} {
         \\}
         \\
     , "duplicate function 'f'");
@@ -8082,7 +8177,7 @@ test "sema rejects duplicate function" {
 
 test "sema rejects main with params" {
     try expectSemaError(
-        \\fn main(x: i32) void {
+        \\fn main(x: i32) struct {} {
         \\}
         \\
     , "main must take no parameters");
@@ -8090,7 +8185,7 @@ test "sema rejects main with params" {
 
 test "sema validates main Result return type" {
     var ts = try TestSema.run(std.testing.allocator,
-        \\fn main() Result(void, ProcessError) {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    return .{ .err = .{ .tag = .Io, .code = 3, .message = "disk full" } }
         \\}
         \\
@@ -8101,28 +8196,28 @@ test "sema validates main Result return type" {
         \\    return 0
         \\}
         \\
-    , "main must return void or 'Result(void, ProcessError)'");
+    , "main must return struct {} or 'Result(struct {}, ProcessError)'");
     try expectSemaError(
         \\fn main() Result(i32, ProcessError) {
         \\    return .{ .ok = 1 }
         \\}
         \\
-    , "main 'Result' ok type must be 'void'");
+    , "main 'Result' ok type must be 'struct {}'");
     try expectSemaError(
         \\const ErrorSet = error{Boom}
-        \\fn main() Result(void, ErrorSet) {
-        \\    return .{ .ok = void }
+        \\fn main() Result(struct {}, ErrorSet) {
+        \\    return .{ .ok = .{} }
         \\}
         \\
     , "main 'Result' error type must be 'ProcessError'");
     try expectSemaError(
-        \\fn main() Result(void, i32) {
-        \\    return .{ .ok = void }
+        \\fn main() Result(struct {}, i32) {
+        \\    return .{ .ok = .{} }
         \\}
         \\
     , "main 'Result' error type must be 'ProcessError'");
     try expectSemaError(
-        \\fn main() Result(void, ProcessError) {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    std.io.println("missing")
         \\}
         \\
@@ -8136,7 +8231,7 @@ test "sema accepts structs arrays slices pointers switch result optional for" {
         \\    y: i32,
         \\}
         \\const MyError = error{A, B}
-        \\fn (self: *Point) shift(dx: i32) void {
+        \\fn (self: *Point) shift(dx: i32) struct {} {
         \\    self.x += dx
         \\}
         \\fn parse(v: i32) Result(i32, MyError) {
@@ -8151,7 +8246,7 @@ test "sema accepts structs arrays slices pointers switch result optional for" {
         \\    }
         \\    return .{ .some = v }
         \\}
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    var p: Point = .{ .x = 1, .y = 2 }
         \\    p.shift(3)
         \\    const arr: [3]i32 = .{ 1, 2, 3 }
@@ -8198,7 +8293,7 @@ test "sema rejects unknown field" {
         \\const Point = struct {
         \\    x: i32,
         \\}
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    const p: Point = .{ .x = 1 }
         \\    const v: i32 = p.y
         \\}
@@ -8214,7 +8309,7 @@ test "sema rejects non-exhaustive switch" {
         \\        .A => 1,
         \\    }
         \\}
-        \\fn main() void {
+        \\fn main() struct {} {
         \\}
         \\
     , "non-exhaustive switch: missing '.B'");
@@ -8222,7 +8317,7 @@ test "sema rejects non-exhaustive switch" {
 
 test "sema rejects break outside loop" {
     try expectSemaError(
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    break
         \\}
         \\
@@ -8231,7 +8326,7 @@ test "sema rejects break outside loop" {
 
 test "sema rejects write through const pointer" {
     try expectSemaError(
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    const x: i32 = 1
         \\    const p: *const i32 = &x
         \\    *p = 2
@@ -8245,7 +8340,7 @@ test "sema rejects recursive struct by value" {
         \\const Node = struct {
         \\    next: Node,
         \\}
-        \\fn main() void {
+        \\fn main() struct {} {
         \\}
         \\
     , "recursive struct 'Node' must contain a pointer");
@@ -8253,7 +8348,7 @@ test "sema rejects recursive struct by value" {
 
 test "sema rejects wrong for binding type" {
     try expectSemaError(
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    const arr: [2]i32 = .{ 1, 2 }
         \\    for arr as item: u8 {
         \\        std.io.println(item)
@@ -8265,7 +8360,7 @@ test "sema rejects wrong for binding type" {
 
 test "sema rejects duplicate else in switch" {
     try expectSemaError(
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    const x: i32 = 1
         \\    switch (x) {
         \\        else => std.io.println("a"),
@@ -8280,7 +8375,7 @@ test "sema accepts interfaces and integer conversions" {
     var ts = try TestSema.run(std.testing.allocator,
         \\interface Reader {
         \\    fn read(self: *Self, buf: []u8) Result(usize, ReadError)
-        \\    fn close(self: *Self) void
+        \\    fn close(self: *Self) struct {}
         \\}
         \\const ReadError = error{IoFailed}
         \\const File = struct {
@@ -8289,10 +8384,10 @@ test "sema accepts interfaces and integer conversions" {
         \\fn (self: *File) read(buf: []u8) Result(usize, ReadError) {
         \\    return .{ .ok = 1 }
         \\}
-        \\fn (self: *File) close() void {
+        \\fn (self: *File) close() struct {} {
         \\    self.closed = true
         \\}
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    var f: File = .{ .closed = false }
         \\    const r: Reader = Reader.from(File, &f)
         \\    var buf: [2]u8 = .{ 0, 0 }
@@ -8318,7 +8413,7 @@ test "sema rejects interface not satisfied" {
         \\const NotAReader = struct {
         \\    x: i32,
         \\}
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    var v: NotAReader = .{ .x = 1 }
         \\    const r: Reader = Reader.from(NotAReader, &v)
         \\}
@@ -8337,7 +8432,7 @@ test "sema accepts generic functions static dispatch and if expressions" {
         \\fn max(comptime T: type where T: Ordered, a: T, b: T) T {
         \\    return if (a.gt(b)) a else b
         \\}
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    const x: i32 = max(i32, 3, 7)
         \\}
         \\
@@ -8357,7 +8452,7 @@ test "sema rejects generic constraint not satisfied" {
         \\fn max(comptime T: type where T: Ordered, a: T, b: T) T {
         \\    return if (a.gt(b)) a else b
         \\}
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    const a: Plain = .{ .x = 1 }
         \\    const m: Plain = max(Plain, a, a)
         \\}
@@ -8370,7 +8465,7 @@ test "sema rejects unknown generic type argument" {
         \\fn identity(comptime T: type, a: T) T {
         \\    return a
         \\}
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    const x: i32 = identity(Missing, 1)
         \\}
         \\
@@ -8379,7 +8474,7 @@ test "sema rejects unknown generic type argument" {
 
 test "sema rejects if expression branch type mismatch" {
     try expectSemaError(
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    const x: i32 = if (true) 1 else "no"
         \\}
         \\
@@ -8394,7 +8489,7 @@ test "sema accepts dynamic construction of Self-parameter interface" {
         \\fn (self: i32) gt(other: i32) bool {
         \\    return self > other
         \\}
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    var a: i32 = 1
         \\    const o: Ordered = Ordered.from(i32, &a)
         \\    std.io.println(o.gt(o))
@@ -8411,10 +8506,10 @@ test "sema rejects unknown interface method" {
         \\interface Reader {
         \\    fn read(self: *Self) i32
         \\}
-        \\fn use(r: Reader) void {
+        \\fn use(r: Reader) struct {} {
         \\    r.write()
         \\}
-        \\fn main() void {
+        \\fn main() struct {} {
         \\}
         \\
     , "interface 'Reader' has no method 'write'");
@@ -8422,7 +8517,7 @@ test "sema rejects unknown interface method" {
 
 test "sema rejects truncate to wider type" {
     try expectSemaError(
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    const x: i16 = 1
         \\    const y: i64 = i64.truncate(x)
         \\}
@@ -8441,7 +8536,7 @@ test "sema rejects duplicate method for same receiver" {
         \\fn (self: *A) f() i32 {
         \\    return 2
         \\}
-        \\fn main() void {
+        \\fn main() struct {} {
         \\}
         \\
     , "duplicate function 'f' for the same receiver type");
@@ -8457,7 +8552,7 @@ test "sema accepts function values and Optional Result combinators" {
         \\fn makeAdder() fn(i32) i32 {
         \\    return fn(x: i32) i32 { return x + 1 }
         \\}
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    const f : fn(i32) i32 = fn(x: i32) i32 { return x * 2 }
         \\    std.io.println(f(21))
         \\    std.io.println(apply(5, fn(v: i32) i32 { return v + 1 }))
@@ -8479,7 +8574,7 @@ test "sema accepts function values and Optional Result combinators" {
 
 test "sema accepts function literal capturing outer local" {
     var ts = try TestSema.run(std.testing.allocator,
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    const delta: i32 = 1
         \\    const f : fn(i32) i32 = fn(x: i32) i32 { return x + delta }
         \\    std.io.println(f(1))
@@ -8492,7 +8587,7 @@ test "sema accepts function literal capturing outer local" {
 
 test "sema rejects function literal with undefined identifier" {
     try expectSemaError(
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    const f: fn(i32) i32 = fn(x: i32) i32 { return x + missing }
         \\    std.io.println(f(1))
         \\}
@@ -8502,7 +8597,7 @@ test "sema rejects function literal with undefined identifier" {
 
 test "sema rejects assigning to captured outer local" {
     try expectSemaError(
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    const delta: i32 = 1
         \\    const f: fn(i32) i32 = fn(x: i32) i32 {
         \\        delta = x
@@ -8516,7 +8611,7 @@ test "sema rejects assigning to captured outer local" {
 
 test "sema rejects Optional.map function with wrong parameter type" {
     try expectSemaError(
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    const o: Optional(i32) = .{ .some = 1 }
         \\    const m: Optional(i64) = Optional.map(o, fn(v: i64) i64 { return v })
         \\}
@@ -8526,17 +8621,17 @@ test "sema rejects Optional.map function with wrong parameter type" {
 
 test "sema rejects Optional.map function returning void" {
     try expectSemaError(
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    const o: Optional(i32) = .{ .some = 1 }
-        \\    const m: Optional(i32) = Optional.map(o, fn(v: i32) void { return })
+        \\    const m: Optional(i32) = Optional.map(o, fn(v: i32) struct {} { return })
         \\}
         \\
-    , "'Optional.map' function cannot return 'void'");
+    , "'Optional.map' function cannot return 'struct {}'");
 }
 
 test "sema rejects calling function value with wrong arity" {
     try expectSemaError(
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    const f : fn(i32) i32 = fn(x: i32) i32 { return x }
         \\    const y: i32 = f(1, 2)
         \\}
@@ -8546,7 +8641,7 @@ test "sema rejects calling function value with wrong arity" {
 
 test "sema accepts tuple types and std.iter combinators" {
     var ts = try TestSema.run(std.testing.allocator,
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    const a: [2]i32 = .{ 1, 2 }
         \\    const b: [2]i32 = .{ 3, 4 }
         \\    const z : std.iter.iterator = std.iter.zip(a, b)
@@ -8570,7 +8665,7 @@ test "sema accepts tuple types and std.iter combinators" {
 
 test "sema rejects std.iter.zip with non-iterable source" {
     try expectSemaError(
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    const n: i32 = 1
         \\    const z: i32 = std.iter.zip(n, n)
         \\}
@@ -8580,7 +8675,7 @@ test "sema rejects std.iter.zip with non-iterable source" {
 
 test "sema rejects std.iter.filter predicate with wrong return type" {
     try expectSemaError(
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    const a: [2]i32 = .{ 1, 2 }
         \\    const f: bool = std.iter.filter(a, fn(x: i32) i32 { return x })
         \\}
@@ -8590,7 +8685,7 @@ test "sema rejects std.iter.filter predicate with wrong return type" {
 
 test "sema rejects std.iter.filter predicate with wrong parameter type" {
     try expectSemaError(
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    const a: [2]i32 = .{ 1, 2 }
         \\    const f: bool = std.iter.filter(a, fn(x: i64) bool { return x > 0 })
         \\}
@@ -8600,7 +8695,7 @@ test "sema rejects std.iter.filter predicate with wrong parameter type" {
 
 test "sema rejects unknown method on iterator type" {
     try expectSemaError(
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    const a: [2]i32 = .{ 1, 2 }
         \\    const z : std.iter.iterator = std.iter.enumerate(a)
         \\    z.count()
@@ -8611,7 +8706,7 @@ test "sema rejects unknown method on iterator type" {
 
 test "sema rejects out-of-range tuple field" {
     try expectSemaError(
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    const a: [2]i32 = .{ 1, 2 }
         \\    const b: [2]i32 = .{ 3, 4 }
         \\    for std.iter.zip(a, b) as p: (i32, i32) {
@@ -8630,7 +8725,7 @@ test "sema accepts tuple literals with expected tuple type" {
         \\fn sum(p: (i32, i32)) i32 {
         \\    return p.0 + p.1
         \\}
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    const p : (i32, i32) = makePair(3, 4)
         \\    std.io.println(sum(p))
         \\    const q: (i32, []const u8) = (7, "ok")
@@ -8649,7 +8744,7 @@ test "sema accepts tuple literals with expected tuple type" {
 
 test "sema rejects tuple literal with wrong element count" {
     try expectSemaError(
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    const p: (i32, i32) = (1, 2, 3)
         \\}
         \\
@@ -8658,7 +8753,7 @@ test "sema rejects tuple literal with wrong element count" {
 
 test "sema rejects tuple literal with wrong element type" {
     try expectSemaError(
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    const p: (i32, i32) = (1, "a")
         \\}
         \\
@@ -8667,28 +8762,28 @@ test "sema rejects tuple literal with wrong element type" {
 
 test "sema rejects tuple literal with void element" {
     try expectSemaError(
-        \\fn main() void {
-        \\    const p: (i32, i32) = (void, 1)
+        \\fn main() struct {} {
+        \\    const p: (i32, i32) = (.{}, 1)
         \\}
         \\
-    , "expected type 'i32', found 'void'");
+    , "expected type 'i32', found 'struct {}'");
 }
 
 test "sema accepts std.thread spawn and join" {
     var ts = try TestSema.run(std.testing.allocator,
         \\const WorkerError = error{Failed}
-        \\fn worker(id: usize, tag: i32) Result(void, WorkerError) {
+        \\fn worker(id: usize, tag: i32) Result(struct {}, WorkerError) {
         \\    std.io.println(id)
         \\    std.io.println(tag)
-        \\    return .{ .ok = void }
+        \\    return .{ .ok = .{} }
         \\}
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    const t : Result(std.thread.Thread, ThreadError) = std.thread.spawn(worker, .{ 7, 42 })
         \\    const handle : std.thread.Thread = switch (t) {
         \\        .ok => |h| h,
         \\        .err => |e| return,
         \\    }
-        \\    const r : Result(void, ThreadError) = handle.join()
+        \\    const r : Result(struct {}, ThreadError) = handle.join()
         \\    switch (r) {
         \\        .ok => std.io.println("joined"),
         \\        .err => |e| switch (e) {
@@ -8704,7 +8799,7 @@ test "sema accepts std.thread spawn and join" {
 
 test "sema rejects std.thread.spawn with non-function worker" {
     try expectSemaError(
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    const t: Result(std.thread.Thread, ThreadError) = std.thread.spawn(1, .{ 1 })
         \\}
         \\
@@ -8714,10 +8809,10 @@ test "sema rejects std.thread.spawn with non-function worker" {
 test "sema rejects std.thread.spawn with wrong argument count" {
     try expectSemaError(
         \\const WorkerError = error{Failed}
-        \\fn worker(a: i32, b: i32) Result(void, WorkerError) {
-        \\    return .{ .ok = void }
+        \\fn worker(a: i32, b: i32) Result(struct {}, WorkerError) {
+        \\    return .{ .ok = .{} }
         \\}
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    const t: Result(std.thread.Thread, ThreadError) = std.thread.spawn(worker, .{ 1 })
         \\}
         \\
@@ -8727,10 +8822,10 @@ test "sema rejects std.thread.spawn with wrong argument count" {
 test "sema rejects std.thread.spawn with wrong argument type" {
     try expectSemaError(
         \\const WorkerError = error{Failed}
-        \\fn worker(a: i32) Result(void, WorkerError) {
-        \\    return .{ .ok = void }
+        \\fn worker(a: i32) Result(struct {}, WorkerError) {
+        \\    return .{ .ok = .{} }
         \\}
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    const t: Result(std.thread.Thread, ThreadError) = std.thread.spawn(worker, .{ "x" })
         \\}
         \\
@@ -8742,20 +8837,20 @@ test "sema rejects std.thread.spawn worker with invalid return type" {
         \\fn worker(a: i32) i32 {
         \\    return a
         \\}
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    const t: Result(std.thread.Thread, ThreadError) = std.thread.spawn(worker, .{ 1 })
         \\}
         \\
-    , "'std.thread.spawn' worker must return 'Result(void, E)', found 'i32'");
+    , "'std.thread.spawn' worker must return 'Result(struct {}, E)', found 'i32'");
 }
 
 test "sema rejects unknown method on Thread" {
     try expectSemaError(
         \\const WorkerError = error{Failed}
-        \\fn worker(a: i32) Result(void, WorkerError) {
-        \\    return .{ .ok = void }
+        \\fn worker(a: i32) Result(struct {}, WorkerError) {
+        \\    return .{ .ok = .{} }
         \\}
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    const t : Result(std.thread.Thread, ThreadError) = std.thread.spawn(worker, .{ 1 })
         \\    const handle : std.thread.Thread = switch (t) {
         \\        .ok => |h| h,
@@ -8770,17 +8865,17 @@ test "sema rejects unknown method on Thread" {
 test "sema accepts std.task spawn and join" {
     var ts = try TestSema.run(std.testing.allocator,
         \\const WorkerError = error{Failed}
-        \\fn worker(id: usize, tag: i32) Result(void, WorkerError) {
+        \\fn worker(id: usize, tag: i32) Result(struct {}, WorkerError) {
         \\    std.io.println(id)
-        \\    return .{ .ok = void }
+        \\    return .{ .ok = .{} }
         \\}
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    const t : Result(std.task.Task, TaskError) = std.task.spawn(worker, .{ 5, 9 })
         \\    const handle : std.task.Task = switch (t) {
         \\        .ok => |h| h,
         \\        .err => |e| return,
         \\    }
-        \\    const r : Result(void, TaskError) = handle.join()
+        \\    const r : Result(struct {}, TaskError) = handle.join()
         \\    switch (r) {
         \\        .ok => std.io.println("done"),
         \\        .err => |e| switch (e) {
@@ -8796,7 +8891,7 @@ test "sema accepts std.task spawn and join" {
 
 test "sema rejects std.task.spawn with non-function worker" {
     try expectSemaError(
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    const t: Result(std.task.Task, TaskError) = std.task.spawn(1, .{ 1 })
         \\}
         \\
@@ -8806,10 +8901,10 @@ test "sema rejects std.task.spawn with non-function worker" {
 test "sema rejects std.task.spawn with wrong argument type" {
     try expectSemaError(
         \\const WorkerError = error{Failed}
-        \\fn worker(a: i32) Result(void, WorkerError) {
-        \\    return .{ .ok = void }
+        \\fn worker(a: i32) Result(struct {}, WorkerError) {
+        \\    return .{ .ok = .{} }
         \\}
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    const t: Result(std.task.Task, TaskError) = std.task.spawn(worker, .{ "x" })
         \\}
         \\
@@ -8821,7 +8916,7 @@ test "sema rejects std.task.spawn worker with invalid return type" {
         \\fn worker(a: i32) i32 {
         \\    return a
         \\}
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    const t: Result(std.task.Task, TaskError) = std.task.spawn(worker, .{ 1 })
         \\}
         \\
@@ -8831,10 +8926,10 @@ test "sema rejects std.task.spawn worker with invalid return type" {
 test "sema rejects unknown method on Task" {
     try expectSemaError(
         \\const WorkerError = error{Failed}
-        \\fn worker(a: i32) Result(void, WorkerError) {
-        \\    return .{ .ok = void }
+        \\fn worker(a: i32) Result(struct {}, WorkerError) {
+        \\    return .{ .ok = .{} }
         \\}
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    const t : Result(std.task.Task, TaskError) = std.task.spawn(worker, .{ 1 })
         \\    const handle : std.task.Task = switch (t) {
         \\        .ok => |h| h,
@@ -8849,13 +8944,13 @@ test "sema rejects unknown method on Task" {
 test "sema accepts std.sync.Mutex with pointer and value receivers" {
     var ts = try TestSema.run(std.testing.allocator,
         \\const WorkerError = error{Failed}
-        \\fn worker(m: *std.sync.Mutex, p: *i32) Result(void, WorkerError) {
+        \\fn worker(m: *std.sync.Mutex, p: *i32) Result(struct {}, WorkerError) {
         \\    m.lock()
         \\    *p += 1
         \\    m.unlock()
-        \\    return .{ .ok = void }
+        \\    return .{ .ok = .{} }
         \\}
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    var counter: i32 = 0
         \\    var m: std.sync.Mutex = std.sync.Mutex.init()
         \\    m.lock()
@@ -8871,7 +8966,7 @@ test "sema accepts std.sync.Mutex with pointer and value receivers" {
 
 test "sema rejects unknown method on Mutex" {
     try expectSemaError(
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    var m : std.sync.Mutex = std.sync.Mutex.init()
         \\    m.destroy()
         \\}
@@ -8881,7 +8976,7 @@ test "sema rejects unknown method on Mutex" {
 
 test "sema rejects std.sync.Mutex.init with arguments" {
     try expectSemaError(
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    var m: std.sync.Mutex = std.sync.Mutex.init(1)
         \\}
         \\
@@ -8890,11 +8985,11 @@ test "sema rejects std.sync.Mutex.init with arguments" {
 
 test "sema accepts Mutex tryLock with pointer and value receivers" {
     var ts = try TestSema.run(std.testing.allocator,
-        \\fn probe(m: *std.sync.Mutex) void {
+        \\fn probe(m: *std.sync.Mutex) struct {} {
         \\    std.io.println(m.tryLock())
         \\    m.unlock()
         \\}
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    var m : std.sync.Mutex = std.sync.Mutex.init()
         \\    std.io.println(m.tryLock())
         \\    m.unlock()
@@ -8909,7 +9004,7 @@ test "sema accepts Mutex tryLock with pointer and value receivers" {
 
 test "sema rejects Mutex.tryLock with arguments" {
     try expectSemaError(
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    var m : std.sync.Mutex = std.sync.Mutex.init()
         \\    const ok: bool = m.tryLock(1)
         \\}
@@ -8920,13 +9015,13 @@ test "sema rejects Mutex.tryLock with arguments" {
 test "sema accepts std.sync.RwLock with pointer and value receivers" {
     var ts = try TestSema.run(std.testing.allocator,
         \\const WorkerError = error{Failed}
-        \\fn writer(lock: *std.sync.RwLock, data: *i32) Result(void, WorkerError) {
+        \\fn writer(lock: *std.sync.RwLock, data: *i32) Result(struct {}, WorkerError) {
         \\    lock.lockWrite()
         \\    *data = 42
         \\    lock.unlockWrite()
-        \\    return .{ .ok = void }
+        \\    return .{ .ok = .{} }
         \\}
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    var lock: std.sync.RwLock = std.sync.RwLock.init()
         \\    var data: i32 = 0
         \\    lock.lockRead()
@@ -8944,7 +9039,7 @@ test "sema accepts std.sync.RwLock with pointer and value receivers" {
 
 test "sema rejects unknown method on RwLock" {
     try expectSemaError(
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    var lock : std.sync.RwLock = std.sync.RwLock.init()
         \\    lock.tryLock()
         \\}
@@ -8954,7 +9049,7 @@ test "sema rejects unknown method on RwLock" {
 
 test "sema rejects std.sync.RwLock.init with arguments" {
     try expectSemaError(
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    var lock: std.sync.RwLock = std.sync.RwLock.init(1)
         \\}
         \\
@@ -8964,11 +9059,11 @@ test "sema rejects std.sync.RwLock.init with arguments" {
 test "sema accepts std.sync.Atomic with pointer and value receivers" {
     var ts = try TestSema.run(std.testing.allocator,
         \\const WorkerError = error{Failed}
-        \\fn worker(a: *std.sync.Atomic(i32)) Result(void, WorkerError) {
+        \\fn worker(a: *std.sync.Atomic(i32)) Result(struct {}, WorkerError) {
         \\    a.fetchAdd(1)
-        \\    return .{ .ok = void }
+        \\    return .{ .ok = .{} }
         \\}
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    var a: std.sync.Atomic(i32) = std.sync.Atomic(i32).init(10)
         \\    a.fetchAdd(1)
         \\    a.fetchSub(1)
@@ -8985,7 +9080,7 @@ test "sema accepts std.sync.Atomic with pointer and value receivers" {
 
 test "sema rejects unknown method on Atomic" {
     try expectSemaError(
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    var a : std.sync.Atomic(i32) = std.sync.Atomic(i32).init(0)
         \\    a.compareAndSwap(1, 2)
         \\}
@@ -8995,7 +9090,7 @@ test "sema rejects unknown method on Atomic" {
 
 test "sema rejects unsupported Atomic element type" {
     try expectSemaError(
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    var a: std.sync.Atomic(f128) = std.sync.Atomic(f128).init(1.0)
         \\}
         \\
@@ -9004,7 +9099,7 @@ test "sema rejects unsupported Atomic element type" {
 
 test "sema rejects Atomic.init with wrong argument type" {
     try expectSemaError(
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    var a: std.sync.Atomic(i32) = std.sync.Atomic(i32).init("x")
         \\}
         \\
@@ -9017,7 +9112,7 @@ test "sema accepts std.async start map run" {
         \\fn compute(x: i32) Result(i32, ComputeError) {
         \\    return .{ .ok = x * 2 }
         \\}
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    const fut: std.async.Future(i32) = std.async.start(compute, .{ 21 })
         \\    const doubled : std.async.Future(i32) = std.async.map(fut, fn(v: i32) i32 { return v + 1 })
         \\    const result : Result(i32, AsyncError) = std.async.run(doubled)
@@ -9036,7 +9131,7 @@ test "sema accepts std.async start map run" {
 
 test "sema rejects std.async.start with non-function worker" {
     try expectSemaError(
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    const fut: std.async.Future(i32) = std.async.start(1, .{ 1 })
         \\}
         \\
@@ -9048,7 +9143,7 @@ test "sema rejects std.async.start worker returning non-Result" {
         \\fn worker(x: i32) i32 {
         \\    return x
         \\}
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    const fut: std.async.Future(i32) = std.async.start(worker, .{ 1 })
         \\}
         \\
@@ -9061,7 +9156,7 @@ test "sema rejects std.async.map function with wrong parameter type" {
         \\fn compute(x: i32) Result(i32, ComputeError) {
         \\    return .{ .ok = x }
         \\}
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    const fut : std.async.Future(i32) = std.async.start(compute, .{ 1 })
         \\    const m: std.async.Future(i32) = std.async.map(fut, fn(v: i64) i32 { return 1 })
         \\}
@@ -9075,9 +9170,9 @@ test "sema rejects std.async.map function returning void" {
         \\fn compute(x: i32) Result(i32, ComputeError) {
         \\    return .{ .ok = x }
         \\}
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    const fut : std.async.Future(i32) = std.async.start(compute, .{ 1 })
-        \\    const m: std.async.Future(i32) = std.async.map(fut, fn(v: i32) void { return })
+        \\    const m: std.async.Future(i32) = std.async.map(fut, fn(v: i32) struct {} { return })
         \\}
         \\
     , "'std.async.map' function must return a non-void type");
@@ -9085,7 +9180,7 @@ test "sema rejects std.async.map function returning void" {
 
 test "sema rejects std.async.run with non-Future argument" {
     try expectSemaError(
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    const r: Result(i32, AsyncError) = std.async.run(1)
         \\}
         \\
@@ -9098,7 +9193,7 @@ test "sema rejects unknown std.async method" {
         \\fn compute(x: i32) Result(i32, ComputeError) {
         \\    return .{ .ok = x }
         \\}
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    const fut : std.async.Future(i32) = std.async.start(compute, .{ 1 })
         \\    const j: bool = std.async.cancel(fut)
         \\}
@@ -9108,21 +9203,21 @@ test "sema rejects unknown std.async method" {
 
 test "sema rejects Future with void element type" {
     try expectSemaError(
-        \\fn main() void {
-        \\    const f: std.async.Future(void) = undefined
+        \\fn main() struct {} {
+        \\    var f: std.async.Future(struct {}) = undefined
         \\}
         \\
-    , "'std.async.Future' element type cannot be 'void'");
+    , "'std.async.Future' element type cannot be 'struct {}'");
 }
 
 test "sema accepts std.sync.Channel with pointer and value receivers" {
     var ts = try TestSema.run(std.testing.allocator,
         \\const WorkerError = error{Failed}
-        \\fn producer(ch: *std.sync.Channel(i32)) Result(void, WorkerError) {
+        \\fn producer(ch: *std.sync.Channel(i32)) Result(struct {}, WorkerError) {
         \\    ch.send(1)
-        \\    return .{ .ok = void }
+        \\    return .{ .ok = .{} }
         \\}
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    var ch: std.sync.Channel(i32) = std.sync.Channel(i32).init()
         \\    ch.send(5)
         \\    const r : Optional(i32) = ch.receive()
@@ -9141,7 +9236,7 @@ test "sema accepts std.sync.Channel with pointer and value receivers" {
 
 test "sema rejects unknown method on Channel" {
     try expectSemaError(
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    var ch : std.sync.Channel(i32) = std.sync.Channel(i32).init()
         \\    ch.tryPop(1)
         \\}
@@ -9151,16 +9246,16 @@ test "sema rejects unknown method on Channel" {
 
 test "sema rejects Channel with void element type" {
     try expectSemaError(
-        \\fn main() void {
-        \\    var ch: std.sync.Channel(void) = undefined
+        \\fn main() struct {} {
+        \\    var ch: std.sync.Channel(struct {}) = undefined
         \\}
         \\
-    , "'std.sync.Channel' element type cannot be 'void'");
+    , "'std.sync.Channel' element type cannot be 'struct {}'");
 }
 
 test "sema rejects Channel.send with wrong argument type" {
     try expectSemaError(
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    var ch : std.sync.Channel(i32) = std.sync.Channel(i32).init()
         \\    ch.send("x")
         \\}
@@ -9170,7 +9265,7 @@ test "sema rejects Channel.send with wrong argument type" {
 
 test "sema accepts std.sync.Channel.init with capacity" {
     var ts = try TestSema.run(std.testing.allocator,
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    var ch: std.sync.Channel(i32) = std.sync.Channel(i32).init(4)
         \\    ch.send(1)
         \\    ch.close()
@@ -9183,7 +9278,7 @@ test "sema accepts std.sync.Channel.init with capacity" {
 
 test "sema rejects std.sync.Channel.init with wrong argument type" {
     try expectSemaError(
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    var ch: std.sync.Channel(i32) = std.sync.Channel(i32).init("x")
         \\}
         \\
@@ -9192,7 +9287,7 @@ test "sema rejects std.sync.Channel.init with wrong argument type" {
 
 test "sema rejects std.sync.Channel.init with too many arguments" {
     try expectSemaError(
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    var ch: std.sync.Channel(i32) = std.sync.Channel(i32).init(4, 5)
         \\}
         \\
@@ -9201,7 +9296,7 @@ test "sema rejects std.sync.Channel.init with too many arguments" {
 
 test "sema accepts Channel trySend and tryReceive" {
     var ts = try TestSema.run(std.testing.allocator,
-        \\fn probe(ch: *std.sync.Channel(i32)) void {
+        \\fn probe(ch: *std.sync.Channel(i32)) struct {} {
         \\    const ok : bool = ch.trySend(1)
         \\    std.io.println(ok)
         \\    const r : Optional(i32) = ch.tryReceive()
@@ -9210,7 +9305,7 @@ test "sema accepts Channel trySend and tryReceive" {
         \\        .none => std.io.println(0),
         \\    }
         \\}
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    var ch : std.sync.Channel(i32) = std.sync.Channel(i32).init(1)
         \\    probe(&ch)
         \\}
@@ -9222,7 +9317,7 @@ test "sema accepts Channel trySend and tryReceive" {
 
 test "sema rejects Channel.trySend with wrong argument type" {
     try expectSemaError(
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    var ch : std.sync.Channel(i32) = std.sync.Channel(i32).init()
         \\    const ok: bool = ch.trySend("x")
         \\}
@@ -9232,7 +9327,7 @@ test "sema rejects Channel.trySend with wrong argument type" {
 
 test "sema rejects Channel.tryReceive with arguments" {
     try expectSemaError(
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    var ch : std.sync.Channel(i32) = std.sync.Channel(i32).init()
         \\    const r: Optional(i32) = ch.tryReceive(1)
         \\}
@@ -9242,12 +9337,12 @@ test "sema rejects Channel.tryReceive with arguments" {
 
 test "sema accepts Channel introspection methods" {
     var ts = try TestSema.run(std.testing.allocator,
-        \\fn probe(ch: *std.sync.Channel(i32)) void {
+        \\fn probe(ch: *std.sync.Channel(i32)) struct {} {
         \\    std.io.println(ch.len())
         \\    std.io.println(ch.isEmpty())
         \\    std.io.println(ch.isClosed())
         \\}
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    var ch : std.sync.Channel(i32) = std.sync.Channel(i32).init()
         \\    std.io.println(ch.len())
         \\    std.io.println(ch.isEmpty())
@@ -9262,7 +9357,7 @@ test "sema accepts Channel introspection methods" {
 
 test "sema rejects Channel.len with arguments" {
     try expectSemaError(
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    var ch : std.sync.Channel(i32) = std.sync.Channel(i32).init()
         \\    const n: u64 = ch.len(1)
         \\}
@@ -9279,7 +9374,7 @@ test "sema accepts std.async andThen join race" {
         \\fn step(v: i32) std.async.Future(i32) {
         \\    return std.async.start(compute, .{ v + 1 })
         \\}
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    const a : std.async.Future(i32) = std.async.start(compute, .{ 3 })
         \\    const b : std.async.Future(i32) = std.async.start(compute, .{ 4 })
         \\    const chained : std.async.Future(i32) = std.async.andThen(a, step)
@@ -9310,7 +9405,7 @@ test "sema rejects std.async.andThen function returning non-Future" {
         \\fn compute(x: i32) Result(i32, ComputeError) {
         \\    return .{ .ok = x }
         \\}
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    const fut : std.async.Future(i32) = std.async.start(compute, .{ 1 })
         \\    const chained: std.async.Future(i32) = std.async.andThen(fut, fn(v: i32) i32 { return v })
         \\}
@@ -9327,7 +9422,7 @@ test "sema rejects std.async.andThen function with wrong parameter type" {
         \\fn step(v: i64) std.async.Future(i32) {
         \\    return std.async.start(compute, .{ 1 })
         \\}
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    const fut : std.async.Future(i32) = std.async.start(compute, .{ 1 })
         \\    const chained: std.async.Future(i32) = std.async.andThen(fut, step)
         \\}
@@ -9341,7 +9436,7 @@ test "sema rejects std.async.join with non-Future argument" {
         \\fn compute(x: i32) Result(i32, ComputeError) {
         \\    return .{ .ok = x }
         \\}
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    const fut : std.async.Future(i32) = std.async.start(compute, .{ 1 })
         \\    const j: std.async.Future((i32, i32)) = std.async.join(fut, 1)
         \\}
@@ -9358,7 +9453,7 @@ test "sema rejects std.async.race with mismatched element types" {
         \\fn compute64(x: i64) Result(i64, ComputeError) {
         \\    return .{ .ok = x }
         \\}
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    const a : std.async.Future(i32) = std.async.start(compute32, .{ 1 })
         \\    const b : std.async.Future(i64) = std.async.start(compute64, .{ 2 })
         \\    const r: std.async.Future(i32) = std.async.race(a, b)
@@ -9377,7 +9472,7 @@ test "sema accepts Result or_else and context" {
         \\fn makeOk() Result(i32, MyError) {
         \\    return .{ .ok = 7 }
         \\}
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    const a : Result(i32, MyError) = makeOk()
         \\    const r1 : Result(i32, OtherError) = Result.or_else(a, recover)
         \\    switch (r1) {
@@ -9409,7 +9504,7 @@ test "sema rejects Result.or_else with non-function argument" {
         \\fn makeOk() Result(i32, MyError) {
         \\    return .{ .ok = 7 }
         \\}
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    const r: Result(i32, MyError) = Result.or_else(makeOk(), 1)
         \\}
         \\
@@ -9425,7 +9520,7 @@ test "sema rejects Result.or_else function returning non-Result" {
         \\fn makeOk() Result(i32, MyError) {
         \\    return .{ .ok = 7 }
         \\}
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    const r: Result(i32, MyError) = Result.or_else(makeOk(), recover)
         \\}
         \\
@@ -9442,7 +9537,7 @@ test "sema rejects Result.or_else function with wrong parameter type" {
         \\fn makeOk() Result(i32, MyError) {
         \\    return .{ .ok = 7 }
         \\}
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    const r: Result(i32, MyError) = Result.or_else(makeOk(), recover)
         \\}
         \\
@@ -9453,13 +9548,13 @@ test "sema rejects Result.or_else with void ok type" {
     try expectSemaError(
         \\const MyError = error{Bad}
         \\const OtherError = error{Recovered}
-        \\fn recover(e: MyError) Result(void, OtherError) {
-        \\    return .{ .ok = void }
+        \\fn recover(e: MyError) Result(struct {}, OtherError) {
+        \\    return .{ .ok = .{} }
         \\}
-        \\fn makeVoid() Result(void, MyError) {
-        \\    return .{ .ok = void }
+        \\fn makeVoid() Result(struct {}, MyError) {
+        \\    return .{ .ok = .{} }
         \\}
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    const r: Result(i32, MyError) = Result.or_else(makeVoid(), recover)
         \\}
         \\
@@ -9472,7 +9567,7 @@ test "sema rejects Result.context with non-error argument" {
         \\fn makeOk() Result(i32, MyError) {
         \\    return .{ .ok = 7 }
         \\}
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    const r: Result(i32, MyError) = Result.context(makeOk(), 1)
         \\}
         \\
@@ -9481,12 +9576,12 @@ test "sema rejects Result.context with non-error argument" {
 
 test "sema accepts Atomic.cmpxchg with pointer and value receivers" {
     var ts = try TestSema.run(std.testing.allocator,
-        \\fn bump(a: *std.sync.Atomic(i32)) void {
+        \\fn bump(a: *std.sync.Atomic(i32)) struct {} {
         \\    const r : (bool, i32) = a.cmpxchg(1, 2)
         \\    std.io.println(r.0)
         \\    std.io.println(r.1)
         \\}
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    var a : std.sync.Atomic(i32) = std.sync.Atomic(i32).init(1)
         \\    const r : (bool, i32) = a.cmpxchg(1, 2)
         \\    std.io.println(r.0)
@@ -9501,7 +9596,7 @@ test "sema accepts Atomic.cmpxchg with pointer and value receivers" {
 
 test "sema rejects Atomic.cmpxchg with wrong argument count" {
     try expectSemaError(
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    var a : std.sync.Atomic(i32) = std.sync.Atomic(i32).init(1)
         \\    const r: (bool, i32) = a.cmpxchg(1)
         \\}
@@ -9511,7 +9606,7 @@ test "sema rejects Atomic.cmpxchg with wrong argument count" {
 
 test "sema rejects Atomic.cmpxchg with wrong argument type" {
     try expectSemaError(
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    var a : std.sync.Atomic(i32) = std.sync.Atomic(i32).init(1)
         \\    const r: (bool, i32) = a.cmpxchg(1, "x")
         \\}
@@ -9521,12 +9616,12 @@ test "sema rejects Atomic.cmpxchg with wrong argument type" {
 
 test "sema accepts Atomic bitwise fetch operations" {
     var ts = try TestSema.run(std.testing.allocator,
-        \\fn probe(a: *std.sync.Atomic(i32)) void {
+        \\fn probe(a: *std.sync.Atomic(i32)) struct {} {
         \\    std.io.println(a.fetchAnd(7))
         \\    std.io.println(a.fetchOr(8))
         \\    std.io.println(a.fetchXor(3))
         \\}
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    var a : std.sync.Atomic(i32) = std.sync.Atomic(i32).init(12)
         \\    std.io.println(a.fetchAnd(7))
         \\    std.io.println(a.fetchOr(8))
@@ -9541,7 +9636,7 @@ test "sema accepts Atomic bitwise fetch operations" {
 
 test "sema rejects Atomic.fetchAnd with wrong argument type" {
     try expectSemaError(
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    var a : std.sync.Atomic(i32) = std.sync.Atomic(i32).init(12)
         \\    const r: i32 = a.fetchAnd("x")
         \\}
@@ -9556,7 +9651,7 @@ test "sema accepts println for struct, tuple, Optional and Result" {
         \\    y: i32,
         \\}
         \\const Err = error{Empty}
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    const p: Point = .{ .x = 1, .y = 2 }
         \\    std.io.println(p)
         \\    const t: (i32, bool) = (3, true)
@@ -9579,8 +9674,8 @@ test "sema accepts println for struct containing pointer" {
         \\const Holder = struct {
         \\    p: *i32,
         \\}
-        \\fn main() void {
-        \\    const h: Holder = undefined
+        \\fn main() struct {} {
+        \\    var h: Holder = undefined
         \\    std.io.println(h)
         \\}
         \\
@@ -9591,7 +9686,7 @@ test "sema accepts println for struct containing pointer" {
 
 test "sema accepts println for Optional of non-u8 slice" {
     var ts = try TestSema.run(std.testing.allocator,
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    const o: Optional([]i32) = .{ .none }
         \\    std.io.println(o)
         \\}
@@ -9603,7 +9698,7 @@ test "sema accepts println for Optional of non-u8 slice" {
 
 test "sema accepts Condvar methods" {
     var ts = try TestSema.run(std.testing.allocator,
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    var m : std.sync.Mutex = std.sync.Mutex.init()
         \\    var cv : std.sync.Condvar = std.sync.Condvar.init()
         \\    m.lock()
@@ -9623,7 +9718,7 @@ test "sema accepts Condvar methods" {
 
 test "sema rejects Condvar.wait with non-Mutex argument" {
     try expectSemaError(
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    var cv : std.sync.Condvar = std.sync.Condvar.init()
         \\    cv.wait(1)
         \\}
@@ -9633,7 +9728,7 @@ test "sema rejects Condvar.wait with non-Mutex argument" {
 
 test "sema rejects unknown method on Condvar" {
     try expectSemaError(
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    var cv : std.sync.Condvar = std.sync.Condvar.init()
         \\    cv.destroy()
         \\}

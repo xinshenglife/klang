@@ -647,6 +647,15 @@ pub const Parser = struct {
                 const elem = try self.parsePrimaryType();
                 return .{ .array = .{ .len_expr = len_expr, .elem = try self.allocType(elem), .loc = loc } };
             },
+            .keyword_struct => {
+                _ = self.nextToken();
+                _ = try self.expect(.l_brace, "expected '{' after 'struct'");
+                if (self.peek().kind != .r_brace) {
+                    return self.fail(loc, "only empty 'struct {}' type is allowed here");
+                }
+                _ = self.nextToken();
+                return .{ .empty_struct = .{ .loc = loc } };
+            },
             .keyword_error => {
                 _ = self.nextToken();
                 _ = try self.expect(.l_brace, "expected '{' after 'error'");
@@ -1619,11 +1628,11 @@ test "parse hello world program" {
     defer arena.deinit();
     const a = arena.allocator();
 
-    var p = Parser.init(a, "fn main() void {\n    std.io.println(\"Hello, klang!\")\n}\n");
+    var p = Parser.init(a, "fn main() struct {} {\n    std.io.println(\"Hello, klang!\")\n}\n");
     const program = try p.parse();
     try std.testing.expectEqual(@as(usize, 1), program.funcs.len);
     try std.testing.expectEqualStrings("main", program.funcs[0].name);
-    try std.testing.expectEqualStrings("void", program.funcs[0].return_type.named.name);
+    try std.testing.expect(program.funcs[0].return_type == .empty_struct);
     try std.testing.expectEqual(@as(usize, 1), program.funcs[0].body.stmts.len);
     const expr_stmt = program.funcs[0].body.stmts[0].kind.expr_stmt;
     const mc = expr_stmt.kind.method_call;
@@ -1646,7 +1655,7 @@ test "parse function with params and expressions" {
         \\    return a + b * 2
         \\}
         \\
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    var x: i32 = add(1, 2)
         \\    x += 3
         \\    if (x > 4 && !false) {
@@ -1674,7 +1683,7 @@ test "parse rejects semicolon" {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
 
-    var p = Parser.init(arena.allocator(), "fn main() void {\n    std.io.println(\"x\");\n}\n");
+    var p = Parser.init(arena.allocator(), "fn main() struct {} {\n    std.io.println(\"x\");\n}\n");
     try std.testing.expectError(error.Syntax, p.parse());
     try std.testing.expectEqualStrings("semicolons are not allowed in klang", p.diagnostic.?.message);
     try std.testing.expectEqual(@as(u32, 2), p.diagnostic.?.line);
@@ -1686,7 +1695,7 @@ test "parse rejects unterminated block" {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
 
-    var p = Parser.init(arena.allocator(), "fn main() void {\n");
+    var p = Parser.init(arena.allocator(), "fn main() struct {} {\n");
     try std.testing.expectError(error.Syntax, p.parse());
     try std.testing.expectEqualStrings("unterminated block: expected '}'", p.diagnostic.?.message);
 }
@@ -1697,7 +1706,7 @@ test "parse slice type" {
     defer arena.deinit();
     const a = arena.allocator();
 
-    var p = Parser.init(a, "fn main() void {\n    const s: []const u8 = \"hi\"\n}\n");
+    var p = Parser.init(a, "fn main() struct {} {\n    const s: []const u8 = \"hi\"\n}\n");
     const program = try p.parse();
     const decl = program.funcs[0].body.stmts[0].kind.var_decl;
     const slice_ty = decl.ty.?.slice;
@@ -1714,9 +1723,9 @@ test "parse interface declaration and static method calls" {
     const src =
         \\interface Reader {
         \\    fn read(self: *Self, buf: []u8) Result(usize, ReadError)
-        \\    fn close(self: *Self) void
+        \\    fn close(self: *Self) struct {}
         \\}
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    const v: i64 = i64.from(1)
         \\    const r: Reader = Reader.from(File, &f)
         \\}
@@ -1732,7 +1741,7 @@ test "parse interface declaration and static method calls" {
     try std.testing.expectEqual(@as(usize, 2), iface.methods[0].params.len);
     try std.testing.expectEqualStrings("Self", iface.methods[0].params[0].ty.pointer.elem.named.name);
     try std.testing.expectEqualStrings("close", iface.methods[1].name);
-    try std.testing.expectEqualStrings("void", iface.methods[1].return_type.named.name);
+    try std.testing.expect(iface.methods[1].return_type == .empty_struct);
     const stmt = program.funcs[0].body.stmts[1].kind.var_decl;
     const mc = stmt.init.kind.method_call;
     try std.testing.expectEqualStrings("from", mc.name);
@@ -1749,7 +1758,7 @@ test "parse generic function where constraint and if expression" {
         \\fn max(comptime T: type where T: Ordered, a: T, b: T) T {
         \\    return if (a.gt(b)) a else b
         \\}
-        \\fn main() void {
+        \\fn main() struct {} {
         \\}
         \\
     ;
@@ -1780,7 +1789,7 @@ test "parse import statements and dotted types" {
         \\import (
         \\    github.com/user1/app/tcp
         \\)
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    var p: net.http.Point = net.http.Point{ .x = 1 }
         \\}
         \\
@@ -1814,7 +1823,7 @@ test "parse pub declarations and file id" {
         \\pub interface Reader {
         \\    fn read(self: *Self) i32
         \\}
-        \\fn hidden() void {
+        \\fn hidden() struct {} {
         \\}
         \\
     ;
@@ -1842,10 +1851,10 @@ test "parse struct error set switch for and pointers" {
         \\    y: i32,
         \\}
         \\const MyError = error{A, B}
-        \\fn (self: *Point) shift(dx: i32) void {
+        \\fn (self: *Point) shift(dx: i32) struct {} {
         \\    self.x += dx
         \\}
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    var p: Point = .{ .x = 1, .y = 2 }
         \\    p.shift(3)
         \\    const q: Point = Point{ .x = 4, .y = 5 }
@@ -1893,7 +1902,7 @@ test "parse function type and function literal" {
         \\fn apply(x: i32, f: fn(i32) i32) i32 {
         \\    return f(x)
         \\}
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    const g : fn(i32) i32 = fn(v: i32) i32 { return v + 1 }
         \\}
         \\
@@ -1923,7 +1932,7 @@ test "parse tuple type and numeric field access" {
         \\fn first(p: (i32, []const u8)) i32 {
         \\    return p.0
         \\}
-        \\fn main() void {
+        \\fn main() struct {} {
         \\}
         \\
     ;
@@ -1943,7 +1952,7 @@ test "parse chained numeric tuple field and tuple destructuring" {
     const a = arena.allocator();
 
     const src =
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    const t: ((i32, i32), i32) = ((1, 2), 3)
         \\    const v: i32 = t.0.1
         \\    const (a, (b, c)): ((i32, i32), i32) = t
@@ -1973,7 +1982,7 @@ test "parse tuple literal" {
     const a = arena.allocator();
 
     const src =
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    const p : (i64, []const u8) = (1, "a")
         \\}
         \\
@@ -1992,7 +2001,7 @@ test "parse positional composite entries" {
     const a = arena.allocator();
 
     const src =
-        \\fn main() void {
+        \\fn main() struct {} {
         \\    const p: (i64, []const u8) = .{ 1, "a" }
         \\}
         \\

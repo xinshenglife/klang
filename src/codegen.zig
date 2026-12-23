@@ -950,6 +950,16 @@ const Gen = struct {
 
     fn emitReturn(self: *Gen, maybe: ?*const ast.Expr) anyerror!void {
         if (maybe) |value| {
+            if (self.current_ret == .void) {
+                _ = try self.genExpr(value);
+                try self.emitAllDefers();
+                if (self.is_main) {
+                    try self.emit("  ret i32 0\n", .{});
+                } else {
+                    try self.emit("  ret void\n", .{});
+                }
+                return;
+            }
             const val = if (self.current_ret == .slice or self.current_ret == .str)
                 try self.genArgVal(value, self.current_ret)
             else
@@ -1056,6 +1066,13 @@ const Gen = struct {
         switch (stmt.kind) {
             .var_decl => |d| {
                 const ty = self.checked.decl_types.get(stmt).?;
+                if (ty == .void) {
+                    if (d.init.kind != .composite and d.init.kind != .undefined_lit) {
+                        _ = try self.genExpr(d.init);
+                    }
+                    try self.bindVar(d.name, .{ .alloca = "", .ty = .void });
+                    return false;
+                }
                 const lt = try self.llvmTypeAlloc(ty);
                 const alloca_name = if (self.isCapturedName(d.name)) try self.allocHeapCell(lt) else try self.newAlloca(lt);
                 const is_func_lit = d.init.kind == .func_lit;
@@ -1081,6 +1098,10 @@ const Gen = struct {
                     return false;
                 }
                 const lv = try self.genLVal(a.target);
+                if (lv.ty == .void) {
+                    _ = try self.genExpr(a.value);
+                    return false;
+                }
                 const lt = try self.llvmTypeAlloc(lv.ty);
                 const val = if (a.op == .assign) try self.genArgVal(a.value, lv.ty) else try self.genExpr(a.value);
                 if (a.op == .assign) {
@@ -2346,13 +2367,11 @@ const Gen = struct {
             },
             .ident => |name| {
                 if (self.lookupVar(name)) |slot| {
+                    if (slot.ty == .void) return .{ .repr = "", .ty = .void };
                     const lt = try self.llvmTypeAlloc(slot.ty);
                     const t = try self.newTemp();
                     try self.emit("  {s} = load {s}, ptr {s}\n", .{ t, lt, slot.alloca });
                     return .{ .repr = t, .ty = slot.ty };
-                }
-                if (std.mem.eql(u8, name, "void")) {
-                    return .{ .repr = "", .ty = .void };
                 }
                 if (self.checked.lookupFunc(name)) |f| {
                     if (!f.is_method) {
@@ -2669,6 +2688,7 @@ const Gen = struct {
 
     fn genComposite(self: *Gen, expr: *const ast.Expr) anyerror!Val {
         const ty = self.checked.exprType(expr);
+        if (ty == .void) return .{ .repr = "", .ty = .void };
         const lt = try self.llvmTypeAlloc(ty);
         const ptr = try self.newAlloca(lt);
         try self.genCompositeInto(expr, ptr);
@@ -2686,6 +2706,7 @@ const Gen = struct {
         };
         const lt = try self.llvmTypeAlloc(ty);
         switch (ty) {
+            .void => {},
             .struct_t => |si| {
                 const struct_lt = try std.fmt.allocPrint(self.allocator, "%struct.{s}", .{si.name});
                 const is_tuple = std.mem.startsWith(u8, si.name, "__klang.tuple.");
@@ -7995,7 +8016,7 @@ const Gen = struct {
 
     fn emitPrintValue(self: *Gen, val: Val, ty: Type) anyerror!void {
         switch (ty) {
-            .void => try self.emitPrintLiteral("void"),
+            .void => try self.emitPrintLiteral("struct {}"),
             .str => try self.emitPrintQuotedString(val, ty),
             .slice => |sl| {
                 if (isU8Type(sl.elem.*)) {

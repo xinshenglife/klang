@@ -4,7 +4,7 @@ fn worker(x: i32) Result(i32, WorkerError) {
     return .{ .ok = x * 2 }
 }
 
-fn main() void {
+fn main() struct {} {
     const task: Result(std.task.Task, TaskError) = std.task.spawn(worker, .{ 21 })
     switch (task) {
         .ok => |h| {

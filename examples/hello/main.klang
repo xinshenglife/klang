@@ -1,3 +1,3 @@
-fn main() void {
+fn main() struct {} {
     std.io.println("Hello, klang!")
 }

@@ -59,9 +59,9 @@
 
 ```klang
 // hello.klang
-fn main() Result(void, ProcessError) {
+fn main() Result(struct {}, ProcessError) {
     std.io.println("Hello, klang!")
-    return .{ .ok = void }
+    return .{ .ok = .{} }
 }
 ```
 
@@ -84,6 +84,18 @@ var z: i32 = 10          // 必须显式写类型
 - 函数参数与返回值、结构体字段、`for` 绑定同样必须显式写类型；数字/字符串等字面量必须出现在有明确期望类型的位置，无期望类型的字面量表达式报错。
 - 语句无分号，使用换行分隔；`;` 是语法错误。
 
+### 未初始化占位 `undefined`
+
+```klang
+var buf: [4096]u8 = undefined   // 仅允许：var 声明 + 显式类型注解
+var x: i32 = undefined
+x = 7
+```
+
+- `undefined` 只用于 `var name: T = undefined` 的变量未初始化占位；初始化后的 `var` 必须在读取前显式赋值。
+- 其他任何位置禁止使用 `undefined`：`const` 绑定、赋值右值、函数参数/返回值、结构体/数组/元组字段、嵌套在其他表达式中，均由编译器报错。
+- 抽象类型注解（`Task`、`Result(Task, ...)`、迭代器）不允许用 `undefined` 占位。
+
 无隐式类型转换、无隐式分配、无隐式控制流。
 
 ---
@@ -97,8 +109,21 @@ i8 i16 i32 i64 i128
 u8 u16 u32 u64 u128
 f16 f32 f64 f128
 bool
-void
 ```
+
+### 空结构体 `struct {}`
+
+语言没有 `void` 特权类型。无返回值、空载荷统一用空结构体类型 `struct {}` 表达，其唯一值写作 `.{}`：
+
+```klang
+const v: struct {} = .{}
+var w: struct {} = .{}
+w = v
+```
+
+- `void` 既不是类型名也不是值标识符，使用 `void` 报未定义错误。
+- 空结构体只能作为变量值、函数返回值、`Result` 的 `ok` 载荷（如 `Result(struct {}, ProcessError)`）等空的占位类型；不能作为结构体字段、函数参数、数组/切片/指针/元组元素、`Optional` 载荷或容器元素类型。
+- 空结构体字面量 `.{}` 不允许携带字段。
 
 ### 切片与数组
 
@@ -142,8 +167,9 @@ fn add(a: i32, b: i32) i32 {
     return a + b
 }
 
-fn log(msg: []const u8) void {
+fn log(msg: []const u8) struct {} {
     std.io.println(msg)
+    return .{}
 }
 
 fn parse(src: []const u8) Result(i32, ParseError) {
@@ -156,8 +182,8 @@ fn parse(src: []const u8) Result(i32, ParseError) {
 
 可执行项目的入口只允许两种签名（无参数，不可为泛型或 comptime 函数）：
 
-- `fn main() void`：正常返回时进程退出码为 0；
-- `fn main() Result(void, ProcessError)`：必须显式返回；返回 `.ok` 时进程退出码为 0；返回 `.err` 时运行时按下述规则输出到 stderr 并按 `code` 退出。
+- `fn main() struct {}`：正常返回时进程退出码为 0；
+- `fn main() Result(struct {}, ProcessError)`：必须显式返回；返回 `.ok` 时进程退出码为 0；返回 `.err` 时运行时按下述规则输出到 stderr 并按 `code` 退出。
 
 `ProcessError` 是标准库内建的进程边界错误结构：
 
@@ -169,7 +195,7 @@ const ProcessError = struct {
 }
 ```
 
-- `Result(void, ProcessError)` 入口必须保证每条路径显式返回：成功必须写 `return .{ .ok = void }`（进程退出码 0），失败必须写 `return .{ .err = .{ .tag = ..., .code = ..., .message = ... } }`；执行到函数体末尾未返回、或使用不带值的裸 `return` 均由编译器报错。
+- `Result(struct {}, ProcessError)` 入口必须保证每条路径显式返回：成功必须写 `return .{ .ok = .{} }`（进程退出码 0），失败必须写 `return .{ .err = .{ .tag = ..., .code = ..., .message = ... } }`；执行到函数体末尾未返回、或使用不带值的裸 `return` 均由编译器报错。
 - `.err` 时运行时在函数内 `defer` 执行完成后刷新 stdout，并向 stderr 输出 `error: <Tag>: <message>`（`message` 为空时输出 `error: <Tag>`），随后以 `code` 作为退出码结束；`code` 为 0（越界）时归一为 1。
 - 领域错误（如 `ReadError`、`ThreadError`、`http.Error`）必须在 `main` 内显式映射为 `ProcessError`，不做隐式转换。
 - 其他返回类型由编译器报错；
@@ -250,8 +276,8 @@ fn parse(src: []const u8) Result(i32, ParseError) { ... }
 ```klang
 pub fn Optional(comptime T: type) type {
     return union(enum) {
-        some: T,
-        none: void,
+        some: T,    // 有 payload 变体，payload 类型 T
+        none,       // 无 payload 变体，不写类型
     }
 }
 ```
@@ -276,6 +302,9 @@ const value: usize = switch (idx) {
 ```klang
 const v: usize = Optional.unwrapOr(idx, 0)
 const mapped: Optional(usize) = Optional.map(idx, fn(i: usize) usize { return i * 2 })
+const has_value: bool = Optional.isSome(idx)
+const is_empty: bool = Optional.isNone(idx)
+const n: usize = Optional.mapOr(idx, 0, fn(i: usize) usize { return i + 1 })
 ```
 
 `Optional(T)` 和 `Result(T, E)` 语义分离：可选是“有/无”，错误是“成功/失败”。
@@ -312,7 +341,7 @@ const n: usize = "hello".len()   // 展开为 len("hello")
 ```klang
 interface Reader {
     fn read(self: *Self, buf: []u8) Result(usize, ReadError)
-    fn close(self: *Self) void
+    fn close(self: *Self) struct {}
 }
 ```
 
@@ -327,7 +356,7 @@ const r: Reader = Reader.from(File, &file)
 `Reader.from(T, value)` 是标准库构造器。编译器在**构造点**检查：
 
 - `T` 是否有 `read(self: *T, buf: []u8) Result(usize, ReadError)`；
-- `T` 是否有 `close(self: *T) void`；
+- `T` 是否有 `close(self: *T) struct {}`；
 - 接收者、参数、返回类型是否匹配。
 
 检查通过 → 生成 vtable，返回 `Reader` 值。失败 → 编译错误，指向 `Reader.from` 这一行。
@@ -335,7 +364,7 @@ const r: Reader = Reader.from(File, &file)
 ```text
 error: type 'NotAReader' does not satisfy interface 'Reader'
   missing method: read(self: *NotAReader, buf: []u8) Result(usize, ReadError)
-  missing method: close(self: *NotAReader) void
+  missing method: close(self: *NotAReader) struct {}
 note: interface construction at main.klang:5
 ```
 
@@ -353,7 +382,7 @@ fn readAll(r: Reader, allocator: std.mem.Allocator) Result([]u8, ReadError) {
             .err => |e| return .{ .err = e },
         }
         if (n == 0) break
-        const appended: Result(void, AllocError) = list.appendSlice(buf[0..n])
+        const appended: Result(struct {}, AllocError) = list.appendSlice(buf[0..n])
         switch (appended) {
             .ok => {},
             .err => return .{ .err = .IoFailed },
@@ -368,7 +397,7 @@ fn readAll(r: Reader, allocator: std.mem.Allocator) Result([]u8, ReadError) {
 ```
 
 ```klang
-fn main() Result(void, ProcessError) {
+fn main() Result(struct {}, ProcessError) {
     var file: File = File{ .fd = 3, .closed = false }
     const r1: Reader = Reader.from(File, &file)
     const data1: Result([]u8, ReadError) = readAll(r1, allocator)
@@ -377,7 +406,7 @@ fn main() Result(void, ProcessError) {
     const r2: Reader = Reader.from(MemoryReader, &mem)
     const data2: Result([]u8, ReadError) = readAll(r2, allocator)
 
-    return .{ .ok = void }
+    return .{ .ok = .{} }
 }
 ```
 
@@ -397,7 +426,7 @@ fn readAllStatic(comptime R: type where R: Reader, r: *R, allocator: std.mem.All
             .err => |e| return .{ .err = e },
         }
         if (n == 0) break
-        const appended: Result(void, AllocError) = list.appendSlice(buf[0..n])
+        const appended: Result(struct {}, AllocError) = list.appendSlice(buf[0..n])
         switch (appended) {
             .ok => {},
             .err => return .{ .err = .IoFailed },
@@ -614,27 +643,27 @@ const d: u8 = u8.wrap(y)          // 模运算截断，不检查
 线程是库 API，不是语言关键字。
 
 ```klang
-fn worker(allocator: std.mem.Allocator, id: usize) Result(void, WorkerError) {
+fn worker(allocator: std.mem.Allocator, id: usize) Result(struct {}, WorkerError) {
     std.io.println("worker started")
-    return .{ .ok = void }
+    return .{ .ok = .{} }
 }
 
-fn main() Result(void, ProcessError) {
+fn main() Result(struct {}, ProcessError) {
     const t: Result(Thread, ThreadError) = std.thread.spawn(worker, .{allocator, 1})
     const handle: Thread = switch (t) {
         .ok => |h| h,
         .err => |e| return .{ .err = .{ .tag = .Failed, .code = 1, .message = "thread start failed" } },
     }
-    const r: Result(void, ThreadError) = handle.join()
+    const r: Result(struct {}, ThreadError) = handle.join()
     return switch (r) {
-        .ok => .{ .ok = void },
+        .ok => .{ .ok = .{} },
         .err => |e| .{ .err = .{ .tag = .Failed, .code = 1, .message = "thread join failed" } },
     }
 }
 ```
 
 - `std.thread.spawn(fn, args)` 返回 `Result(Thread, ThreadError)`；
-- `Thread.join()` 返回 `Result(void, ThreadError)`；
+- `Thread.join()` 返回 `Result(struct {}, ThreadError)`；
 - 共享数据用显式同步原语：`std.sync.Mutex`、`std.sync.Atomic`、`std.sync.Channel`；
 - 没有 `go` 关键字、没有 `spawn` 语法糖。
 
@@ -647,20 +676,20 @@ fn main() Result(void, ProcessError) {
 ### 14.1 栈式协程（Go 风格）
 
 ```klang
-fn worker(id: usize) Result(void, TaskError) {
+fn worker(id: usize) Result(struct {}, TaskError) {
     std.io.println("task running")
-    return .{ .ok = void }
+    return .{ .ok = .{} }
 }
 
-fn main() Result(void, ProcessError) {
+fn main() Result(struct {}, ProcessError) {
     const t: Result(Task, TaskError) = std.task.spawn(worker, .{1})
     const handle: Task = switch (t) {
         .ok => |h| h,
         .err => |e| return .{ .err = .{ .tag = .Failed, .code = 1, .message = "task start failed" } },
     }
-    const r: Result(void, TaskError) = handle.join()
+    const r: Result(struct {}, TaskError) = handle.join()
     return switch (r) {
-        .ok => .{ .ok = void },
+        .ok => .{ .ok = .{} },
         .err => |e| .{ .err = .{ .tag = .Failed, .code = 1, .message = "task join failed" } },
     }
 }
@@ -678,7 +707,7 @@ fn compute(x: i32) Result(i32, ComputeError) {
     return .{ .ok = x * 2 }
 }
 
-fn main() Result(void, ProcessError) {
+fn main() Result(struct {}, ProcessError) {
     const fut: std.async.Future(i32) = std.async.start(compute, .{21})
 
     const doubled: std.async.Future(i32) = std.async.map(fut, fn(v: i32) i32 { return v + 1 })
@@ -689,7 +718,7 @@ fn main() Result(void, ProcessError) {
         .err => |e| return .{ .err = .{ .tag = .Failed, .code = 1, .message = "async failed" } },
     }
     std.io.println("done")
-    return .{ .ok = void }
+    return .{ .ok = .{} }
 }
 ```
 
@@ -750,7 +779,7 @@ fn privateHelper(x: i32) i32 {   // 仅 util.klang 内可见
 
 ```klang
 // main.klang
-fn main() void {
+fn main() struct {} {
     const v: i32 = helper(21)        // 直接用，不需要 import
     std.io.println("done")
 }
@@ -762,7 +791,7 @@ fn main() void {
 // main.klang
 import github.com/user1/myapp/net
 
-fn main() void {
+fn main() struct {} {
     const c: net.http.Client = net.http.Client.init()
     ...
 }
@@ -900,12 +929,12 @@ import github.com/user1/http@v2/client   // 错误：不用 @ 语法
 import github.com/user1/http
 import http2
 
-fn main() Result(void, ProcessError) {
+fn main() Result(struct {}, ProcessError) {
     const c1: http.Client = http.Client.init()       // v1
     const c2: http2.Client = http2.Client.init()      // v2
     // c1 和 c2 不能互相赋值，类型不同
     ...
-    return .{ .ok = void }
+    return .{ .ok = .{} }
 }
 ```
 
@@ -946,7 +975,7 @@ klang build -Doptimize=ReleaseFast
 
 ```klang
 // build.klang（可选）
-pub fn build(b: *std.Build) void {
+pub fn build(b: *std.Build) struct {} {
     const target: std.Build.Target = b.standardTargetOptions(.{})
 
     const exe: std.Build.Artifact = b.addExecutable(.{

@@ -2,7 +2,7 @@
 
 klang 是一门底层系统语言：显式优先，隐式付费。完整语言规范见 [docs/spec-v1.1.md](docs/spec-v1.1.md)。
 
-当前仓库是 klang 工具链的里程碑 70：用 Zig 0.17.1 实现的 `klang` 命令行工具，进程内调用 LLVM-C API 完成后端优化与目标文件生成；在核心语法之上支持结构体、数组/切片、指针、`switch`、错误集/`Result`/`Optional`、`for`、结构体方法、`interface`/vtable 动态分发、整数与浮点类型转换、`comptime` 泛型函数与 `where` 静态分发、`if` 表达式、同模块多文件与 `pub` 可见性、自定义迭代器协议、同模块子包与 `import` 命名空间、`klang.mod` 依赖声明、`klang.lock` 与本地缓存外部模块导入、`klang get <module>@<version> [as <alias>]` 本地缓存依赖添加、浮点类型 `f16/f32/f64/f128` 与浮点字面量/算术/比较/打印、`-Dtarget`/`-Doptimize` 构建参数、`lib.klang` 静态库构建、128 位整数与错误集标签打印、数组/切片运行时越界检查、隐式数组退化、`std.mem.Allocator`/`std.heap.page_allocator` 显式分配（`alloc`/`dupe`/`realloc`/`free`）与 `std.mem.Allocator.init` 自定义分配器回调（容器分配经回调分发）、内置 `std.ArrayList(T)`（`init`/`append`/`appendSlice`/`insert`/`pop`/`orderedRemove`/`swapRemove`/`ensureTotalCapacity`/`ensureUnusedCapacity`/`resize`/`shrinkRetainingCapacity`/`clearRetainingCapacity`/`deinit`/`toOwnedSlice`/`.items`）、`undefined` 初始化、函数类型 `fn(T1, T2) R` 与非捕获函数字面量/函数值调用、`Optional.unwrapOr`/`Optional.map`/`Result.map`/`Result.map_err` 组合子、捕获型闭包（按值捕获、嵌套、逃逸返回）与匿名函数自递归、泛型函数值 `f(T)`、元组类型 `(T1, T2)`、元组字面量 `(e1, e2, ...)` 与位置复合字面量 `. { e1, e2, ... }`、元组解构声明 `const (a, b) = ...`（嵌套/`_`/类型注解）与嵌套元组链式字段访问 `t.0.1`、泛型结构体（`struct(comptime T: type)`、`Box(i32)` 显式/推断字面量、嵌套与递归实例化）、泛型接口（`interface Mapper(comptime T: type)` 与 `Mapper(i32).from` 动态分发）、接口关联类型 `type Item`/`Self.Item` 静态约束绑定、`comptime fn` 编译期函数与 `comptime <expr>` 编译期求值、comptime 值参数（整型/布尔/浮点/依赖类型参数的值参数及 `[n]T` 数组长度）、结构体字段级 `pub` 与私有字段访问控制、跨包静态结构体方法 `fn Type.name(...)` / `Type.name(...)`、子包导入根包、`Interface.from` 非指针第二参数（值构造/堆拷贝）与 `Self` 非接收者位置动态分发、`build.klang` 构建脚本（产物名/默认优化/默认目标/额外可执行产物/`link-lib` 静态库链接）、`extern fn` 外部函数与 C ABI 导出、内联汇编 `asm("...")`、静态库跨模块链接消费、DWARF 调试信息生成、增量编译缓存、LTO 全程序优化、依赖网络下载、语义化版本范围、Git 依赖、签名校验、并发下载、跨目标线程/任务构建运行、Windows 输出行尾统一、`std.iter.zip`/`enumerate`/`filter` 惰性迭代器（支持数组/切片/字符串、范围 `a..b`、自定义迭代器源与组合子串联）、`std.thread.spawn`/`Thread.join` 线程、`std.task.spawn`/`Task.join` 任务（join 传播 worker ok 结果）、`std.sync.Mutex` 互斥锁、`std.sync.Atomic(T)` 原子操作、`std.async.Future(T)` 与 `start`/`map`/`andThen`/`join`/`race`/`run`、`std.sync.Channel(T)` 通道、`Result.or_else`/`Result.context` 组合子（`context` 支持错误集、字符串与带 payload 错误结构上下文）、带 payload 错误结构（`tag: error{...}` + 字段）的构造/解包/打印、`std.sync.Atomic(T).cmpxchg`/`fetchAnd`/`fetchOr`/`fetchXor`、`std.sync.Mutex.tryLock`、`std.sync.Channel` 状态查询 `len`/`isEmpty`/`isClosed`、`std.sync.RwLock` 读写锁、`std.sync.Condvar` 条件变量、`std.io.println` 对结构体/元组/`Optional`/`Result` 的递归打印、`std.async.start` 与 `map`/`andThen`/`join`/`race` 线程化后台执行、`doc`/`vet`/`list`/`mod download`/`mod tidy` 命令与分组导入格式化排序。
+当前仓库是 klang 工具链的里程碑 70：用 Zig 0.17.1 实现的 `klang` 命令行工具，进程内调用 LLVM-C API 完成后端优化与目标文件生成；在核心语法之上支持结构体、数组/切片、指针、`switch`、错误集/`Result`/`Optional`、`for`、结构体方法、`interface`/vtable 动态分发、整数与浮点类型转换、`comptime` 泛型函数与 `where` 静态分发、`if` 表达式、同模块多文件与 `pub` 可见性、自定义迭代器协议、同模块子包与 `import` 命名空间、`klang.mod` 依赖声明、`klang.lock` 与本地缓存外部模块导入、`klang get <module>@<version> [as <alias>]` 本地缓存依赖添加、浮点类型 `f16/f32/f64/f128` 与浮点字面量/算术/比较/打印、`-Dtarget`/`-Doptimize` 构建参数、`lib.klang` 静态库构建、128 位整数与错误集标签打印、数组/切片运行时越界检查、隐式数组退化、`std.mem.Allocator`/`std.heap.page_allocator` 显式分配（`alloc`/`dupe`/`realloc`/`free`）与 `std.mem.Allocator.init` 自定义分配器回调（容器分配经回调分发）、内置 `std.ArrayList(T)`（`init`/`append`/`appendSlice`/`insert`/`pop`/`orderedRemove`/`swapRemove`/`ensureTotalCapacity`/`ensureUnusedCapacity`/`resize`/`shrinkRetainingCapacity`/`clearRetainingCapacity`/`deinit`/`toOwnedSlice`/`.items`）、`undefined` 仅 `var` 未初始化占位、`struct {}` 空结构体与 `.{}` 值（无 `void` 特权类型）、函数类型 `fn(T1, T2) R` 与非捕获函数字面量/函数值调用、`Optional.unwrapOr`/`Optional.map`/`Result.map`/`Result.map_err` 组合子、捕获型闭包（按值捕获、嵌套、逃逸返回）与匿名函数自递归、泛型函数值 `f(T)`、元组类型 `(T1, T2)`、元组字面量 `(e1, e2, ...)` 与位置复合字面量 `. { e1, e2, ... }`、元组解构声明 `const (a, b) = ...`（嵌套/`_`/类型注解）与嵌套元组链式字段访问 `t.0.1`、泛型结构体（`struct(comptime T: type)`、`Box(i32)` 显式/推断字面量、嵌套与递归实例化）、泛型接口（`interface Mapper(comptime T: type)` 与 `Mapper(i32).from` 动态分发）、接口关联类型 `type Item`/`Self.Item` 静态约束绑定、`comptime fn` 编译期函数与 `comptime <expr>` 编译期求值、comptime 值参数（整型/布尔/浮点/依赖类型参数的值参数及 `[n]T` 数组长度）、结构体字段级 `pub` 与私有字段访问控制、跨包静态结构体方法 `fn Type.name(...)` / `Type.name(...)`、子包导入根包、`Interface.from` 非指针第二参数（值构造/堆拷贝）与 `Self` 非接收者位置动态分发、`build.klang` 构建脚本（产物名/默认优化/默认目标/额外可执行产物/`link-lib` 静态库链接）、`extern fn` 外部函数与 C ABI 导出、内联汇编 `asm("...")`、静态库跨模块链接消费、DWARF 调试信息生成、增量编译缓存、LTO 全程序优化、依赖网络下载、语义化版本范围、Git 依赖、签名校验、并发下载、跨目标线程/任务构建运行、Windows 输出行尾统一、`std.iter.zip`/`enumerate`/`filter` 惰性迭代器（支持数组/切片/字符串、范围 `a..b`、自定义迭代器源与组合子串联）、`std.thread.spawn`/`Thread.join` 线程、`std.task.spawn`/`Task.join` 任务（join 传播 worker ok 结果）、`std.sync.Mutex` 互斥锁、`std.sync.Atomic(T)` 原子操作、`std.async.Future(T)` 与 `start`/`map`/`andThen`/`join`/`race`/`run`、`std.sync.Channel(T)` 通道、`Result.or_else`/`Result.context` 组合子（`context` 支持错误集、字符串与带 payload 错误结构上下文）、带 payload 错误结构（`tag: error{...}` + 字段）的构造/解包/打印、`std.sync.Atomic(T).cmpxchg`/`fetchAnd`/`fetchOr`/`fetchXor`、`std.sync.Mutex.tryLock`、`std.sync.Channel` 状态查询 `len`/`isEmpty`/`isClosed`、`std.sync.RwLock` 读写锁、`std.sync.Condvar` 条件变量、`std.io.println` 对结构体/元组/`Optional`/`Result` 的递归打印、`std.async.start` 与 `map`/`andThen`/`join`/`race` 线程化后台执行、`doc`/`vet`/`list`/`mod download`/`mod tidy` 命令与分组导入格式化排序。
 
 ## 里程碑表
 
@@ -31,7 +31,7 @@ klang 是一门底层系统语言：显式优先，隐式付费。完整语言�
 | 17 | 错误集标签打印 | `std.io.println` 打印错误集标签名 | `e2e: run error set println` | 已完成 |
 | 18 | 数组/切片越界检查 | 索引与切片运行时越界/逆序检查，失败调用 `@klang.bounds_fail` 输出 `error: index out of bounds` 并退出码 1 | `e2e: runtime array and slice bounds checks` | 已完成 |
 | 19 | 显式分配器 | `std.mem.Allocator`、`std.heap.page_allocator`、`AllocError` 与 `alloc`/`free` | `e2e: run allocator alloc and free`、`sema accepts allocator alloc and free` | 已完成 |
-| 20 | `undefined` 初始化 | `undefined` 用于有明确期望类型的初始化/赋值，代码生成 `undef` | `e2e: run undefined initializer` | 已完成 |
+| 20 | `undefined` 初始化 | `undefined` 仅用于 `var name: T = undefined` 未初始化占位，代码生成 `undef` | `e2e: run undefined initializer` | 已完成 |
 | 21 | `klang mod tidy` | 扫描 `import`、删除未使用 `require`/`alias`、规范化重写 `klang.mod` 并刷新 `klang.lock` | `e2e: mod tidy removes unused dependencies` | 已完成 |
 | 22 | `f128` 打印 | `f128` 经 `fpext` 转 `double` 后 `printf` 打印 | `e2e: run f128 println` | 已完成 |
 | 23 | 分配器复制与扩容 | `allocator.dupe(T, slice)` 与 `allocator.realloc(slice, n)` | `e2e: run allocator dupe and realloc` | 已完成 |
@@ -60,7 +60,7 @@ klang 是一门底层系统语言：显式优先，隐式付费。完整语言�
 | 46 | 互斥锁非阻塞加锁 | `std.sync.Mutex.tryLock()` 非阻塞加锁返回 `bool` | `e2e: run Mutex tryLock` | 已完成 |
 | 47 | 通道状态查询 | `std.sync.Channel` 的 `len`/`isEmpty`/`isClosed` | `e2e: run Channel introspection` | 已完成 |
 | 48 | 读写锁 | `std.sync.RwLock` 写者优先、`lockRead`/`unlockRead`/`lockWrite`/`unlockWrite`/`deinit` | `e2e: run RwLock with threads` | 已完成 |
-| 49 | 递归打印 | `std.io.println` 递归打印结构体、元组、`Optional(T)`、`Result(T, E)` | `e2e: println composites`、`e2e: println rejects void composite` | 已完成 |
+| 49 | 递归打印 | `std.io.println` 递归打印结构体、元组、`Optional(T)`、`Result(T, E)` | `e2e: println composites`、`e2e: println rejects empty struct composite` | 已完成 |
 | 50 | 异步线程化执行 | `std.async.start` 在独立 OS 线程执行 worker，`run` 等待完成并 join | `e2e: std.async.start runs worker concurrently` | 已完成 |
 | 51 | 迭代器源扩展 | `std.iter.zip`/`enumerate`/`filter` 支持范围源与自定义迭代器源及流式缓冲 | `e2e: run std.iter with range and custom iterator sources` | 已完成 |
 | 52 | 条件变量 API | `std.sync.Condvar` 公开条件变量（初始化、等待、通知、广播、销毁） | `e2e: run std.sync Condvar wait signal and broadcast` | 已完成 |
@@ -130,8 +130,9 @@ klang 是一门底层系统语言：显式优先，隐式付费。完整语言�
 | 109 | `arm-linux-musl` 协程汇编后端 | `-Dtarget=arm-linux-musl` 映射为 `arm-linux-musleabihf`（硬浮点 ABI），`std.coroutine` 使用内嵌 ARM 汇编上下文切换（保存/恢复 `r4`-`r11`/`sp`/`lr`/`d8`-`d15`，`klang_ctx_entry` 经 `r4` 状态与 `r5` trampoline 进入协程），LLVM 目标机配置 `generic` + `+vfp3,+d16,+thumb2,+neon`，不再引用 ucontext 符号；已通过交叉构建与 IR 断言验证 | `e2e: arm musl coroutine backend cross build` | 已完成 |
 | 110 | `x86_64-macos` 协程汇编后端 | `-Dtarget=x86_64-macos` 下 `std.coroutine` 使用内嵌 x86_64 汇编上下文切换（Mach-O 符号 `_klang_ctx_switch`/`_klang_ctx_entry`，64 字节上下文，保存/恢复 `rbx`/`rbp`/`r12`-`r15`/`rsp`/`rip`，`klang_ctx_entry` 经 `r12` 状态与 `r13` trampoline 进入协程），不再引用 ucontext 符号；已通过交叉构建与 IR 断言验证 | `e2e: x86_64 macos coroutine backend cross build` | 已完成 |
 | 111 | `aarch64-macos` 协程汇编后端 | `-Dtarget=aarch64-macos` 下 `std.coroutine` 使用内嵌 aarch64 汇编上下文切换（Mach-O 符号 `_klang_ctx_switch`/`_klang_ctx_entry`，256 字节上下文，保存/恢复 `x19`-`x28`/`x29`/`x30`/`sp`/`d8`-`d15`，`klang_ctx_entry` 经 `x19` 状态与 `x20` trampoline 进入协程），不再引用 ucontext 符号；已通过交叉构建与 IR 断言验证 | `e2e: aarch64 macos coroutine backend cross build` | 已完成 |
-| 112 | `main` 返回 `Result(void, ProcessError)` | 按 spec 入口规则只允许 `fn main() void` 或 `fn main() Result(void, ProcessError)`；内置 `ProcessError { tag: error{Usage, NotFound, Io, Failed}, code: u8, message: []const u8 }`；`Result` 入口必须显式返回 `return .{ .ok = void }`（退出码 0），末尾未返回与裸 `return` 均报错，`.err` 在 defers 后按 `error: <Tag>: <message>` / `error: <Tag>` 输出到 stderr，退出码取 `code`（0 归一为 1）；领域错误在入口显式映射；非法签名报错 | `e2e: main Result ok exits zero`、`e2e: main ProcessError prints stderr and maps exit code` | 已完成（成功路径显式 `return .{ .ok = void }`） |
+| 112 | `main` 返回 `Result(struct {}, ProcessError)` | 按 spec 入口规则只允许 `fn main() struct {}` 或 `fn main() Result(struct {}, ProcessError)`；内置 `ProcessError { tag: error{Usage, NotFound, Io, Failed}, code: u8, message: []const u8 }`；`Result` 入口必须显式返回 `return .{ .ok = .{} }`（退出码 0），末尾未返回与裸 `return` 均报错，`.err` 在 defers 后按 `error: <Tag>: <message>` / `error: <Tag>` 输出到 stderr，退出码取 `code`（0 归一为 1）；领域错误在入口显式映射；非法签名报错 | `e2e: main Result ok exits zero`、`e2e: main ProcessError prints stderr and maps exit code` | 已完成 |
 | 113 | 强制无类型推断 | `var`/`const` 值绑定、`for` 元素/索引绑定必须显式写类型，`_` 与省略类型报错；元组解构必须带类型注解；解析器内部模式绑定标记 `synthetic`；支持 `Thread`/`Task`/`Coroutine`/`std.iter.iterator`/`Future`/`Atomic`/`Channel`/`ArrayList` 等内置类型名标注；批量补齐测试、示例与 spec 示例的类型标注 | `e2e: declarations and for bindings require explicit types` | 已完成 |
+| 114 | 移除 `void` 特权类型与 `undefined` 限制 | 语言层删除 `void` 类型与 `void` 值，无返回值、`Result` 空载荷、`main` 签名统一用 `struct {}` 与 `.{}`（`const v: struct {} = .{}`、`return .{ .ok = .{} }`）；`undefined` 仅允许 `var name: T = undefined` 未初始化占位，其他位置报错；格式化器保持 `struct {}` 单行输出 | `sema accepts empty struct value and rejects void type and value`、`sema rejects undefined outside var uninitialized placeholder`、`e2e: run empty struct value and reject void and undefined misuse` | 已完成 |
 
 ## 怎么跑
 
@@ -207,7 +208,7 @@ const Point = struct {
 
 const ParseError = error{Empty, InvalidChar}
 
-fn (self: *Point) shift(dx: i32) void {
+fn (self: *Point) shift(dx: i32) struct {} {
     self.x += dx
 }
 
@@ -222,7 +223,7 @@ fn parse(v: i32) Result(i32, ParseError) {
     return .{ .ok = v }
 }
 
-fn main() void {
+fn main() struct {} {
     var p: Point = .{ .x = 1, .y = 2 }
     p.shift(3)
     const g: Greeter = Greeter.from(Point, &p)
@@ -251,11 +252,11 @@ fn main() void {
 }
 ```
 
-- 类型：`void`、`bool`、`i8..i128`、`u8..u128`、`usize`、`isize`、`f16/f32/f64/f128`、`[]const u8`、`[N]T`、`[]T`/`[]const T`、`*T`/`*const T`、函数类型 `fn(T1, T2) R`、元组类型 `(T1, T2)`、命名结构体、错误集 `error{...}` / `A | B`、`Result(T, E)`、`Optional(T)`、`interface` 类型。
+- 类型：`struct {}`（空结构体，唯一值 `.{}`；无 `void` 特权类型）、`bool`、`i8..i128`、`u8..u128`、`usize`、`isize`、`f16/f32/f64/f128`、`[]const u8`、`[N]T`、`[]T`/`[]const T`、`*T`/`*const T`、函数类型 `fn(T1, T2) R`、元组类型 `(T1, T2)`、命名结构体、错误集 `error{...}` / `A | B`、`Result(T, E)`、`Optional(T)`、`interface` 类型。
 - 函数值：函数字面量 `fn(x: T) R { ... }` 与具名函数名可赋给变量、作为参数/返回值并通过变量或参数调用；函数字面量可按值捕获外层局部变量，支持嵌套闭包、逃逸返回与通过变量名自递归；泛型函数可用显式类型实参 `f(T)` 生成函数值；`Optional.unwrapOr`/`Optional.map`、`Result.map`/`Result.map_err`/`Result.or_else`/`Result.context` 组合子（`or_else` 接受 `fn(E) Result(T, F)`，`context` 以给定错误值替换错误）。
-- 迭代器组合：`std.iter.zip(a, b)` 产出 `(A, B)` 元组（长度取较短者），`std.iter.enumerate(src)` 产出 `(usize, T)` 元组，`std.iter.filter(src, pred)` 按 `fn(T) bool` 过滤，`std.iter.map(src, f)` 映射为 `fn(T) U`（`U` 非 `void`），`std.iter.take(src, n)` 取前 `n` 个元素，`std.iter.skip(src, n)` 跳过前 `n` 个元素；源支持数组、切片、字符串、整数范围 `a..b`、带 `iterate`/`next` 协议的自定义迭代器与组合子结果，结果可存入变量或直接用于 `for`，元组用 `.0`/`.1` 访问。
+- 迭代器组合：`std.iter.zip(a, b)` 产出 `(A, B)` 元组（长度取较短者），`std.iter.enumerate(src)` 产出 `(usize, T)` 元组，`std.iter.filter(src, pred)` 按 `fn(T) bool` 过滤，`std.iter.map(src, f)` 映射为 `fn(T) U`（`U` 非 `struct {}`），`std.iter.take(src, n)` 取前 `n` 个元素，`std.iter.skip(src, n)` 跳过前 `n` 个元素；源支持数组、切片、字符串、整数范围 `a..b`、带 `iterate`/`next` 协议的自定义迭代器与组合子结果，结果可存入变量或直接用于 `for`，元组用 `.0`/`.1` 访问。
 - 元组：类型 `(T1, T2)` 与字面量 `(e1, e2, ...)` / 位置复合字面量 `. { e1, e2, ... }`；在期望元组类型位置逐元素检查字段类型，支持赋值、传参、返回、嵌套与 `.0`/`.1` 访问。
-- 线程与任务：`std.thread.spawn(worker, args)` 通过函数值启动 OS 线程并返回 `Result(Thread, ThreadError)`，`Thread.join()` 等待结束并返回 `Result(void, ThreadError)`；`std.task.spawn` 接受返回 `Result(T, E)` 的 worker，`Task.join()` 返回 `Result(T, TaskError)`（`TaskError = error{SpawnFailed}`）并传播 worker 成功值；具名函数可直接作为函数值传入。
+- 线程与任务：`std.thread.spawn(worker, args)` 通过函数值启动 OS 线程并返回 `Result(Thread, ThreadError)`，`Thread.join()` 等待结束并返回 `Result(struct {}, ThreadError)`；`std.task.spawn` 接受返回 `Result(T, E)` 的 worker，`Task.join()` 返回 `Result(T, TaskError)`（`TaskError = error{SpawnFailed}`）并传播 worker 成功值；具名函数可直接作为函数值传入。
 - 同步：`std.sync.Mutex` 支持 `std.sync.Mutex.init()`、`lock()`、`unlock()`、`tryLock()`（非阻塞返回 `bool`）、`deinit()`，可作为 `std.sync.Mutex`/`*std.sync.Mutex` 参数类型在多个线程间共享；`std.sync.Atomic(T)`（整数位宽 ≤128 或 f16/f32/f64，128 位经全局自旋锁）支持 `init`、`load`、`store`、`fetchAdd`、`fetchSub`、`swap`、`fetchAnd`、`fetchOr`、`fetchXor`、`cmpxchg`（返回 `(bool, T)`），可跨线程共享。
 - 异步：`std.async.Future(T)` 泛型类型；`std.async.start(worker, args)` 在独立 OS 线程中启动计算并立即返回 Future，`std.async.map(fut, fn)` 映射成功值并传播失败，`std.async.andThen(fut, fn)` 串联 Future 并传播失败，`std.async.join(f1, f2)` 合并为 `Future((T1, T2))`，`std.async.race(f1, f2)` 返回首个成功 Future，`std.async.run(fut)` 等待完成并返回 `Result(T, AsyncError)`（`AsyncError = error{AsyncFailed}`）；`map`/`andThen`/`join`/`race` 各自启动后台线程解析输入并计算结果，不阻塞调用方。
 - 读写锁：`std.sync.RwLock` 支持 `std.sync.RwLock.init()`、`lockRead()`、`unlockRead()`、`lockWrite()`、`unlockWrite()`、`deinit()`，多读者并发、单写者互斥。

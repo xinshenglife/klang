@@ -650,6 +650,7 @@ const Rewriter = struct {
                 n.name = try self.resolveTypeNameString(n.name, n.loc);
             },
             .type_kw => {},
+            .empty_struct => {},
             .slice => |*s| try self.rewriteType(@constCast(s.elem)),
             .array => |*a| {
                 try self.rewriteExpr(@constCast(a.len_expr));

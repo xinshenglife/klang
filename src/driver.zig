@@ -1550,6 +1550,7 @@ fn appendDocType(out: *std.ArrayList(u8), arena: std.mem.Allocator, te: ast.Type
     switch (te) {
         .named => |n| try out.appendSlice(arena, n.name),
         .type_kw => try out.appendSlice(arena, "type"),
+        .empty_struct => try out.appendSlice(arena, "struct {}"),
         .slice => |s| {
             try out.appendSlice(arena, "[]");
             if (s.is_const) try out.appendSlice(arena, "const ");

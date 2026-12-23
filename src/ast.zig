@@ -12,6 +12,7 @@ pub const TypeExpr = union(enum) {
     array: struct { len_expr: *Expr, elem: *TypeExpr, loc: Loc },
     pointer: struct { elem: *TypeExpr, is_const: bool, loc: Loc },
     error_set: struct { tags: []const []const u8, loc: Loc },
+    empty_struct: struct { loc: Loc },
     error_union: struct { lhs: *TypeExpr, rhs: *TypeExpr, loc: Loc },
     generic: struct { name: []const u8, args: []const *TypeExpr, loc: Loc },
     fn_type: struct { params: []const *TypeExpr, ret: *TypeExpr, loc: Loc },
@@ -252,6 +253,7 @@ pub fn cloneTypeExpr(a: std.mem.Allocator, te: TypeExpr, subst: *const TypeSubst
             break :blk .{ .pointer = .{ .elem = elem, .is_const = p.is_const, .loc = p.loc } };
         },
         .error_set => te,
+        .empty_struct => te,
         .error_union => |u| blk: {
             const lhs = try a.create(TypeExpr);
             lhs.* = try cloneTypeExpr(a, u.lhs.*, subst);
