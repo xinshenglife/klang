@@ -9970,6 +9970,51 @@ test "e2e: reject mismatched abstract type initializer" {
     , "is not a builtin iterable");
 }
 
+test "e2e: reject unsupported language constructs" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try expectBuildError(arena, &tmp,
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    const x: i32 = 1 /* c */
+        \\    std.io.println(x)
+        \\    return .{ .ok = .{} }
+        \\}
+        \\
+    , "expected expression");
+
+    try expectBuildError(arena, &tmp,
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    errdefer std.io.println("x")
+        \\    return .{ .ok = .{} }
+        \\}
+        \\
+    , "expression statement must be a function call");
+
+    try expectBuildError(arena, &tmp,
+        \\interface I {
+        \\    fn f(self: *Self) i32 { return 1 }
+        \\}
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    return .{ .ok = .{} }
+        \\}
+        \\
+    , "interface methods cannot have a body");
+
+    try expectBuildError(arena, &tmp,
+        \\fn f(comptime T: type where 42: I) i32 {
+        \\    return 1
+        \\}
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    return .{ .ok = .{} }
+        \\}
+        \\
+    , "expected constrained parameter name after 'where'");
+}
+
 test "e2e: println prints enum and union" {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();

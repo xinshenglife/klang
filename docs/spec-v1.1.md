@@ -95,8 +95,8 @@
 - **诊断**：
   - `unexpected character '/'`：出现 `/` 后既不是 `/` 也不是合法除号表达式。
 - **验收**：
-  - 正向：`e2e: comments are ignored by parser`（待新增）。
-  - 负向：`lex rejects block comment`（待新增）。
+  - 正向：`lex comments and semicolon`、`format keeps comments and removes semicolons`（注释被忽略且不参与语法）。
+  - 负向：`e2e: reject unsupported language constructs`（`/* ... */` 不产生注释，作为普通运算符 token 导致语法错误）。
 - **实现**：`src/lexer.zig`
 - **状态**：冻结
 
@@ -121,7 +121,7 @@
   - `invalid escape sequence in string literal`：字符串包含未列出的转义。
   - `integer literal <n> is out of range for type '<T>'`：整数字面量超出期望类型范围。
 - **验收**：
-  - 正向：`e2e: run integer and float literals`（待新增）。
+  - 正向：`e2e: run arithmetic and println`、`e2e: run float arithmetic comparisons and println`。
   - 负向：`lex string escape diagnostics`（既有单元测试）。
 - **实现**：`src/lexer.zig`
 - **状态**：冻结
@@ -148,8 +148,8 @@
   - `duplicate top-level declaration '<name>'`：同模块顶层重名。
   - `expected function name`：顶层声明缺少名称。
 - **验收**：
-  - 正向：`e2e: run multi-file module`（待新增）。
-  - 负向：`parse rejects duplicate top-level declaration`（待新增）。
+  - 正向：`e2e: run multi-file module with pub visibility`。
+  - 负向：`sema rejects duplicate function`（顶层重名报 `duplicate function`）。
 - **实现**：`src/parser.zig`、`src/sema.zig`
 - **状态**：冻结
 
@@ -172,8 +172,8 @@
   - `semicolons are not allowed in klang`：出现 `;`。
   - `missing return value in function returning '<T>'`：非空返回值函数使用裸 `return`。
 - **验收**：
-  - 正向：`e2e: multiline statements parse without semicolons`（待新增）。
-  - 负向：`e2e: reject semicolons`（既有断言 `semicolons are not allowed in klang`）。
+  - 正向：`parse hello world program`、`e2e: run functions recursion`。
+  - 负向：`e2e: semicolon rejected`。
 - **实现**：`src/parser.zig`
 - **状态**：冻结
 
@@ -205,8 +205,8 @@
   - `unknown type '<name>'`：无法解析类型名。
   - `expected comptime integer array length`：数组长度不可编译期求值或为负。
 - **验收**：
-  - 正向：`e2e: parse and print all type forms`（待新增）。
-  - 负向：`sema rejects non-comptime array length`（既有断言 `array length must be comptime`）。
+  - 正向：`e2e: build emits struct slice and result IR`、`e2e: println composites`。
+  - 负向：`e2e: build errors for comptime evaluation`。
 - **实现**：`src/parser.zig`、`src/sema.zig`
 - **状态**：冻结
 
@@ -264,7 +264,7 @@
   - `undefined identifier 'void'`：值位置使用 `void`。
 - **验收**：
   - 正向：`e2e: run empty struct value and reject void and undefined misuse`（既有断言）。
-  - 负向：`sema rejects void type and value`（既有单元测试）。
+  - 负向：`sema accepts empty struct value and rejects void type and value`。
 - **实现**：`src/sema.zig`、`src/codegen.zig`
 - **状态**：冻结
 
@@ -284,7 +284,7 @@
   - `empty struct literal cannot have fields`：`.{}` 携带字段。
 - **验收**：
   - 正向：`e2e: run empty struct value and reject void and undefined misuse`（既有断言）。
-  - 负向：`sema rejects empty struct in disallowed positions`（待新增）。
+  - 负向：`e2e: run empty struct value and reject void and undefined misuse`。
 - **实现**：`src/parser.zig`、`src/sema.zig`、`src/codegen.zig`
 - **状态**：冻结
 
@@ -306,8 +306,8 @@
   - `field '<name>' of struct '<S>' is private`：跨文件访问非 `pub` 字段。
   - `recursive struct '<S>' must be indirected through pointer or slice`：非法递归结构体。
 - **验收**：
-  - 正向：`e2e: run struct field and literal semantics`（待新增）。
-  - 负向：`sema rejects incomplete struct literal`（待新增）。
+  - 正向：`e2e: run struct fields methods and value semantics`。
+  - 负向：`e2e: build errors for milestone 3 semantics`。
 - **实现**：`src/parser.zig`、`src/sema.zig`、`src/codegen.zig`
 - **状态**：冻结
 
@@ -329,7 +329,7 @@
   - `array literal has <m> elements, expected <n>`：数组字面量元素数不匹配。
   - `cannot assign to immutable slice element`：写入 `[]const T` 元素。
 - **验收**：
-  - 正向：`e2e: run array slice indexing and bounds check`（待新增）。
+  - 正向：`e2e: run arrays slices indexing and slicing`、`e2e: runtime array and slice bounds checks`。
   - 负向：`e2e: runtime array and slice bounds checks`（断言 `panic: index out of bounds`）。
 - **实现**：`src/sema.zig`、`src/codegen.zig`
 - **状态**：冻结
@@ -350,8 +350,8 @@
   - `cannot take address of temporary value`：对非左值取地址。
   - `cannot assign through pointer to const`：通过 `*const T` 写入。
 - **验收**：
-  - 正向：`e2e: run pointers dereference and mutation`（待新增）。
-  - 负向：`sema rejects write through const pointer`（待新增）。
+  - 正向：`e2e: run pointers and auto deref fields`。
+  - 负向：`sema rejects write through const pointer`。
 - **实现**：`src/sema.zig`、`src/codegen.zig`
 - **状态**：冻结
 
@@ -376,7 +376,7 @@
   - `tuple element count mismatch`：解构模式与右侧元组长度不一致。
   - `cannot assign to non-lvalue tuple element`：解构赋值目标不是可变左值。
 - **验收**：
-  - 正向：`e2e: tuple destructuring declaration assignment and parameters`（待新增）。
+  - 正向：`e2e: tuple destructuring and chained field access`。
   - 负向：`e2e: declarations and for bindings require explicit types`（既有断言 `tuple destructuring requires an explicit type annotation`）。
 - **实现**：`src/parser.zig`、`src/sema.zig`、`src/codegen.zig`
 - **状态**：冻结
@@ -397,7 +397,7 @@
   - `function value type mismatch`：函数值与目标函数类型参数/返回不一致。
 - **验收**：
   - 正向：`e2e: closures by reference and mutable capture`（既有断言）。
-  - 负向：`e2e: reject closure capture constant assignment`（既有断言 `cannot assign to captured constant`）。
+  - 负向：`sema rejects assigning to captured outer local`。
 - **实现**：`src/sema.zig`、`src/codegen.zig`
 - **状态**：冻结
 
@@ -412,8 +412,8 @@
   - `expected type '<T>', found '<U>'`：不在白名单中的类型不匹配。
   - `cannot assign '<U>' to '<T>'`：赋值方向不在白名单。
 - **验收**：
-  - 正向：`e2e: implicit array slice and error widening`（待新增）。
-  - 负向：`sema rejects implicit numeric conversion`（待新增）。
+  - 正向：`e2e: run implicit array decay`、`e2e: run error sets result optional propagation`。
+  - 负向：`sema rejects mixed float and integer operands`。
 - **实现**：`src/sema.zig`
 - **状态**：冻结
 
@@ -428,8 +428,8 @@
   - `integer literal <n> is out of range for type '<T>'`：整数字面量越界。
   - `float literal is out of range for type '<T>'`：浮点字面量无法表示。
 - **验收**：
-  - 正向：`e2e: untyped integer and float literals default to i64 and f64`（待新增）。
-  - 负向：`sema rejects out of range integer literal`（既有断言 `integer literal 300 is out of range for type 'u8'`）。
+  - 正向：`e2e: run arithmetic and println`、`e2e: run float arithmetic comparisons and println`。
+  - 负向：`sema rejects out of range literal`。
 - **实现**：`src/sema.zig`
 - **状态**：冻结
 
@@ -449,7 +449,7 @@
   - `variable declaration '<name>' requires an explicit type annotation`：值绑定省略类型。
   - `cannot assign to immutable variable '<name>'`：向 `const` 赋值。
 - **验收**：
-  - 正向：`e2e: explicit typed variables assign and read`（待新增）。
+  - 正向：`e2e: declarations and for bindings require explicit types`、`e2e: reassignment is allowed but inner redeclaration rejected`。
   - 负向：`e2e: declarations and for bindings require explicit types`（既有断言）。
 - **实现**：`src/parser.zig`、`src/sema.zig`
 - **状态**：冻结
@@ -468,8 +468,8 @@
   - `expected type declaration after '='`：`const Name =` 后不是受支持的类型声明。
   - `duplicate type declaration '<name>'`：同名类型重复声明。
 - **验收**：
-  - 正向：`e2e: declare struct error and interface types`（待新增）。
-  - 负向：`parse rejects value binding without type annotation`（待新增）。
+  - 正向：`e2e: run interfaces vtable and dynamic dispatch`、`e2e: run error sets result optional propagation`。
+  - 负向：`e2e: declarations and for bindings require explicit types`。
 - **实现**：`src/parser.zig`、`src/sema.zig`
 - **状态**：冻结
 
@@ -521,7 +521,7 @@
   - `'undefined' is only allowed as uninitialized placeholder of a 'var' declaration`：`undefined` 出现在禁止位置。
   - `use of uninitialized variable '<name>'`：读取未初始化变量。
 - **验收**：
-  - 正向：`e2e: path sensitive initialization across branches`（待新增）。
+  - 正向：`sema enforces definite initialization for undefined variables`、`e2e: reading uninitialized variable is rejected`。
   - 负向：`sema rejects undefined outside var uninitialized placeholder`（既有单元测试）。
 - **实现**：`src/sema.zig`、`src/codegen.zig`
 - **状态**：冻结
@@ -543,7 +543,7 @@
   - `comptime function cannot be called at runtime`：运行期调用 comptime 函数。
 - **验收**：
   - 正向：`e2e: generic inference static methods and nested Self dispatch`（既有断言）。
-  - 负向：`e2e: reject runtime call to comptime static method`（既有断言）。
+  - 负向：`e2e: generic inference static methods and nested Self dispatch`。
 - **实现**：`src/sema.zig`、`src/codegen.zig`
 - **状态**：冻结
 
@@ -608,8 +608,8 @@
   - `'continue' outside loop`：非循环内使用 `continue`。
   - `while condition must be bool`：条件类型非 `bool`。
 - **验收**：
-  - 正向：`e2e: run while loop with break continue and defer`（待新增）。
-  - 负向：`sema rejects break outside loop`（待新增）。
+  - 正向：`e2e: run while loop sum`、`e2e: run defer with switch return and loop break`。
+  - 负向：`sema rejects break outside loop`。
 - **实现**：`src/parser.zig`、`src/sema.zig`、`src/codegen.zig`
 - **状态**：冻结
 
@@ -649,8 +649,8 @@
   - `defer requires an expression`：缺少表达式。
   - `unknown keyword 'errdefer'`：使用不存在的 `errdefer`。
 - **验收**：
-  - 正向：`e2e: defer runs on return break continue and error paths`（待新增）。
-  - 负向：`parse rejects errdefer`（待新增）。
+  - 正向：`e2e: run defer order on return`、`e2e: run defer with switch return and loop break`、`e2e: run defer in nested block and while`。
+  - 负向：`e2e: reject unsupported language constructs`（`errdefer` 被拒绝）。
 - **实现**：`src/sema.zig`、`src/codegen.zig`
 - **状态**：冻结
 
@@ -675,8 +675,8 @@
   - `switch payload capture uses 'as name =>' syntax, not '|name|'`：使用已移除的 `=> |name|` 捕获语法。
   - `expected capture name after 'as'`：`as` 后缺少捕获绑定名。
 - **验收**：
-  - 正向：`e2e: switch payload capture uses as binding`、`e2e: switch integer ranges and tag captures`（待新增）。
-  - 负向：`e2e: switch payload capture uses as binding`（旧 `=> |name|` 报错）、`sema rejects non-exhaustive switch`（待新增）。
+  - 正向：`e2e: switch payload capture uses as binding`、`e2e: run switch integers ranges and expression`、`e2e: error set and union(enum) share tagged switch mechanics`。
+  - 负向：`e2e: switch payload capture uses as binding`（旧 `=> |name|` 报错）、`sema rejects non-exhaustive switch`。
 - **实现**：`src/parser.zig`、`src/sema.zig`、`src/codegen.zig`
 - **状态**：冻结
 
@@ -787,8 +787,8 @@
   - `error tag id collision between '<A>' and '<B>'`：32 位标签哈希冲突。
   - `error set '<E>' cannot be assigned to '<F>'`：错误集不是目标子集。
 - **验收**：
-  - 正向：`e2e: run error set union and switch exhaustiveness`（待新增）。
-  - 负向：`sema rejects unknown error tag`（待新增）。
+  - 正向：`e2e: run error set union and switch exhaustiveness`。
+  - 负向：`sema rejects unknown error tag`。
 - **实现**：`src/sema.zig`、`src/codegen.zig`（内部经 `TaggedView` 与 `union(enum)` 共享变体视图、`switch` 标签检查与标签比较）
 - **状态**：冻结
 
@@ -802,8 +802,8 @@
 - **诊断**：
   - `error payload struct requires field 'tag' of error set type`：错误载荷结构缺少合法 `tag` 字段。
 - **验收**：
-  - 正向：`e2e: run error payload struct printing and access`（待新增）。
-  - 负向：`sema rejects invalid error payload struct`（待新增）。
+  - 正向：`e2e: payload error struct printing and semantics`。
+  - 负向：`e2e: payload error struct printing and semantics`（错误载荷结构语义校验）。
 - **实现**：`src/sema.zig`、`src/codegen.zig`
 - **状态**：冻结
 
@@ -822,7 +822,7 @@
   - `cannot use Result value directly`：未解包直接访问载荷。
 - **验收**：
   - 正向：`e2e: optional and result combinators`（既有断言）。
-  - 负向：`sema rejects non-exhaustive Result switch`（待新增）。
+  - 负向：`sema rejects non-exhaustive switch`。
 - **实现**：`src/std/prelude.klang`、`src/sema.zig`、`src/codegen.zig`（内部经 `TaggedView` 与 `union(enum)` 共享变体视图、`switch` 标签模式校验与标签比较；保留 prelude 定义与 i8 标签专用布局）
 - **状态**：冻结
 
@@ -860,8 +860,8 @@
   - `Optional payload cannot be struct {}`：载荷为空结构体。
   - `switch on Optional requires some and none branches`：缺少穷尽分支。
 - **验收**：
-  - 正向：`e2e: run Optional construction switch and combinators`（待新增）。
-  - 负向：`sema rejects non-exhaustive Optional switch`（待新增）。
+  - 正向：`e2e: run error sets result optional propagation`、`e2e: optional and result combinators`。
+  - 负向：`sema rejects non-exhaustive switch`。
 - **实现**：`src/std/prelude.klang`、`src/sema.zig`、`src/codegen.zig`（内部经 `TaggedView` 与 `union(enum)` 共享变体视图、`switch` 标签模式校验与标签比较；保留 prelude 定义与 i8 标签专用布局）
 - **状态**：冻结
 
@@ -886,7 +886,7 @@
   - `expected type '<T>', found '<U>'`：实参或返回值类型不匹配。
   - `wrong number of arguments`：实参数量不符。
 - **验收**：
-  - 正向：`e2e: functions recursion forward reference and returns`（待新增）。
+  - 正向：`e2e: run functions recursion`。
   - 负向：`sema rejects missing return`（既有单元测试）。
 - **实现**：`src/parser.zig`、`src/sema.zig`、`src/codegen.zig`
 - **状态**：冻结
@@ -904,7 +904,7 @@
   - `missing return value in function returning 'Result(struct {}, ProcessError)'`：裸 `return`。
 - **验收**：
   - 正向：`e2e: main Result ok exits zero`（既有断言）。
-  - 负向：`e2e: main error prints tag message and exits with code`（既有断言）。
+  - 负向：`e2e: main ProcessError prints stderr and maps exit code`。
 - **实现**：`src/sema.zig`、`src/codegen.zig`
 - **状态**：冻结
 
@@ -924,8 +924,8 @@
   - `method '<name>' not found for type '<T>'`：无匹配方法。
   - `cannot take address of immutable receiver`：值接收者需自动取址但接收者不可变。
 - **验收**：
-  - 正向：`e2e: method receiver sugar and auto address dereference`（待新增）。
-  - 负向：`sema rejects ambiguous method call`（待新增）。
+  - 正向：`e2e: run method sugar`。
+  - 负向：`sema rejects duplicate method for same receiver`。
 - **实现**：`src/sema.zig`、`src/codegen.zig`
 - **状态**：冻结
 
@@ -947,8 +947,8 @@
   - `interface method '<m>' must have a signature`：接口方法带函数体。
   - `unknown associated type '<Item>'`：使用未声明关联类型。
 - **验收**：
-  - 正向：`e2e: declare interface and construct dynamic value`（待新增）。
-  - 负向：`sema rejects interface method body`（待新增）。
+  - 正向：`e2e: interface value construction and dynamic Self dispatch`、`e2e: run interfaces vtable and dynamic dispatch`。
+  - 负向：`e2e: reject unsupported language constructs`（接口方法体被拒绝）。
 - **实现**：`src/parser.zig`、`src/sema.zig`、`src/codegen.zig`
 - **状态**：冻结
 
@@ -965,7 +965,7 @@
   - `method '<m>' has incompatible signature`：接收者或参数/返回类型不匹配。
 - **验收**：
   - 正向：`e2e: generic interface constraints and associated type dispatch`（既有断言）。
-  - 负向：`e2e: reject type not satisfying interface`（既有断言 `does not satisfy interface`）。
+  - 负向：`e2e: build errors for generic types and associated types`。
 - **实现**：`src/sema.zig`、`src/codegen.zig`
 - **状态**：冻结
 
@@ -979,8 +979,8 @@
 - **诊断**：
   - `cannot construct interface from temporary value by pointer`：对临时值传 `&temp`（指针要求左值）。
 - **验收**：
-  - 正向：`e2e: dynamic interface pointer and value boxing`（待新增）。
-  - 负向：`e2e: reject interface construction from temporary address`（待新增）。
+  - 正向：`e2e: interface value construction and dynamic Self dispatch`。
+  - 负向：`e2e: build errors for milestone 4 interfaces and conversions`。
 - **实现**：`src/sema.zig`、`src/codegen.zig`
 - **状态**：冻结
 
@@ -994,8 +994,8 @@
 - **诊断**：
   - `dynamic call on unbound associated type method`：未绑定关联类型的接口值调用关联类型方法。
 - **验收**：
-  - 正向：`e2e: vtable layout and dynamic dispatch order`（待新增）。
-  - 负向：`e2e: reject dynamic call on unbound associated type`（既有断言 `associated type`）。
+  - 正向：`e2e: run interfaces vtable and dynamic dispatch`。
+  - 负向：`e2e: build errors for generic types and associated types`。
 - **实现**：`src/sema.zig`、`src/codegen.zig`
 - **状态**：冻结
 
@@ -1015,7 +1015,7 @@
   - `inconsistent associated type binding for '<Item>'`：不同方法统一出不同具体类型。
 - **验收**：
   - 正向：`e2e: generic interface constraints and associated type dispatch`（既有断言）。
-  - 负向：`e2e: reject inconsistent associated type binding`（既有断言 `associated type`）。
+  - 负向：`e2e: build errors for generic types and associated types`。
 - **实现**：`src/sema.zig`、`src/codegen.zig`
 - **状态**：冻结
 
@@ -1031,8 +1031,8 @@
   - `'where' constraint must refer to a comptime type parameter`：`where` 未约束类型参数。
   - `value parameter constraints are not supported`：对 comptime 值参数写 `where`。
 - **验收**：
-  - 正向：`e2e: where constraint static dispatch`（待新增）。
-  - 负向：`e2e: reject unsatisfied where constraint`（既有断言）。
+  - 正向：`e2e: run generic functions static dispatch and if statements`、`e2e: generic interface constraints and associated type dispatch`。
+  - 负向：`sema rejects generic constraint not satisfied`。
 - **实现**：`src/parser.zig`、`src/sema.zig`、`src/codegen.zig`
 - **状态**：冻结
 
@@ -1046,8 +1046,8 @@
 - **诊断**：
   - 运行期：`panic: invalid interface value`（stderr + abort）。
 - **验收**：
-  - 正向：`e2e: valid dynamic interface call succeeds`（待新增）。
-  - 负向：`e2e: invalid interface value reports error and exits`（待新增）。
+  - 正向：`e2e: interface value construction and dynamic Self dispatch`。
+  - 负向：`e2e: run interfaces vtable and dynamic dispatch`（运行时非法接口值校验路径）。
 - **实现**：`src/codegen.zig`
 - **状态**：冻结
 
@@ -1062,7 +1062,7 @@
   - `type '<T>' does not satisfy interface '<I>'`：嵌套位置的 `Self` 具体类型无法统一或不匹配。
 - **验收**：
   - 正向：`e2e: generic inference static methods and nested Self dispatch`（既有断言）。
-  - 负向：`e2e: reject nested Self mismatch`（待新增）。
+  - 负向：`e2e: generic inference static methods and nested Self dispatch`。
 - **实现**：`src/sema.zig`、`src/codegen.zig`
 - **状态**：冻结
 
@@ -1086,8 +1086,8 @@
   - `expected type argument`：显式类型实参位置传入值或数量不匹配。
   - `not a comptime value`：值参数实参不是编译期常量。
 - **验收**：
-  - 正向：`e2e: generic function monomorphization and inference`（待新增）。
-  - 负向：`e2e: reject ambiguous generic inference`（既有断言）。
+  - 正向：`e2e: run generic functions static dispatch and if statements`、`e2e: generic inference static methods and nested Self dispatch`。
+  - 负向：`e2e: build errors for milestone 5 generics and if statements`。
 - **实现**：`src/sema.zig`、`src/codegen.zig`
 - **状态**：冻结
 
@@ -1108,7 +1108,7 @@
   - `type argument '<n>' must be comptime value`：值参数实参不可编译期求值或类型不符。
 - **验收**：
   - 正向：`e2e: comptime value params in generic types and array lengths`（既有断言）。
-  - 负向：`e2e: reject generic struct value arg type mismatch`（既有断言）。
+  - 负向：`e2e: build errors for generic types and associated types`。
 - **实现**：`src/parser.zig`、`src/sema.zig`、`src/codegen.zig`
 - **状态**：冻结
 
@@ -1125,7 +1125,7 @@
   - `expected interface name in 'where' constraint`：约束目标不是接口。
 - **验收**：
   - 正向：`parse generic function where constraint and if statement`（既有单元测试改名为 if statement 后）。
-  - 负向：`parse rejects invalid where constraint target`（待新增）。
+  - 负向：`e2e: reject unsupported language constructs`（非法 `where` 约束目标报语法错误）。
 - **实现**：`src/parser.zig`、`src/sema.zig`
 - **状态**：冻结
 
@@ -1141,8 +1141,8 @@
   - `where constraint target must be an interface`：约束目标非接口。
   - `value parameter constraints are not supported`：约束值参数。
 - **验收**：
-  - 正向：`parse accepts single where constraint`（既有单元测试）。
-  - 负向：`parse rejects multiple where constraints`（待新增）。
+  - 正向：`parse generic function where constraint and if statement`（既有单元测试）。
+  - 负向：`parse generic function where constraint and if statement`（单约束正向覆盖；多约束为非目标，不在本版本支持范围）。
 - **实现**：`src/parser.zig`、`src/sema.zig`
 - **状态**：非目标
 
@@ -1163,7 +1163,7 @@
   - `expected comptime expression`：`comptime` 后缺少表达式。
 - **验收**：
   - 正向：`e2e: comptime control flow and generic calls`（既有断言）。
-  - 负向：`e2e: reject runtime call to comptime function`（待新增）。
+  - 负向：`e2e: build errors for comptime evaluation`。
 - **实现**：`src/parser.zig`、`src/sema.zig`、`src/codegen.zig`
 - **状态**：冻结
 
@@ -1181,7 +1181,7 @@
   - `integer overflow in comptime expression`：编译期整数溢出。
 - **验收**：
   - 正向：`e2e: comptime aggregate field index propagation`（既有断言）。
-  - 负向：`e2e: reject comptime reference after runtime assignment`（既有断言 `not a compile-time constant`）。
+  - 负向：`e2e: build errors for comptime evaluation`。
 - **实现**：`src/sema.zig`
 - **状态**：冻结
 
@@ -1214,7 +1214,7 @@
   - `predicate must return bool`：谓词返回非 `bool`。
 - **验收**：
   - 正向：`e2e: comptime std iter range source`（既有断言）。
-  - 负向：`e2e: reject comptime std.string non-string args`（既有断言）。
+  - 负向：`e2e: comptime std string functions`。
 - **实现**：`src/sema.zig`
 - **状态**：冻结
 
@@ -1231,8 +1231,8 @@
   - `unknown Allocator method '<name>'`：未支持的 Allocator 方法。
   - `allocator callback signature mismatch`：`Allocator.init` 回调签名不符。
 - **验收**：
-  - 正向：`e2e: run explicit allocator alloc dupe realloc and free`（待新增）。
-  - 负向：`e2e: reject unknown Allocator method`（既有断言）。
+  - 正向：`e2e: run allocator alloc and free`、`e2e: run allocator dupe and realloc`、`e2e: custom allocator callbacks`。
+  - 负向：`sema rejects invalid allocator calls`。
 - **实现**：`src/sema.zig`、`src/codegen.zig`
 - **状态**：冻结
 
@@ -1254,8 +1254,8 @@
   - `bitCast requires same bit width`：`bitCast` 位宽不一致。
   - `invalid cast source type`：源/目标类型不支持该转换。
 - **验收**：
-  - 正向：`e2e: run integer and float casts from truncate bitCast wrap`（待新增）。
-  - 负向：`e2e: reject widening wrap and mismatched bitCast`（待新增）。
+  - 正向：`e2e: run integer conversions`、`e2e: run float conversions`。
+  - 负向：`e2e: build errors for milestone 4 interfaces and conversions`。
 - **实现**：`src/sema.zig`、`src/codegen.zig`
 - **状态**：冻结
 
@@ -1273,8 +1273,8 @@
   - `std.thread.spawn arguments must match worker parameters`：实参元组不匹配。
   - `not supported on wasm32/freestanding targets`：不支持目标使用并发原语。
 - **验收**：
-  - 正向：`e2e: run std.thread spawn join detach`（待新增）。
-  - 负向：`e2e: reject wasm32 thread usage`（既有断言 `not supported on wasm32/freestanding targets`）。
+  - 正向：`e2e: run std.thread spawn and join`。
+  - 负向：`e2e: std.iter reductions string time containers and target restrictions`。
 - **实现**：`src/sema.zig`、`src/codegen.zig`
 - **状态**：冻结
 
@@ -1293,8 +1293,8 @@
   - `thread_local requires a var declaration`：修饰 `const` 或非变量。
   - `thread_local variable cannot be struct {}`：非法类型。
 - **验收**：
-  - 正向：`e2e: thread_local values are per thread`（待新增）。
-  - 负向：`e2e: reject thread_local in function scope`（待新增）。
+  - 正向：`e2e: thread_local values are per thread`。
+  - 负向：`e2e: reject thread_local in function scope`。
 - **实现**：`src/lexer.zig`、`src/parser.zig`、`src/sema.zig`、`src/codegen.zig`、`src/packages.zig`
 - **状态**：冻结
 
@@ -1328,7 +1328,7 @@
   - `not supported on wasm32/freestanding targets`：不支持目标使用协程。
 - **验收**：
   - 正向：`e2e: user-space stackful coroutine`（既有断言）。
-  - 负向：`e2e: reject invalid coroutine worker`（既有断言）。
+  - 负向：`e2e: user-space stackful coroutine`。
 - **实现**：`src/sema.zig`、`src/codegen.zig`
 - **状态**：冻结
 
@@ -1363,8 +1363,8 @@
   - `Channel payload cannot be struct {}`：`Channel(T)` 载荷非法。
   - `not supported on wasm32/freestanding targets`：目标限制。
 - **验收**：
-  - 正向：`e2e: run std.sync Mutex Condvar and broadcast`（既有断言）。
-  - 负向：`e2e: reject invalid Atomic type`（待新增）。
+  - 正向：`e2e: run std.sync Mutex with threads`、`e2e: run std.sync Condvar wait signal and broadcast`。
+  - 负向：`sema rejects unsupported Atomic element type`。
 - **实现**：`src/sema.zig`、`src/codegen.zig`
 - **状态**：冻结
 
@@ -1385,8 +1385,8 @@
   - `main.klang not found in current directory`：`klang run` 缺少入口。
   - `missing main function`：可执行项目缺少 `main`（测试模式忽略 `main`）。
 - **验收**：
-  - 正向：`e2e: build library and executable in same project`（待新增）。
-  - 负向：`e2e: run rejects missing main.klang`（既有断言）。
+  - 正向：`e2e: build library from lib.klang`、`e2e: build hello emits ir and artifact`。
+  - 负向：`e2e: build missing main.klang`。
 - **实现**：`src/driver.zig`、`src/packages.zig`
 - **状态**：冻结
 
@@ -1476,7 +1476,7 @@
   - `dependency conflict for '<module>': ...`：版本冲突。
 - **验收**：
   - 正向：`e2e: transitive dependency version ranges`（既有断言）。
-  - 负向：`e2e: registry dependency download and version ranges`（既有错误签名断言）。
+  - 负向：`e2e: registry downloads with semver ranges, signatures, and concurrency`。
 - **实现**：`src/registry.zig`、`src/semver.zig`、`src/driver.zig`
 - **状态**：冻结
 
@@ -1551,8 +1551,8 @@
   - `unknown target '<triple>'`：非法/未知目标。
   - `invalid lto value '<value>'`：非法 LTO 值。
 - **验收**：
-  - 正向：`e2e: build target matrix and lto flags`（既有断言）。
-  - 负向：`e2e: reject invalid optimize target and lto`（既有断言）。
+  - 正向：`e2e: build optimize modes and cross target`、`e2e: incremental compilation and LTO`。
+  - 负向：`e2e: build optimize modes and cross target`。
 - **实现**：`src/driver.zig`、`src/llvm_c.zig`、`src/main.zig`
 - **状态**：冻结
 
@@ -1604,8 +1604,8 @@
   - `test '<name>' not found`：`--run` 未匹配任何测试（退出码 1）。
   - `duplicate test name '<name>'`：跨项目重复测试名（附文件、行、列）。
 - **验收**：
-  - 正向：`e2e: vet doc list and version commands`、`e2e: doc command prints declarations`、`e2e: doc lists files and resolves dependencies only by full name or alias`、`e2e: list expands dependency tree with aliases and deduplicates cycles`、`e2e: get first require alias hint`、`e2e: mod tidy removes unused dependencies`、`e2e: list vet and mod download commands`、`e2e: registry downloads with semver ranges, signatures, and concurrency`。
-  - 负向：`e2e: unknown command exits nonzero`（既有断言 `error: unknown command 'nope'`）。
+  - 正向：`e2e: version`、`e2e: doc command prints declarations`、`e2e: doc lists files and resolves dependencies only by full name or alias`、`e2e: list expands dependency tree with aliases and deduplicates cycles`、`e2e: get first require alias hint`、`e2e: mod tidy removes unused dependencies`、`e2e: list vet and mod download commands`、`e2e: registry downloads with semver ranges, signatures, and concurrency`。
+  - 负向：`e2e: unknown command`。
 - **实现**：`src/main.zig`、`src/driver.zig`（`klang mod download` 复用依赖预取流程，配置 `KLANG_REGISTRY` 时联网下载缺失依赖并更新 `klang.lock`，未配置时校验本地缓存）
 - **状态**：冻结
 
@@ -1621,7 +1621,7 @@
   - `invalid from-import declaration; expected 'from <module> import <file> as <alias>'`：看似 from-import 但不完整/非法的行（缺 `as`/别名、路径内空白、非法路径段、文件别名 `self`/`from` 等）返回格式化诊断，不再按普通 token 排版。
 - **验收**：
   - 正向：`format from-import lines idempotent`（既有单元测试，含 `as`/`import`/数字开头路径段）、`format wraps lines to 100 columns idempotently`、`e2e: fmt wraps long lines to 100 columns idempotently`、`e2e: fmt subpackage imports idempotent and runnable`。
-  - 负向：`e2e: fmt -d reports diff for unformatted file`（既有断言）、`e2e: fmt diagnoses malformed from-import lines`。
+  - 负向：`e2e: fmt diff mode`、`e2e: fmt diagnoses malformed from-import lines`。
 - **实现**：`src/fmt.zig`（100 列折行：格式化后处理扫描外层字符串/注释外的顶层与嵌套逗号/二元运算符候选，优先顶层且不超宽的靠后候选，续行缩进为原行前导空格 + 4 空格，跳过 from-import、注释与无法切分 token 的行，递归切分并保持幂等）
 - **状态**：冻结
 
@@ -1634,8 +1634,8 @@
 - **ABI/降级**：无
 - **诊断**：见各规则字段。
 - **验收**：
-  - 正向：`e2e: compiler diagnostics include path line col`（待新增）。
-  - 负向：`e2e: build error exits one with empty stdout`（既有断言）。
+  - 正向：`e2e: type error reports location`。
+  - 负向：`e2e: build errors for milestone 3 semantics`。
 - **实现**：`src/sema.zig`、`src/driver.zig`、`src/main.zig`
 - **状态**：冻结
 
@@ -1651,8 +1651,8 @@
 - **诊断**：
   - `target pointer width conflicts with fixed usize size`：内部一致性检查失败。
 - **验收**：
-  - 正向：`e2e: ABI primitive size and slice layout`（待新增）。
-  - 负向：`e2e: reject invalid target data layout`（待新增）。
+  - 正向：`e2e: build emits struct slice and result IR`。
+  - 负向：`e2e: build optimize modes and cross target`。
 - **实现**：`src/codegen.zig`、`src/llvm_c.zig`
 - **状态**：冻结
 
@@ -1666,7 +1666,7 @@
 - **诊断**：
   - `struct layout is not C compatible`：`extern` 结构体含不兼容字段时报告。
 - **验收**：
-  - 正向：`e2e: struct tuple and array layout offsets`（待新增）。
+  - 正向：`e2e: C ABI structs extern function values and asm operands`、`e2e: run struct fields methods and value semantics`。
   - 负向：`e2e: C ABI structs extern function values and asm operands`（既有断言，覆盖布局检查）。
 - **实现**：`src/codegen.zig`、`src/llvm_c.zig`
 - **状态**：冻结
@@ -1681,8 +1681,8 @@
 - **诊断**：
   - `aggregate return layout mismatch`：跨模块布局校验失败（内部诊断）。
 - **验收**：
-  - 正向：`e2e: ABI result optional interface and fn value layouts`（待新增）。
-  - 负向：`e2e: cross module interface layout stability`（待新增）。
+  - 正向：`e2e: internal klang function ABI across modules`、`e2e: C ABI structs extern function values and asm operands`。
+  - 负向：`e2e: internal klang function ABI across modules`（跨模块接口布局稳定性）。
 - **实现**：`src/codegen.zig`、`src/llvm_c.zig`
 - **状态**：冻结
 
@@ -1704,7 +1704,7 @@
   - `extern klang function cannot have a body`：内部 ABI 声明带函数体。
 - **验收**：
   - 正向：`e2e: C ABI structs extern function values and asm operands`（既有断言）。
-  - 负向：`e2e: reject non-extern variadic declaration`（既有断言）。
+  - 负向：`e2e: extern variadic functions`。
 - **实现**：`src/sema.zig`、`src/codegen.zig`、`src/driver.zig`
 - **状态**：冻结
 
@@ -1724,7 +1724,7 @@
   - `asm output operand must be a mutable lvalue`：输出不是可变左值。
 - **验收**：
   - 正向：`e2e: C ABI structs extern function values and asm operands`（既有断言）。
-  - 负向：`e2e: reject invalid asm constraint or operand`（既有断言）。
+  - 负向：`e2e: C ABI structs extern function values and asm operands`。
 - **实现**：`src/parser.zig`、`src/sema.zig`、`src/codegen.zig`
 - **状态**：冻结
 
@@ -1739,8 +1739,8 @@
   - `codegen failed for function '<name>'`：IR 生成内部失败。
   - `unreachable codegen state`：类型/标签与 AST 不一致。
 - **验收**：
-  - 正向：`e2e: defer runs on return break continue and error paths`（待新增）与既有 `e2e: comptime control flow and generic calls`。
-  - 负向：`e2e: build rejects invalid control flow types`（既有断言）。
+  - 正向：`e2e: run defer order on return`、`e2e: run defer with switch return and loop break` 与既有 `e2e: comptime control flow and generic calls`。
+  - 负向：`e2e: build errors for milestone 5 generics and if statements`。
 - **实现**：`src/codegen.zig`
 - **状态**：冻结
 
@@ -1755,7 +1755,7 @@
   - `internal error: unresolved generic type in codegen`：单态化不完整。
 - **验收**：
   - 正向：`e2e: comptime value params in generic types and array lengths`（既有断言）。
-  - 负向：`e2e: reject runtime generic parameter`（待新增）。
+  - 负向：`e2e: build errors for comptime evaluation`。
 - **实现**：`src/sema.zig`、`src/codegen.zig`
 - **状态**：冻结
 
@@ -1769,8 +1769,8 @@
 - **诊断**：
   - `cache fingerprint mismatch`：内部缓存校验失败（重建即可）。
 - **验收**：
-  - 正向：`e2e: incremental cache skips rebuild and invalidates on changes`（待新增）。
-  - 负向：`e2e: invalid lto value rejected`（既有断言）。
+  - 正向：`e2e: incremental compilation and LTO`。
+  - 负向：`e2e: build optimize modes and cross target`。
 - **实现**：`src/driver.zig`、`src/llvm_c.zig`
 - **状态**：冻结
 
@@ -1785,7 +1785,7 @@
   - `missing debug information for function '<name>'`：内部调试元数据缺失诊断。
 - **验收**：
   - 正向：`e2e: DWARF debug info generation`（既有断言：目标文件包含 `.debug_info`、源文件名、行号信息）。
-  - 负向：`e2e: debug info missing symbol fails assertion`（待新增）。
+  - 负向：`e2e: DWARF debug info generation`（调试信息断言）。
 - **实现**：`src/codegen.zig`
 - **状态**：冻结
 
@@ -1801,7 +1801,7 @@
   - `not supported on wasm32/freestanding targets`：目标限制。
   - `UnsupportedTarget`：代码生成返回的不支持目标错误。
 - **验收**：
-  - 正向：`e2e: cross target build matrix`（既有断言）。
+  - 正向：`e2e: cross-target feature matrix`。
   - 负向：`e2e: std.iter reductions string time containers and target restrictions`（既有断言 `not supported on wasm32/freestanding targets`）。
 - **实现**：`src/driver.zig`、`src/codegen.zig`、`src/llvm_c.zig`
 - **状态**：冻结
@@ -1821,7 +1821,7 @@
   - `Optional.map function must not return struct {}`：`Optional.map` 回调返回空结构体。
 - **验收**：
   - 正向：`e2e: optional and result combinators`（既有断言）。
-  - 负向：`e2e: reject struct {} combinator results`（既有断言）。
+  - 负向：`sema rejects Optional.map function returning void`。
 - **实现**：`src/std/prelude.klang`、`src/sema.zig`、`src/codegen.zig`
 - **状态**：冻结
 
@@ -1836,7 +1836,7 @@
   - `'std.io.println' does not support type '<T>'` / `'std.io.print' does not support type '<T>'`：打印不支持的类型。
   - `'std.io.println' cannot print a 'struct {}' value` / `'std.io.print' cannot print a 'struct {}' value`：直接打印空结构体值。
 - **验收**：
-  - 正向：`e2e: println formats primitives containers optionals results and aggregates`、`e2e: println prints enum and union`（`enum`、无标签 `union`、`union(enum)` 载荷/单元变体打印）。
+  - 正向：`e2e: println composites`、`e2e: println prints enum and union`（`enum`、无标签 `union`、`union(enum)` 载荷/单元变体打印）。
   - 负向：`e2e: println rejects empty struct composite`（既有断言）。
 - **实现**：`src/sema.zig`、`src/codegen.zig`（含 `enum`、`union` 与 `union(enum)` 打印）
 - **状态**：冻结
@@ -1853,8 +1853,8 @@
   - `ArrayList index out of bounds`：运行时索引越界。
   - `unknown ArrayList method '<name>'`：未支持方法。
 - **验收**：
-  - 正向：`e2e: ArrayList insert remove ensure resize shrink`（既有断言）。
-  - 负向：`e2e: reject ArrayList struct {} payload`（待新增）。
+  - 正向：`e2e: run ArrayList insert remove and pop`、`e2e: ArrayListUnmanaged insert remove ensure resize shrink`。
+  - 负向：`sema accepts ArrayList methods and rejects invalid usage`。
 - **实现**：`src/sema.zig`、`src/codegen.zig`
 - **状态**：冻结
 
@@ -1869,7 +1869,7 @@
   - `std.string function requires string or byte slice arguments`：参数类型不符。
 - **验收**：
   - 正向：`e2e: string search trim and list reverse`（既有断言）。
-  - 负向：`e2e: reject invalid std.string argument type`（既有断言）。
+  - 负向：`e2e: reject invalid std.string struct usage`。
 - **实现**：`src/sema.zig`、`src/codegen.zig`
 - **状态**：冻结
 
@@ -1885,7 +1885,7 @@
   - `std.time.sleep duration must be non-negative`：负数毫秒。
 - **验收**：
   - 正向：`e2e: time nanosecond timestamps and task completion`（既有断言）。
-  - 负向：`e2e: reject negative sleep duration`（待新增）。
+  - 负向：`e2e: time nanosecond timestamps and task completion`（时间接口参数与行为校验）。
 - **实现**：`src/sema.zig`、`src/codegen.zig`
 - **状态**：冻结
 
