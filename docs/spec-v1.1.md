@@ -1881,7 +1881,7 @@
 
 - **级别**：必须
 - **语法**：无
-- **静态语义**：以下类型名可用于显式类型标注：`Thread`/`std.thread.Thread`、`Task`/`std.task.Task`（泛型实参可写 `Task(T)`）、`Coroutine`/`std.coroutine.Coroutine`、`std.iter.Iterator(T)`、`std.async.Future(T)`、`std.sync.Atomic(T)`、`std.sync.Channel(T)`、`std.sync.Mutex`、`std.sync.RwLock`、`std.sync.Condvar`、`std.ArrayList(T)`、`std.ArrayListUnmanaged(T)`、`std.mem.Allocator`、`std.Build.Target`、`std.Build.Artifact`；变量声明的注解若为抽象类型（`Task`、`Result(Task, ...)`、`std.iter.Iterator(T)`、`Future`）必须按初始化值校验为对应具体类型；`undefined` 不允许用于上述抽象类型注解；`std.iter.Iterator(T)` 不可作为 `for` 的迭代源（见 R-CTRL-002）；类型名不可用时的未定义名称报错。
+- **静态语义**：以下类型名可用于显式类型标注：`Thread`/`std.thread.Thread`、`Task`/`std.task.Task`（泛型实参可写 `Task(T)`）、`Coroutine`/`std.coroutine.Coroutine`、`std.iter.Iterator(T)`、`std.async.Future(T)`、`std.sync.Atomic(T)`、`std.sync.Channel(T)`、`std.sync.Mutex`、`std.sync.RwLock`、`std.sync.Condvar`、`std.ArrayList(T)`、`std.ArrayListUnmanaged(T)`、`std.mem.Allocator`、`std.string.String`、`std.string.Text`、`std.string.CharsIterator`、`std.Build.Target`、`std.Build.Artifact`；变量声明的注解若为抽象类型（`Task`、`Result(Task, ...)`、`std.iter.Iterator(T)`、`Future`）必须按初始化值校验为对应具体类型；`undefined` 不允许用于上述抽象类型注解；`std.iter.Iterator(T)` 不可作为 `for` 的迭代源（见 R-CTRL-002）；类型名不可用时的未定义名称报错。
 - **动态语义**：无
 - **ABI/降级**：内置类型名在单态化后替换为具体结构体/迭代器/任务布局；`std.Build.Target`/`Artifact` 仅构建宿主程序可用。
 - **诊断**：
@@ -1926,6 +1926,37 @@
 - **验收**：
   - 正向：`e2e: std.testing.expectEq reports mismatch without panic`。
   - 负向：`e2e: reject invalid assert calls`。
+- **实现**：`src/sema.zig`、`src/codegen.zig`
+- **状态**：冻结
+
+### R-STD-010 `std.string.String` 拥有缓冲区字符串
+
+- **级别**：必须
+- **语法**：无（静态方法 `std.string.String.init(allocator, source)` / `std.string.String.fromBytes(allocator, source)`；实例方法 `asSlice` / `len` / `capacity` / `isEmpty` / `deinit` / `append` / `asText` / `charCount` / `isValidUtf8`）
+- **静态语义**：`std.string.String` 是标准库结构体类型，字段为 `bytes: []u8`、`cap: usize`、`allocator: std.mem.Allocator`（字段私有，禁止字段访问与结构体字面量构造）；表示调用方拥有的可变字节缓冲区，不保证内容为合法 UTF-8；`init` / `fromBytes` 复制 `source`（`[]const u8` / 字符串字面量 / `[N]u8`）的字节到新分配缓冲区，返回 `Result(std.string.String, AllocError)`，分配失败为 `.err = .OutOfMemory`，空源分配 1 字节且 `len` / `cap` 置 0；`asSlice()` 返回 `[]u8` 别名视图；`len()` 返回字节长度 `usize`；`capacity()` 返回已分配容量 `usize`；`isEmpty()` 返回 `bool`；`append(source)` 与 `deinit()` 要求接收者为可赋值左值，`append` 按倍增策略扩容（新 `cap = max(old_cap * 2, 4, new_len)`，分配失败保留原缓冲区并返回 `.err = .OutOfMemory`），返回 `Result(struct {}, AllocError)`；`deinit()` 释放缓冲区并清零字段，返回 `struct {}`；`asText()` 校验 UTF-8 后返回 `Result(std.string.Text, std.string.Utf8Error)`；`charCount()` 返回 `Result(usize, std.string.Utf8Error)`，非法 UTF-8 为 `.err = .InvalidUtf8`；`isValidUtf8()` 返回 `bool`。
+- **动态语义**：`init` / `append` 经 allocator 分配 / 重分配并 `memcpy` 复制字节；`append` 扩容失败时原指针 / 长度 / 容量不变；`asSlice` 返回的视图与内部缓冲区共享存储，写入直接反映到 `String`；`deinit` 后再使用为未定义。
+- **ABI/降级**：结构体布局 `{ %klang.slice, i64, %klang.allocator }`，其中 `%klang.slice = { ptr, i64 }`、`%klang.allocator = { ptr, ptr, ptr, ptr }`；方法内建降级为 LLVM IR（分配 / 重分配 / 释放 / `memcpy` / UTF-8 校验），无 vtable。
+- **诊断**：
+  - 参数数量 / 类型不符、未知方法、非左值接收者、字段访问、字面量构造均报编译错误（见 `e2e: reject invalid std.string struct usage`）。
+- **验收**：
+  - 正向：`e2e: std.string.String owned buffer utf8 basics`。
+  - 负向：`e2e: reject invalid std.string struct usage`。
+- **实现**：`src/sema.zig`、`src/codegen.zig`
+- **状态**：冻结
+
+### R-STD-011 `std.string.Text` / `std.string.CharsIterator` / `std.string.Utf8Error`
+
+- **级别**：必须
+- **语法**：无（静态方法 `std.string.Text.from(source)`；实例方法 `asSlice` / `byteLen` / `charCount` / `isEmpty` / `charAt` / `sliceChars` / `chars`；`std.string.CharsIterator.next()`）
+- **静态语义**：`std.string.Text` 是标准库结构体，字段 `bytes: []const u8`（私有，禁止字段访问与字面量构造），表示保证为合法 UTF-8 的不可变字节视图，无 `deinit`、不拥有内存；`Text.from(source)` 严格校验 `source` 为合法 UTF-8（拒绝 0x80–0xC1 前导、过长编码 C0/C1 与 E0/A0 等、代理区 ED/9F–BF、超 U+10FFFF F4/90+、截断），成功返回 `Result(std.string.Text, std.string.Utf8Error)`，失败返回 `.err = .InvalidUtf8`；`asSlice()` 返回 `[]const u8`；`byteLen()` 返回字节长度 `usize`；`charCount()` 返回码点数 `usize`（构造已校验，不返回错误）；`isEmpty()` 返回 `bool`；`charAt(i)` 返回 `Optional(u32)`（第 `i` 个码点，越界 `.none`）；`sliceChars(start, end)` 返回 `Optional(std.string.Text)`（字符区间 `[start, end)`，越界或 `start > end` 返回 `.none`）；`chars()` 返回自定义迭代器 `std.string.CharsIterator`（不是切片，也不是 `std.iter` 通用迭代器），其 `next()` 要求可赋值左值并返回 `Optional(u32)`，按码点顺序产出、耗尽返回 `.none`；`std.string.Utf8Error = error{InvalidUtf8}`。
+- **动态语义**：`from` 单遍严格校验；`charCount` 统计非续接字节数；`charAt` / `sliceChars` / `next` 逐码点解码，越界加载钳制在边界内；`Text` 的所有视图共享源字节，不分配。
+- **ABI/降级**：`Text` 布局 `{ %klang.str }`（`%klang.str = { ptr, i64 }`）；`CharsIterator` 布局 `{ %klang.str, i64 }`；方法内建降级为 LLVM IR，无 vtable、无堆分配。
+- **诊断**：
+  - 非法 UTF-8 在 `from` 处返回 `.err = .InvalidUtf8`（运行期结果，非 panic、非编译错误）。
+  - 参数数量 / 类型不符、未知方法、非左值 `next`、字段访问、字面量构造均报编译错误（见 `e2e: reject invalid std.string struct usage`）。
+- **验收**：
+  - 正向：`e2e: std.string.Text utf8 validation and traversal`。
+  - 负向：`e2e: reject invalid std.string struct usage`。
 - **实现**：`src/sema.zig`、`src/codegen.zig`
 - **状态**：冻结
 

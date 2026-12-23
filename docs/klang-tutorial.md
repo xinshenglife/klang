@@ -1277,6 +1277,64 @@ true
 2
 ```
 
+### 拥有缓冲区与 UTF-8 校验：`std.string.String` / `std.string.Text`
+
+语言层没有 `string` 关键字，字符串字面量就是 `[]const u8`。当需要**拥有**一段可变字节、或需要**保证内容是合法 UTF-8** 时，使用 `std.string` 模块下的两个结构体类型：
+
+- `std.string.String`：调用方拥有的可变字节缓冲区（私有字段 `bytes` / `cap` / `allocator`）。**不保证**内容是合法 UTF-8。`init(allocator, source)` / `fromBytes(allocator, source)` 复制字节并返回 `Result(String, AllocError)`；`append` 按倍增策略扩容；用完必须调用 `deinit()`。
+- `std.string.Text`：保证为合法 UTF-8 的不可变视图（不拥有内存、无需 `deinit`）。`Text.from(source)` 校验字节，失败返回 `Result(Text, Utf8Error)` 的 `.err = .InvalidUtf8`。
+- `std.string.CharsIterator`：`Text.chars()` 返回的**自定义**码点迭代器——既不是切片，也不是 `std.iter` 通用迭代器；用 `while` 配合 `it.next()`（返回 `Optional(u32)`）逐码点消费。
+
+```klang
+fn main() Result(struct {}, ProcessError) {
+    var alloc: std.mem.Allocator = std.heap.page_allocator
+    const r: Result(std.string.String, AllocError) = std.string.String.init(alloc, "héllo")
+    var s: std.string.String = switch (r) {
+        .ok as v => v,
+        .err as _ => return .{ .err = .{ .tag = .Failed, .code = 1, .message = "oom" } },
+    }
+    const app: Result(struct {}, AllocError) = s.append(" 世界")
+    switch (app) {
+        .ok => {},
+        .err as _ => return .{ .err = .{ .tag = .Failed, .code = 3, .message = "append" } },
+    }
+    std.io.println(s.len())        // 字节长度：13
+    std.io.println(s.capacity())   // 容量：倍增，但至少放大到新长度
+    const tr: Result(std.string.Text, std.string.Utf8Error) = s.asText()
+    const t: std.string.Text = switch (tr) {
+        .ok as v => v,
+        .err as _ => return .{ .err = .{ .tag = .Failed, .code = 2, .message = "utf8" } },
+    }
+    std.io.println(t.charCount())  // 码点数：8
+    var it: std.string.CharsIterator = t.chars()
+    while (true) {
+        const n: Optional(u32) = it.next()
+        switch (n) {
+            .some as cp => std.io.println(cp),
+            .none => { break },
+        }
+    }
+    s.deinit()
+    return .{ .ok = .{} }
+}
+```
+
+输出结果为：
+
+```text
+13
+13
+8
+104
+233
+108
+108
+111
+32
+19990
+30028
+```
+
 ---
 
 ## 12. klang 指针
@@ -1874,6 +1932,17 @@ klang is fun
 - `std.string.contains(s, needle)` → `bool`
 - `std.string.indexOf(s, needle)` → `Optional(usize)`
 - `std.string.trim(s)` → 去除首尾 ASCII 空白的子切片
+
+此外 `std.string` 模块提供三个结构体类型与一个错误集：
+
+- `std.string.String`：拥有的可变字节缓冲区（不保证 UTF-8，需 `deinit`）。
+  - 静态：`init(allocator, source)` / `fromBytes(allocator, source)` → `Result(String, AllocError)`
+  - 实例：`asSlice() → []u8`、`len() → usize`、`capacity() → usize`、`isEmpty() → bool`、`append(source) → Result(struct {}, AllocError)`（倍增扩容，需左值）、`asText() → Result(Text, Utf8Error)`、`charCount() → Result(usize, Utf8Error)`、`isValidUtf8() → bool`、`deinit()`（需左值）
+- `std.string.Text`：保证合法 UTF-8 的不可变视图（不拥有内存）。
+  - 静态：`from(source) → Result(Text, Utf8Error)`（失败为 `.err = .InvalidUtf8`）
+  - 实例：`asSlice() → []const u8`、`byteLen() → usize`、`charCount() → usize`、`isEmpty() → bool`、`charAt(i) → Optional(u32)`、`sliceChars(start, end) → Optional(Text)`、`chars() → CharsIterator`
+- `std.string.CharsIterator`：`chars()` 返回的自定义码点迭代器，`next() → Optional(u32)`（需左值）。
+- `std.string.Utf8Error = error{InvalidUtf8}`。
 
 ### std.time
 

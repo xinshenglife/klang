@@ -10573,6 +10573,230 @@ test "e2e: string search trim and list reverse" {
     try expectBuildError(arena, &tmp, "fn main() Result(struct {}, ProcessError) {\n    std.io.println(std.string.indexOf(\"a\", 1))\n    return .{ .ok = .{} }\n}\n", "expects string arguments");
 }
 
+test "e2e: std.string.String owned buffer utf8 basics" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    var alloc: std.mem.Allocator = std.heap.page_allocator
+        \\    const r: Result(std.string.String, AllocError) = std.string.String.init(alloc, "héllo")
+        \\    var s: std.string.String = switch (r) {
+        \\        .ok as v => v,
+        \\        .err as _ => return .{ .err = .{ .tag = .Failed, .code = 1, .message = "oom" } },
+        \\    }
+        \\    std.io.println(s.len())
+        \\    std.io.println(s.capacity())
+        \\    std.io.println(s.isEmpty())
+        \\    std.io.println(s)
+        \\    const app: Result(struct {}, AllocError) = s.append(" 世界")
+        \\    switch (app) {
+        \\        .ok => {},
+        \\        .err as _ => return .{ .err = .{ .tag = .Failed, .code = 3, .message = "append" } },
+        \\    }
+        \\    std.io.println(s.len())
+        \\    std.io.println(s.capacity())
+        \\    std.io.println(s)
+        \\    const sl: []u8 = s.asSlice()
+        \\    sl[0] = 88
+        \\    std.io.println(s)
+        \\    const cc: Result(usize, std.string.Utf8Error) = s.charCount()
+        \\    switch (cc) {
+        \\        .ok as n => std.io.println(n),
+        \\        .err => std.io.println("cc-err"),
+        \\    }
+        \\    std.io.println(s.isValidUtf8())
+        \\    const tr: Result(std.string.Text, std.string.Utf8Error) = s.asText()
+        \\    switch (tr) {
+        \\        .ok as t => std.io.println(t.byteLen()),
+        \\        .err => std.io.println("t-err"),
+        \\    }
+        \\    s.deinit()
+        \\    return .{ .ok = .{} }
+        \\}
+        \\
+    ;
+    try expectRunOutput(arena, &tmp, src,
+        \\6
+        \\6
+        \\false
+        \\héllo
+        \\13
+        \\13
+        \\héllo 世界
+        \\Xéllo 世界
+        \\8
+        \\true
+        \\13
+        \\
+    );
+}
+
+test "e2e: std.string.Text utf8 validation and traversal" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\fn chk(b: []const u8) struct {} {
+        \\    const r: Result(std.string.Text, std.string.Utf8Error) = std.string.Text.from(b)
+        \\    switch (r) {
+        \\        .ok => std.io.println(0),
+        \\        .err => std.io.println(1),
+        \\    }
+        \\}
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    const r: Result(std.string.Text, std.string.Utf8Error) = std.string.Text.from("héllo 世界")
+        \\    const t: std.string.Text = switch (r) {
+        \\        .ok as v => v,
+        \\        .err as _ => return .{ .err = .{ .tag = .Failed, .code = 1, .message = "utf8" } },
+        \\    }
+        \\    std.io.println(t.byteLen())
+        \\    std.io.println(t.charCount())
+        \\    std.io.println(t.isEmpty())
+        \\    const c0: Optional(u32) = t.charAt(0)
+        \\    switch (c0) { .some as cp => std.io.println(cp), .none => std.io.println(-1) }
+        \\    const c1: Optional(u32) = t.charAt(1)
+        \\    switch (c1) { .some as cp => std.io.println(cp), .none => std.io.println(-1) }
+        \\    const sl: Optional(std.string.Text) = t.sliceChars(1, 4)
+        \\    switch (sl) { .some as st => std.io.println(st), .none => std.io.println("none") }
+        \\    const oob: Optional(u32) = t.charAt(99)
+        \\    switch (oob) { .some as cp => std.io.println(cp), .none => std.io.println(-1) }
+        \\    std.io.println(t)
+        \\    var it: std.string.CharsIterator = t.chars()
+        \\    while (true) {
+        \\        const n: Optional(u32) = it.next()
+        \\        switch (n) {
+        \\            .some as cp => std.io.println(cp),
+        \\            .none => { break },
+        \\        }
+        \\    }
+        \\    const bad_cont: [2]u8 = .{ 0xC3, 0x28 }
+        \\    const overlong: [2]u8 = .{ 0xC0, 0x80 }
+        \\    const surrogate: [3]u8 = .{ 0xED, 0xA0, 0x80 }
+        \\    const too_big: [4]u8 = .{ 0xF4, 0x90, 0x80, 0x80 }
+        \\    const truncated: [1]u8 = .{ 0xE0 }
+        \\    const valid_a: [1]u8 = .{ 0x41 }
+        \\    chk(bad_cont)
+        \\    chk(overlong)
+        \\    chk(surrogate)
+        \\    chk(too_big)
+        \\    chk(truncated)
+        \\    chk(valid_a)
+        \\    return .{ .ok = .{} }
+        \\}
+        \\
+    ;
+    try expectRunOutput(arena, &tmp, src,
+        \\13
+        \\8
+        \\false
+        \\104
+        \\233
+        \\éll
+        \\-1
+        \\héllo 世界
+        \\104
+        \\233
+        \\108
+        \\108
+        \\111
+        \\32
+        \\19990
+        \\30028
+        \\1
+        \\1
+        \\1
+        \\1
+        \\1
+        \\0
+        \\
+    );
+}
+
+test "e2e: reject invalid std.string struct usage" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try expectBuildError(arena, &tmp,
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    const x: i32 = 1
+        \\    const r: Result(std.string.String, AllocError) = std.string.String.init(x, "a")
+        \\    return .{ .ok = .{} }
+        \\}
+        \\
+    , "expected type 'std.mem.Allocator', found 'i32'");
+
+    try expectBuildError(arena, &tmp,
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    const x: i32 = 1
+        \\    const r: Result(std.string.Text, std.string.Utf8Error) = std.string.Text.from(x)
+        \\    return .{ .ok = .{} }
+        \\}
+        \\
+    , "expected type '[]const u8', found 'i32'");
+
+    try expectBuildError(arena, &tmp,
+        \\fn use(s: std.string.String) struct {} {
+        \\    s.nope()
+        \\    return .{}
+        \\}
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    return .{ .ok = .{} }
+        \\}
+        \\
+    , "'std.string.String' has no method 'nope'");
+
+    try expectBuildError(arena, &tmp,
+        \\fn use(t: std.string.Text) struct {} {
+        \\    t.nope()
+        \\    return .{}
+        \\}
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    return .{ .ok = .{} }
+        \\}
+        \\
+    , "'std.string.Text' has no method 'nope'");
+
+    try expectBuildError(arena, &tmp,
+        \\fn use(t: std.string.Text) struct {} {
+        \\    const n: Optional(u32) = t.chars().next()
+        \\    return .{}
+        \\}
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    return .{ .ok = .{} }
+        \\}
+        \\
+    , "'std.string.CharsIterator.next' requires an assignable receiver");
+
+    try expectBuildError(arena, &tmp,
+        \\fn use(s: std.string.String) struct {} {
+        \\    const b: []u8 = s.bytes
+        \\    return .{}
+        \\}
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    return .{ .ok = .{} }
+        \\}
+        \\
+    , "field access is not allowed on type 'std.string.String'");
+
+    try expectBuildError(arena, &tmp,
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    const x: std.string.String = .{}
+        \\    return .{ .ok = .{} }
+        \\}
+        \\
+    , "type 'std.string.String' cannot be constructed with a struct literal");
+}
+
 test "e2e: optional and result combinators" {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
