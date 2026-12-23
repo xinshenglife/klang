@@ -110,6 +110,7 @@ const Gen = struct {
     windows: bool = false,
     ptr_bits: u8 = @bitSizeOf(usize),
     restricted: bool = false,
+    coro_asm: bool = false,
 
     fn newTemp(self: *Gen) ![]const u8 {
         const id = self.val_counter;
@@ -6019,6 +6020,10 @@ const Gen = struct {
                 try self.emit("  {s} = load ptr, ptr @klang.coro.yield_target\n", .{target_ptr});
                 if (self.windows) {
                     try self.emit("  call void @SwitchToFiber(ptr {s})\n", .{target_ptr});
+                } else if (self.coro_asm) {
+                    const cur_ctx = try self.newTemp();
+                    try self.emit("  {s} = load ptr, ptr @klang.coro.cur\n", .{cur_ctx});
+                    try self.emit("  call void @klang_ctx_switch(ptr {s}, ptr {s})\n", .{ cur_ctx, target_ptr });
                 } else {
                     const cur_ctx = try self.newTemp();
                     try self.emit("  {s} = load ptr, ptr @klang.coro.cur\n", .{cur_ctx});
@@ -6079,6 +6084,8 @@ const Gen = struct {
                 try self.emit("  store ptr {s}, ptr @klang.coro.cur\n", .{fiber});
                 if (self.windows) {
                     try self.emit("  call void @SwitchToFiber(ptr {s})\n", .{fiber});
+                } else if (self.coro_asm) {
+                    try self.emit("  call void @klang_ctx_switch(ptr {s}, ptr {s})\n", .{ parent, fiber });
                 } else {
                     try self.emit("  call i32 @swapcontext(ptr {s}, ptr {s})\n", .{ parent, fiber });
                 }
@@ -6107,7 +6114,7 @@ const Gen = struct {
                 const tramp_name = try std.fmt.allocPrint(self.allocator, "__klang.coro.tramp.{d}", .{self.next_tramp_id});
                 self.next_tramp_id += 1;
                 var tr: std.ArrayList(u8) = .empty;
-                if (self.windows) {
+                if (self.windows or self.coro_asm) {
                     try tr.print(self.allocator, "define void @{s}(ptr %state) {{\nentry:\n", .{tramp_name});
                 } else {
                     try tr.print(self.allocator, "define void @{s}(i32 %lo, i32 %hi) {{\nentry:\n", .{tramp_name});
@@ -6142,6 +6149,9 @@ const Gen = struct {
                 try tr.appendSlice(self.allocator, "  %par = load ptr, ptr %parp\n");
                 if (self.windows) {
                     try tr.appendSlice(self.allocator, "  call void @SwitchToFiber(ptr %par)\n");
+                } else if (self.coro_asm) {
+                    try tr.print(self.allocator, "  %cctxp = getelementptr {s}, ptr %state, i32 0, i32 2\n", .{state_lt});
+                    try tr.appendSlice(self.allocator, "  %cctx = load ptr, ptr %cctxp\n  call void @klang_ctx_switch(ptr %cctx, ptr %par)\n");
                 } else {
                     try tr.print(self.allocator, "  %cctxp = getelementptr {s}, ptr %state, i32 0, i32 2\n", .{state_lt});
                     try tr.appendSlice(self.allocator, "  %cctx = load ptr, ptr %cctxp\n  call i32 @swapcontext(ptr %cctx, ptr %par)\n");
@@ -6196,6 +6206,19 @@ const Gen = struct {
                     try self.emit("  {s} = call ptr @ConvertThreadToFiber(ptr null)\n", .{new_main});
                     try self.emit("  store ptr {s}, ptr @klang.coro.main\n", .{new_main});
                     try self.emit("  br label %{s}\n", .{have_lbl});
+                } else if (self.coro_asm) {
+                    const new_main = try self.newTemp();
+                    try self.emit("  {s} = call ptr @calloc(i64 1, i64 64)\n", .{new_main});
+                    const main_ok = try self.newTemp();
+                    try self.emit("  {s} = icmp ne ptr {s}, null\n", .{ main_ok, new_main });
+                    const main_err_lbl = try self.newLabel();
+                    const main_init_lbl = try self.newLabel();
+                    try self.emit("  br i1 {s}, label %{s}, label %{s}\n", .{ main_ok, main_init_lbl, main_err_lbl });
+                    self.startBlock(main_err_lbl);
+                    try self.emit("  br label %{s}\n", .{err_lbl});
+                    self.startBlock(main_init_lbl);
+                    try self.emit("  store ptr {s}, ptr @klang.coro.main\n", .{new_main});
+                    try self.emit("  br label %{s}\n", .{have_lbl});
                 } else {
                     const new_main = try self.newTemp();
                     try self.emit("  {s} = call ptr @calloc(i64 1, i64 1024)\n", .{new_main});
@@ -6215,6 +6238,48 @@ const Gen = struct {
                 const fiber = try self.newTemp();
                 if (self.windows) {
                     try self.emit("  {s} = call ptr @CreateFiber(i64 65536, ptr @{s}, ptr {s})\n", .{ fiber, tramp_name, state });
+                } else if (self.coro_asm) {
+                    try self.emit("  {s} = call ptr @calloc(i64 1, i64 64)\n", .{fiber});
+                    const ctx_ok = try self.newTemp();
+                    try self.emit("  {s} = icmp ne ptr {s}, null\n", .{ ctx_ok, fiber });
+                    const ctx_err_lbl = try self.newLabel();
+                    const ctx_ok_lbl = try self.newLabel();
+                    try self.emit("  br i1 {s}, label %{s}, label %{s}\n", .{ ctx_ok, ctx_ok_lbl, ctx_err_lbl });
+                    self.startBlock(ctx_err_lbl);
+                    try self.emit("  br label %{s}\n", .{err_lbl});
+                    self.startBlock(ctx_ok_lbl);
+                    const stack = try self.newTemp();
+                    try self.emit("  {s} = call ptr @malloc(i64 65536)\n", .{stack});
+                    const stack_ok = try self.newTemp();
+                    try self.emit("  {s} = icmp ne ptr {s}, null\n", .{ stack_ok, stack });
+                    const stack_err_lbl = try self.newLabel();
+                    const stack_ok_lbl = try self.newLabel();
+                    try self.emit("  br i1 {s}, label %{s}, label %{s}\n", .{ stack_ok, stack_ok_lbl, stack_err_lbl });
+                    self.startBlock(stack_err_lbl);
+                    try self.emit("  br label %{s}\n", .{err_lbl});
+                    self.startBlock(stack_ok_lbl);
+                    const top = try self.newTemp();
+                    try self.emit("  {s} = getelementptr i8, ptr {s}, i64 65536\n", .{ top, stack });
+                    const top_i = try self.newTemp();
+                    try self.emit("  {s} = ptrtoint ptr {s} to i64\n", .{ top_i, top });
+                    const rsp_ptr = try self.newTemp();
+                    try self.emit("  {s} = getelementptr i8, ptr {s}, i64 48\n", .{ rsp_ptr, fiber });
+                    try self.emit("  store i64 {s}, ptr {s}\n", .{ top_i, rsp_ptr });
+                    const entry_i = try self.newTemp();
+                    try self.emit("  {s} = ptrtoint ptr @klang_ctx_entry to i64\n", .{entry_i});
+                    const rip_ptr = try self.newTemp();
+                    try self.emit("  {s} = getelementptr i8, ptr {s}, i64 56\n", .{ rip_ptr, fiber });
+                    try self.emit("  store i64 {s}, ptr {s}\n", .{ entry_i, rip_ptr });
+                    const st_i = try self.newTemp();
+                    try self.emit("  {s} = ptrtoint ptr {s} to i64\n", .{ st_i, state });
+                    const r12_ptr = try self.newTemp();
+                    try self.emit("  {s} = getelementptr i8, ptr {s}, i64 16\n", .{ r12_ptr, fiber });
+                    try self.emit("  store i64 {s}, ptr {s}\n", .{ st_i, r12_ptr });
+                    const tr_i = try self.newTemp();
+                    try self.emit("  {s} = ptrtoint ptr @{s} to i64\n", .{ tr_i, tramp_name });
+                    const r13_ptr = try self.newTemp();
+                    try self.emit("  {s} = getelementptr i8, ptr {s}, i64 24\n", .{ r13_ptr, fiber });
+                    try self.emit("  store i64 {s}, ptr {s}\n", .{ tr_i, r13_ptr });
                 } else {
                     try self.emit("  {s} = call ptr @calloc(i64 1, i64 1024)\n", .{fiber});
                     const ctx_ok = try self.newTemp();
@@ -8326,7 +8391,7 @@ fn isBuiltinRuntimeSymbol(name: []const u8) bool {
     return false;
 }
 
-pub fn emit(allocator: std.mem.Allocator, checked: *const sema.Checked, program: *const ast.Program, source_name: []const u8, lto: bool, windows: bool, ptr_bits: u8, file_names: []const []const u8, restricted: bool) ![]u8 {
+pub fn emit(allocator: std.mem.Allocator, checked: *const sema.Checked, program: *const ast.Program, source_name: []const u8, lto: bool, windows: bool, ptr_bits: u8, file_names: []const []const u8, restricted: bool, coro_asm: bool) ![]u8 {
     _ = program;
     if (restricted) {
         var it = checked.call_targets.valueIterator();
@@ -8337,7 +8402,7 @@ pub fn emit(allocator: std.mem.Allocator, checked: *const sema.Checked, program:
             }
         }
     }
-    var gen = Gen{ .allocator = allocator, .checked = checked, .lto = lto, .windows = windows, .ptr_bits = ptr_bits, .file_names = file_names, .restricted = restricted };
+    var gen = Gen{ .allocator = allocator, .checked = checked, .lto = lto, .windows = windows, .ptr_bits = ptr_bits, .file_names = file_names, .restricted = restricted, .coro_asm = coro_asm };
     try gen.emitStructDefs();
     try gen.emitInterfaceSupport();
     for (checked.funcs) |f| {
@@ -8828,7 +8893,44 @@ pub fn emit(allocator: std.mem.Allocator, checked: *const sema.Checked, program:
     } else {
         try out.appendSlice(allocator, "declare i32 @usleep(i32)\n");
     }
-    try out.appendSlice(allocator, "@klang.coro.main = internal global ptr null\n@klang.coro.cur = internal global ptr null\n@klang.coro.yield_target = internal global ptr null\ndeclare ptr @ConvertThreadToFiber(ptr)\ndeclare ptr @CreateFiber(i64, ptr, ptr)\ndeclare void @SwitchToFiber(ptr)\ndeclare i32 @getcontext(ptr)\ndeclare void @makecontext(ptr, ptr, i32, ...)\ndeclare i32 @swapcontext(ptr, ptr)\n");
+    try out.appendSlice(allocator, "@klang.coro.main = internal global ptr null\n@klang.coro.cur = internal global ptr null\n@klang.coro.yield_target = internal global ptr null\n");
+    if (gen.windows) {
+        try out.appendSlice(allocator, "declare ptr @ConvertThreadToFiber(ptr)\ndeclare ptr @CreateFiber(i64, ptr, ptr)\ndeclare void @SwitchToFiber(ptr)\n");
+    } else if (gen.coro_asm) {
+        try out.appendSlice(allocator, "declare void @klang_ctx_switch(ptr, ptr)\ndeclare void @klang_ctx_entry()\n");
+        try out.appendSlice(allocator,
+            \\module asm ".text\0A"
+            \\module asm ".globl klang_ctx_switch\0A"
+            \\module asm "klang_ctx_switch:\0A"
+            \\module asm "movq %rbx, 0(%rdi)\0A"
+            \\module asm "movq %rbp, 8(%rdi)\0A"
+            \\module asm "movq %r12, 16(%rdi)\0A"
+            \\module asm "movq %r13, 24(%rdi)\0A"
+            \\module asm "movq %r14, 32(%rdi)\0A"
+            \\module asm "movq %r15, 40(%rdi)\0A"
+            \\module asm "leaq 8(%rsp), %rax\0A"
+            \\module asm "movq %rax, 48(%rdi)\0A"
+            \\module asm "movq (%rsp), %rax\0A"
+            \\module asm "movq %rax, 56(%rdi)\0A"
+            \\module asm "movq 0(%rsi), %rbx\0A"
+            \\module asm "movq 8(%rsi), %rbp\0A"
+            \\module asm "movq 16(%rsi), %r12\0A"
+            \\module asm "movq 24(%rsi), %r13\0A"
+            \\module asm "movq 32(%rsi), %r14\0A"
+            \\module asm "movq 40(%rsi), %r15\0A"
+            \\module asm "movq 48(%rsi), %rsp\0A"
+            \\module asm "movq 56(%rsi), %rax\0A"
+            \\module asm "jmp *%rax\0A"
+            \\module asm ".globl klang_ctx_entry\0A"
+            \\module asm "klang_ctx_entry:\0A"
+            \\module asm "movq %r12, %rdi\0A"
+            \\module asm "call *%r13\0A"
+            \\module asm "ud2\0A"
+            \\
+        );
+    } else {
+        try out.appendSlice(allocator, "declare i32 @getcontext(ptr)\ndeclare void @makecontext(ptr, ptr, i32, ...)\ndeclare i32 @swapcontext(ptr, ptr)\n");
+    }
     try out.appendSlice(allocator, "declare i32 @pthread_create(ptr, ptr, ptr, ptr)\n");
     try out.print(allocator, "declare i32 @pthread_join({s}, ptr)\n", .{gen.pthreadType()});
     try out.print(allocator, "declare i32 @pthread_detach({s})\n", .{gen.pthreadType()});

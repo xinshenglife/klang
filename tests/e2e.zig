@@ -9429,6 +9429,51 @@ test "e2e: posix coroutine backend cross build" {
     try expectContains(ir, "call void (ptr, ptr, i32, ...) @makecontext");
 }
 
+test "e2e: musl coroutine backend cross build" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\const WorkerError = error{Boom}
+        \\fn worker() Result(void, WorkerError) {
+        \\    std.io.println(1)
+        \\    std.coroutine.yield()
+        \\    return .{ .ok = void }
+        \\}
+        \\fn main() void {
+        \\    const r = std.coroutine.start(worker, .{})
+        \\    const c = switch (r) { .ok => |h| h, .err => |e| return }
+        \\    c.resume()
+        \\    c.resume()
+        \\    std.io.println(c.isDone())
+        \\}
+        \\
+    ;
+    try writeProject(&tmp, src);
+    const build_res = try runKlang(arena, tmp.dir, &.{ "build", "-Dtarget=x86_64-linux-musl" });
+    defer gpa.free(build_res.stdout);
+    defer gpa.free(build_res.stderr);
+    try expectExit(build_res, 0);
+    const ir = try tmp.dir.readFileAlloc(io, ".klang/out/myapp.ll", arena, .limited(1 << 20));
+    try expectContains(ir, "module asm \".globl klang_ctx_switch");
+    try expectContains(ir, "module asm \"klang_ctx_switch:");
+    try expectContains(ir, "module asm \"klang_ctx_entry:");
+    try expectContains(ir, "call void @klang_ctx_switch");
+    try expectContains(ir, "ptrtoint ptr @klang_ctx_entry to i64");
+    try expectContains(ir, "ptrtoint ptr @__klang.coro.tramp.0 to i64");
+    try std.testing.expect(std.mem.indexOf(u8, ir, "@swapcontext") == null);
+
+    try expectBuildError(arena, &tmp,
+        \\fn main() void {
+        \\    const r = std.coroutine.start(1, .{ 1 })
+        \\}
+        \\
+    , "'std.coroutine.start' requires a function value as first argument, found 'i64'");
+}
+
 test "e2e: coroutine multi-instance and nested resume" {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
