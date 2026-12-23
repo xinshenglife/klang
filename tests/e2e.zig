@@ -11200,39 +11200,37 @@ test "tutorial document covers runoob-style klang chapters" {
         try std.testing.expect(std.mem.indexOf(u8, tutorial, heading) != null);
     }
 
-    const anchors = [_][]const u8{
-        "<a id=\"ch1\"></a>",
-        "<a id=\"ch2\"></a>",
-        "<a id=\"ch3\"></a>",
-        "<a id=\"ch4\"></a>",
-        "<a id=\"ch5\"></a>",
-        "<a id=\"ch6\"></a>",
-        "<a id=\"ch7\"></a>",
-        "<a id=\"ch8\"></a>",
-        "<a id=\"ch9\"></a>",
-        "<a id=\"ch10\"></a>",
-        "<a id=\"ch11\"></a>",
-        "<a id=\"ch12\"></a>",
-        "<a id=\"ch13\"></a>",
-        "<a id=\"ch14\"></a>",
-        "<a id=\"ch15\"></a>",
-        "<a id=\"ch16\"></a>",
-        "<a id=\"ch17\"></a>",
-        "<a id=\"ch18\"></a>",
-        "<a id=\"ch19\"></a>",
-        "<a id=\"ch20\"></a>",
-        "<a id=\"ch21\"></a>",
-        "<a id=\"ch22\"></a>",
-        "<a id=\"ch23\"></a>",
-        "<a id=\"ch24\"></a>",
-        "<a id=\"ch25\"></a>",
+    const nav_links = [_][]const u8{
+        "[klang 简介](#1-klang-简介)",
+        "[安装与第一个程序](#2-安装与第一个程序)",
+        "[klang 基础语法](#3-klang-基础语法)",
+        "[klang 变量与常量](#4-klang-变量与常量)",
+        "[klang 数据类型](#5-klang-数据类型)",
+        "[klang 运算符](#6-klang-运算符)",
+        "[klang 条件语句](#7-klang-条件语句)",
+        "[klang 循环](#8-klang-循环)",
+        "[klang 函数](#9-klang-函数)",
+        "[klang 结构体](#10-klang-结构体)",
+        "[klang 数组、切片与字符串](#11-klang-数组切片与字符串)",
+        "[klang 指针](#12-klang-指针)",
+        "[klang 错误处理](#13-klang-错误处理)",
+        "[klang 接口与泛型](#14-klang-接口与泛型)",
+        "[klang comptime 编译期计算](#15-klang-comptime-编译期计算)",
+        "[klang 内存与分配器](#16-klang-内存与分配器)",
+        "[klang 类型转换](#17-klang-类型转换)",
+        "[klang 标准库常用模块](#18-klang-标准库常用模块)",
+        "[klang 并发](#19-klang-并发)",
+        "[klang 模块与包](#20-klang-模块与包)",
+        "[klang 构建与工具链](#21-klang-构建与工具链)",
+        "[新手常见错误清单](#22-新手常见错误清单)",
+        "[klang 与 Go 的对比](#23-klang-与-go-的对比)",
+        "[练习与下一步](#24-练习与下一步)",
+        "[附录：规范与实现状态](#25-附录规范与实现状态)",
     };
-    for (anchors) |anchor| {
-        try std.testing.expect(std.mem.indexOf(u8, tutorial, anchor) != null);
+    for (nav_links) |link| {
+        try std.testing.expect(std.mem.indexOf(u8, tutorial, link) != null);
     }
-    try std.testing.expect(std.mem.indexOf(u8, tutorial, "[klang 简介](#ch1)") != null);
-    try std.testing.expect(std.mem.indexOf(u8, tutorial, "[klang 结构体](#ch10)") != null);
-    try std.testing.expect(std.mem.indexOf(u8, tutorial, "[附录：规范与实现状态](#ch25)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, tutorial, "<a id=") == null);
     try std.testing.expect(std.mem.indexOf(u8, tutorial, "klang-beginner-guide.md") == null);
 
     const struct_sections = [_][]const u8{
