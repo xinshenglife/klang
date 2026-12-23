@@ -274,7 +274,14 @@ pub fn format(allocator: std.mem.Allocator, source: []const u8) error{OutOfMemor
                     if (prev_line != 0 and tok.line > prev_line + 1) {
                         try buf.append(allocator, '\n');
                     }
-                    try appendIndent(allocator, &buf, depth);
+                    var indent_level = depth;
+                    if (prev) |pk| {
+                        if (tok.line > prev_line and isWrapBreakToken(pk)) {
+                            const source_level: usize = (tok.col - 1) / 4;
+                            if (source_level > indent_level) indent_level = source_level;
+                        }
+                    }
+                    try appendIndent(allocator, &buf, indent_level);
                     at_line_start = false;
                 } else if (needsSpace(prev, tok.kind, prev_unary)) {
                     try buf.append(allocator, ' ');
@@ -297,7 +304,152 @@ pub fn format(allocator: std.mem.Allocator, source: []const u8) error{OutOfMemor
     }
     try buf.append(allocator, '\n');
 
-    return .{ .formatted = try buf.toOwnedSlice(allocator) };
+    const wrapped = try wrapLongLines(allocator, buf.items);
+    return .{ .formatted = wrapped };
+}
+
+fn isWrapBreakToken(kind: lexer.TokenKind) bool {
+    return switch (kind) {
+        .comma, .plus, .minus, .star, .slash, .percent, .eq_eq, .not_eq, .lt, .le, .gt, .ge, .amp_amp, .pipe_pipe, .amp, .pipe, .shl, .shr => true,
+        else => false,
+    };
+}
+
+const WrapCandidate = struct {
+    pos: usize,
+    top_level: bool,
+};
+
+fn scanWrapCandidates(allocator: std.mem.Allocator, line: []const u8) ![]WrapCandidate {
+    var list: std.ArrayList(WrapCandidate) = .empty;
+    if (std.mem.indexOf(u8, line, "//") != null) return list.toOwnedSlice(allocator);
+    var depth: i32 = 0;
+    var i: usize = 0;
+    var in_string = false;
+    while (i < line.len) {
+        const c = line[i];
+        if (in_string) {
+            if (c == '\\') {
+                i += 2;
+                continue;
+            }
+            if (c == '"') in_string = false;
+            i += 1;
+            continue;
+        }
+        if (c == '"') {
+            in_string = true;
+            i += 1;
+            continue;
+        }
+        if (c == '(' or c == '[' or c == '{') {
+            depth += 1;
+            i += 1;
+            continue;
+        }
+        if (c == ')' or c == ']' or c == '}') {
+            if (depth > 0) depth -= 1;
+            i += 1;
+            continue;
+        }
+        if (c == ',') {
+            const pos = i + 1;
+            if (pos < line.len and std.mem.trim(u8, line[pos..], " \t").len > 0) {
+                try list.append(allocator, .{ .pos = pos, .top_level = depth == 0 });
+            }
+            i += 1;
+            continue;
+        }
+        var op_len: usize = 0;
+        const rest = line[i..];
+        if (std.mem.startsWith(u8, rest, "==") or std.mem.startsWith(u8, rest, "!=") or
+            std.mem.startsWith(u8, rest, "<=") or std.mem.startsWith(u8, rest, ">=") or
+            std.mem.startsWith(u8, rest, "&&") or std.mem.startsWith(u8, rest, "||") or
+            std.mem.startsWith(u8, rest, "<<") or std.mem.startsWith(u8, rest, ">>"))
+        {
+            op_len = 2;
+        } else if (c == '+' or c == '-' or c == '*' or c == '/' or c == '%' or c == '<' or c == '>' or c == '&' or c == '|') {
+            op_len = 1;
+        }
+        if (op_len > 0) {
+            const left_space = i > 0 and line[i - 1] == ' ';
+            const after_idx = i + op_len;
+            const right_space = after_idx < line.len and line[after_idx] == ' ';
+            if (left_space and right_space and after_idx < line.len) {
+                const pos = after_idx;
+                if (std.mem.trim(u8, line[pos..], " \t").len > 0) {
+                    try list.append(allocator, .{ .pos = pos, .top_level = depth == 0 });
+                }
+            }
+            i += op_len;
+            continue;
+        }
+        i += 1;
+    }
+    return list.toOwnedSlice(allocator);
+}
+
+fn chooseWrapCandidate(candidates: []const WrapCandidate, line_len: usize) ?usize {
+    var best_top_under: ?usize = null;
+    var best_any_under: ?usize = null;
+    var first_over_top: ?usize = null;
+    var first_over_any: ?usize = null;
+    for (candidates) |cand| {
+        if (cand.pos >= line_len) continue;
+        if (cand.pos <= 100) {
+            if (cand.top_level) {
+                if (best_top_under == null or cand.pos > best_top_under.?) best_top_under = cand.pos;
+            }
+            if (best_any_under == null or cand.pos > best_any_under.?) best_any_under = cand.pos;
+        } else if (cand.pos > 100) {
+            if (cand.top_level) {
+                if (first_over_top == null or cand.pos < first_over_top.?) first_over_top = cand.pos;
+            }
+            if (first_over_any == null or cand.pos < first_over_any.?) first_over_any = cand.pos;
+        }
+    }
+    if (best_top_under) |p| return p;
+    if (best_any_under) |p| return p;
+    if (first_over_top) |p| return p;
+    return first_over_any;
+}
+
+fn wrapLongLines(allocator: std.mem.Allocator, text: []const u8) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    var start: usize = 0;
+    while (start < text.len) {
+        const nl = std.mem.indexOfScalarPos(u8, text, start, '\n');
+        const raw_line = if (nl) |idx| text[start..idx] else text[start..];
+        const line_end = if (nl) |idx| idx + 1 else text.len;
+        if (raw_line.len > 0) {
+            const trimmed = std.mem.trimStart(u8, raw_line, " ");
+            if (!std.mem.startsWith(u8, trimmed, "from ") and raw_line.len > 100) {
+                const lead = raw_line.len - trimmed.len;
+                const cont_indent = lead + 4;
+                var current: []const u8 = raw_line;
+                while (current.len > 100) {
+                    const candidates = try scanWrapCandidates(allocator, current);
+                    const pos = chooseWrapCandidate(candidates, current.len) orelse break;
+                    const left = std.mem.trimEnd(u8, current[0..pos], " \t");
+                    const rest = std.mem.trimStart(u8, current[pos..], " \t");
+                    if (rest.len == 0 or left.len == 0) break;
+                    try out.appendSlice(allocator, left);
+                    try out.append(allocator, '\n');
+                    const next = try allocator.alloc(u8, cont_indent + rest.len);
+                    @memset(next[0..cont_indent], ' ');
+                    @memcpy(next[cont_indent..], rest);
+                    current = next;
+                }
+                try out.appendSlice(allocator, current);
+            } else {
+                try out.appendSlice(allocator, raw_line);
+            }
+        }
+        if (line_end > raw_line.len + start) try out.append(allocator, '\n');
+        start = line_end;
+    }
+    return out.toOwnedSlice(allocator);
 }
 
 fn splitLines(allocator: std.mem.Allocator, source: []const u8, out: *std.ArrayList([]const u8)) !void {
@@ -691,6 +843,38 @@ test "format float literals idempotent" {
                 .diagnostic => return error.TestUnexpectedResult,
             }
         },
+        .diagnostic => return error.TestUnexpectedResult,
+    }
+}
+
+test "format wraps lines to 100 columns idempotently" {
+    const allocator = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const long_line =
+        \\fn main() void {
+        \\    std.io.println(compute(alpha, beta, gamma, delta, epsilon, zeta, eta, theta, iota, kappa, lambda, mu))
+        \\}
+        \\
+    ;
+    const res = try format(a, long_line);
+    const out = switch (res) {
+        .formatted => |o| o,
+        .diagnostic => return error.TestUnexpectedResult,
+    };
+    try std.testing.expect(out.len > long_line.len);
+    try std.testing.expect(std.mem.indexOf(u8, out, "\n        ") != null);
+    var lines = std.mem.splitScalar(u8, out, '\n');
+    while (lines.next()) |line| {
+        if (std.mem.startsWith(u8, std.mem.trimStart(u8, line, " "), "std.io.println")) {
+            try std.testing.expect(line.len <= 100);
+        }
+    }
+    const again = try format(a, out);
+    switch (again) {
+        .formatted => |o| try std.testing.expectEqualStrings(out, o),
         .diagnostic => return error.TestUnexpectedResult,
     }
 }

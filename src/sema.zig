@@ -407,6 +407,14 @@ fn isPrintableValue(t: Type) bool {
             }
             break :blk true;
         },
+        .union_t => |u| blk: {
+            for (u.fields) |f| {
+                if (f.ty) |ft| {
+                    if (!isPrintableValue(ft.*)) break :blk false;
+                }
+            }
+            break :blk true;
+        },
         .enum_t => true,
         else => false,
     };
@@ -519,6 +527,7 @@ pub const CallTarget = union(enum) {
     iter_position: struct { iter_ty: Type },
     iter_last: struct { iter_ty: Type },
     iter_nth: struct { iter_ty: Type },
+    iter_to_slice,
     build_standard_target,
     build_add_executable,
     build_install_artifact,
@@ -6655,7 +6664,8 @@ pub const Sema = struct {
                 if (std.mem.eql(u8, name, "position")) return self.checkIterFindPosition(expr, args, "position", false);
                 if (std.mem.eql(u8, name, "last")) return self.checkIterLast(expr, args);
                 if (std.mem.eql(u8, name, "nth")) return self.checkIterNth(expr, args);
-                return self.fail(expr.loc, "std.iter has no method '{s}' (supported: zip, enumerate, filter, map, take, skip, fold, any, all, count, find, position, last, nth)", .{name});
+                if (std.mem.eql(u8, name, "toSlice")) return self.checkIterToSlice(expr, args);
+                return self.fail(expr.loc, "std.iter has no method '{s}' (supported: zip, enumerate, filter, map, take, skip, fold, any, all, count, find, position, last, nth, toSlice)", .{name});
             }
             if (rf.base.kind == .ident and std.mem.eql(u8, rf.base.kind.ident, "std") and std.mem.eql(u8, rf.name, "testing")) {
                 return self.checkTestingStatic(expr, name, args);
@@ -6765,7 +6775,7 @@ pub const Sema = struct {
                     const t = try self.checkExpr(args[0], null);
                     switch (t) {
                         .str, .bool_t, .int, .error_set, .float, .pointer, .interface_t, .func_t, .allocator, .enum_t => {},
-                        .slice, .array, .optional_t, .result_t, .struct_t => {
+                        .slice, .array, .optional_t, .result_t, .struct_t, .union_t => {
                             if (!isPrintableValue(t)) {
                                 const d = try self.typeDesc(t);
                                 return self.fail(args[0].loc, "'{s}' does not support type '{s}'", .{ api, d });
@@ -6893,6 +6903,9 @@ pub const Sema = struct {
         }
 
         const recv_ty = try self.checkExpr(receiver, null);
+        const is_build_recv = (recv_ty == .struct_t and std.mem.eql(u8, recv_ty.struct_t.name, "__klang.build")) or
+            (recv_ty == .pointer and recv_ty.pointer.elem.* == .struct_t and std.mem.eql(u8, recv_ty.pointer.elem.struct_t.name, "__klang.build"));
+        if (is_build_recv) return self.checkBuildMethod(expr, name, args);
         if (recv_ty == .pointer and !recv_ty.pointer.is_const and recv_ty.pointer.elem.* == .struct_t and std.mem.eql(u8, recv_ty.pointer.elem.*.struct_t.name, "std.testing.T")) {
             return self.checkTestingTMethod(expr, name, args);
         }
@@ -8995,6 +9008,54 @@ pub const Sema = struct {
         const iter_ty = try self.makeIterType(.source, sa, null, null, sa.info.elem.*);
         try self.checked.call_targets.put(self.allocator, expr, .{ .iter_nth = .{ .iter_ty = iter_ty } });
         return try self.makeOptionalOf(sa.info.elem.*);
+    }
+
+    fn checkIterToSlice(self: *Sema, expr: *const ast.Expr, args: []const *ast.Expr) error{ Semantic, OutOfMemory }!Type {
+        if (args.len != 2) {
+            return self.fail(expr.loc, "std.iter.toSlice requires an allocator argument", .{});
+        }
+        const alloc_ty = try self.checkExpr(args[0], null);
+        if (alloc_ty != .allocator) {
+            return self.fail(args[0].loc, "std.iter.toSlice requires an allocator argument", .{});
+        }
+        const iter_ty = try self.checkExpr(args[1], null);
+        const info = if (iter_ty == .struct_t) self.iter_types.get(iter_ty.struct_t) else null;
+        const ii = info orelse {
+            return self.fail(args[1].loc, "'std.iter.toSlice' expects a std.iter.iterator as second argument", .{});
+        };
+        try self.checked.call_targets.put(self.allocator, expr, .iter_to_slice);
+        return try self.makeAllocResult(ii.elem.*);
+    }
+
+    fn checkBuildMethod(self: *Sema, expr: *const ast.Expr, name: []const u8, args: []const *ast.Expr) error{ Semantic, OutOfMemory }!Type {
+        if (std.mem.eql(u8, name, "standardTargetOptions")) {
+            if (args.len != 1) return self.fail(expr.loc, "'std.Build.standardTargetOptions' expects 1 argument, found {d}", .{args.len});
+            const options_ty = try self.getBuildOptionsType();
+            _ = try self.checkExprWith(args[0], options_ty);
+            try self.checked.call_targets.put(self.allocator, expr, .build_standard_target);
+            return try self.getBuildTargetType();
+        }
+        if (std.mem.eql(u8, name, "addExecutable")) {
+            if (args.len != 1) return self.fail(expr.loc, "'std.Build.addExecutable' expects 1 argument, found {d}", .{args.len});
+            const artifact_ty = try self.getBuildArtifactType();
+            _ = try self.checkExprWith(args[0], artifact_ty);
+            try self.checked.call_targets.put(self.allocator, expr, .build_add_executable);
+            return artifact_ty;
+        }
+        if (std.mem.eql(u8, name, "installArtifact")) {
+            if (args.len != 1) return self.fail(expr.loc, "'std.Build.installArtifact' expects 1 argument, found {d}", .{args.len});
+            const artifact_ty = try self.getBuildArtifactType();
+            _ = try self.checkExprWith(args[0], artifact_ty);
+            try self.checked.call_targets.put(self.allocator, expr, .build_install_artifact);
+            return .void;
+        }
+        if (std.mem.eql(u8, name, "linkLib")) {
+            if (args.len != 1) return self.fail(expr.loc, "'std.Build.linkLib' expects 1 argument, found {d}", .{args.len});
+            _ = try self.checkExprWith(args[0], .str);
+            try self.checked.call_targets.put(self.allocator, expr, .build_link_lib);
+            return .void;
+        }
+        return self.fail(expr.loc, "'std.Build' has no method '{s}' (supported: standardTargetOptions, addExecutable, installArtifact, linkLib)", .{name});
     }
 
     fn checkAllocatorDupe(self: *Sema, expr: *const ast.Expr, args: []const *ast.Expr) error{ Semantic, OutOfMemory }!Type {

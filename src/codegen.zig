@@ -5553,7 +5553,7 @@ const Gen = struct {
                 return .{ .repr = out, .ty = result_ty };
             },
             .inline_asm => return self.genCall(expr, "", args),
-            .build_standard_target, .build_add_executable, .build_install_artifact, .build_link_lib => unreachable,
+            .build_standard_target, .build_add_executable, .build_install_artifact, .build_link_lib => return self.genBuildCall(expr, target, args),
             .array_list_unmanaged_init, .array_list_unmanaged_append, .array_list_unmanaged_append_slice, .array_list_unmanaged_deinit, .array_list_unmanaged_to_owned, .array_list_unmanaged_insert, .array_list_unmanaged_ordered_remove, .array_list_unmanaged_swap_remove, .array_list_unmanaged_ensure_total, .array_list_unmanaged_ensure_unused, .array_list_unmanaged_resize, .array_list_unmanaged_shrink => unreachable,
             .optional_is_some, .optional_is_none => {
                 const opt_val = try self.genExpr(args[0]);
@@ -6236,6 +6236,137 @@ const Gen = struct {
                 self.startBlock(exit_l);
                 const out = try self.newTemp();
                 try self.emit("  {s} = load {s}, ptr {s}\n", .{ out, rlt, res_ptr });
+                return .{ .repr = out, .ty = result_ty };
+            },
+            .iter_to_slice => {
+                const iter_ty = self.checked.exprType(args[1]);
+                const si = iter_ty.struct_t;
+                const info = self.checked.iter_infos.get(si).?;
+                const elem_lt = try self.payloadType(info.elem.*);
+                const size_align = try self.typeSizeAlign(info.elem.*);
+                const elem_size: i64 = if (size_align.size == 0) 1 else @intCast(size_align.size);
+                const alloc_val = try self.genExpr(args[0]);
+                const iter_lt = try self.llvmTypeAlloc(iter_ty);
+                const state_ptr = switch (args[1].kind) {
+                    .ident, .field, .index => (try self.genAddr(args[1])).ptr,
+                    else => blk: {
+                        const v = try self.genExpr(args[1]);
+                        const slot = try self.newAlloca(iter_lt);
+                        try self.emit("  store {s} {s}, ptr {s}\n", .{ iter_lt, v.repr, slot });
+                        break :blk slot;
+                    },
+                };
+                const result_ty = self.checked.exprType(expr);
+                const rlt = try self.llvmTypeAlloc(result_ty);
+                const res_ptr = try self.newAlloca(rlt);
+                try self.emit("  store {s} zeroinitializer, ptr {s}\n", .{ rlt, res_ptr });
+                const buf_ptr = try self.newAlloca("ptr");
+                const old_ptr = try self.newAlloca("ptr");
+                const raw_ptr = try self.newAlloca("ptr");
+                const len_ptr = try self.newAlloca("i64");
+                const cap_ptr = try self.newAlloca("i64");
+                try self.emit("  store ptr null, ptr {s}\n  store i64 0, ptr {s}\n  store i64 0, ptr {s}\n", .{ buf_ptr, len_ptr, cap_ptr });
+                const cond_l = try self.newLabel();
+                const have_l = try self.newLabel();
+                const none_l = try self.newLabel();
+                const grow_l = try self.newLabel();
+                const alloc_l = try self.newLabel();
+                const realloc_l = try self.newLabel();
+                const realloc_ok_l = try self.newLabel();
+                const grow_merge_l = try self.newLabel();
+                const grow_ok_l = try self.newLabel();
+                const store_l = try self.newLabel();
+                const fail_l = try self.newLabel();
+                const free_l = try self.newLabel();
+                const fail_done_l = try self.newLabel();
+                const done_l = try self.newLabel();
+                try self.emit("  br label %{s}\n", .{cond_l});
+                self.startBlock(cond_l);
+                const opt = try self.emitIterNextAt(state_ptr, iter_ty, info);
+                const opt_lt = try self.llvmTypeAlloc(opt.ty);
+                const tag = try self.newTemp();
+                try self.emit("  {s} = extractvalue {s} {s}, 0\n", .{ tag, opt_lt, opt.repr });
+                const val = try self.newTemp();
+                try self.emit("  {s} = extractvalue {s} {s}, 1\n", .{ val, opt_lt, opt.repr });
+                const some = try self.newTemp();
+                try self.emit("  {s} = icmp eq i8 {s}, 1\n  br i1 {s}, label %{s}, label %{s}\n", .{ some, tag, some, have_l, none_l });
+                self.startBlock(have_l);
+                const len_v = try self.newTemp();
+                const cap_v = try self.newTemp();
+                try self.emit("  {s} = load i64, ptr {s}\n  {s} = load i64, ptr {s}\n", .{ len_v, len_ptr, cap_v, cap_ptr });
+                const need_grow = try self.newTemp();
+                try self.emit("  {s} = icmp eq i64 {s}, {s}\n  br i1 {s}, label %{s}, label %{s}\n", .{ need_grow, len_v, cap_v, need_grow, grow_l, store_l });
+                self.startBlock(grow_l);
+                const cap_cur = try self.newTemp();
+                try self.emit("  {s} = load i64, ptr {s}\n", .{ cap_cur, cap_ptr });
+                const zero_cap = try self.newTemp();
+                const dbl_cap = try self.newTemp();
+                const new_cap = try self.newTemp();
+                try self.emit("  {s} = icmp eq i64 {s}, 0\n  {s} = mul i64 {s}, 2\n  {s} = select i1 {s}, i64 4, i64 {s}\n", .{ zero_cap, cap_cur, dbl_cap, cap_cur, new_cap, zero_cap, dbl_cap });
+                const end_gep = try self.newTemp();
+                const bytes = try self.newTemp();
+                const zero_bytes = try self.newTemp();
+                const alloc_bytes = try self.newTemp();
+                try self.emit("  {s} = getelementptr {s}, ptr null, i64 {s}\n  {s} = ptrtoint ptr {s} to i64\n  {s} = icmp eq i64 {s}, 0\n  {s} = select i1 {s}, i64 1, i64 {s}\n", .{ end_gep, elem_lt, new_cap, bytes, end_gep, zero_bytes, bytes, alloc_bytes, zero_bytes, bytes });
+                const buf_v = try self.newTemp();
+                try self.emit("  {s} = load ptr, ptr {s}\n  store ptr {s}, ptr {s}\n", .{ buf_v, buf_ptr, buf_v, old_ptr });
+                const buf_null = try self.newTemp();
+                try self.emit("  {s} = icmp eq ptr {s}, null\n  br i1 {s}, label %{s}, label %{s}\n", .{ buf_null, buf_v, buf_null, alloc_l, realloc_l });
+                self.startBlock(alloc_l);
+                const raw_a = try self.emitAllocBytes(alloc_val.repr, alloc_bytes);
+                try self.emit("  store ptr {s}, ptr {s}\n  br label %{s}\n", .{ raw_a, raw_ptr, grow_merge_l });
+                self.startBlock(realloc_l);
+                const raw_r = try self.emitReallocBytes(alloc_val.repr, buf_v, alloc_bytes);
+                try self.emit("  store ptr {s}, ptr {s}\n", .{ raw_r, raw_ptr });
+                const re_ok = try self.newTemp();
+                try self.emit("  {s} = icmp ne ptr {s}, null\n  br i1 {s}, label %{s}, label %{s}\n", .{ re_ok, raw_r, re_ok, realloc_ok_l, grow_merge_l });
+                self.startBlock(realloc_ok_l);
+                try self.emit("  store ptr {s}, ptr {s}\n  br label %{s}\n", .{ raw_r, buf_ptr, grow_merge_l });
+                self.startBlock(grow_merge_l);
+                const raw_v = try self.newTemp();
+                try self.emit("  {s} = load ptr, ptr {s}\n", .{ raw_v, raw_ptr });
+                const raw_null = try self.newTemp();
+                try self.emit("  {s} = icmp eq ptr {s}, null\n  br i1 {s}, label %{s}, label %{s}\n", .{ raw_null, raw_v, raw_null, fail_l, grow_ok_l });
+                self.startBlock(grow_ok_l);
+                try self.emit("  store ptr {s}, ptr {s}\n  store i64 {s}, ptr {s}\n  br label %{s}\n", .{ raw_v, buf_ptr, new_cap, cap_ptr, store_l });
+                self.startBlock(fail_l);
+                const old_v = try self.newTemp();
+                try self.emit("  {s} = load ptr, ptr {s}\n", .{ old_v, old_ptr });
+                const old_null = try self.newTemp();
+                try self.emit("  {s} = icmp eq ptr {s}, null\n  br i1 {s}, label %{s}, label %{s}\n", .{ old_null, old_v, old_null, fail_done_l, free_l });
+                self.startBlock(free_l);
+                try self.emitFreePtr(alloc_val.repr, old_v);
+                try self.emit("  br label %{s}\n", .{fail_done_l});
+                self.startBlock(fail_done_l);
+                const e0 = try self.newTemp();
+                try self.emit("  {s} = insertvalue {s} zeroinitializer, i8 1, 0\n", .{ e0, rlt });
+                const err_id = self.checked.errorTagId("OutOfMemory") orelse 0;
+                const e1 = try self.newTemp();
+                try self.emit("  {s} = insertvalue {s} {s}, i32 {d}, 2\n  store {s} {s}, ptr {s}\n  br label %{s}\n", .{ e1, rlt, e0, err_id, rlt, e1, res_ptr, done_l });
+                self.startBlock(store_l);
+                const buf_s = try self.newTemp();
+                try self.emit("  {s} = load ptr, ptr {s}\n", .{ buf_s, buf_ptr });
+                const cur_len = try self.newTemp();
+                try self.emit("  {s} = load i64, ptr {s}\n", .{ cur_len, len_ptr });
+                const elem_ptr = try self.newTemp();
+                try self.emit("  {s} = getelementptr {s}, ptr {s}, i64 {s}\n", .{ elem_ptr, elem_lt, buf_s, cur_len });
+                try self.emit("  store {s} {s}, ptr {s}\n", .{ elem_lt, val, elem_ptr });
+                const next_len = try self.newTemp();
+                try self.emit("  {s} = add i64 {s}, 1\n  store i64 {s}, ptr {s}\n  br label %{s}\n", .{ next_len, cur_len, next_len, len_ptr, cond_l });
+                self.startBlock(none_l);
+                const final_buf = try self.newTemp();
+                const final_len = try self.newTemp();
+                try self.emit("  {s} = load ptr, ptr {s}\n  {s} = load i64, ptr {s}\n", .{ final_buf, buf_ptr, final_len, len_ptr });
+                const sl0 = try self.newTemp();
+                const sl1 = try self.newTemp();
+                try self.emit("  {s} = insertvalue %klang.slice zeroinitializer, ptr {s}, 0\n  {s} = insertvalue %klang.slice {s}, i64 {s}, 1\n", .{ sl0, final_buf, sl1, sl0, final_len });
+                const ok0 = try self.newTemp();
+                const ok1 = try self.newTemp();
+                try self.emit("  {s} = insertvalue {s} zeroinitializer, i8 0, 0\n  {s} = insertvalue {s} {s}, %klang.slice {s}, 1\n  store {s} {s}, ptr {s}\n  br label %{s}\n", .{ ok0, rlt, ok1, rlt, ok0, sl1, rlt, ok1, res_ptr, done_l });
+                self.startBlock(done_l);
+                const out = try self.newTemp();
+                try self.emit("  {s} = load {s}, ptr {s}\n", .{ out, rlt, res_ptr });
+                _ = elem_size;
                 return .{ .repr = out, .ty = result_ty };
             },
             .time_timestamp => {
@@ -9121,7 +9252,7 @@ const Gen = struct {
                 if (target == .builtin_println) {
                     try self.emitPrintln(val, ty);
                 } else switch (ty) {
-                    .optional_t, .result_t, .struct_t, .array, .pointer, .interface_t, .func_t, .allocator, .enum_t => try self.emitPrintValue(val, ty),
+                    .optional_t, .result_t, .struct_t, .union_t, .array, .pointer, .interface_t, .func_t, .allocator, .enum_t => try self.emitPrintValue(val, ty),
                     .slice => |sl| if (isU8Type(sl.elem.*)) try self.emitPrintScalar(val, ty, false) else try self.emitPrintValue(val, ty),
                     else => try self.emitPrintScalar(val, ty, false),
                 }
@@ -10460,7 +10591,7 @@ const Gen = struct {
 
     fn emitPrintln(self: *Gen, val: Val, ty: Type) !void {
         switch (ty) {
-            .optional_t, .result_t, .struct_t, .array, .pointer, .interface_t, .func_t, .allocator, .enum_t => {
+            .optional_t, .result_t, .struct_t, .union_t, .array, .pointer, .interface_t, .func_t, .allocator, .enum_t => {
                 try self.emitPrintValue(val, ty);
                 try self.emit("  call i32 @putchar(i32 10)\n", .{});
             },
@@ -10591,6 +10722,63 @@ const Gen = struct {
                     }
                     try self.emitPrintLiteral(" }");
                 }
+            },
+            .union_t => |ui| {
+                const lt = try self.llvmTypeAlloc(ty);
+                const slot = try self.newAlloca(lt);
+                try self.emit("  store {s} {s}, ptr {s}\n", .{ lt, val.repr, slot });
+                const uname = ui.display_name orelse ui.name;
+                if (!ui.is_tagged) {
+                    if (ui.fields.len == 0) {
+                        const text = try std.fmt.allocPrint(self.allocator, "{s}{{}}", .{uname});
+                        try self.emitPrintLiteral(text);
+                        return;
+                    }
+                    const f = ui.fields[0];
+                    const fty = f.ty orelse return;
+                    const flt = try self.llvmTypeAlloc(fty.*);
+                    const fv = try self.newTemp();
+                    try self.emit("  {s} = load {s}, ptr {s}\n", .{ fv, flt, slot });
+                    const prefix = try std.fmt.allocPrint(self.allocator, "{s}{{ .{s} = ", .{ uname, f.name });
+                    try self.emitPrintLiteral(prefix);
+                    try self.emitPrintValue(.{ .repr = fv, .ty = fty.* }, fty.*);
+                    try self.emitPrintLiteral(" }");
+                    return;
+                }
+                const tag_lt = try self.llvmTypeAlloc(.{ .int = ui.backing });
+                const tag_ptr = try self.newTemp();
+                try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i32 0\n", .{ tag_ptr, lt, slot });
+                const tag = try self.newTemp();
+                try self.emit("  {s} = load {s}, ptr {s}\n", .{ tag, tag_lt, tag_ptr });
+                const done_lbl = try self.newLabel();
+                for (ui.fields, 0..) |f, idx| {
+                    const cmp = try self.newTemp();
+                    try self.emit("  {s} = icmp eq {s} {s}, {d}\n", .{ cmp, tag_lt, tag, idx });
+                    const hit_lbl = try self.newLabel();
+                    const miss_lbl = try self.newLabel();
+                    try self.emit("  br i1 {s}, label %{s}, label %{s}\n", .{ cmp, hit_lbl, miss_lbl });
+                    self.startBlock(hit_lbl);
+                    if (f.ty) |fty| {
+                        const flt = try self.llvmTypeAlloc(fty.*);
+                        const fptr = try self.newTemp();
+                        try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i32 1\n", .{ fptr, lt, slot });
+                        const fv = try self.newTemp();
+                        try self.emit("  {s} = load {s}, ptr {s}\n", .{ fv, flt, fptr });
+                        const prefix = try std.fmt.allocPrint(self.allocator, "{s}{{ .{s} = ", .{ uname, f.name });
+                        try self.emitPrintLiteral(prefix);
+                        try self.emitPrintValue(.{ .repr = fv, .ty = fty.* }, fty.*);
+                        try self.emitPrintLiteral(" }");
+                    } else {
+                        const text = try std.fmt.allocPrint(self.allocator, "{s}{{ .{s} }}", .{ uname, f.name });
+                        try self.emitPrintLiteral(text);
+                    }
+                    try self.emit("  br label %{s}\n", .{done_lbl});
+                    self.startBlock(miss_lbl);
+                }
+                const fallback = try std.fmt.allocPrint(self.allocator, "{s}{{}}", .{uname});
+                try self.emitPrintLiteral(fallback);
+                try self.emit("  br label %{s}\n", .{done_lbl});
+                self.startBlock(done_lbl);
             },
             .array => |a| {
                 const lt = try self.llvmTypeAlloc(ty);
@@ -10879,6 +11067,77 @@ const Gen = struct {
                 }
             },
             .pointer, .interface_t, .func_t, .allocator => try self.emitPrintSpecial(val, ty, newline),
+            else => unreachable,
+        }
+    }
+
+    fn emitBuildLiteral(self: *Gen, text: []const u8) !void {
+        const gname = try self.emitCStrGlobal(text);
+        try self.emit("  call i32 (ptr, ...) @printf(ptr {s})\n", .{gname});
+    }
+
+    fn emitBuildStr(self: *Gen, str_repr: []const u8) !void {
+        const ptr = try self.newTemp();
+        const len = try self.newTemp();
+        try self.emit("  {s} = extractvalue %klang.str {s}, 0\n  {s} = extractvalue %klang.str {s}, 1\n", .{ ptr, str_repr, len, str_repr });
+        const len32 = try self.newTemp();
+        try self.emit("  {s} = trunc i64 {s} to i32\n", .{ len32, len });
+        const fmt = try self.ensurePrintfGlobalNoNl(.str);
+        try self.emit("  call i32 (ptr, ...) @printf(ptr {s}, i32 {s}, ptr {s})\n", .{ fmt, len32, ptr });
+    }
+
+    fn genBuildCall(self: *Gen, expr: *const ast.Expr, target: sema.CallTarget, args: []const *ast.Expr) !Val {
+        switch (target) {
+            .build_standard_target => {
+                const result_ty = self.checked.exprType(expr);
+                const target_lt = try self.llvmTypeAlloc(result_ty);
+                const p = try self.newTemp();
+                const len = try self.newTemp();
+                try self.emit("  {s} = load ptr, ptr @klang.build.target.ptr\n  {s} = load i64, ptr @klang.build.target.len\n", .{ p, len });
+                const s0 = try self.newTemp();
+                const s1 = try self.newTemp();
+                try self.emit("  {s} = insertvalue %klang.str zeroinitializer, ptr {s}, 0\n  {s} = insertvalue %klang.str {s}, i64 {s}, 1\n", .{ s0, p, s1, s0, len });
+                const t0 = try self.newTemp();
+                try self.emit("  {s} = insertvalue {s} zeroinitializer, %klang.str {s}, 0\n", .{ t0, target_lt, s1 });
+                return .{ .repr = t0, .ty = result_ty };
+            },
+            .build_add_executable => {
+                const opt_val = try self.genExpr(args[0]);
+                const opt_ty = self.checked.exprType(args[0]);
+                const opt_lt = try self.llvmTypeAlloc(opt_ty);
+                const name = try self.newTemp();
+                const root = try self.newTemp();
+                const target_v = try self.newTemp();
+                try self.emit("  {s} = extractvalue {s} {s}, 0\n  {s} = extractvalue {s} {s}, 1\n  {s} = extractvalue {s} {s}, 2\n", .{ name, opt_lt, opt_val.repr, root, opt_lt, opt_val.repr, target_v, opt_lt, opt_val.repr });
+                const triple = try self.newTemp();
+                try self.emit("  {s} = extractvalue %struct.__klang.build.target {s}, 0\n", .{ triple, target_v });
+                try self.emitBuildLiteral("@klang-build exe ");
+                try self.emitBuildStr(name);
+                try self.emitBuildLiteral(" ");
+                try self.emitBuildStr(root);
+                try self.emitBuildLiteral(" ");
+                try self.emitBuildStr(triple);
+                try self.emitBuildLiteral("\n");
+                return opt_val;
+            },
+            .build_install_artifact => {
+                const art_val = try self.genExpr(args[0]);
+                const art_ty = self.checked.exprType(args[0]);
+                const art_lt = try self.llvmTypeAlloc(art_ty);
+                const name = try self.newTemp();
+                try self.emit("  {s} = extractvalue {s} {s}, 0\n", .{ name, art_lt, art_val.repr });
+                try self.emitBuildLiteral("@klang-build install ");
+                try self.emitBuildStr(name);
+                try self.emitBuildLiteral("\n");
+                return .{ .repr = "", .ty = .void };
+            },
+            .build_link_lib => {
+                const path_val = try self.genExpr(args[0]);
+                try self.emitBuildLiteral("@klang-build link-lib ");
+                try self.emitBuildStr(path_val.repr);
+                try self.emitBuildLiteral("\n");
+                return .{ .repr = "", .ty = .void };
+            },
             else => unreachable,
         }
     }
@@ -11295,6 +11554,23 @@ pub fn emit(allocator: std.mem.Allocator, checked: *const sema.Checked, program:
     if (test_cfg.enabled) {
         try gen.genTestRunner(test_cfg);
     }
+    if (checked.build_script and !test_cfg.enabled) {
+        try gen.funcs.appendSlice(allocator,
+            \\define i32 @main(i32 %argc, ptr %argv) {
+            \\entry:
+            \\  %argp = getelementptr ptr, ptr %argv, i64 1
+            \\  %arg = load ptr, ptr %argp
+            \\  %arglen = call i64 @strlen(ptr %arg)
+            \\  store ptr %arg, ptr @klang.build.target.ptr
+            \\  store i64 %arglen, ptr @klang.build.target.len
+            \\  %kb = alloca i8, align 1
+            \\  call void @build(ptr null, ptr %kb)
+            \\  ret i32 0
+            \\}
+            \\
+            \\
+        );
+    }
     try gen.genThreadLocalInits();
 
     if (gen.uses_print_i128) {
@@ -11622,14 +11898,14 @@ pub fn emit(allocator: std.mem.Allocator, checked: *const sema.Checked, program:
     try out.print(allocator, "; Generated by klang 0.1.0-dev\nsource_filename = \"{s}\"\n\n", .{source_name});
     try out.appendSlice(allocator, "%klang.str = type { ptr, i64 }\n%klang.slice = type { ptr, i64 }\n\n");
     try out.appendSlice(allocator, gen.globals.items);
-    try out.appendSlice(allocator, "\ndeclare i32 @printf(ptr, ...)\ndeclare i32 @puts(ptr)\ndeclare i32 @putchar(i32)\ndeclare void @exit(i32)\ndeclare ptr @malloc(i64)\ndeclare ptr @realloc(ptr, i64)\ndeclare void @free(ptr)\ndeclare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)\ndeclare void @llvm.memmove.p0.p0.i64(ptr, ptr, i64, i1)\ndeclare void @llvm.dbg.declare(metadata, metadata, metadata)\ndeclare i64 @time(ptr)\ndeclare i32 @timespec_get(ptr, i32)\ndeclare i32 @memcmp(ptr, ptr, i64)\ndeclare i32 @fflush(ptr)\ndeclare void @abort()\n");
+    try out.appendSlice(allocator, "\ndeclare i32 @printf(ptr, ...)\ndeclare i64 @strlen(ptr)\ndeclare i32 @puts(ptr)\ndeclare i32 @putchar(i32)\ndeclare void @exit(i32)\ndeclare ptr @malloc(i64)\ndeclare ptr @realloc(ptr, i64)\ndeclare void @free(ptr)\ndeclare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)\ndeclare void @llvm.memmove.p0.p0.i64(ptr, ptr, i64, i1)\ndeclare void @llvm.dbg.declare(metadata, metadata, metadata)\ndeclare i64 @time(ptr)\ndeclare i32 @timespec_get(ptr, i32)\ndeclare i32 @memcmp(ptr, ptr, i64)\ndeclare i32 @fflush(ptr)\ndeclare void @abort()\n");
     try out.appendSlice(allocator, gen.extra_decls.items);
     if (gen.windows) {
         try out.appendSlice(allocator, "declare void @Sleep(i32)\ndeclare i32 @_dup2(i32, i32)\n");
     } else {
         try out.appendSlice(allocator, "declare i32 @usleep(i32)\ndeclare i32 @dup2(i32, i32)\n");
     }
-    try out.appendSlice(allocator, "@klang.coro.main = internal global ptr null\n@klang.coro.cur = internal global ptr null\n@klang.coro.yield_target = internal global ptr null\n");
+    try out.appendSlice(allocator, "@klang.coro.main = internal global ptr null\n@klang.coro.cur = internal global ptr null\n@klang.coro.yield_target = internal global ptr null\n@klang.build.target.ptr = internal global ptr null\n@klang.build.target.len = internal global i64 0\n");
     const uses_runtime = gen.uses_task_pool or gen.uses_async;
     const asm_backend: u8 = if (gen.coro_asm != 0) gen.coro_asm else if (uses_runtime) gen.runtime_asm else 0;
     if (!gen.windows and gen.coro_asm == 0) {

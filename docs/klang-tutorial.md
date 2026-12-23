@@ -1995,8 +1995,9 @@ klang is fun
 - `take(src, n)` / `skip(src, n)`
 - 归约：`fold`、`any`、`all`、`count`
 - 查找：`find`、`position`、`last`、`nth`
+- 物化：`toSlice(allocator, it)` 消费有限迭代器并返回 `Result([]T, AllocError)`，调用方负责 `allocator.free`；耗尽后迭代器再 `next()` 返回 `.none`，分配失败返回 `.OutOfMemory`
 
-> 实现中说明：当前编译器使用 `std.iter.iterator` 作为迭代器类型（规范未来收紧为 `std.iter.Iterator(T)` 并新增 `toSlice`）。组合子结果必须存入 `var` 变量后用 `while` 显式调用 `next()` 消费，不能直接用于 `for`。
+> 实现说明：当前编译器使用 `std.iter.iterator` 作为迭代器类型（规范未来收紧为 `std.iter.Iterator(T)`）；`toSlice(allocator, it)` 已实现。组合子结果必须存入 `var` 变量后用 `while` 显式调用 `next()` 消费，不能直接用于 `for`。
 
 #### 实例：std.iter 常用组合子
 
@@ -2255,7 +2256,7 @@ klang build -Dlto                           # 启用 LTO
 
 - 支持的目标架构：`x86_64`、`x86`、`aarch64`、`arm`、`riscv64`、`wasm32`；OS：`linux`、`windows`、`macos`、`freestanding`；ABI：`gnu`、`musl`、`none`、`msvc`。
 - 增量缓存位于 `.klang/out/<name>.cache`，输入没变就跳过重建。
-- `klang fmt` 缩进 4 空格、左花括号不换行、运算符两侧空格、无分号、格式化幂等；规范要求的 100 列折行还在实现中。
+- `klang fmt` 缩进 4 空格、左花括号不换行、运算符两侧空格、无分号、格式化幂等；支持最大行宽 100 列确定性折行（优先在顶层逗号或二元运算符后折行，续行额外缩进 4 空格，from-import 与不可切分 token 行允许超宽）。
 
 ### 命令行工具一览
 
@@ -2269,7 +2270,7 @@ klang build -Dlto                           # 启用 LTO
 | `klang get` | 校验本地缓存并重写锁文件 |
 | `klang get <module>@<version> [as <alias>]` | 拉取/校验指定版本并更新清单与锁文件；新模块首次不能直接带 `as`（报错并给出提示） |
 | `klang mod tidy` | 清理未使用 `require`、规范化清单、解析版本范围并刷新现有依赖缓存与锁文件；不会自动补齐源码中缺失的 `require`（用 `klang get` 添加） |
-| `klang mod download` | 预下载全部依赖（实现中：当前离线校验缓存） |
+| `klang mod download` | 预下载全部依赖（设置 `KLANG_REGISTRY` 时联网下载缺失依赖，未配置时校验本地缓存并更新 `klang.lock`） |
 | `klang doc [pkg]` | 无参数按 `file <相对路径>` 分组输出当前项目声明；带参数时匹配依赖完整逻辑名/模块别名（不接受最后一段简写）或同模块文件路径（如 `net/tcp`） |
 | `klang version` | 输出版本信息 |
 | `klang list` | 递归展开依赖树与 `as` 别名映射（逐层缩进；已展开 `module@version` 与循环去重，缓存缺失清单停止展开） |
@@ -2382,9 +2383,6 @@ klang fmt -d
 
 | 功能 | 当前状态 |
 |---|---|
-| `std.iter.Iterator(T)` 新消费模型 | 规范已定义，当前编译器使用 `std.iter.iterator` |
-| `build.klang` 的 `std.Build` API | 规范已定义，当前仍是旧 stdout 指令协议 |
-| `klang mod download` 联网预下载 | 实现中，当前离线校验缓存 |
-| `klang fmt` 100 列折行 | 实现中 |
+| `std.iter.Iterator(T)` 类型标注语法 | 规范已定义，当前编译器仍使用 `std.iter.iterator` 类型名；组合子消费限制与 `toSlice` 已实现 |
 
 > 本文与正式规范冲突时，以 [spec-v1.1.md](spec-v1.1.md) 为准。

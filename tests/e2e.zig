@@ -6698,11 +6698,12 @@ test "e2e: build.klang directives and extra executables" {
         \\
     );
     try writeNested(tmp.dir, "build.klang",
-        \\fn main() Result(struct {}, ProcessError) {
-        \\    std.io.println("name custom")
-        \\    std.io.println("optimize ReleaseFast")
-        \\    std.io.println("extra-exe tool tool.klang")
-        \\    return .{ .ok = .{} }
+        \\pub fn build(b: *std.Build) struct {} {
+        \\    const target: std.Build.Target = b.standardTargetOptions(.{})
+        \\    const app: std.Build.Artifact = b.addExecutable(.{ .name = "custom", .root_source_file = "main.klang", .target = target })
+        \\    const tool: std.Build.Artifact = b.addExecutable(.{ .name = "tool", .root_source_file = "tool.klang", .target = target })
+        \\    b.installArtifact(app)
+        \\    b.installArtifact(tool)
         \\}
         \\
     );
@@ -6725,50 +6726,147 @@ test "e2e: build.klang directives and extra executables" {
     try std.testing.expectEqualStrings("main\n", try normalizeNewlines(arena, run_res.stdout));
 
     try writeNested(tmp.dir, "build.klang",
+        \\pub fn build(b: *std.Build) struct {} {
+        \\    b.nope()
+        \\}
+        \\
+    );
+    try expectProjectBuildError(arena, &tmp, "'std.Build' has no method 'nope' (supported: standardTargetOptions, addExecutable, installArtifact, linkLib)");
+
+    try writeNested(tmp.dir, "build.klang",
         \\fn main() Result(struct {}, ProcessError) {
-        \\    std.io.println("bogus x")
         \\    return .{ .ok = .{} }
         \\}
         \\
     );
-    try expectProjectBuildError(arena, &tmp, "unknown build directive 'bogus'");
+    try expectProjectBuildError(arena, &tmp, "build.klang requires 'pub fn build(b: *std.Build) struct {}'");
 
     try writeNested(tmp.dir, "build.klang",
-        \\fn main() Result(struct {}, ProcessError) {
-        \\    std.io.println("optimize Fast")
-        \\    return .{ .ok = .{} }
+        \\pub fn build(b: *std.Build) struct {} {
+        \\    const target: std.Build.Target = b.standardTargetOptions(.{})
+        \\    const tool: std.Build.Artifact = b.addExecutable(.{ .name = "tool", .root_source_file = "missing.klang", .target = target })
+        \\    b.installArtifact(tool)
         \\}
         \\
     );
-    try expectProjectBuildError(arena, &tmp, "invalid optimize mode 'Fast'");
+    try expectProjectBuildError(arena, &tmp, "executable 'tool' root source file 'missing.klang' not found");
 
     try writeNested(tmp.dir, "build.klang",
-        \\fn main() Result(struct {}, ProcessError) {
-        \\    std.io.println("extra-exe tool missing.klang")
-        \\    return .{ .ok = .{} }
-        \\}
-        \\
-    );
-    try expectProjectBuildError(arena, &tmp, "extra-exe main file 'missing.klang' not found");
-
-    try writeNested(tmp.dir, "build.klang",
-        \\fn main() Result(struct {}, ProcessError) {
-        \\    std.io.println("name bad/name")
-        \\    return .{ .ok = .{} }
+        \\pub fn build(b: *std.Build) struct {} {
+        \\    const target: std.Build.Target = b.standardTargetOptions(.{})
+        \\    const app: std.Build.Artifact = b.addExecutable(.{ .name = "bad/name", .root_source_file = "main.klang", .target = target })
+        \\    b.installArtifact(app)
         \\}
         \\
     );
     try expectProjectBuildError(arena, &tmp, "invalid artifact name 'bad/name'");
 
     try writeNested(tmp.dir, "build.klang",
-        \\fn main() Result(struct {}, ProcessError) {
+        \\pub fn build(b: *std.Build) struct {} {
         \\    const x: i64 = nope
         \\    std.io.println(x)
-        \\    return .{ .ok = .{} }
         \\}
         \\
     );
     try expectProjectBuildError(arena, &tmp, "undefined identifier 'nope'");
+}
+
+test "e2e: build.klang uses std.Build api" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try writeNested(tmp.dir, "klang.mod", "module github.com/user1/build126\nversion v1.0.0\n");
+    try writeNested(tmp.dir, "main.klang",
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    std.io.println("app")
+        \\    return .{ .ok = .{} }
+        \\}
+        \\
+    );
+    try writeNested(tmp.dir, "build.klang",
+        \\pub fn build(b: *std.Build) struct {} {
+        \\    std.io.println("debug output")
+        \\    const target: std.Build.Target = b.standardTargetOptions(.{})
+        \\    const app: std.Build.Artifact = b.addExecutable(.{ .name = "hello", .root_source_file = "main.klang", .target = target })
+        \\    b.installArtifact(app)
+        \\}
+        \\
+    );
+    const res = try runKlang(arena, tmp.dir, &.{"build"});
+    defer gpa.free(res.stdout);
+    defer gpa.free(res.stderr);
+    try expectExit(res, 0);
+    try tmp.dir.access(io, ".klang/out/hello.ll", .{});
+    try tmp.dir.access(io, try exeRelNamed(arena, "hello"), .{});
+
+    const run_res = try runKlang(arena, tmp.dir, &.{"run"});
+    defer gpa.free(run_res.stdout);
+    defer gpa.free(run_res.stderr);
+    try expectExit(run_res, 0);
+    try std.testing.expectEqualStrings("app\n", try normalizeNewlines(arena, run_res.stdout));
+}
+
+test "e2e: reject invalid build.klang signature" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try writeNested(tmp.dir, "klang.mod", "module github.com/user1/badbuild\nversion v1.0.0\n");
+    try writeNested(tmp.dir, "main.klang",
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    return .{ .ok = .{} }
+        \\}
+        \\
+    );
+    try writeNested(tmp.dir, "build.klang",
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    return .{ .ok = .{} }
+        \\}
+        \\
+    );
+    try expectProjectBuildError(arena, &tmp, "build.klang requires 'pub fn build(b: *std.Build) struct {}'");
+}
+
+test "e2e: reject duplicate and uninstalled build artifacts" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try writeNested(tmp.dir, "klang.mod", "module github.com/user1/badartifact\nversion v1.0.0\n");
+    try writeNested(tmp.dir, "main.klang",
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    return .{ .ok = .{} }
+        \\}
+        \\
+    );
+    try writeNested(tmp.dir, "build.klang",
+        \\pub fn build(b: *std.Build) struct {} {
+        \\    const target: std.Build.Target = b.standardTargetOptions(.{})
+        \\    const a: std.Build.Artifact = b.addExecutable(.{ .name = "dup", .root_source_file = "main.klang", .target = target })
+        \\    const c: std.Build.Artifact = b.addExecutable(.{ .name = "dup", .root_source_file = "main.klang", .target = target })
+        \\    b.installArtifact(a)
+        \\    b.installArtifact(c)
+        \\}
+        \\
+    );
+    try expectProjectBuildError(arena, &tmp, "duplicate artifact name 'dup'");
+
+    try writeNested(tmp.dir, "build.klang",
+        \\pub fn build(b: *std.Build) struct {} {
+        \\    const target: std.Build.Target = b.standardTargetOptions(.{})
+        \\    const app: std.Build.Artifact = b.addExecutable(.{ .name = "tool", .root_source_file = "main.klang", .target = target })
+        \\    std.io.println(app.name)
+        \\}
+        \\
+    );
+    try expectProjectBuildError(arena, &tmp, "build.klang registered executables but did not call b.installArtifact");
 }
 
 test "e2e: extern functions, inline asm, and static library consumption" {
@@ -6827,9 +6925,8 @@ test "e2e: extern functions, inline asm, and static library consumption" {
     tmp.dir.deleteFile(io, "klang.lock") catch {};
     try writeNested(tmp.dir, "klang.mod", "module github.com/user1/app66\nversion v1.0.0\n");
     try writeNested(tmp.dir, "build.klang", try std.fmt.allocPrint(arena,
-        \\fn main() Result(struct {{}}, ProcessError) {{
-        \\    std.io.println("link-lib .klang/out/liba{s}")
-        \\    return .{{ .ok = .{{}} }}
+        \\pub fn build(b: *std.Build) struct {{}} {{
+        \\    b.linkLib(".klang/out/liba{s}")
         \\}}
         \\
     , .{lib_suffix}));
@@ -9692,6 +9789,150 @@ test "e2e: std.iter map take and skip" {
     try std.testing.expectEqualStrings("30\n1\n2\n3\n4\n5\n4\n8\n2\n3\n", try normalizeNewlines(arena, res.stdout));
 }
 
+test "e2e: std.iter.toSlice collects values and exhausts iterator" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    const allocator: std.mem.Allocator = std.heap.page_allocator
+        \\    var it: std.iter.iterator = std.iter.map(0..6, fn(x: i64) i64 { return x * 2 })
+        \\    const r: Result([]i64, AllocError) = std.iter.toSlice(allocator, it)
+        \\    switch (r) {
+        \\        .ok as arr => {
+        \\            std.io.println(arr.len)
+        \\            std.io.println(arr[0])
+        \\            std.io.println(arr[5])
+        \\            allocator.free(arr)
+        \\        },
+        \\        .err as e => std.io.println(e),
+        \\    }
+        \\    switch (it.next()) {
+        \\        .some => std.io.println("unexpected"),
+        \\        .none => std.io.println("none"),
+        \\    }
+        \\    return .{ .ok = .{} }
+        \\}
+        \\
+    ;
+    try writeProject(&tmp, src);
+    const res = try runKlang(arena, tmp.dir, &.{"run"});
+    defer gpa.free(res.stdout);
+    defer gpa.free(res.stderr);
+    try expectExit(res, 0);
+    try std.testing.expectEqualStrings("", res.stderr);
+    try std.testing.expectEqualStrings("6\n0\n10\nnone\n", try normalizeNewlines(arena, res.stdout));
+}
+
+test "e2e: reject invalid std.iter.toSlice arguments" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try expectBuildError(arena, &tmp,
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    var it: std.iter.iterator = std.iter.filter(0..3, fn(x: i64) bool { return true })
+        \\    const r: Result([]i64, AllocError) = std.iter.toSlice(it)
+        \\    return .{ .ok = .{} }
+        \\}
+        \\
+    , "std.iter.toSlice requires an allocator argument");
+
+    try expectBuildError(arena, &tmp,
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    var it: std.iter.iterator = std.iter.filter(0..3, fn(x: i64) bool { return true })
+        \\    const r: Result([]i64, AllocError) = std.iter.toSlice(42, it)
+        \\    return .{ .ok = .{} }
+        \\}
+        \\
+    , "std.iter.toSlice requires an allocator argument");
+
+    try expectBuildError(arena, &tmp,
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    const r: Result([]i64, AllocError) = std.iter.toSlice(std.heap.page_allocator, 42)
+        \\    return .{ .ok = .{} }
+        \\}
+        \\
+    , "'std.iter.toSlice' expects a std.iter.iterator as second argument");
+}
+
+test "e2e: println prints enum and union" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\const Color = enum { red, green = 5 }
+        \\const Num = union { i: i32, f: f64 }
+        \\const Shape = union(enum) { none, circle: f64, rect: i32 }
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    const c: Color = Color.green
+        \\    std.io.println(c)
+        \\    const n: Num = Num{ .i = 7 }
+        \\    std.io.println(n)
+        \\    const s1: Shape = Shape{ .none }
+        \\    const s2: Shape = Shape{ .circle = 1.5 }
+        \\    const s3: Shape = Shape{ .rect = 3 }
+        \\    std.io.println(s1)
+        \\    std.io.println(s2)
+        \\    std.io.println(s3)
+        \\    return .{ .ok = .{} }
+        \\}
+        \\
+    ;
+    try writeProject(&tmp, src);
+    const res = try runKlang(arena, tmp.dir, &.{"run"});
+    defer gpa.free(res.stdout);
+    defer gpa.free(res.stderr);
+    try expectExit(res, 0);
+    try std.testing.expectEqualStrings("", res.stderr);
+    try std.testing.expectEqualStrings(
+        "Color.green\nNum{ .i = 7 }\nShape{ .none }\nShape{ .circle = 1.500000 }\nShape{ .rect = 3 }\n",
+        try normalizeNewlines(arena, res.stdout),
+    );
+}
+
+test "e2e: fmt wraps long lines to 100 columns idempotently" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try writeNested(tmp.dir, "main.klang",
+        \\fn compute(a: i64, b: i64, c: i64, d: i64, e: i64) i64 {
+        \\    return a + b + c + d + e
+        \\}
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    std.io.println(compute(1111111111111111, 2222222222222222, 3333333333333333, 4444444444444444, 5555555555555555))
+        \\    return .{ .ok = .{} }
+        \\}
+        \\
+    );
+    const w = try runKlang(arena, tmp.dir, &.{ "fmt", "-w", "main.klang" });
+    defer gpa.free(w.stdout);
+    defer gpa.free(w.stderr);
+    try expectExit(w, 0);
+    const formatted = try tmp.dir.readFileAlloc(io, "main.klang", arena, .limited(1 << 20));
+    try std.testing.expect(std.mem.indexOf(u8, formatted, "\n        ") != null);
+    var lines = std.mem.splitScalar(u8, formatted, '\n');
+    while (lines.next()) |line| {
+        try std.testing.expect(line.len <= 100);
+    }
+    const d = try runKlang(arena, tmp.dir, &.{ "fmt", "-d", "main.klang" });
+    defer gpa.free(d.stdout);
+    defer gpa.free(d.stderr);
+    try expectExit(d, 0);
+    try std.testing.expectEqualStrings("", d.stdout);
+}
+
 test "e2e: comptime strings and value params" {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
@@ -10199,9 +10440,8 @@ test "e2e: C ABI structs extern function values and asm operands" {
     tmp.dir.deleteFile(io, "klang.lock") catch {};
     try writeNested(tmp.dir, "klang.mod", "module example.com/ptapp\nversion v1.0.0\n");
     try writeNested(tmp.dir, "build.klang", try std.fmt.allocPrint(arena,
-        \\fn main() Result(struct {{}}, ProcessError) {{
-        \\    std.io.println("link-lib .klang/out/ptlib{s}")
-        \\    return .{{ .ok = .{{}} }}
+        \\pub fn build(b: *std.Build) struct {{}} {{
+        \\    b.linkLib(".klang/out/ptlib{s}")
         \\}}
         \\
     , .{lib_suffix}));
@@ -10635,9 +10875,8 @@ test "e2e: internal klang function ABI across modules" {
     tmp.dir.deleteFile(io, "klang.lock") catch {};
     try writeNested(tmp.dir, "klang.mod", "module example.com/kapp74\nversion v1.0.0\n");
     try writeNested(tmp.dir, "build.klang", try std.fmt.allocPrint(arena,
-        \\fn main() Result(struct {{}}, ProcessError) {{
-        \\    std.io.println("link-lib .klang/out/klib74{s}")
-        \\    return .{{ .ok = .{{}} }}
+        \\pub fn build(b: *std.Build) struct {{}} {{
+        \\    b.linkLib(".klang/out/klib74{s}")
         \\}}
         \\
     , .{lib_suffix}));

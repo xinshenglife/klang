@@ -36,7 +36,7 @@
 | `for` 绑定类型 | 必须显式写出类型；`_` 推断禁止 | 与里程碑 113 一致 |
 | 隐式转换 | 仅允许 §2.8 白名单；其余禁止 | 取代“无隐式类型转换”的绝对措辞 |
 | `T.from` 示例 | 返回 `Result(T, CastError)` | 修正原规范示例类型错误 |
-| `build.klang` | 采用 `std.Build` 普通 klang 代码模型，废弃 stdout 指令协议 | 当前指令协议实现标记为实现中，后续替换 |
+| `build.klang` | 采用 `std.Build` 普通 klang 代码模型，废弃用户级 stdout 指令协议 | 已实现并通过 e2e 验收，见 R-BUILD-002 |
 | 任务与调度 | `std.task` 为 `std.runtime` 统一调度器上的栈式协程；`Task(T)` 为泛型句柄 | 已实现并通过 e2e 验收，见 R-TASK-001 / R-ASYNC-001 |
 | 多版本与依赖 | `klang.mod` 支持精确版本与语义化版本范围、`git/ref`；锁文件与签名校验为规范行为 | 补齐原规范缺失语法 |
 | 后端降级 | §21 改为具体 ABI 与目标矩阵；`thread_local` 定义为顶层存储限定符 | 消除“需要确定”等非规范措辞 |
@@ -1564,18 +1564,25 @@
   build_file = { build_item } ;
   build_fn   = "pub" "fn" "build" "(" "b" ":" "*" "std" "." "Build" ")" "struct" "{}" block ;
   ```
-- **静态语义**：`build.klang` 仅在需要多目标、C 互操作、代码生成、资源打包、自定义链接等复杂场景使用；存在时 `klang build` 优先执行其中的 `pub fn build(b: *std.Build) struct {}`（函数允许执行到末尾隐式返回 `.{}`）；`build.klang` 是普通 klang 代码，由工具链作为宿主程序编译运行，不纳入模块源文件，不引入新 DSL；本版本冻结的 `std.Build` API 表面为：`std.Build.Target`（目标描述类型）、`std.Build.Artifact`（构建产物句柄）、`b.standardTargetOptions(.{})` 返回遵循 `-Dtarget` 或宿主默认的 `std.Build.Target`、`b.addExecutable(.{ .name: []const u8, .root_source_file: []const u8, .target: std.Build.Target })` 返回 `std.Build.Artifact`、`b.installArtifact(artifact: std.Build.Artifact) struct {}` 将产物安装到 `.klang/out/`；`std.Build` 模块由编译器预置供 `build.klang` 导入使用；`build` 函数缺失、签名不符、未知方法/字段或运行失败报错；`build.klang` 编译运行失败或非零退出使构建失败；stdout 指令协议（`name`/`optimize`/`target`/`extra-exe`/`link-lib`）在规范中废弃，实现必须迁移到 `std.Build` 模型。
-- **动态语义**：`klang build` 将 `build.klang` 编译为宿主可执行程序并运行，运行期 `b` 指向构建上下文；`addExecutable` 注册产物描述；`installArtifact` 将对应产物加入安装步骤；运行结束后按注册表生成产物；若未调用任何构建 API，则按约定回退默认构建或报错不得静默成功。
-- **ABI/降级**：`std.Build` 与构建上下文由编译器提供宿主模块，通过编译器内部 C ABI/运行时辅助函数实现；生成的产物仍写入 `.klang/out/` 并遵守 R-BUILD-001 的缓存指纹规则。
+- **静态语义**：`build.klang` 仅在需要多目标、C 互操作、代码生成、资源打包、自定义链接等复杂场景使用；存在时 `klang build`/`klang run` 优先执行其中的 `pub fn build(b: *std.Build) struct {}`（函数允许执行到末尾隐式返回 `.{}`）；`build.klang` 是普通 klang 代码（变量声明遵守显式类型标注规则，如 `const target: std.Build.Target = b.standardTargetOptions(.{})`），由工具链作为宿主程序编译运行，不纳入模块源文件，不引入新 DSL；本版本冻结的 `std.Build` API 表面为：`std.Build.Target`（`triple: str` 目标描述类型）、`std.Build.Artifact`（`name`/`root_source_file`/`target` 构建产物句柄）、`b.standardTargetOptions(.{})` 返回遵循 `-Dtarget` 或宿主默认 target triple 的 `std.Build.Target`、`b.addExecutable(.{ .name: str, .root_source_file: str, .target: std.Build.Target })` 返回 `std.Build.Artifact`、`b.installArtifact(artifact: std.Build.Artifact) struct {}` 将产物安装到 `.klang/out/<name>.*`、`b.linkLib(path: str) struct {}` 追加一个 C 静态库链接路径（本版本 C 互操作扩展）；`std.Build` 模块由编译器预置供 `build.klang` 使用；`build` 函数缺失、签名不符、未知方法、非法产物名/重复产物名、安装未知产物、注册可执行产物却未调用 `installArtifact`、产物根源文件缺失或脚本运行失败均报错；`build.klang` 编译运行失败或非零退出使构建失败；旧用户级 stdout 指令协议（`name`/`optimize`/`target`/`extra-exe`/`link-lib`）在规范中废弃，编译器内部以受控 `@klang-build` 行在构建脚本与驱动之间传递注册结果，普通 stdout 调试输出被忽略。
+- **动态语义**：`klang build`/`klang run` 将 `build.klang` 编译为宿主可执行程序并以 `argv[1] = <target triple>`（CLI `-Dtarget` 或宿主默认目标）运行，运行期 `b` 指向构建上下文，`standardTargetOptions(.{})` 读取该 triple；`addExecutable` 注册产物描述；`installArtifact` 将对应产物加入安装步骤；`linkLib` 记录静态库路径并传给链接器；运行结束后按安装表逐个生成产物（其它可执行产物的根源文件及非 `main` 根时的 `main.klang` 不参与当前产物）；CLI `-Dtarget` 未指定且产物 target 非宿主 triple 时采用产物 target；若未调用任何构建 API，则按约定回退默认构建或报错不得静默成功；已注册可执行产物但未安装任何产物报错。
+- **ABI/降级**：`std.Build` 与构建上下文由编译器提供宿主模块（`__klang.build` 及目标/产物/选项结构体），构建脚本入口包装 `main(argc, argv)` 将 target triple 存入编译器内部全局后调用 `@build`；注册结果经内部 stdout `@klang-build` 行回传驱动解析；生成的产物仍写入 `.klang/out/` 并遵守 R-BUILD-001 的缓存指纹规则。
 - **诊断**：
   - `build.klang requires 'pub fn build(b: *std.Build) struct {}'`：缺少合法 build 函数。
-  - `unknown std.Build method '<name>'`：未知构建 API。
+  - `'std.Build' has no method '<name>' (supported: standardTargetOptions, addExecutable, installArtifact, linkLib)`：未知构建 API。
+  - `'std.Build.<method>' expects 1 argument, found <n>`：构建 API 实参数量不符。
+  - `build.klang: invalid artifact name '<name>'`：产物名非法（仅字母/数字/`_`/`-`）。
+  - `build.klang: duplicate artifact name '<name>'`：重复注册同名可执行产物。
+  - `build.klang: installArtifact called for unknown artifact '<name>'`：安装未注册产物。
+  - `build.klang registered executables but did not call b.installArtifact`：注册可执行产物但未安装任何产物。
+  - `build.klang: executable '<name>' root source file '<root>' not found`：产物根源文件缺失。
+  - `build.klang line <n>: 'linkLib' path must not contain spaces`：`linkLib` 路径含空白。
   - `build.klang failed with exit code <n>`：构建脚本失败。
 - **验收**：
-  - 正向：`e2e: build.klang uses std.Build api`（待新增，替换旧指令协议用例）。
-  - 负向：`e2e: reject invalid build.klang signature`（待新增）。
-- **实现**：`src/driver.zig`（当前实现为 stdout 指令协议，需替换为 `std.Build` 宿主模块）
-- **状态**：实现中
+  - 正向：`e2e: build.klang uses std.Build api`、`e2e: build.klang directives and extra executables`、`e2e: extern functions, inline asm, and static library consumption`、`e2e: C ABI structs extern function values and asm operands`。
+  - 负向：`e2e: reject invalid build.klang signature`、`e2e: reject duplicate and uninstalled build artifacts`（含未知方法、缺失根文件、非法产物名与未定义标识符断言）。
+- **实现**：`src/driver.zig`、`src/sema.zig`、`src/codegen.zig`
+- **状态**：冻结
 
 ### R-CLI-001 工具链命令契约
 
@@ -1597,10 +1604,10 @@
   - `test '<name>' not found`：`--run` 未匹配任何测试（退出码 1）。
   - `duplicate test name '<name>'`：跨项目重复测试名（附文件、行、列）。
 - **验收**：
-  - 正向：`e2e: vet doc list and version commands`、`e2e: doc command prints declarations`、`e2e: doc lists files and resolves dependencies only by full name or alias`、`e2e: list expands dependency tree with aliases and deduplicates cycles`、`e2e: get first require alias hint`、`e2e: mod tidy removes unused dependencies`。
+  - 正向：`e2e: vet doc list and version commands`、`e2e: doc command prints declarations`、`e2e: doc lists files and resolves dependencies only by full name or alias`、`e2e: list expands dependency tree with aliases and deduplicates cycles`、`e2e: get first require alias hint`、`e2e: mod tidy removes unused dependencies`、`e2e: list vet and mod download commands`、`e2e: registry downloads with semver ranges, signatures, and concurrency`。
   - 负向：`e2e: unknown command exits nonzero`（既有断言 `error: unknown command 'nope'`）。
-- **实现**：`src/main.zig`、`src/driver.zig`（`klang mod download` 联网预下载行为待补齐）
-- **状态**：实现中
+- **实现**：`src/main.zig`、`src/driver.zig`（`klang mod download` 复用依赖预取流程，配置 `KLANG_REGISTRY` 时联网下载缺失依赖并更新 `klang.lock`，未配置时校验本地缓存）
+- **状态**：冻结
 
 ### R-FMT-001 `klang fmt` 格式化规则
 
@@ -1613,10 +1620,10 @@
   - `format diff requires canonical form`：内部格式化失败。
   - `invalid from-import declaration; expected 'from <module> import <file> as <alias>'`：看似 from-import 但不完整/非法的行（缺 `as`/别名、路径内空白、非法路径段、文件别名 `self`/`from` 等）返回格式化诊断，不再按普通 token 排版。
 - **验收**：
-  - 正向：`format from-import lines idempotent`（既有单元测试，含 `as`/`import`/数字开头路径段）、`e2e: fmt subpackage imports idempotent and runnable`。
+  - 正向：`format from-import lines idempotent`（既有单元测试，含 `as`/`import`/数字开头路径段）、`format wraps lines to 100 columns idempotently`、`e2e: fmt wraps long lines to 100 columns idempotently`、`e2e: fmt subpackage imports idempotent and runnable`。
   - 负向：`e2e: fmt -d reports diff for unformatted file`（既有断言）、`e2e: fmt diagnoses malformed from-import lines`。
-- **实现**：`src/fmt.zig`（100 列折行待实现）
-- **状态**：实现中
+- **实现**：`src/fmt.zig`（100 列折行：格式化后处理扫描外层字符串/注释外的顶层与嵌套逗号/二元运算符候选，优先顶层且不超宽的靠后候选，续行缩进为原行前导空格 + 4 空格，跳过 from-import、注释与无法切分 token 的行，递归切分并保持幂等）
+- **状态**：冻结
 
 ### R-DIAG-001 诊断格式与退出码
 
@@ -1826,12 +1833,13 @@
 - **动态语义**：字符串经 `printf("%.*s\n")`（`print` 无换行）输出；`bool` 经 `puts`/`printf`；≤64 位整数经 `printf` 格式；`i128`/`u128` 经 IR 辅助 `@klang.print.i128`/`@klang.print.u128` 逐位输出；`f16`/`f32` 经 `fpext` 转 `double` 后按 `%.6f` 风格输出；`f128` 按 IEEE binary128 位级转换为十进制（极大/极小/特殊值回退 `double` `%.20f`）；错误集通过标签 ID 选择标签名输出；结构体/元组/枚举/联合/可选/结果递归打印；指针/函数值/接口打印十六进制地址；空结构体输出 `struct {}`；所有输出以 `\n` 结尾（`print` 除外）。
 - **ABI/降级**：`println`/`print` 降级为对 `printf`/`puts`/`putchar` 及 IR 打印辅助函数的调用；字符串输出保持原始字节（不截断 NUL，长度用 `%.*s`）；Windows 二进制模式保证 `\n` 不转为 `\r\n`。
 - **诊断**：
-  - `unsupported type for std.io printing`：打印不支持的类型。
+  - `'std.io.println' does not support type '<T>'` / `'std.io.print' does not support type '<T>'`：打印不支持的类型。
+  - `'std.io.println' cannot print a 'struct {}' value` / `'std.io.print' cannot print a 'struct {}' value`：直接打印空结构体值。
 - **验收**：
-  - 正向：`e2e: println formats primitives containers optionals results and aggregates`（既有断言）。
-  - 负向：`e2e: reject unsupported println type`（待新增）。
-- **实现**：`src/sema.zig`、`src/codegen.zig`（当前未支持 `enum`/`union`/`union(enum)` 打印）
-- **状态**：实现中
+  - 正向：`e2e: println formats primitives containers optionals results and aggregates`、`e2e: println prints enum and union`（`enum`、无标签 `union`、`union(enum)` 载荷/单元变体打印）。
+  - 负向：`e2e: println rejects empty struct composite`（既有断言）。
+- **实现**：`src/sema.zig`、`src/codegen.zig`（含 `enum`、`union` 与 `union(enum)` 打印）
+- **状态**：冻结
 
 ### R-STD-003 容器 `std.ArrayList` 与 `std.ArrayListUnmanaged`
 
@@ -1892,11 +1900,12 @@
   - `std.iter.map function must not return struct {}`：`map` 回调返回空结构体。
   - `std.iter.fold initial value cannot be struct {}`：`fold` 初始值非法。
   - `std.iter combinator requires builtin source or std.iter.Iterator`：源不是内建源或标准库迭代器。
-  - `std.iter.toSlice requires an allocator argument`：缺少分配器。
+  - `std.iter.toSlice requires an allocator argument`：缺少分配器或首参不是分配合约。
+  - `'std.iter.toSlice' expects a ... as second argument`：第二参数不是标准库迭代器（消息中说明期望的迭代器类型）。
 - **验收**：
-  - 正向：`e2e: std.iter while consumption and toSlice materialization`（待新增）。
-  - 负向：`e2e: reject for over std.iter iterator and custom protocol`（待新增）。
-- **实现**：`src/sema.zig`、`src/codegen.zig`（当前实现仍支持自定义 `iterate`/`next` 源及组合子结果直接 `for`，需改为仅内建源 + `while` 消费 + `toSlice`）
+  - 正向：`e2e: std.iter.toSlice collects values and exhausts iterator`、`e2e: std.iter map take and skip`、`e2e: run std.iter zip enumerate and filter`、`e2e: run std.iter with range and custom iterator sources`、`e2e: std.iter find position last and nth`。
+  - 负向：`e2e: reject invalid std.iter.toSlice arguments`、`e2e: reject for over custom type interface and std.iter iterator`。
+- **实现**：`src/sema.zig`、`src/codegen.zig`（`toSlice(allocator, it)` 已实现：原地消费迭代器、动态倍增缓冲区并经 allocator 扩容、成功后迭代器耗尽再 `next()` 返回 `.none`、分配失败释放旧缓冲并返回 `.OutOfMemory`；`for` 已拒绝 `std.iter` 迭代器与自定义协议源；当前类型标注仍沿用旧的 `std.iter` 迭代器类型名，尚未支持 `std.iter.Iterator(T)` 语法）
 - **状态**：实现中
 
 ### R-STD-007 内建类型名与类型标注校验
@@ -2017,12 +2026,7 @@
 
 | 规则 | 当前实现差异 | 后续动作 |
 |---|---|---|
-| R-BUILD-002 | `build.klang` 当前使用 stdout 指令协议（`name`/`optimize`/`target`/`extra-exe`/`link-lib`） | 提供 `std.Build` 宿主模块并替换指令协议 |
-| R-CLI-001 | `klang mod download` 当前仅离线校验缓存 | 支持配置 `KLANG_REGISTRY` 时联网预下载 |
-| R-FMT-001 | `klang fmt` 未实现 100 列确定性折行 | 实现折行规则并补 100 列用例 |
-| R-STD-006 | `std.iter` 当前返回可被 `for` 展开的迭代器并支持自定义协议源 | 改为 `std.iter.Iterator(T)` + `while` 显式 `next()` 消费，新增 `toSlice(allocator, it)` 物化，禁止 `for` 直接迭代 |
-| R-LEX-001 | 当前 `enum`/`union` 仍作为普通标识符而非保留字 | 词法器将 `enum`/`union` 识别为关键字并补充词法用例 |
-| R-TYPE-009～R-TYPE-011 | 当前未实现 `enum`、`union`、`union(enum)` 类型 | 按规则补齐词法/语法/语义/ABI 降级/打印/switch 穷尽/诊断与验收用例 |
+| R-STD-006 | 组合子与 `for` 限制、`toSlice(allocator, it)` 物化均已实现，但迭代器类型标注仍沿用旧的 `std.iter` 迭代器类型名，未支持规范的 `std.iter.Iterator(T)` 语法 | 支持 `std.iter.Iterator(T)` 泛型类型标注与按元素类型的初始化校验，并更新相关验收用例 |
 
 ### 15.2 验收总清单
 

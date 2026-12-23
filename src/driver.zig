@@ -34,6 +34,7 @@ pub const TestOptions = struct {
 
 pub const BuildOptions = struct {
     target: ?[]const u8 = null,
+    build_script: bool = false,
     optimize: OptimizeMode = .debug,
     optimize_explicit: bool = false,
     lto: bool = false,
@@ -272,8 +273,8 @@ fn targetPtrBits(resolved: ?ResolvedTarget) u8 {
     return @bitSizeOf(usize);
 }
 
-fn compileParsed(arena: std.mem.Allocator, stderr: *Io.Writer, parsed: *const ParsedModule, require_main: bool, lto: bool, windows: bool, ptr_bits: u8, restricted: bool, coro_asm: u8, runtime_asm: u8, test_opts: TestOptions) !?[]const u8 {
-    var s = sema.Sema{ .allocator = arena, .require_main = require_main, .test_mode = test_opts.enabled };
+fn compileParsed(arena: std.mem.Allocator, stderr: *Io.Writer, parsed: *const ParsedModule, require_main: bool, lto: bool, windows: bool, ptr_bits: u8, restricted: bool, coro_asm: u8, runtime_asm: u8, test_opts: TestOptions, build_script: bool) !?[]const u8 {
+    var s = sema.Sema{ .allocator = arena, .require_main = require_main, .test_mode = test_opts.enabled, .build_script = build_script };
     s.check(&parsed.program) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Semantic => {
@@ -498,7 +499,7 @@ fn compileAndLink(
     }
 
     const parsed = (try parseModule(arena, stderr, files, modules)) orelse return error.Reported;
-    const ir = (try compileParsed(arena, stderr, &parsed, !options.test_opts.enabled, options.lto, targetIsWindows(resolved_target), targetPtrBits(resolved_target), targetRestricted(resolved_target), targetCoroAsm(resolved_target), targetRuntimeAsm(resolved_target), options.test_opts)) orelse return error.Reported;
+    const ir = (try compileParsed(arena, stderr, &parsed, !options.test_opts.enabled, options.lto, targetIsWindows(resolved_target), targetPtrBits(resolved_target), targetRestricted(resolved_target), targetCoroAsm(resolved_target), targetRuntimeAsm(resolved_target), options.test_opts, options.build_script)) orelse return error.Reported;
 
     cwd_dir.createDirPath(io, out_dir) catch |err| {
         try stderr.print("error: cannot create output directory '{s}': {s}\n", .{ out_dir, @errorName(err) });
@@ -577,7 +578,7 @@ fn compileLibrary(
     if (try cacheHit(io, cwd_dir, arena, cache_rel, fingerprint, artifacts)) return;
 
     const parsed = (try parseModule(arena, stderr, files, modules)) orelse return error.Reported;
-    const ir = (try compileParsed(arena, stderr, &parsed, false, options.lto, targetIsWindows(resolved_target), targetPtrBits(resolved_target), targetRestricted(resolved_target), targetCoroAsm(resolved_target), targetRuntimeAsm(resolved_target), .{})) orelse return error.Reported;
+    const ir = (try compileParsed(arena, stderr, &parsed, false, options.lto, targetIsWindows(resolved_target), targetPtrBits(resolved_target), targetRestricted(resolved_target), targetCoroAsm(resolved_target), targetRuntimeAsm(resolved_target), .{}, false)) orelse return error.Reported;
 
     cwd_dir.createDirPath(io, out_dir) catch |err| {
         try stderr.print("error: cannot create output directory '{s}': {s}\n", .{ out_dir, @errorName(err) });
@@ -1277,16 +1278,14 @@ fn loadBuildSources(arena: std.mem.Allocator, io: Io, cwd_dir: Io.Dir, stderr: *
     return .{ .files = files, .is_library = !has_main and has_lib };
 }
 
-const ExtraExe = struct {
+const BuildExe = struct {
     name: []const u8,
-    main_file: []const u8,
+    root_source_file: []const u8,
+    target: []const u8,
 };
 
 const BuildScriptConfig = struct {
-    artifact_name: ?[]const u8 = null,
-    optimize: ?OptimizeMode = null,
-    target: ?[]const u8 = null,
-    extra_exes: []const ExtraExe = &.{},
+    installed_exes: []const BuildExe = &.{},
     link_libs: []const []const u8 = &.{},
 };
 
@@ -1299,25 +1298,38 @@ fn validArtifactName(name: []const u8) bool {
     return true;
 }
 
-fn parseBuildOptimize(val: []const u8) ?OptimizeMode {
-    if (std.mem.eql(u8, val, "Debug")) return .debug;
-    if (std.mem.eql(u8, val, "ReleaseSafe")) return .release_safe;
-    if (std.mem.eql(u8, val, "ReleaseFast")) return .release_fast;
-    if (std.mem.eql(u8, val, "ReleaseSmall")) return .release_small;
-    return null;
+fn hostTargetTriple(arena: std.mem.Allocator) ![]const u8 {
+    const arch = switch (builtin.cpu.arch) {
+        .x86_64 => "x86_64",
+        .x86 => "x86",
+        .aarch64 => "aarch64",
+        .arm => "arm",
+        .riscv64 => "riscv64",
+        .wasm32 => "wasm32",
+        else => @tagName(builtin.cpu.arch),
+    };
+    const os_name = switch (builtin.os.tag) {
+        .windows => "windows",
+        .linux => "linux",
+        .macos => "macos",
+        .freestanding => "freestanding",
+        else => @tagName(builtin.os.tag),
+    };
+    return std.fmt.allocPrint(arena, "{s}-{s}", .{ arch, os_name });
 }
 
-fn loadBuildScriptConfig(arena: std.mem.Allocator, io: Io, cwd_dir: Io.Dir, stderr: *Io.Writer) !BuildScriptConfig {
+fn loadBuildScriptConfig(arena: std.mem.Allocator, io: Io, cwd_dir: Io.Dir, stderr: *Io.Writer, target_override: ?[]const u8) !BuildScriptConfig {
     const source = (try readFile(io, cwd_dir, "build.klang", arena)) orelse return .{};
     const script_files = try arena.alloc(SourceFile, 1);
     script_files[0] = .{ .name = "build.klang", .source = source };
     const script_modules = [_]packages.ModuleSpec{.{ .path = "build" }};
-    const artifacts = compileAndLink(arena, io, cwd_dir, stderr, script_files, &script_modules, "build_script", .{}) catch |err| switch (err) {
+    const artifacts = compileAndLink(arena, io, cwd_dir, stderr, script_files, &script_modules, "build_script", .{ .build_script = true }) catch |err| switch (err) {
         error.Reported => return error.Reported,
         else => return err,
     };
+    const target_triple = target_override orelse try hostTargetTriple(arena);
     const result = std.process.run(arena, io, .{
-        .argv = &.{artifacts.exe_abs},
+        .argv = &.{ artifacts.exe_abs, target_triple },
         .cwd = .{ .dir = cwd_dir },
         .stdout_limit = .limited(1 << 20),
         .stderr_limit = .limited(1 << 20),
@@ -1334,80 +1346,59 @@ fn loadBuildScriptConfig(arena: std.mem.Allocator, io: Io, cwd_dir: Io.Dir, stde
         try stderr.print("error: build.klang failed with exit code {d}\n", .{code});
         return error.Reported;
     }
-    var cfg = BuildScriptConfig{};
-    var exes: std.ArrayList(ExtraExe) = .empty;
+    var added: std.ArrayList(BuildExe) = .empty;
+    var install_names: std.ArrayList([]const u8) = .empty;
     var link_libs: std.ArrayList([]const u8) = .empty;
     var lines = std.mem.splitScalar(u8, result.stdout, '\n');
     var line_no: usize = 0;
     while (lines.next()) |raw| {
         line_no += 1;
         const line = std.mem.trim(u8, raw, " \t\r");
-        if (line.len == 0 or line[0] == '#') continue;
+        if (!std.mem.startsWith(u8, line, "@klang-build ")) continue;
         var toks = std.mem.tokenizeAny(u8, line, " \t");
+        _ = toks.next();
         const cmd = toks.next() orelse continue;
-        if (std.mem.eql(u8, cmd, "name")) {
-            const arg = toks.next() orelse {
-                try stderr.print("error: build.klang line {d}: 'name' requires an artifact name\n", .{line_no});
-                return error.Reported;
-            };
-            if (toks.next() != null) {
-                try stderr.print("error: build.klang line {d}: unexpected tokens after artifact name\n", .{line_no});
-                return error.Reported;
-            }
-            if (!validArtifactName(arg)) {
-                try stderr.print("error: build.klang line {d}: invalid artifact name '{s}'\n", .{ line_no, arg });
-                return error.Reported;
-            }
-            cfg.artifact_name = arg;
-        } else if (std.mem.eql(u8, cmd, "optimize")) {
-            const arg = toks.next() orelse {
-                try stderr.print("error: build.klang line {d}: 'optimize' requires a mode\n", .{line_no});
-                return error.Reported;
-            };
-            if (toks.next() != null) {
-                try stderr.print("error: build.klang line {d}: unexpected tokens after optimize mode\n", .{line_no});
-                return error.Reported;
-            }
-            cfg.optimize = parseBuildOptimize(arg) orelse {
-                try stderr.print("error: build.klang line {d}: invalid optimize mode '{s}'\n", .{ line_no, arg });
-                return error.Reported;
-            };
-        } else if (std.mem.eql(u8, cmd, "target")) {
-            const arg = toks.next() orelse {
-                try stderr.print("error: build.klang line {d}: 'target' requires a target triple\n", .{line_no});
-                return error.Reported;
-            };
-            if (toks.next() != null) {
-                try stderr.print("error: build.klang line {d}: unexpected tokens after target\n", .{line_no});
-                return error.Reported;
-            }
-            _ = (try resolveTarget(arena, stderr, arg)) orelse return error.Reported;
-            cfg.target = arg;
-        } else if (std.mem.eql(u8, cmd, "extra-exe")) {
+        if (std.mem.eql(u8, cmd, "exe")) {
             const name = toks.next() orelse {
-                try stderr.print("error: build.klang line {d}: 'extra-exe' requires an artifact name and main file\n", .{line_no});
+                try stderr.print("error: build.klang line {d}: malformed embedded build directive\n", .{line_no});
                 return error.Reported;
             };
-            const main_file = toks.next() orelse {
-                try stderr.print("error: build.klang line {d}: 'extra-exe' requires a main file\n", .{line_no});
+            const root = toks.next() orelse {
+                try stderr.print("error: build.klang line {d}: malformed embedded build directive\n", .{line_no});
+                return error.Reported;
+            };
+            const triple = toks.next() orelse {
+                try stderr.print("error: build.klang line {d}: malformed embedded build directive\n", .{line_no});
                 return error.Reported;
             };
             if (toks.next() != null) {
-                try stderr.print("error: build.klang line {d}: unexpected tokens after extra-exe\n", .{line_no});
+                try stderr.print("error: build.klang line {d}: malformed embedded build directive\n", .{line_no});
                 return error.Reported;
             }
             if (!validArtifactName(name)) {
-                try stderr.print("error: build.klang line {d}: invalid artifact name '{s}'\n", .{ line_no, name });
+                try stderr.print("error: build.klang: invalid artifact name '{s}'\n", .{name});
                 return error.Reported;
             }
-            try exes.append(arena, .{ .name = name, .main_file = main_file });
+            for (added.items) |prev| {
+                if (std.mem.eql(u8, prev.name, name)) {
+                    try stderr.print("error: build.klang: duplicate artifact name '{s}'\n", .{name});
+                    return error.Reported;
+                }
+            }
+            try added.append(arena, .{ .name = name, .root_source_file = root, .target = triple });
+        } else if (std.mem.eql(u8, cmd, "install")) {
+            const name = toks.next() orelse {
+                try stderr.print("error: build.klang line {d}: malformed embedded build directive\n", .{line_no});
+                return error.Reported;
+            };
+            try install_names.append(arena, name);
         } else if (std.mem.eql(u8, cmd, "link-lib")) {
             const path = toks.next() orelse {
-                try stderr.print("error: build.klang line {d}: 'link-lib' requires a library path\n", .{line_no});
+                try stderr.print("error: build.klang line {d}: malformed embedded build directive\n", .{line_no});
                 return error.Reported;
             };
             if (toks.next() != null) {
-                try stderr.print("error: build.klang line {d}: unexpected tokens after link-lib path\n", .{line_no});
+                try stderr.print("error: build.klang line {d}: 'linkLib' path must not contain spaces\n", .{line_no});
                 return error.Reported;
             }
             try link_libs.append(arena, path);
@@ -1416,19 +1407,40 @@ fn loadBuildScriptConfig(arena: std.mem.Allocator, io: Io, cwd_dir: Io.Dir, stde
             return error.Reported;
         }
     }
-    cfg.extra_exes = try exes.toOwnedSlice(arena);
-    cfg.link_libs = try link_libs.toOwnedSlice(arena);
-    return cfg;
+    var installed: std.ArrayList(BuildExe) = .empty;
+    for (install_names.items) |iname| {
+        var found: ?BuildExe = null;
+        for (added.items) |ex| {
+            if (std.mem.eql(u8, ex.name, iname)) {
+                found = ex;
+                break;
+            }
+        }
+        const ex = found orelse {
+            try stderr.print("error: build.klang: installArtifact called for unknown artifact '{s}'\n", .{iname});
+            return error.Reported;
+        };
+        var exists = false;
+        for (installed.items) |prev| {
+            if (std.mem.eql(u8, prev.name, iname)) {
+                exists = true;
+                break;
+            }
+        }
+        if (!exists) try installed.append(arena, ex);
+    }
+    if (added.items.len > 0 and installed.items.len == 0) {
+        try stderr.print("error: build.klang registered executables but did not call b.installArtifact\n", .{});
+        return error.Reported;
+    }
+    return .{
+        .installed_exes = try installed.toOwnedSlice(arena),
+        .link_libs = try link_libs.toOwnedSlice(arena),
+    };
 }
 
 fn applyBuildScriptOptions(options: BuildOptions, cfg: BuildScriptConfig) BuildOptions {
     var out = options;
-    if (!options.optimize_explicit) {
-        if (cfg.optimize) |o| out.optimize = o;
-    }
-    if (options.target == null) {
-        if (cfg.target) |t| out.target = t;
-    }
     if (cfg.link_libs.len > 0) out.link_libs = cfg.link_libs;
     return out;
 }
@@ -1448,20 +1460,37 @@ fn filterRootSources(arena: std.mem.Allocator, files: []const SourceFile, skip: 
     return list.toOwnedSlice(arena);
 }
 
-fn validateExtraExes(stderr: *Io.Writer, root_files: []const SourceFile, cfg: BuildScriptConfig) !void {
-    for (cfg.extra_exes) |ex| {
+fn validateInstalledExes(stderr: *Io.Writer, root_files: []const SourceFile, cfg: BuildScriptConfig) !void {
+    for (cfg.installed_exes) |ex| {
         var found = false;
         for (root_files) |f| {
-            if (std.mem.eql(u8, f.name, ex.main_file)) {
+            if (std.mem.eql(u8, f.name, ex.root_source_file)) {
                 found = true;
                 break;
             }
         }
         if (!found) {
-            try stderr.print("error: build.klang: extra-exe main file '{s}' not found\n", .{ex.main_file});
+            try stderr.print("error: build.klang: executable '{s}' root source file '{s}' not found\n", .{ ex.name, ex.root_source_file });
             return error.Reported;
         }
     }
+}
+
+fn exeSkipList(arena: std.mem.Allocator, installed: []const BuildExe, selected: BuildExe) ![]const []const u8 {
+    var skip: std.ArrayList([]const u8) = .empty;
+    for (installed) |other| {
+        if (!std.mem.eql(u8, other.root_source_file, selected.root_source_file)) {
+            try skip.append(arena, other.root_source_file);
+        }
+    }
+    if (!std.mem.eql(u8, selected.root_source_file, "main.klang")) {
+        var has_main = false;
+        for (skip.items) |s| {
+            if (std.mem.eql(u8, s, "main.klang")) has_main = true;
+        }
+        if (!has_main) try skip.append(arena, "main.klang");
+    }
+    return try skip.toOwnedSlice(arena);
 }
 
 pub fn build(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, stderr: *Io.Writer, klang_path: []const u8, options: BuildOptions) !u8 {
@@ -1473,18 +1502,31 @@ pub fn build(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, stderr: *Io.W
     };
     const deps = (try prepareDependencies(arena, io, cwd_dir, stderr, manifest, klang_path, false)) orelse return 1;
     const sources = (try loadBuildSources(arena, io, cwd_dir, stderr)) orelse return 1;
-    const script_cfg = loadBuildScriptConfig(arena, io, cwd_dir, stderr) catch |err| switch (err) {
+    const script_cfg = loadBuildScriptConfig(arena, io, cwd_dir, stderr, options.target) catch |err| switch (err) {
         error.Reported => return 1,
         else => return err,
     };
-    validateExtraExes(stderr, sources.files, script_cfg) catch return 1;
     const effective_options = applyBuildScriptOptions(options, script_cfg);
-    const base_name = script_cfg.artifact_name orelse mod.artifactName(manifest.module_path);
-
-    var extra_mains = try arena.alloc([]const u8, script_cfg.extra_exes.len);
-    for (script_cfg.extra_exes, 0..) |ex, i| extra_mains[i] = ex.main_file;
-    const primary_sources = try filterRootSources(arena, sources.files, extra_mains);
-    const files = try appendExternalFiles(arena, primary_sources, deps.files);
+    if (script_cfg.installed_exes.len > 0) {
+        validateInstalledExes(stderr, sources.files, script_cfg) catch return 1;
+        const host_triple = try hostTargetTriple(arena);
+        for (script_cfg.installed_exes) |ex| {
+            const skip = try exeSkipList(arena, script_cfg.installed_exes, ex);
+            const exe_sources = try filterRootSources(arena, sources.files, skip);
+            const files = try appendExternalFiles(arena, exe_sources, deps.files);
+            var exe_options = effective_options;
+            if (options.target == null and ex.target.len > 0 and !std.mem.eql(u8, ex.target, host_triple)) {
+                exe_options.target = ex.target;
+            }
+            _ = compileAndLink(arena, io, cwd_dir, stderr, files, deps.modules, ex.name, exe_options) catch |err| switch (err) {
+                error.Reported => return 1,
+                else => return err,
+            };
+        }
+        return 0;
+    }
+    const base_name = mod.artifactName(manifest.module_path);
+    const files = try appendExternalFiles(arena, sources.files, deps.files);
     if (sources.is_library) {
         compileLibrary(arena, io, cwd_dir, stderr, files, deps.modules, base_name, effective_options) catch |err| switch (err) {
             error.Reported => return 1,
@@ -1492,19 +1534,6 @@ pub fn build(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, stderr: *Io.W
         };
     } else {
         _ = compileAndLink(arena, io, cwd_dir, stderr, files, deps.modules, base_name, effective_options) catch |err| switch (err) {
-            error.Reported => return 1,
-            else => return err,
-        };
-    }
-    for (script_cfg.extra_exes, 0..) |ex, ei| {
-        var skip: std.ArrayList([]const u8) = .empty;
-        try skip.append(arena, "main.klang");
-        for (script_cfg.extra_exes, 0..) |other, oi| {
-            if (oi != ei) try skip.append(arena, other.main_file);
-        }
-        const extra_sources = try filterRootSources(arena, sources.files, skip.items);
-        const extra_files = try appendExternalFiles(arena, extra_sources, deps.files);
-        _ = compileAndLink(arena, io, cwd_dir, stderr, extra_files, deps.modules, ex.name, effective_options) catch |err| switch (err) {
             error.Reported => return 1,
             else => return err,
         };
@@ -1521,17 +1550,40 @@ pub fn run(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, stderr: *Io.Wri
     };
     const deps = (try prepareDependencies(arena, io, cwd_dir, stderr, manifest, klang_path, false)) orelse return 1;
     const root_files = (try loadModuleSources(arena, io, cwd_dir, stderr, true)) orelse return 1;
-    const script_cfg = loadBuildScriptConfig(arena, io, cwd_dir, stderr) catch |err| switch (err) {
+    const script_cfg = loadBuildScriptConfig(arena, io, cwd_dir, stderr, options.target) catch |err| switch (err) {
         error.Reported => return 1,
         else => return err,
     };
-    validateExtraExes(stderr, root_files, script_cfg) catch return 1;
     const effective_options = applyBuildScriptOptions(options, script_cfg);
-    const base_name = script_cfg.artifact_name orelse mod.artifactName(manifest.module_path);
-    var extra_mains = try arena.alloc([]const u8, script_cfg.extra_exes.len);
-    for (script_cfg.extra_exes, 0..) |ex, i| extra_mains[i] = ex.main_file;
-    const primary_sources = try filterRootSources(arena, root_files, extra_mains);
-    const files = try appendExternalFiles(arena, primary_sources, deps.files);
+    if (script_cfg.installed_exes.len > 0) {
+        validateInstalledExes(stderr, root_files, script_cfg) catch return 1;
+        var selected = script_cfg.installed_exes[0];
+        for (script_cfg.installed_exes) |ex| {
+            if (std.mem.eql(u8, ex.root_source_file, "main.klang")) {
+                selected = ex;
+                break;
+            }
+        }
+        const skip = try exeSkipList(arena, script_cfg.installed_exes, selected);
+        const exe_sources = try filterRootSources(arena, root_files, skip);
+        const files = try appendExternalFiles(arena, exe_sources, deps.files);
+        var exe_options = effective_options;
+        const host_triple = try hostTargetTriple(arena);
+        if (options.target == null and selected.target.len > 0 and !std.mem.eql(u8, selected.target, host_triple)) {
+            exe_options.target = selected.target;
+        }
+        const artifacts = compileAndLink(arena, io, cwd_dir, stderr, files, deps.modules, selected.name, exe_options) catch |err| switch (err) {
+            error.Reported => return 1,
+            else => return err,
+        };
+        const code = (try runExecutable(io, cwd_dir, artifacts.exe_abs)) orelse {
+            try stderr.writeAll("error: failed to run built executable\n");
+            return 1;
+        };
+        return code;
+    }
+    const base_name = mod.artifactName(manifest.module_path);
+    const files = try appendExternalFiles(arena, root_files, deps.files);
     const artifacts = compileAndLink(arena, io, cwd_dir, stderr, files, deps.modules, base_name, effective_options) catch |err| switch (err) {
         error.Reported => return 1,
         else => return err,
@@ -1554,7 +1606,7 @@ pub fn vet(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, stderr: *Io.Wri
     const sources = (try loadBuildSources(arena, io, cwd_dir, stderr)) orelse return 1;
     const files = try appendExternalFiles(arena, sources.files, deps.files);
     const parsed = (try parseModule(arena, stderr, files, deps.modules)) orelse return 1;
-    _ = (try compileParsed(arena, stderr, &parsed, !sources.is_library, false, builtin.os.tag == .windows, @bitSizeOf(usize), false, targetCoroAsm(null), targetRuntimeAsm(null), .{})) orelse return 1;
+    _ = (try compileParsed(arena, stderr, &parsed, !sources.is_library, false, builtin.os.tag == .windows, @bitSizeOf(usize), false, targetCoroAsm(null), targetRuntimeAsm(null), .{}, false)) orelse return 1;
     return 0;
 }
 

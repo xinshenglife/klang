@@ -33,7 +33,7 @@ const usage =
     \\  doc [package]           show declarations of the project or package
     \\  vet                     type-check current project without emitting artifacts
     \\  list                    list module dependencies and alias mappings
-    \\  mod download            validate local dependency cache and update klang.lock
+    \\  mod download            download missing dependencies into cache and update klang.lock
     \\  mod tidy                remove unused requires/aliases and refresh klang.lock
     \\  fmt [-d|-w] <path>...   format klang source files
     \\
