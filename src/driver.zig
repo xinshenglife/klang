@@ -188,11 +188,18 @@ fn targetRestricted(resolved: ?ResolvedTarget) bool {
     return false;
 }
 
-fn targetCoroAsm(resolved: ?ResolvedTarget) bool {
+fn targetCoroAsm(resolved: ?ResolvedTarget) u8 {
     if (resolved) |rt| {
-        return std.mem.startsWith(u8, rt.llvm_triple, "x86_64-") and std.mem.indexOf(u8, rt.llvm_triple, "musl") != null;
+        if (std.mem.indexOf(u8, rt.llvm_triple, "musl") == null) return 0;
+        if (std.mem.startsWith(u8, rt.llvm_triple, "x86_64-")) return 1;
+        if (std.mem.startsWith(u8, rt.llvm_triple, "aarch64-")) return 2;
+        return 0;
     }
-    return builtin.cpu.arch == .x86_64 and builtin.abi == .musl;
+    if (builtin.abi == .musl) {
+        if (builtin.cpu.arch == .x86_64) return 1;
+        if (builtin.cpu.arch == .aarch64) return 2;
+    }
+    return 0;
 }
 
 fn targetPtrBits(resolved: ?ResolvedTarget) u8 {
@@ -205,7 +212,7 @@ fn targetPtrBits(resolved: ?ResolvedTarget) u8 {
     return @bitSizeOf(usize);
 }
 
-fn compileParsed(arena: std.mem.Allocator, stderr: *Io.Writer, parsed: *const ParsedModule, require_main: bool, lto: bool, windows: bool, ptr_bits: u8, restricted: bool, coro_asm: bool) !?[]const u8 {
+fn compileParsed(arena: std.mem.Allocator, stderr: *Io.Writer, parsed: *const ParsedModule, require_main: bool, lto: bool, windows: bool, ptr_bits: u8, restricted: bool, coro_asm: u8) !?[]const u8 {
     var s = sema.Sema{ .allocator = arena, .require_main = require_main };
     s.check(&parsed.program) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -1492,7 +1499,7 @@ pub fn vet(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, stderr: *Io.Wri
     const sources = (try loadBuildSources(arena, io, cwd_dir, stderr)) orelse return 1;
     const files = try appendExternalFiles(arena, sources.files, deps.files);
     const parsed = (try parseModule(arena, stderr, files, deps.modules)) orelse return 1;
-    _ = (try compileParsed(arena, stderr, &parsed, !sources.is_library, false, builtin.os.tag == .windows, @bitSizeOf(usize), false, builtin.cpu.arch == .x86_64 and builtin.abi == .musl)) orelse return 1;
+    _ = (try compileParsed(arena, stderr, &parsed, !sources.is_library, false, builtin.os.tag == .windows, @bitSizeOf(usize), false, targetCoroAsm(null))) orelse return 1;
     return 0;
 }
 
