@@ -240,16 +240,16 @@ fn main() Result(struct {}, ProcessError) {
     }
     const r: Result(i32, ParseError) = parse(p.x)
     const v: i32 = switch (r) {
-        .ok => |okv| okv,
-        .err => |e| switch (e) {
+        .ok as okv => okv,
+        .err as e => switch (e) {
             .Empty => 0,
             .InvalidChar => 1,
         },
     }
     const small: Result(u8, CastError) = u8.from(v)
     const n: u8 = switch (small) {
-        .ok => |okv| okv,
-        .err => |e| 0,
+        .ok as okv => okv,
+        .err as e => 0,
     }
     std.io.println(n)
     std.io.println(max(i32, 3, 7))

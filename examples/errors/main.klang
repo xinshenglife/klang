@@ -10,12 +10,12 @@ fn parse(text: []const u8) Result(i32, AppError) {
 
 fn main() Result(struct {}, ProcessError) {
     switch (parse("ok")) {
-        .ok => |v| std.io.println(v),
-        .err => |e| std.io.println(e),
+        .ok as v => std.io.println(v),
+        .err as e => std.io.println(e),
     }
     switch (parse("")) {
-        .ok => |v| std.io.println(v),
-        .err => |e| std.io.println(e),
+        .ok as v => std.io.println(v),
+        .err as e => std.io.println(e),
     }
     const some: Optional(i32) = .{ .some = 5 }
     const none: Optional(i32) = .{ .none }

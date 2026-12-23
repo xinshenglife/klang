@@ -1209,8 +1209,8 @@ test "e2e: run error sets result optional propagation" {
         \\fn forward(v: i32) Result(i32, ParseError | IoError) {
         \\    const r: Result(i32, ParseError) = may_fail(v)
         \\    const val: i32 = switch (r) {
-        \\        .ok => |okv| okv,
-        \\        .err => |e| return .{ .err = e },
+        \\        .ok as okv => okv,
+        \\        .err as e => return .{ .err = e },
         \\    }
         \\    return .{ .ok = val + 1 }
         \\}
@@ -1239,8 +1239,8 @@ test "e2e: run error sets result optional propagation" {
         \\fn main() Result(struct {}, ProcessError) {
         \\    const a: Result(i32, ParseError | IoError) = forward(4)
         \\    switch (a) {
-        \\        .ok => |v| std.io.println(v),
-        \\        .err => |e| switch (e) {
+        \\        .ok as v => std.io.println(v),
+        \\        .err as e => switch (e) {
         \\            .Empty => std.io.println("empty"),
         \\            .InvalidChar => std.io.println("invalid"),
         \\            .Closed => std.io.println("closed"),
@@ -1249,8 +1249,8 @@ test "e2e: run error sets result optional propagation" {
         \\    }
         \\    const b: Result(i32, ParseError | IoError) = forward(0)
         \\    switch (b) {
-        \\        .ok => |v| std.io.println(v),
-        \\        .err => |e| switch (e) {
+        \\        .ok as v => std.io.println(v),
+        \\        .err as e => switch (e) {
         \\            .Empty => std.io.println("empty"),
         \\            .InvalidChar => std.io.println("invalid"),
         \\            .Closed => std.io.println("closed"),
@@ -1260,7 +1260,7 @@ test "e2e: run error sets result optional propagation" {
         \\    const c: Result(struct {}, ParseError) = check(1)
         \\    switch (c) {
         \\        .ok => std.io.println("ok struct {}"),
-        \\        .err => |e| std.io.println("bad"),
+        \\        .err as e => std.io.println("bad"),
         \\    }
         \\    const info: Info = make_info(0)
         \\    const desc: []const u8 = switch (info.tag) {
@@ -1271,12 +1271,12 @@ test "e2e: run error sets result optional propagation" {
         \\    std.io.println(info.pos)
         \\    const o: Optional(i32) = find(5)
         \\    std.io.println(switch (o) {
-        \\        .some => |v| v,
+        \\        .some as v => v,
         \\        .none => 0,
         \\    })
         \\    const n: Optional(i32) = find(0)
         \\    switch (n) {
-        \\        .some => |v| std.io.println(v),
+        \\        .some as v => std.io.println(v),
         \\        .none => std.io.println("none"),
         \\    }
         \\    return .{ .ok = .{} }
@@ -1293,6 +1293,90 @@ test "e2e: run error sets result optional propagation" {
         \\none
         \\
     );
+}
+
+test "e2e: switch payload capture uses as binding" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\const ParseError = error{Empty}
+        \\fn parse(text: []const u8) Result(i32, ParseError) {
+        \\    if (text.len == 0) {
+        \\        return .{ .err = .Empty }
+        \\    }
+        \\    return .{ .ok = 42 }
+        \\}
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    const good: Result(i32, ParseError) = parse("ok")
+        \\    const v: i32 = switch (good) {
+        \\        .ok as value => value,
+        \\        .err as _ => 0,
+        \\    }
+        \\    std.io.println(v)
+        \\    const bad: Result(i32, ParseError) = parse("")
+        \\    const z: i32 = switch (bad) {
+        \\        .ok as _ => 0,
+        \\        .err as _ => 9,
+        \\    }
+        \\    std.io.println(z)
+        \\    const o: Optional(i32) = .{ .some = 7 }
+        \\    const x: i32 = switch (o) {
+        \\        .some as inner => inner,
+        \\        .none => 0,
+        \\    }
+        \\    std.io.println(x)
+        \\    switch (o) {
+        \\        .some as ignored => std.io.println(ignored),
+        \\        .none => std.io.println("none"),
+        \\    }
+        \\    return .{ .ok = .{} }
+        \\}
+        \\
+    ;
+    try expectRunOutput(arena, &tmp, src,
+        \\42
+        \\9
+        \\7
+        \\7
+        \\
+    );
+
+    const messy =
+        \\const E = error{A}
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    const r: Result(i32, E) = .{ .ok = 1 }
+        \\    const v: i32 = switch (r) { .ok as v=>v, .err as _=>0 }
+        \\    std.io.println(v)
+        \\    return .{ .ok = .{} }
+        \\}
+        \\
+    ;
+    try writeProject(&tmp, messy);
+    const f = try runKlang(arena, tmp.dir, &.{ "fmt", "-w", "main.klang" });
+    defer gpa.free(f.stdout);
+    defer gpa.free(f.stderr);
+    try expectExit(f, 0);
+    try std.testing.expectEqualStrings("", f.stderr);
+    const formatted = try tmp.dir.readFileAlloc(io, "main.klang", arena, .limited(1 << 20));
+    try expectContains(formatted, ".ok as v => v");
+    try expectContains(formatted, ".err as _ => 0");
+    try std.testing.expect(std.mem.indexOf(u8, formatted, "|") == null);
+
+    try expectBuildError(arena, &tmp,
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    const r: Result(i32, error{A}) = .{ .ok = 1 }
+        \\    const v: i32 = switch (r) {
+        \\        .ok => |v| v,
+        \\        .err => |e| 0,
+        \\    }
+        \\    return .{ .ok = .{} }
+        \\}
+        \\
+    , "switch payload capture uses 'as name =>' syntax, not '|name|'");
 }
 
 test "e2e: run for loops over array slice string range" {
@@ -1385,8 +1469,8 @@ test "e2e: run defer with switch return and loop break" {
         \\    defer log(1)
         \\    const r: Result(i32, E) = fail(v)
         \\    const x: i32 = switch (r) {
-        \\        .ok => |okv| okv,
-        \\        .err => |e| return 9,
+        \\        .ok as okv => okv,
+        \\        .err as e => return 9,
         \\    }
         \\    defer log(2)
         \\    return x + 1
@@ -1588,7 +1672,7 @@ test "e2e: fmt milestone 3 syntax idempotent and runnable" {
         \\const ptr:*i32=&s[0]
         \\*ptr=5
         \\const r:Result(i32,E)=.{.ok=1}
-        \\const v:i32=switch(r){.ok=>|x|x,.err=>|e|switch(e){.A=>0,.B=>1}}
+        \\const v:i32=switch(r){.ok as x => x,.err as e => switch(e){.A=>0,.B=>1}}
         \\for arr as item:i32,idx:usize{if(item==1){continue}}
         \\for 0..3 as i:usize{std.io.println(i)}
         \\    return .{ .ok = .{} }
@@ -1641,8 +1725,8 @@ test "e2e: build emits struct slice and result IR" {
         \\    const r: Result(Point, E) = make()
         \\    std.io.println(s.len)
         \\    switch (r) {
-        \\        .ok => |pt| std.io.println(pt.x),
-        \\        .err => |e| std.io.println("bad"),
+        \\        .ok as pt => std.io.println(pt.x),
+        \\        .err as e => std.io.println("bad"),
         \\    }
         \\    return .{ .ok = .{} }
         \\}
@@ -1694,7 +1778,7 @@ test "e2e: run struct with slice field optional pointer and struct payload" {
         \\    var tail: Node = .{ .value = 2, .next = .{ .none } }
         \\    var head: Node = .{ .value = 1, .next = .{ .some = &tail } }
         \\    const nv: i32 = switch (head.next) {
-        \\        .some => |p| p.value,
+        \\        .some as p => p.value,
         \\        .none => 0,
         \\    }
         \\    std.io.println(nv)
@@ -1704,14 +1788,14 @@ test "e2e: run struct with slice field optional pointer and struct payload" {
         \\    std.io.println(h.count)
         \\    const r: Result(Point, E) = make(9)
         \\    const px: i32 = switch (r) {
-        \\        .ok => |p| p.x,
-        \\        .err => |e| 0,
+        \\        .ok as p => p.x,
+        \\        .err as e => 0,
         \\    }
         \\    std.io.println(px)
         \\    const r2: Result(Point, E) = make(0)
         \\    switch (r2) {
-        \\        .ok => |p| std.io.println(p.x),
-        \\        .err => |e| switch (e) {
+        \\        .ok as p => std.io.println(p.x),
+        \\        .err as e => switch (e) {
         \\            .Bad => std.io.println("bad"),
         \\        },
         \\    }
@@ -1793,8 +1877,8 @@ test "e2e: run interfaces vtable and dynamic dispatch" {
         \\    var buf: [1]u8 = .{ 0 }
         \\    const res: Result(usize, ReadError) = r.read(buf[0..])
         \\    const n: usize = switch (res) {
-        \\        .ok => |v| v,
-        \\        .err => |e| 0,
+        \\        .ok as v => v,
+        \\        .err as e => 0,
         \\    }
         \\    if (n == 1) {
         \\        return 1
@@ -1849,32 +1933,32 @@ test "e2e: run integer conversions" {
         \\fn main() Result(struct {}, ProcessError) {
         \\    const a: Result(i64, CastError) = i64.from(42)
         \\    const av: i64 = switch (a) {
-        \\        .ok => |v| v,
-        \\        .err => |e| -1,
+        \\        .ok as v => v,
+        \\        .err as e => -1,
         \\    }
         \\    std.io.println(av)
         \\    const b: Result(u8, CastError) = u8.from(300)
         \\    const bv: u8 = switch (b) {
-        \\        .ok => |v| v,
-        \\        .err => |e| 99,
+        \\        .ok as v => v,
+        \\        .err as e => 99,
         \\    }
         \\    std.io.println(bv)
         \\    const c: Result(u8, CastError) = u8.from(200)
         \\    const cv: u8 = switch (c) {
-        \\        .ok => |v| v,
-        \\        .err => |e| 99,
+        \\        .ok as v => v,
+        \\        .err as e => 99,
         \\    }
         \\    std.io.println(cv)
         \\    const d: Result(i8, CastError) = i8.from(-129)
         \\    const dv: i8 = switch (d) {
-        \\        .ok => |v| v,
-        \\        .err => |e| -99,
+        \\        .ok as v => v,
+        \\        .err as e => -99,
         \\    }
         \\    std.io.println(dv)
         \\    const e: Result(u8, CastError) = u8.from(-1)
         \\    const ev: u8 = switch (e) {
-        \\        .ok => |v| v,
-        \\        .err => |e2| 77,
+        \\        .ok as v => v,
+        \\        .err as e2 => 77,
         \\    }
         \\    std.io.println(ev)
         \\    const tr: u8 = u8.truncate(300)
@@ -1887,22 +1971,22 @@ test "e2e: run integer conversions" {
         \\    const neg: i64 = -5
         \\    const s: Result(u64, CastError) = u64.from(neg)
         \\    const sv: u64 = switch (s) {
-        \\        .ok => |v| v,
-        \\        .err => |e3| 555,
+        \\        .ok as v => v,
+        \\        .err as e3 => 555,
         \\    }
         \\    std.io.println(sv)
         \\    const small: i8 = -5
         \\    const wide: Result(i64, CastError) = i64.from(small)
         \\    const widev: i64 = switch (wide) {
-        \\        .ok => |v| v,
-        \\        .err => |e4| 0,
+        \\        .ok as v => v,
+        \\        .err as e4 => 0,
         \\    }
         \\    std.io.println(widev)
         \\    const u: u8 = 200
         \\    const s8: Result(i8, CastError) = i8.from(u)
         \\    const s8v: i8 = switch (s8) {
-        \\        .ok => |v| v,
-        \\        .err => |e5| -7,
+        \\        .ok as v => v,
+        \\        .err as e5 => -7,
         \\    }
         \\    std.io.println(s8v)
         \\    return .{ .ok = .{} }
@@ -2038,7 +2122,7 @@ test "e2e: fmt milestone 4 interface and conversions idempotent and runnable" {
         \\var p:Point=.{.x=7}
         \\const g:Getter=Getter.from(Point,&p)
         \\const r:Result(u8,CastError)=u8.from(300)
-        \\const v:u8=switch(r){.ok=>|x|x,.err=>|e|u8.wrap(9)}
+        \\const v:u8=switch(r){.ok as x => x,.err as e => u8.wrap(9)}
         \\std.io.println(g.get())
         \\std.io.println(v)
         \\    return .{ .ok = .{} }
@@ -3287,33 +3371,33 @@ test "e2e: run float conversions" {
         \\fn main() Result(struct {}, ProcessError) {
         \\    const a: Result(f64, CastError) = f64.from(42)
         \\    std.io.println(switch (a) {
-        \\        .ok => |v| v,
-        \\        .err => |e| 0.0,
+        \\        .ok as v => v,
+        \\        .err as e => 0.0,
         \\    })
         \\    const b: Result(i32, CastError) = i32.from(3.9)
         \\    std.io.println(switch (b) {
-        \\        .ok => |v| v,
-        \\        .err => |e| -1,
+        \\        .ok as v => v,
+        \\        .err as e => -1,
         \\    })
         \\    const b2: Result(i32, CastError) = i32.from(-3.9)
         \\    std.io.println(switch (b2) {
-        \\        .ok => |v| v,
-        \\        .err => |e| -1,
+        \\        .ok as v => v,
+        \\        .err as e => -1,
         \\    })
         \\    const c: Result(u8, CastError) = u8.from(300.0)
         \\    std.io.println(switch (c) {
-        \\        .ok => |v| v,
-        \\        .err => |e| 99,
+        \\        .ok as v => v,
+        \\        .err as e => 99,
         \\    })
         \\    const d: Result(i8, CastError) = i8.from(-129.0)
         \\    std.io.println(switch (d) {
-        \\        .ok => |v| v,
-        \\        .err => |e| -99,
+        \\        .ok as v => v,
+        \\        .err as e => -99,
         \\    })
         \\    const e: Result(u8, CastError) = u8.from(-1.0)
         \\    std.io.println(switch (e) {
-        \\        .ok => |v| v,
-        \\        .err => |e2| 77,
+        \\        .ok as v => v,
+        \\        .err as e2 => 77,
         \\    })
         \\    const wide: f64 = 1.5
         \\    const tr: f32 = f32.truncate(wide)
@@ -3326,23 +3410,23 @@ test "e2e: run float conversions" {
         \\    const big: f64 = 1e300
         \\    const narrow: Result(f32, CastError) = f32.from(big)
         \\    std.io.println(switch (narrow) {
-        \\        .ok => |v| v,
-        \\        .err => |e3| 0.0,
+        \\        .ok as v => v,
+        \\        .err as e3 => 0.0,
         \\    })
         \\    const h: Result(f16, CastError) = f16.from(100)
         \\    std.io.println(switch (h) {
-        \\        .ok => |v| v,
-        \\        .err => |e4| 0.0,
+        \\        .ok as v => v,
+        \\        .err as e4 => 0.0,
         \\    })
         \\    const hbad: Result(f16, CastError) = f16.from(70000)
         \\    std.io.println(switch (hbad) {
-        \\        .ok => |v| 0,
-        \\        .err => |e5| 1,
+        \\        .ok as v => 0,
+        \\        .err as e5 => 1,
         \\    })
         \\    const bigi: Result(i64, CastError) = i64.from(big)
         \\    std.io.println(switch (bigi) {
-        \\        .ok => |v| v,
-        \\        .err => |e6| -1,
+        \\        .ok as v => v,
+        \\        .err as e6 => -1,
         \\    })
         \\    return .{ .ok = .{} }
         \\}
@@ -3596,8 +3680,8 @@ test "e2e: run error set println" {
         \\    std.io.println(e)
         \\    const r: Result(i32, E) = .{ .err = .BadInput }
         \\    switch (r) {
-        \\        .ok => |v| std.io.println(v),
-        \\        .err => |err| std.io.println(err),
+        \\        .ok as v => std.io.println(v),
+        \\        .err as err => std.io.println(err),
         \\    }
         \\    return .{ .ok = .{} }
         \\}
@@ -3677,13 +3761,13 @@ test "e2e: run allocator alloc and free" {
         \\fn fill(allocator: std.mem.Allocator) struct {} {
         \\    const r : Result([]u8, AllocError) = allocator.alloc(u8, 4)
         \\    switch (r) {
-        \\        .ok => |buf| {
+        \\        .ok as buf => {
         \\            buf[0] = 65
         \\            buf[1] = 66
         \\            std.io.println(buf[0..2])
         \\            allocator.free(buf)
         \\        },
-        \\        .err => |e| std.io.println(e),
+        \\        .err as e => std.io.println(e),
         \\    }
         \\}
         \\fn main() Result(struct {}, ProcessError) {
@@ -3691,7 +3775,7 @@ test "e2e: run allocator alloc and free" {
         \\    fill(allocator)
         \\    const r : Result([]Point, AllocError) = allocator.alloc(Point, 2)
         \\    switch (r) {
-        \\        .ok => |ps| {
+        \\        .ok as ps => {
         \\            ps[0].x = 7
         \\            ps[0].y = 8
         \\            ps[1].x = 9
@@ -3699,15 +3783,15 @@ test "e2e: run allocator alloc and free" {
         \\            std.io.println(ps[0].x + ps[1].y)
         \\            allocator.free(ps)
         \\        },
-        \\        .err => |e| std.io.println(e),
+        \\        .err as e => std.io.println(e),
         \\    }
         \\    const z : Result([]u8, AllocError) = allocator.alloc(u8, 0)
         \\    switch (z) {
-        \\        .ok => |zs| {
+        \\        .ok as zs => {
         \\            std.io.println(zs.len)
         \\            allocator.free(zs)
         \\        },
-        \\        .err => |e| std.io.println(e),
+        \\        .err as e => std.io.println(e),
         \\    }
         \\    return .{ .ok = .{} }
         \\}
@@ -3733,7 +3817,7 @@ test "e2e: custom allocator callbacks" {
         \\    *ctx += 1
         \\    const r : Result([]u8, AllocError) = std.heap.page_allocator.alloc(u8, n)
         \\    switch (r) {
-        \\        .ok => |s| return .{ .some = &s[0] },
+        \\        .ok as s => return .{ .some = &s[0] },
         \\        .err => return .{ .none },
         \\    }
         \\}
@@ -3745,7 +3829,7 @@ test "e2e: custom allocator callbacks" {
         \\    *ctx += 100
         \\    const r : Result([]u8, AllocError) = std.heap.page_allocator.alloc(u8, n)
         \\    switch (r) {
-        \\        .ok => |s| return .{ .some = &s[0] },
+        \\        .ok as s => return .{ .some = &s[0] },
         \\        .err => return .{ .none },
         \\    }
         \\}
@@ -3754,28 +3838,28 @@ test "e2e: custom allocator callbacks" {
         \\    const a : std.mem.Allocator = std.mem.Allocator.init(&counter, trackAlloc, trackFree, trackRealloc)
         \\    const r : Result([]u8, AllocError) = a.alloc(u8, 4)
         \\    switch (r) {
-        \\        .ok => |buf| {
+        \\        .ok as buf => {
         \\            buf[0] = 65
         \\            buf[1] = 66
         \\            std.io.println(buf[0..2])
         \\            const d : Result([]u8, AllocError) = a.dupe(u8, buf[0..2])
         \\            switch (d) {
-        \\                .ok => |copy| {
+        \\                .ok as copy => {
         \\                    std.io.println(copy[0..2])
         \\                    a.free(copy)
         \\                },
-        \\                .err => |e| std.io.println(e),
+        \\                .err as e => std.io.println(e),
         \\            }
         \\            const rr : Result([]u8, AllocError) = a.realloc(buf, 2)
         \\            switch (rr) {
-        \\                .ok => |nb| {
+        \\                .ok as nb => {
         \\                    std.io.println(nb.len)
         \\                    a.free(nb)
         \\                },
-        \\                .err => |e| std.io.println(e),
+        \\                .err as e => std.io.println(e),
         \\            }
         \\        },
-        \\        .err => |e| std.io.println(e),
+        \\        .err as e => std.io.println(e),
         \\    }
         \\    std.io.println(counter)
         \\    return .{ .ok = .{} }
@@ -3803,7 +3887,7 @@ test "e2e: custom allocator with ArrayList" {
         \\    *ctx += 1
         \\    const r : Result([]u8, AllocError) = std.heap.page_allocator.alloc(u8, n)
         \\    switch (r) {
-        \\        .ok => |s| return .{ .some = &s[0] },
+        \\        .ok as s => return .{ .some = &s[0] },
         \\        .err => return .{ .none },
         \\    }
         \\}
@@ -3815,7 +3899,7 @@ test "e2e: custom allocator with ArrayList" {
         \\    *ctx += 100
         \\    const r : Result([]u8, AllocError) = std.heap.page_allocator.alloc(u8, n)
         \\    switch (r) {
-        \\        .ok => |s| return .{ .some = &s[0] },
+        \\        .ok as s => return .{ .some = &s[0] },
         \\        .err => return .{ .none },
         \\    }
         \\}
@@ -3826,7 +3910,7 @@ test "e2e: custom allocator with ArrayList" {
         \\    const r : Result(struct {}, AllocError) = list.append(7)
         \\    switch (r) {
         \\        .ok => std.io.println("ok"),
-        \\        .err => |e| std.io.println(e),
+        \\        .err as e => std.io.println(e),
         \\    }
         \\    std.io.println(list.get(0))
         \\    list.deinit()
@@ -3834,7 +3918,7 @@ test "e2e: custom allocator with ArrayList" {
         \\    const ru : Result(struct {}, AllocError) = ul.append(a, 9)
         \\    switch (ru) {
         \\        .ok => std.io.println("uok"),
-        \\        .err => |e| std.io.println(e),
+        \\        .err as e => std.io.println(e),
         \\    }
         \\    std.io.println(ul.get(0))
         \\    ul.deinit(a)
@@ -3972,8 +4056,8 @@ test "e2e: run user type function and standard library Result/Optional" {
         \\fn main() Result(struct {}, ProcessError) {
         \\    const r: Wrap(i32) = .{ .ok = 7 }
         \\    const v: i32 = switch (r) {
-        \\        .ok => |okv| okv,
-        \\        .err => |e| e,
+        \\        .ok as okv => okv,
+        \\        .err as e => e,
         \\    }
         \\    std.io.println(v)
         \\    const o: Optional(i32) = .{ .some = 3 }
@@ -4184,35 +4268,35 @@ test "e2e: run allocator dupe and realloc" {
         \\    const a : std.mem.Allocator = std.heap.page_allocator
         \\    const r : Result([]u8, AllocError) = a.alloc(u8, 3)
         \\    switch (r) {
-        \\        .ok => |b| {
+        \\        .ok as b => {
         \\            b[0] = 65
         \\            b[1] = 66
         \\            b[2] = 67
         \\            const d : Result([]u8, AllocError) = a.dupe(u8, b)
         \\            switch (d) {
-        \\                .ok => |c| {
+        \\                .ok as c => {
         \\                    c[1] = 90
         \\                    std.io.println(b[0..3])
         \\                    std.io.println(c[0..3])
         \\                    a.free(c)
         \\                },
-        \\                .err => |e| std.io.println(e),
+        \\                .err as e => std.io.println(e),
         \\            }
         \\            const rr : Result([]u8, AllocError) = a.realloc(b, 5)
         \\            switch (rr) {
-        \\                .ok => |nb| {
+        \\                .ok as nb => {
         \\                    nb[3] = 68
         \\                    nb[4] = 69
         \\                    std.io.println(nb[0..5])
         \\                    a.free(nb)
         \\                },
-        \\                .err => |e| {
+        \\                .err as e => {
         \\                    a.free(b)
         \\                    std.io.println(e)
         \\                },
         \\            }
         \\        },
-        \\        .err => |e| std.io.println(e),
+        \\        .err as e => std.io.println(e),
         \\    }
         \\    return .{ .ok = .{} }
         \\}
@@ -4347,11 +4431,11 @@ test "e2e: run ArrayList append and toOwnedSlice" {
         \\    list.append(88)
         \\    const owned : Result([]u8, AllocError) = list.toOwnedSlice()
         \\    switch (owned) {
-        \\        .ok => |s| {
+        \\        .ok as s => {
         \\            std.io.println(s)
         \\            a.free(s)
         \\        },
-        \\        .err => |e| std.io.println(e),
+        \\        .err as e => std.io.println(e),
         \\    }
         \\    return .{ .ok = .{} }
         \\}
@@ -4384,18 +4468,18 @@ test "e2e: run ArrayList insert remove and pop" {
         \\    std.io.println(removed)
         \\    const p1 : Optional(u8) = list.pop()
         \\    switch (p1) {
-        \\        .some => |v| std.io.println(v),
+        \\        .some as v => std.io.println(v),
         \\        .none => std.io.println("none"),
         \\    }
         \\    std.io.println(list.items)
         \\    const p2 : Optional(u8) = list.pop()
         \\    switch (p2) {
-        \\        .some => |v| std.io.println(v),
+        \\        .some as v => std.io.println(v),
         \\        .none => std.io.println("none"),
         \\    }
         \\    const p3 : Optional(u8) = list.pop()
         \\    switch (p3) {
-        \\        .some => |v| std.io.println(v),
+        \\        .some as v => std.io.println(v),
         \\        .none => std.io.println("none"),
         \\    }
         \\    return .{ .ok = .{} }
@@ -4433,7 +4517,7 @@ test "e2e: run ArrayList swapRemove and ensureTotalCapacity" {
         \\    const cap_res : Result(struct {}, AllocError) = list.ensureTotalCapacity(8)
         \\    switch (cap_res) {
         \\        .ok => std.io.println("cap-ok"),
-        \\        .err => |e| std.io.println(e),
+        \\        .err as e => std.io.println(e),
         \\    }
         \\    list.append(68)
         \\    std.io.println(list.items)
@@ -4466,12 +4550,12 @@ test "e2e: run ArrayList resize and capacity helpers" {
         \\    const r : Result(struct {}, AllocError) = list.resize(4, 66)
         \\    switch (r) {
         \\        .ok => std.io.println(list.items),
-        \\        .err => |e| std.io.println(e),
+        \\        .err as e => std.io.println(e),
         \\    }
         \\    const u : Result(struct {}, AllocError) = list.ensureUnusedCapacity(8)
         \\    switch (u) {
         \\        .ok => std.io.println("cap-ok"),
-        \\        .err => |e| std.io.println(e),
+        \\        .err as e => std.io.println(e),
         \\    }
         \\    list.shrinkRetainingCapacity(2)
         \\    std.io.println(list.items)
@@ -4589,19 +4673,19 @@ test "e2e: run function values and Optional Result combinators" {
         \\    std.io.println(Optional.unwrapOr(none, 9))
         \\    const mapped : Optional(i32) = Optional.map(opt, fn(v: i32) i32 { return v + 1 })
         \\    std.io.println(switch (mapped) {
-        \\        .some => |v| v,
+        \\        .some as v => v,
         \\        .none => 0,
         \\    })
         \\    const mapped_none : Optional(i32) = Optional.map(none, fn(v: i32) i32 { return v + 1 })
         \\    std.io.println(switch (mapped_none) {
-        \\        .some => |v| v,
+        \\        .some as v => v,
         \\        .none => 0,
         \\    })
         \\    const r: Result(i32, MyError) = .{ .ok = 10 }
         \\    const rm : Result(i32, MyError) = Result.map(r, fn(v: i32) i32 { return v * 3 })
         \\    std.io.println(switch (rm) {
-        \\        .ok => |v| v,
-        \\        .err => |e| 0,
+        \\        .ok as v => v,
+        \\        .err as e => 0,
         \\    })
         \\    const re: Result(i32, MyError) = .{ .err = .Bad }
         \\    const re2 : Result(i32, OtherError) = Result.map_err(re, fn(e: MyError) OtherError {
@@ -4611,8 +4695,8 @@ test "e2e: run function values and Optional Result combinators" {
         \\        }
         \\    })
         \\    switch (re2) {
-        \\        .ok => |v| std.io.println(v),
-        \\        .err => |e| switch (e) {
+        \\        .ok as v => std.io.println(v),
+        \\        .err as e => switch (e) {
         \\            .Plain => std.io.println("plain"),
         \\        },
         \\    }
@@ -4930,7 +5014,7 @@ test "e2e: generic structs, generic interfaces, and associated types" {
         \\    while (true) {
         \\        const v : Optional(i32) = s.next()
         \\        switch (v) {
-        \\            .some => |x| {
+        \\            .some as x => {
         \\                sum += x
         \\            },
         \\            .none => {
@@ -6462,7 +6546,7 @@ test "e2e: cross-target threads/tasks and Windows newline normalization" {
         \\fn main() Result(struct {}, ProcessError) {
         \\    const t : Result(std.thread.Thread, ThreadError) = std.thread.spawn(worker, .{ 7 })
         \\    switch (t) {
-        \\        .ok => |h| {
+        \\        .ok as h => {
         \\            const jr : Result(struct {}, ThreadError) = h.join()
         \\            switch (jr) {
         \\                .ok => std.io.println(7),
@@ -6473,9 +6557,9 @@ test "e2e: cross-target threads/tasks and Windows newline normalization" {
         \\    }
         \\    const task : Result(std.task.Task, TaskError) = std.task.spawn(compute, .{ 41 })
         \\    switch (task) {
-        \\        .ok => |h| {
+        \\        .ok as h => {
         \\            switch (h.join()) {
-        \\                .ok => |v| std.io.println(v),
+        \\                .ok as v => std.io.println(v),
         \\                .err => return .{ .ok = .{} },
         \\            }
         \\        },
@@ -6483,7 +6567,7 @@ test "e2e: cross-target threads/tasks and Windows newline normalization" {
         \\    }
         \\    const fut : std.async.Future(i32) = std.async.start(compute, .{ 99 })
         \\    switch (std.async.run(fut)) {
-        \\        .ok => |v| std.io.println(v),
+        \\        .ok as v => std.io.println(v),
         \\        .err => return .{ .ok = .{} },
         \\    }
         \\    const m : std.sync.Mutex = std.sync.Mutex.init()
@@ -6606,7 +6690,7 @@ test "e2e: cross-target feature matrix" {
         \\    const b : Box(i32) = Box(i32){ .value = add(i32, 2, 3) }
         \\    std.io.println(b.value)
         \\    switch (calc(b.value)) {
-        \\        .ok => |v| std.io.println(v),
+        \\        .ok as v => std.io.println(v),
         \\        .err => std.io.println("small"),
         \\    }
         \\    var x: i32 = 9
@@ -6666,13 +6750,13 @@ test "e2e: run std.thread spawn and join" {
         \\fn main() Result(struct {}, ProcessError) {
         \\    const t : Result(std.thread.Thread, ThreadError) = std.thread.spawn(worker, .{ 7, 42 })
         \\    const handle : std.thread.Thread = switch (t) {
-        \\        .ok => |h| h,
-        \\        .err => |e| return .{ .ok = .{} },
+        \\        .ok as h => h,
+        \\        .err as e => return .{ .ok = .{} },
         \\    }
         \\    const r : Result(struct {}, ThreadError) = handle.join()
         \\    switch (r) {
         \\        .ok => std.io.println("joined"),
-        \\        .err => |e| switch (e) {
+        \\        .err as e => switch (e) {
         \\            .SpawnFailed => std.io.println("spawn failed"),
         \\        },
         \\    }
@@ -6705,13 +6789,13 @@ test "e2e: run std.task spawn and join" {
         \\fn main() Result(struct {}, ProcessError) {
         \\    const t : Result(std.task.Task, TaskError) = std.task.spawn(worker, .{ 5, 9 })
         \\    const handle : std.task.Task = switch (t) {
-        \\        .ok => |h| h,
-        \\        .err => |e| return .{ .ok = .{} },
+        \\        .ok as h => h,
+        \\        .err as e => return .{ .ok = .{} },
         \\    }
         \\    const r : Result(struct {}, TaskError) = handle.join()
         \\    switch (r) {
         \\        .ok => std.io.println("done"),
-        \\        .err => |e| switch (e) {
+        \\        .err as e => switch (e) {
         \\            .SpawnFailed => std.io.println("spawn failed"),
         \\        },
         \\    }
@@ -6745,25 +6829,25 @@ test "e2e: task join propagates worker result" {
         \\fn main() Result(struct {}, ProcessError) {
         \\    const t : Result(std.task.Task, TaskError) = std.task.spawn(compute, .{ 21 })
         \\    const h : std.task.Task = switch (t) {
-        \\        .ok => |h| h,
-        \\        .err => |e| return .{ .ok = .{} },
+        \\        .ok as h => h,
+        \\        .err as e => return .{ .ok = .{} },
         \\    }
         \\    const r : Result(i32, TaskError) = h.join()
         \\    switch (r) {
-        \\        .ok => |v| std.io.println(v),
-        \\        .err => |e| switch (e) {
+        \\        .ok as v => std.io.println(v),
+        \\        .err as e => switch (e) {
         \\            .SpawnFailed => std.io.println("spawn failed"),
         \\        },
         \\    }
         \\    const t2 : Result(std.task.Task, TaskError) = std.task.spawn(fail, .{ 1 })
         \\    const h2 : std.task.Task = switch (t2) {
-        \\        .ok => |h2v| h2v,
-        \\        .err => |e| return .{ .ok = .{} },
+        \\        .ok as h2v => h2v,
+        \\        .err as e => return .{ .ok = .{} },
         \\    }
         \\    const r2 : Result(i32, TaskError) = h2.join()
         \\    switch (r2) {
-        \\        .ok => |v| std.io.println(v),
-        \\        .err => |e| switch (e) {
+        \\        .ok as v => std.io.println(v),
+        \\        .err as e => switch (e) {
         \\            .SpawnFailed => std.io.println("worker failed"),
         \\        },
         \\    }
@@ -6797,58 +6881,58 @@ test "e2e: task thread pool runs queued tasks" {
         \\    const t4 : Result(std.task.Task, TaskError) = std.task.spawn(compute, .{ 4 })
         \\    const t5 : Result(std.task.Task, TaskError) = std.task.spawn(compute, .{ 5 })
         \\    const t6 : Result(std.task.Task, TaskError) = std.task.spawn(compute, .{ 6 })
-        \\    const h1 : std.task.Task = switch (t1) { .ok => |h| h, .err => |e| return .{ .ok = .{} } }
-        \\    const h2 : std.task.Task = switch (t2) { .ok => |h| h, .err => |e| return .{ .ok = .{} } }
-        \\    const h3 : std.task.Task = switch (t3) { .ok => |h| h, .err => |e| return .{ .ok = .{} } }
-        \\    const h4 : std.task.Task = switch (t4) { .ok => |h| h, .err => |e| return .{ .ok = .{} } }
-        \\    const h5 : std.task.Task = switch (t5) { .ok => |h| h, .err => |e| return .{ .ok = .{} } }
-        \\    const h6 : std.task.Task = switch (t6) { .ok => |h| h, .err => |e| return .{ .ok = .{} } }
+        \\    const h1 : std.task.Task = switch (t1) { .ok as h => h, .err as e => return .{ .ok = .{} } }
+        \\    const h2 : std.task.Task = switch (t2) { .ok as h => h, .err as e => return .{ .ok = .{} } }
+        \\    const h3 : std.task.Task = switch (t3) { .ok as h => h, .err as e => return .{ .ok = .{} } }
+        \\    const h4 : std.task.Task = switch (t4) { .ok as h => h, .err as e => return .{ .ok = .{} } }
+        \\    const h5 : std.task.Task = switch (t5) { .ok as h => h, .err as e => return .{ .ok = .{} } }
+        \\    const h6 : std.task.Task = switch (t6) { .ok as h => h, .err as e => return .{ .ok = .{} } }
         \\    var sum: i32 = 0
         \\    switch (h1.join()) {
-        \\        .ok => |v| {
+        \\        .ok as v => {
         \\        sum += v
         \\    },
-        \\        .err => |e| {
+        \\        .err as e => {
         \\        std.io.println("err1")
         \\    },
         \\    }
         \\    switch (h2.join()) {
-        \\        .ok => |v| {
+        \\        .ok as v => {
         \\        sum += v
         \\    },
-        \\        .err => |e| {
+        \\        .err as e => {
         \\        std.io.println("err2")
         \\    },
         \\    }
         \\    switch (h3.join()) {
-        \\        .ok => |v| {
+        \\        .ok as v => {
         \\        sum += v
         \\    },
-        \\        .err => |e| {
+        \\        .err as e => {
         \\        std.io.println("err3")
         \\    },
         \\    }
         \\    switch (h4.join()) {
-        \\        .ok => |v| {
+        \\        .ok as v => {
         \\        sum += v
         \\    },
-        \\        .err => |e| {
+        \\        .err as e => {
         \\        std.io.println("err4")
         \\    },
         \\    }
         \\    switch (h5.join()) {
-        \\        .ok => |v| {
+        \\        .ok as v => {
         \\        sum += v
         \\    },
-        \\        .err => |e| {
+        \\        .err as e => {
         \\        std.io.println("err5")
         \\    },
         \\    }
         \\    switch (h6.join()) {
-        \\        .ok => |v| {
+        \\        .ok as v => {
         \\        sum += v
         \\    },
-        \\        .err => |e| {
+        \\        .err as e => {
         \\        std.io.println("err6")
         \\    },
         \\    }
@@ -6948,25 +7032,25 @@ test "e2e: ArrayListUnmanaged init append pop toOwnedSlice" {
         \\    std.io.println(list.get(2))
         \\    list.set(0, 70)
         \\    switch (list.first()) {
-        \\        .some => |v| std.io.println(v),
+        \\        .some as v => std.io.println(v),
         \\        .none => std.io.println(-1),
         \\    }
         \\    switch (list.last()) {
-        \\        .some => |v| std.io.println(v),
+        \\        .some as v => std.io.println(v),
         \\        .none => std.io.println(-1),
         \\    }
         \\    switch (list.pop()) {
-        \\        .some => |v| std.io.println(v),
+        \\        .some as v => std.io.println(v),
         \\        .none => std.io.println(-1),
         \\    }
         \\    const owned : Result([]i32, AllocError) = list.toOwnedSlice(a)
         \\    switch (owned) {
-        \\        .ok => |s| {
+        \\        .ok as s => {
         \\            std.io.println(s[0])
         \\            std.io.println(s.len)
         \\            a.free(s)
         \\        },
-        \\        .err => |e| std.io.println(e),
+        \\        .err as e => std.io.println(e),
         \\    }
         \\    list.deinit(a)
         \\    return .{ .ok = .{} }
@@ -7044,11 +7128,11 @@ test "e2e: ArrayList get set first last" {
         \\    list.set(1, 99)
         \\    std.io.println(list.get(1))
         \\    switch (list.first()) {
-        \\        .some => |v| std.io.println(v),
+        \\        .some as v => std.io.println(v),
         \\        .none => std.io.println(-1),
         \\    }
         \\    switch (list.last()) {
-        \\        .some => |v| std.io.println(v),
+        \\        .some as v => std.io.println(v),
         \\        .none => std.io.println(-1),
         \\    }
         \\    return .{ .ok = .{} }
@@ -7190,13 +7274,13 @@ test "e2e: run std.sync Mutex with threads" {
         \\    var m : std.sync.Mutex = std.sync.Mutex.init()
         \\    const t1 : Result(std.thread.Thread, ThreadError) = std.thread.spawn(worker, .{ &m, &counter })
         \\    const h1 : std.thread.Thread = switch (t1) {
-        \\        .ok => |h| h,
-        \\        .err => |e| return .{ .ok = .{} },
+        \\        .ok as h => h,
+        \\        .err as e => return .{ .ok = .{} },
         \\    }
         \\    const t2 : Result(std.thread.Thread, ThreadError) = std.thread.spawn(worker, .{ &m, &counter })
         \\    const h2 : std.thread.Thread = switch (t2) {
-        \\        .ok => |h| h,
-        \\        .err => |e| return .{ .ok = .{} },
+        \\        .ok as h => h,
+        \\        .err as e => return .{ .ok = .{} },
         \\    }
         \\    const r1 : Result(struct {}, ThreadError) = h1.join()
         \\    const r2 : Result(struct {}, ThreadError) = h2.join()
@@ -7229,13 +7313,13 @@ test "e2e: run std.sync Atomic with threads" {
         \\    var a : std.sync.Atomic(i32) = std.sync.Atomic(i32).init(10)
         \\    const t1 : Result(std.thread.Thread, ThreadError) = std.thread.spawn(worker, .{ &a })
         \\    const h1 : std.thread.Thread = switch (t1) {
-        \\        .ok => |h| h,
-        \\        .err => |e| return .{ .ok = .{} },
+        \\        .ok as h => h,
+        \\        .err as e => return .{ .ok = .{} },
         \\    }
         \\    const t2 : Result(std.thread.Thread, ThreadError) = std.thread.spawn(worker, .{ &a })
         \\    const h2 : std.thread.Thread = switch (t2) {
-        \\        .ok => |h| h,
-        \\        .err => |e| return .{ .ok = .{} },
+        \\        .ok as h => h,
+        \\        .err as e => return .{ .ok = .{} },
         \\    }
         \\    const r1 : Result(struct {}, ThreadError) = h1.join()
         \\    const r2 : Result(struct {}, ThreadError) = h2.join()
@@ -7280,8 +7364,8 @@ test "e2e: run std.async start map run" {
         \\    const doubled : std.async.Future(i32) = std.async.map(fut, fn(v: i32) i32 { return v + 1 })
         \\    const result : Result(i32, AsyncError) = std.async.run(doubled)
         \\    const v : i32 = switch (result) {
-        \\        .ok => |val| val,
-        \\        .err => |e| switch (e) {
+        \\        .ok as val => val,
+        \\        .err as e => switch (e) {
         \\            .AsyncFailed => 0,
         \\        },
         \\    }
@@ -7290,7 +7374,7 @@ test "e2e: run std.async start map run" {
         \\    const r2 : Result(i32, AsyncError) = std.async.run(bad)
         \\    switch (r2) {
         \\        .ok => std.io.println("ok"),
-        \\        .err => |e| switch (e) {
+        \\        .err as e => switch (e) {
         \\            .AsyncFailed => std.io.println("failed"),
         \\        },
         \\    }
@@ -7298,8 +7382,8 @@ test "e2e: run std.async start map run" {
         \\    const mapped2 : std.async.Future(i32) = std.async.map(fut2, fn(w: i32) i32 { return w * 10 })
         \\    const r3 : Result(i32, AsyncError) = std.async.run(mapped2)
         \\    switch (r3) {
-        \\        .ok => |x| std.io.println(x),
-        \\        .err => |e| switch (e) {
+        \\        .ok as x => std.io.println(x),
+        \\        .err as e => switch (e) {
         \\            .AsyncFailed => std.io.println("failed"),
         \\        },
         \\    }
@@ -7343,16 +7427,16 @@ test "e2e: std.async.start runs worker concurrently" {
         \\    flag.store(1)
         \\    const r : Result(i32, AsyncError) = std.async.run(fut)
         \\    switch (r) {
-        \\        .ok => |v| std.io.println(v),
-        \\        .err => |e| switch (e) {
+        \\        .ok as v => std.io.println(v),
+        \\        .err as e => switch (e) {
         \\            .AsyncFailed => std.io.println("failed"),
         \\        },
         \\    }
         \\    const bad : std.async.Future(i32) = std.async.start(failer, .{ 1 })
         \\    const rb : Result(i32, AsyncError) = std.async.run(bad)
         \\    switch (rb) {
-        \\        .ok => |v| std.io.println(v),
-        \\        .err => |e| switch (e) {
+        \\        .ok as v => std.io.println(v),
+        \\        .err as e => switch (e) {
         \\            .AsyncFailed => std.io.println("worker-failed"),
         \\        },
         \\    }
@@ -7360,8 +7444,8 @@ test "e2e: std.async.start runs worker concurrently" {
         \\    const mapped : std.async.Future(i32) = std.async.map(fut2, fn(v: i32) i32 { return v + 1 })
         \\    const rm : Result(i32, AsyncError) = std.async.run(mapped)
         \\    switch (rm) {
-        \\        .ok => |v| std.io.println(v),
-        \\        .err => |e| switch (e) {
+        \\        .ok as v => std.io.println(v),
+        \\        .err as e => switch (e) {
         \\            .AsyncFailed => std.io.println("map-failed"),
         \\        },
         \\    }
@@ -7412,8 +7496,8 @@ test "e2e: std.async combinators run without blocking caller" {
         \\    f1.store(1)
         \\    const r1 : Result(i32, AsyncError) = std.async.run(m1)
         \\    switch (r1) {
-        \\        .ok => |v| std.io.println(v),
-        \\        .err => |e| switch (e) {
+        \\        .ok as v => std.io.println(v),
+        \\        .err as e => switch (e) {
         \\            .AsyncFailed => std.io.println("m-failed"),
         \\        },
         \\    }
@@ -7423,8 +7507,8 @@ test "e2e: std.async combinators run without blocking caller" {
         \\    f2.store(1)
         \\    const r2 : Result(i32, AsyncError) = std.async.run(a2)
         \\    switch (r2) {
-        \\        .ok => |v| std.io.println(v),
-        \\        .err => |e| switch (e) {
+        \\        .ok as v => std.io.println(v),
+        \\        .err as e => switch (e) {
         \\            .AsyncFailed => std.io.println("a-failed"),
         \\        },
         \\    }
@@ -7437,8 +7521,8 @@ test "e2e: std.async combinators run without blocking caller" {
         \\    f4.store(1)
         \\    const rj : Result((i32, i32), AsyncError) = std.async.run(j)
         \\    switch (rj) {
-        \\        .ok => |p| std.io.println(p.0 + p.1),
-        \\        .err => |e| switch (e) {
+        \\        .ok as p => std.io.println(p.0 + p.1),
+        \\        .err as e => switch (e) {
         \\            .AsyncFailed => std.io.println("j-failed"),
         \\        },
         \\    }
@@ -7451,8 +7535,8 @@ test "e2e: std.async combinators run without blocking caller" {
         \\    f6.store(1)
         \\    const rr : Result(i32, AsyncError) = std.async.run(rc)
         \\    switch (rr) {
-        \\        .ok => |v| std.io.println(v),
-        \\        .err => |e| switch (e) {
+        \\        .ok as v => std.io.println(v),
+        \\        .err as e => switch (e) {
         \\            .AsyncFailed => std.io.println("r-failed"),
         \\        },
         \\    }
@@ -7492,12 +7576,12 @@ test "e2e: run std.sync Condvar wait signal and broadcast" {
         \\    const t1 : Result(std.thread.Thread, ThreadError) = std.thread.spawn(waiter, .{ &m, &cv, &ready })
         \\    const t2 : Result(std.thread.Thread, ThreadError) = std.thread.spawn(waiter, .{ &m, &cv, &ready })
         \\    const h1 : std.thread.Thread = switch (t1) {
-        \\        .ok => |h| h,
-        \\        .err => |e| return .{ .ok = .{} },
+        \\        .ok as h => h,
+        \\        .err as e => return .{ .ok = .{} },
         \\    }
         \\    const h2 : std.thread.Thread = switch (t2) {
-        \\        .ok => |h| h,
-        \\        .err => |e| return .{ .ok = .{} },
+        \\        .ok as h => h,
+        \\        .err as e => return .{ .ok = .{} },
         \\    }
         \\    while (ready.load() < 2) {
         \\    }
@@ -7508,13 +7592,13 @@ test "e2e: run std.sync Condvar wait signal and broadcast" {
         \\    const r2 : Result(struct {}, ThreadError) = h2.join()
         \\    switch (r1) {
         \\        .ok => std.io.println("joined1"),
-        \\        .err => |e| switch (e) {
+        \\        .err as e => switch (e) {
         \\            .SpawnFailed => std.io.println("err1"),
         \\        },
         \\    }
         \\    switch (r2) {
         \\        .ok => std.io.println("joined2"),
-        \\        .err => |e| switch (e) {
+        \\        .err as e => switch (e) {
         \\            .SpawnFailed => std.io.println("err2"),
         \\        },
         \\    }
@@ -7550,24 +7634,24 @@ test "e2e: run std.sync Channel with threads" {
         \\    var ch : std.sync.Channel(i32) = std.sync.Channel(i32).init()
         \\    const t : Result(std.thread.Thread, ThreadError) = std.thread.spawn(producer, .{ &ch })
         \\    const h : std.thread.Thread = switch (t) {
-        \\        .ok => |x| x,
-        \\        .err => |e| return .{ .ok = .{} },
+        \\        .ok as x => x,
+        \\        .err as e => return .{ .ok = .{} },
         \\    }
         \\    const r1 : Optional(i32) = ch.receive()
         \\    const a : i32 = switch (r1) {
-        \\        .some => |v| v,
+        \\        .some as v => v,
         \\        .none => 0,
         \\    }
         \\    std.io.println(a)
         \\    const r2 : Optional(i32) = ch.receive()
         \\    const b : i32 = switch (r2) {
-        \\        .some => |v| v,
+        \\        .some as v => v,
         \\        .none => 0,
         \\    }
         \\    std.io.println(b)
         \\    const r3 : Optional(i32) = ch.receive()
         \\    const c : i32 = switch (r3) {
-        \\        .some => |v| v,
+        \\        .some as v => v,
         \\        .none => 0,
         \\    }
         \\    std.io.println(c)
@@ -7575,7 +7659,7 @@ test "e2e: run std.sync Channel with threads" {
         \\    ch.close()
         \\    const r4 : Optional(i32) = ch.receive()
         \\    switch (r4) {
-        \\        .some => |v| std.io.println(v),
+        \\        .some as v => std.io.println(v),
         \\        .none => std.io.println("none"),
         \\    }
         \\    return .{ .ok = .{} }
@@ -7614,8 +7698,8 @@ test "e2e: run std.async andThen join race" {
         \\    const chained : std.async.Future(i32) = std.async.andThen(fut, step)
         \\    const r : Result(i32, AsyncError) = std.async.run(chained)
         \\    switch (r) {
-        \\        .ok => |v| std.io.println(v),
-        \\        .err => |e| switch (e) {
+        \\        .ok as v => std.io.println(v),
+        \\        .err as e => switch (e) {
         \\            .AsyncFailed => std.io.println("failed"),
         \\        },
         \\    }
@@ -7624,7 +7708,7 @@ test "e2e: run std.async andThen join race" {
         \\    const rb : Result(i32, AsyncError) = std.async.run(chained_bad)
         \\    switch (rb) {
         \\        .ok => std.io.println("ok"),
-        \\        .err => |e| switch (e) {
+        \\        .err as e => switch (e) {
         \\            .AsyncFailed => std.io.println("failed"),
         \\        },
         \\    }
@@ -7633,19 +7717,19 @@ test "e2e: run std.async andThen join race" {
         \\    const j : std.async.Future((i32, i32)) = std.async.join(a, b)
         \\    const rj : Result((i32, i32), AsyncError) = std.async.run(j)
         \\    switch (rj) {
-        \\        .ok => |pair| {
+        \\        .ok as pair => {
         \\            std.io.println(pair.0)
         \\            std.io.println(pair.1)
         \\        },
-        \\        .err => |e| switch (e) {
+        \\        .err as e => switch (e) {
         \\            .AsyncFailed => std.io.println("join-failed"),
         \\        },
         \\    }
         \\    const jbad : std.async.Future((i32, i32)) = std.async.join(a, std.async.start(failer, .{ 0 }))
         \\    const rjb : Result((i32, i32), AsyncError) = std.async.run(jbad)
         \\    switch (rjb) {
-        \\        .ok => |pair| std.io.println("ok"),
-        \\        .err => |e| switch (e) {
+        \\        .ok as pair => std.io.println("ok"),
+        \\        .err as e => switch (e) {
         \\            .AsyncFailed => std.io.println("join-failed"),
         \\        },
         \\    }
@@ -7654,8 +7738,8 @@ test "e2e: run std.async andThen join race" {
         \\    const race : std.async.Future(i32) = std.async.race(c1, c2)
         \\    const rr : Result(i32, AsyncError) = std.async.run(race)
         \\    switch (rr) {
-        \\        .ok => |v| std.io.println(v),
-        \\        .err => |e| switch (e) {
+        \\        .ok as v => std.io.println(v),
+        \\        .err as e => switch (e) {
         \\            .AsyncFailed => std.io.println("race-failed"),
         \\        },
         \\    }
@@ -7697,8 +7781,8 @@ test "e2e: run Result or_else and context" {
         \\    const a : Result(i32, MyError) = makeOk()
         \\    const r1 : Result(i32, OtherError) = Result.or_else(a, recover)
         \\    switch (r1) {
-        \\        .ok => |v| std.io.println(v),
-        \\        .err => |e| switch (e) {
+        \\        .ok as v => std.io.println(v),
+        \\        .err as e => switch (e) {
         \\            .Recovered => std.io.println("recovered"),
         \\            .ContextFailed => std.io.println("ctx"),
         \\        },
@@ -7706,8 +7790,8 @@ test "e2e: run Result or_else and context" {
         \\    const b : Result(i32, MyError) = makeErr()
         \\    const r2 : Result(i32, OtherError) = Result.or_else(b, recover)
         \\    switch (r2) {
-        \\        .ok => |v| std.io.println(v),
-        \\        .err => |e| switch (e) {
+        \\        .ok as v => std.io.println(v),
+        \\        .err as e => switch (e) {
         \\            .Recovered => std.io.println("recovered"),
         \\            .ContextFailed => std.io.println("ctx"),
         \\        },
@@ -7715,16 +7799,16 @@ test "e2e: run Result or_else and context" {
         \\    const ctx: OtherError = .ContextFailed
         \\    const r3 : Result(i32, OtherError) = Result.context(a, ctx)
         \\    switch (r3) {
-        \\        .ok => |v| std.io.println(v),
-        \\        .err => |e| switch (e) {
+        \\        .ok as v => std.io.println(v),
+        \\        .err as e => switch (e) {
         \\            .Recovered => std.io.println("recovered"),
         \\            .ContextFailed => std.io.println("ctx"),
         \\        },
         \\    }
         \\    const r4 : Result(i32, OtherError) = Result.context(b, ctx)
         \\    switch (r4) {
-        \\        .ok => |v| std.io.println(v),
-        \\        .err => |e| switch (e) {
+        \\        .ok as v => std.io.println(v),
+        \\        .err as e => switch (e) {
         \\            .Recovered => std.io.println("recovered"),
         \\            .ContextFailed => std.io.println("ctx"),
         \\        },
@@ -7774,8 +7858,8 @@ test "e2e: payload error struct printing and semantics" {
         \\    const r : Result(i32, ParseError) = parse("")
         \\    std.io.println(r)
         \\    switch (r) {
-        \\        .ok => |v| std.io.println(v),
-        \\        .err => |e| switch (e.tag) {
+        \\        .ok as v => std.io.println(v),
+        \\        .err as e => switch (e.tag) {
         \\            .Empty => std.io.println("empty"),
         \\            .InvalidChar => std.io.println(e.pos),
         \\        },
@@ -7820,13 +7904,13 @@ test "e2e: Result.context with string context" {
         \\fn main() Result(struct {}, ProcessError) {
         \\    const r1 : Result(i32, []const u8) = Result.context(fail(), "read config")
         \\    switch (r1) {
-        \\        .ok => |v| std.io.println(v),
-        \\        .err => |msg| std.io.println(msg),
+        \\        .ok as v => std.io.println(v),
+        \\        .err as msg => std.io.println(msg),
         \\    }
         \\    const r2 : Result(i32, []const u8) = Result.context(ok(), "read config")
         \\    switch (r2) {
-        \\        .ok => |v| std.io.println(v),
-        \\        .err => |msg| std.io.println(msg),
+        \\        .ok as v => std.io.println(v),
+        \\        .err as msg => std.io.println(msg),
         \\    }
         \\    std.io.println(r1)
         \\    return .{ .ok = .{} }
@@ -7914,24 +7998,24 @@ test "e2e: run std.sync Channel bounded" {
         \\    var ch : std.sync.Channel(i32) = std.sync.Channel(i32).init(2)
         \\    const t : Result(std.thread.Thread, ThreadError) = std.thread.spawn(producer, .{ &ch })
         \\    const h : std.thread.Thread = switch (t) {
-        \\        .ok => |x| x,
-        \\        .err => |e| return .{ .ok = .{} },
+        \\        .ok as x => x,
+        \\        .err as e => return .{ .ok = .{} },
         \\    }
         \\    const r1 : Optional(i32) = ch.receive()
         \\    const a : i32 = switch (r1) {
-        \\        .some => |v| v,
+        \\        .some as v => v,
         \\        .none => 0,
         \\    }
         \\    std.io.println(a)
         \\    const r2 : Optional(i32) = ch.receive()
         \\    const b : i32 = switch (r2) {
-        \\        .some => |v| v,
+        \\        .some as v => v,
         \\        .none => 0,
         \\    }
         \\    std.io.println(b)
         \\    const r3 : Optional(i32) = ch.receive()
         \\    const c : i32 = switch (r3) {
-        \\        .some => |v| v,
+        \\        .some as v => v,
         \\        .none => 0,
         \\    }
         \\    std.io.println(c)
@@ -7939,7 +8023,7 @@ test "e2e: run std.sync Channel bounded" {
         \\    ch.close()
         \\    const r4 : Optional(i32) = ch.receive()
         \\    switch (r4) {
-        \\        .some => |v| std.io.println(v),
+        \\        .some as v => std.io.println(v),
         \\        .none => std.io.println("none"),
         \\    }
         \\    return .{ .ok = .{} }
@@ -7971,13 +8055,13 @@ test "e2e: run Channel trySend and tryReceive" {
         \\    std.io.println(s2)
         \\    const r1 : Optional(i32) = ch.tryReceive()
         \\    const a : i32 = switch (r1) {
-        \\        .some => |v| v,
+        \\        .some as v => v,
         \\        .none => 0,
         \\    }
         \\    std.io.println(a)
         \\    const r2 : Optional(i32) = ch.tryReceive()
         \\    switch (r2) {
-        \\        .some => |v| std.io.println(v),
+        \\        .some as v => std.io.println(v),
         \\        .none => std.io.println("none"),
         \\    }
         \\    const s3 : bool = ch.trySend(3)
@@ -7987,13 +8071,13 @@ test "e2e: run Channel trySend and tryReceive" {
         \\    std.io.println(s4)
         \\    const r3 : Optional(i32) = ch.tryReceive()
         \\    const b : i32 = switch (r3) {
-        \\        .some => |v| v,
+        \\        .some as v => v,
         \\        .none => 0,
         \\    }
         \\    std.io.println(b)
         \\    const r4 : Optional(i32) = ch.tryReceive()
         \\    switch (r4) {
-        \\        .some => |v| std.io.println(v),
+        \\        .some as v => std.io.println(v),
         \\        .none => std.io.println("none"),
         \\    }
         \\    return .{ .ok = .{} }
@@ -8137,8 +8221,8 @@ test "e2e: run RwLock with threads" {
         \\    var data: i32 = 0
         \\    const t : Result(std.thread.Thread, ThreadError) = std.thread.spawn(writer, .{ &lock, &data })
         \\    const h : std.thread.Thread = switch (t) {
-        \\        .ok => |x| x,
-        \\        .err => |e| return .{ .ok = .{} },
+        \\        .ok as x => x,
+        \\        .err as e => return .{ .ok = .{} },
         \\    }
         \\    const jr : Result(struct {}, ThreadError) = h.join()
         \\    lock.lockRead()
@@ -8820,7 +8904,7 @@ test "e2e: closures by reference and mutable capture" {
         \\        counter += 1
         \\        const r : Result([]u8, AllocError) = std.heap.page_allocator.alloc(u8, n)
         \\        switch (r) {
-        \\            .ok => |s| return .{ .some = &s[0] },
+        \\            .ok as s => return .{ .some = &s[0] },
         \\            .err => return .{ .none },
         \\        }
         \\    }
@@ -8832,18 +8916,18 @@ test "e2e: closures by reference and mutable capture" {
         \\        counter += 100
         \\        const r : Result([]u8, AllocError) = std.heap.page_allocator.alloc(u8, n)
         \\        switch (r) {
-        \\            .ok => |s| return .{ .some = &s[0] },
+        \\            .ok as s => return .{ .some = &s[0] },
         \\            .err => return .{ .none },
         \\        }
         \\    }
         \\    const a : std.mem.Allocator = std.mem.Allocator.init(&counter, alloc, free, realloc)
         \\    const r : Result([]u8, AllocError) = a.alloc(u8, 4)
         \\    switch (r) {
-        \\        .ok => |buf| {
+        \\        .ok as buf => {
         \\            std.io.println(buf.len)
         \\            a.free(buf)
         \\        },
-        \\        .err => |e| std.io.println(e),
+        \\        .err as e => std.io.println(e),
         \\    }
         \\    std.io.println(counter)
         \\    return .{ .ok = .{} }
@@ -9185,7 +9269,7 @@ test "e2e: generic inference static methods and nested Self dispatch" {
         \\fn first(comptime S: type where S: Source, s: *const S) Self.Item {
         \\    const v : Optional(i32) = s.next()
         \\    switch (v) {
-        \\        .some => |x| {
+        \\        .some as x => {
         \\            return x
         \\        },
         \\        .none => {
@@ -9219,7 +9303,7 @@ test "e2e: generic inference static methods and nested Self dispatch" {
         \\    const n: Nested = Nested.from(X, X{ .v = 3 })
         \\    const o : Optional(Nested) = n.opt()
         \\    switch (o) {
-        \\        .some => |v| {
+        \\        .some as v => {
         \\            std.io.println(v.get())
         \\        },
         \\        .none => {
@@ -9231,10 +9315,10 @@ test "e2e: generic inference static methods and nested Self dispatch" {
         \\    std.io.println(a[1].get())
         \\    const r : Result(Nested, MyErr) = n.res()
         \\    switch (r) {
-        \\        .ok => |v| {
+        \\        .ok as v => {
         \\            std.io.println(v.get())
         \\        },
-        \\        .err => |e| {
+        \\        .err as e => {
         \\            std.io.println(e)
         \\        },
         \\    }
@@ -9446,7 +9530,7 @@ test "e2e: std.iter reductions string time containers and target restrictions" {
         \\    const r2 : Result(struct {}, AllocError) = list.append(7)
         \\    const idx : Optional(u64) = list.indexOf(7)
         \\    switch (idx) {
-        \\        .some => |i| {
+        \\        .some as i => {
         \\            std.io.println(i)
         \\        },
         \\        .none => {
@@ -9458,7 +9542,7 @@ test "e2e: std.iter reductions string time containers and target restrictions" {
         \\    list.deinit()
         \\    const t : Result(std.thread.Thread, ThreadError) = std.thread.spawn(worker, .{ 1 })
         \\    switch (t) {
-        \\        .ok => |h| {
+        \\        .ok as h => {
         \\            h.detach()
         \\        },
         \\        .err => {
@@ -9506,7 +9590,7 @@ test "e2e: std.iter reductions string time containers and target restrictions" {
         \\fn main() Result(struct {}, ProcessError) {
         \\    const t : Result(std.thread.Thread, ThreadError) = std.thread.spawn(worker, .{ 1 })
         \\    switch (t) {
-        \\        .ok => |h| {
+        \\        .ok as h => {
         \\            const r : Result(struct {}, ThreadError) = h.join()
         \\            switch (r) {
         \\                .ok => std.io.println("ok"),
@@ -9537,7 +9621,7 @@ test "e2e: string search trim and list reverse" {
     const src =
         \\fn showIdx(o: Optional(usize)) struct {} {
         \\    switch (o) {
-        \\        .some => |v| std.io.println(v),
+        \\        .some as v => std.io.println(v),
         \\        .none => std.io.println(-1),
         \\    }
         \\}
@@ -9596,7 +9680,7 @@ test "e2e: optional and result combinators" {
         \\}
         \\fn showOpt(o: Optional(i64)) struct {} {
         \\    switch (o) {
-        \\        .some => |v| std.io.println(v),
+        \\        .some as v => std.io.println(v),
         \\        .none => std.io.println(-1),
         \\    }
         \\}
@@ -9665,19 +9749,19 @@ test "e2e: std.iter find position last and nth" {
         \\}
         \\fn showOptI64(o: Optional(i64)) struct {} {
         \\    switch (o) {
-        \\        .some => |v| std.io.println(v),
+        \\        .some as v => std.io.println(v),
         \\        .none => std.io.println(-1),
         \\    }
         \\}
         \\fn showOptUsize(o: Optional(usize)) struct {} {
         \\    switch (o) {
-        \\        .some => |v| std.io.println(v),
+        \\        .some as v => std.io.println(v),
         \\        .none => std.io.println(-1),
         \\    }
         \\}
         \\fn showOptU8(o: Optional(u8)) struct {} {
         \\    switch (o) {
-        \\        .some => |v| std.io.println(v),
+        \\        .some as v => std.io.println(v),
         \\        .none => std.io.println(-1),
         \\    }
         \\}
@@ -9747,13 +9831,13 @@ test "e2e: time nanosecond timestamps and task completion" {
         \\    std.io.println(ms / 1000 >= ts - 1)
         \\    const t : Result(std.task.Task, TaskError) = std.task.spawn(worker, .{ 4 })
         \\    switch (t) {
-        \\        .ok => |h| {
+        \\        .ok as h => {
         \\            std.io.println(h.isDone())
         \\            std.time.sleep(500)
         \\            std.io.println(h.isDone())
         \\            const r : Result(i32, TaskError) = h.join()
         \\            switch (r) {
-        \\                .ok => |v| std.io.println(v),
+        \\                .ok as v => std.io.println(v),
         \\                .err => std.io.println(-1),
         \\            }
         \\        },
@@ -9854,7 +9938,7 @@ test "e2e: posix coroutine backend cross build" {
         \\}
         \\fn main() Result(struct {}, ProcessError) {
         \\    const r : Result(std.coroutine.Coroutine, CoroutineError) = std.coroutine.start(worker, .{})
-        \\    const c : std.coroutine.Coroutine = switch (r) { .ok => |h| h, .err => |e| return .{ .ok = .{} } }
+        \\    const c : std.coroutine.Coroutine = switch (r) { .ok as h => h, .err as e => return .{ .ok = .{} } }
         \\    c.resume()
         \\    c.resume()
         \\    std.io.println(c.isDone())
@@ -9888,7 +9972,7 @@ test "e2e: musl coroutine backend cross build" {
         \\}
         \\fn main() Result(struct {}, ProcessError) {
         \\    const r : Result(std.coroutine.Coroutine, CoroutineError) = std.coroutine.start(worker, .{})
-        \\    const c : std.coroutine.Coroutine = switch (r) { .ok => |h| h, .err => |e| return .{ .ok = .{} } }
+        \\    const c : std.coroutine.Coroutine = switch (r) { .ok as h => h, .err as e => return .{ .ok = .{} } }
         \\    c.resume()
         \\    c.resume()
         \\    std.io.println(c.isDone())
@@ -9935,7 +10019,7 @@ test "e2e: aarch64 musl coroutine backend cross build" {
         \\}
         \\fn main() Result(struct {}, ProcessError) {
         \\    const r : Result(std.coroutine.Coroutine, CoroutineError) = std.coroutine.start(worker, .{})
-        \\    const c : std.coroutine.Coroutine = switch (r) { .ok => |h| h, .err => |e| return .{ .ok = .{} } }
+        \\    const c : std.coroutine.Coroutine = switch (r) { .ok as h => h, .err as e => return .{ .ok = .{} } }
         \\    c.resume()
         \\    c.resume()
         \\    std.io.println(c.isDone())
@@ -9985,7 +10069,7 @@ test "e2e: riscv64 musl coroutine backend cross build" {
         \\}
         \\fn main() Result(struct {}, ProcessError) {
         \\    const r : Result(std.coroutine.Coroutine, CoroutineError) = std.coroutine.start(worker, .{})
-        \\    const c : std.coroutine.Coroutine = switch (r) { .ok => |h| h, .err => |e| return .{ .ok = .{} } }
+        \\    const c : std.coroutine.Coroutine = switch (r) { .ok as h => h, .err as e => return .{ .ok = .{} } }
         \\    c.resume()
         \\    c.resume()
         \\    std.io.println(c.isDone())
@@ -10035,7 +10119,7 @@ test "e2e: x86 musl coroutine backend cross build" {
         \\}
         \\fn main() Result(struct {}, ProcessError) {
         \\    const r : Result(std.coroutine.Coroutine, CoroutineError) = std.coroutine.start(worker, .{})
-        \\    const c : std.coroutine.Coroutine = switch (r) { .ok => |h| h, .err => |e| return .{ .ok = .{} } }
+        \\    const c : std.coroutine.Coroutine = switch (r) { .ok as h => h, .err as e => return .{ .ok = .{} } }
         \\    c.resume()
         \\    c.resume()
         \\    std.io.println(c.isDone())
@@ -10086,7 +10170,7 @@ test "e2e: arm musl coroutine backend cross build" {
         \\}
         \\fn main() Result(struct {}, ProcessError) {
         \\    const r : Result(std.coroutine.Coroutine, CoroutineError) = std.coroutine.start(worker, .{})
-        \\    const c : std.coroutine.Coroutine = switch (r) { .ok => |h| h, .err => |e| return .{ .ok = .{} } }
+        \\    const c : std.coroutine.Coroutine = switch (r) { .ok as h => h, .err as e => return .{ .ok = .{} } }
         \\    c.resume()
         \\    c.resume()
         \\    std.io.println(c.isDone())
@@ -10137,7 +10221,7 @@ test "e2e: x86_64 macos coroutine backend cross build" {
         \\}
         \\fn main() Result(struct {}, ProcessError) {
         \\    const r : Result(std.coroutine.Coroutine, CoroutineError) = std.coroutine.start(worker, .{})
-        \\    const c : std.coroutine.Coroutine = switch (r) { .ok => |h| h, .err => |e| return .{ .ok = .{} } }
+        \\    const c : std.coroutine.Coroutine = switch (r) { .ok as h => h, .err as e => return .{ .ok = .{} } }
         \\    c.resume()
         \\    c.resume()
         \\    std.io.println(c.isDone())
@@ -10188,7 +10272,7 @@ test "e2e: aarch64 macos coroutine backend cross build" {
         \\}
         \\fn main() Result(struct {}, ProcessError) {
         \\    const r : Result(std.coroutine.Coroutine, CoroutineError) = std.coroutine.start(worker, .{})
-        \\    const c : std.coroutine.Coroutine = switch (r) { .ok => |h| h, .err => |e| return .{ .ok = .{} } }
+        \\    const c : std.coroutine.Coroutine = switch (r) { .ok as h => h, .err as e => return .{ .ok = .{} } }
         \\    c.resume()
         \\    c.resume()
         \\    std.io.println(c.isDone())
@@ -10255,8 +10339,8 @@ test "e2e: coroutine multi-instance and nested resume" {
         \\    std.io.println(10)
         \\    const r : Result(std.coroutine.Coroutine, CoroutineError) = std.coroutine.start(inner, .{})
         \\    const c : std.coroutine.Coroutine = switch (r) {
-        \\        .ok => |h| h,
-        \\        .err => |e| return .{ .ok = .{} },
+        \\        .ok as h => h,
+        \\        .err as e => return .{ .ok = .{} },
         \\    }
         \\    c.resume()
         \\    std.io.println(11)
@@ -10267,9 +10351,9 @@ test "e2e: coroutine multi-instance and nested resume" {
         \\}
         \\fn main() Result(struct {}, ProcessError) {
         \\    const ra : Result(std.coroutine.Coroutine, CoroutineError) = std.coroutine.start(a, .{})
-        \\    const ca : std.coroutine.Coroutine = switch (ra) { .ok => |h| h, .err => |e| return .{ .ok = .{} } }
+        \\    const ca : std.coroutine.Coroutine = switch (ra) { .ok as h => h, .err as e => return .{ .ok = .{} } }
         \\    const rb : Result(std.coroutine.Coroutine, CoroutineError) = std.coroutine.start(b, .{})
-        \\    const cb : std.coroutine.Coroutine = switch (rb) { .ok => |h| h, .err => |e| return .{ .ok = .{} } }
+        \\    const cb : std.coroutine.Coroutine = switch (rb) { .ok as h => h, .err as e => return .{ .ok = .{} } }
         \\    ca.resume()
         \\    cb.resume()
         \\    ca.resume()
@@ -10277,7 +10361,7 @@ test "e2e: coroutine multi-instance and nested resume" {
         \\    std.io.println(ca.isDone())
         \\    std.io.println(cb.isDone())
         \\    const ro : Result(std.coroutine.Coroutine, CoroutineError) = std.coroutine.start(outer, .{})
-        \\    const co : std.coroutine.Coroutine = switch (ro) { .ok => |h| h, .err => |e| return .{ .ok = .{} } }
+        \\    const co : std.coroutine.Coroutine = switch (ro) { .ok as h => h, .err as e => return .{ .ok = .{} } }
         \\    co.resume()
         \\    co.resume()
         \\    std.io.println(co.isDone())
@@ -10308,8 +10392,8 @@ test "e2e: user-space stackful coroutine" {
         \\fn main() Result(struct {}, ProcessError) {
         \\    const r : Result(std.coroutine.Coroutine, CoroutineError) = std.coroutine.start(worker, .{ 5 })
         \\    const c : std.coroutine.Coroutine = switch (r) {
-        \\        .ok => |h| h,
-        \\        .err => |e| return .{ .ok = .{} },
+        \\        .ok as h => h,
+        \\        .err as e => return .{ .ok = .{} },
         \\    }
         \\    std.io.println(0)
         \\    c.resume()
@@ -10863,7 +10947,7 @@ test "e2e: main ProcessError prints stderr and maps exit code" {
         \\    const r : Result(struct {}, PosixError) = run()
         \\    switch (r) {
         \\        .ok => {},
-        \\        .err => |e| return .{ .err = .{ .tag = .Failed, .code = 2, .message = "domain failed" } },
+        \\        .err as e => return .{ .err = .{ .tag = .Failed, .code = 2, .message = "domain failed" } },
         \\    }
         \\    return .{ .ok = .{} }
         \\}
@@ -11232,6 +11316,7 @@ test "tutorial document covers runoob-style klang chapters" {
     }
     try std.testing.expect(std.mem.indexOf(u8, tutorial, "<a id=") == null);
     try std.testing.expect(std.mem.indexOf(u8, tutorial, "klang-beginner-guide.md") == null);
+    try std.testing.expect(std.mem.indexOf(u8, tutorial, "=> |") == null);
 
     const struct_sections = [_][]const u8{
         "### 定义结构体",
@@ -11261,6 +11346,8 @@ test "tutorial document covers runoob-style klang chapters" {
         "for xs as x: i32",
         "Interface.from(T, value)",
         "T.from(x)",
+        ".ok as v => v",
+        "as _",
         "std.iter.filter",
         "std.coroutine.start",
         "（实现中）",

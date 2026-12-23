@@ -1338,13 +1338,15 @@ pub const Parser = struct {
                 },
                 else => return self.fail(ploc, "expected switch pattern"),
             }
-            _ = try self.expect(.fat_arrow, "expected '=>' in switch case");
             var capture: ?[]const u8 = null;
-            if (self.peek().kind == .pipe) {
+            if (self.peek().kind == .keyword_as) {
                 _ = self.nextToken();
-                const cap_tok = try self.expect(.identifier, "expected capture name after '|'");
+                const cap_tok = try self.expect(.identifier, "expected capture name after 'as'");
                 capture = cap_tok.lexeme;
-                _ = try self.expect(.pipe, "expected '|' after capture name");
+            }
+            _ = try self.expect(.fat_arrow, "expected '=>' in switch case");
+            if (self.peek().kind == .pipe) {
+                return self.fail(locOf(self.peek()), "switch payload capture uses 'as name =>' syntax, not '|name|'");
             }
             var body: ast.ProngBody = undefined;
             if (self.peek().kind == .keyword_return) {
@@ -1947,8 +1949,8 @@ test "parse struct error set switch for and pointers" {
         \\    }
         \\    const r: Result(i32, MyError) = .{ .ok = w }
         \\    switch (r) {
-        \\        .ok => |okv| std.io.println(okv),
-        \\        .err => |e| std.io.println("err"),
+        \\        .ok as okv => std.io.println(okv),
+        \\        .err as e => std.io.println("err"),
         \\    }
         \\}
         \\

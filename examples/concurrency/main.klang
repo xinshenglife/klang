@@ -7,9 +7,9 @@ fn worker(x: i32) Result(i32, WorkerError) {
 fn main() Result(struct {}, ProcessError) {
     const task: Result(std.task.Task, TaskError) = std.task.spawn(worker, .{ 21 })
     switch (task) {
-        .ok => |h| {
+        .ok as h => {
             switch (h.join()) {
-                .ok => |v| std.io.println(v),
+                .ok as v => std.io.println(v),
                 .err => std.io.println("task failed"),
             }
         },
@@ -17,7 +17,7 @@ fn main() Result(struct {}, ProcessError) {
     }
     const fut: std.async.Future(i32) = std.async.start(worker, .{ 5 })
     switch (std.async.run(fut)) {
-        .ok => |v| std.io.println(v),
+        .ok as v => std.io.println(v),
         .err => std.io.println("async failed"),
     }
     const m: std.sync.Mutex = std.sync.Mutex.init()

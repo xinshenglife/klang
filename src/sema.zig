@@ -3597,7 +3597,9 @@ pub const Sema = struct {
             if (prong.capture) |cap| {
                 try self.pushScope();
                 pushed = true;
-                try self.defineVar(prong.loc, cap, .{ .ty = capture_ty.?, .mutable = false });
+                if (!std.mem.eql(u8, cap, "_")) {
+                    try self.defineVar(prong.loc, cap, .{ .ty = capture_ty.?, .mutable = false });
+                }
             }
 
             const body_expected: ?Type = expected orelse result_type;
@@ -8075,19 +8077,19 @@ test "sema accepts allocator alloc and free" {
         \\fn fill(allocator: std.mem.Allocator) struct {} {
         \\    const r : Result([]u8, AllocError) = allocator.alloc(u8, 4)
         \\    switch (r) {
-        \\        .ok => |buf| {
+        \\        .ok as buf => {
         \\            const d : Result([]u8, AllocError) = allocator.dupe(u8, buf)
         \\            switch (d) {
-        \\                .ok => |c| allocator.free(c),
-        \\                .err => |e| std.io.println(e),
+        \\                .ok as c => allocator.free(c),
+        \\                .err as e => std.io.println(e),
         \\            }
         \\            const rr : Result([]u8, AllocError) = allocator.realloc(buf, 8)
         \\            switch (rr) {
-        \\                .ok => |nb| allocator.free(nb),
-        \\                .err => |e| allocator.free(buf),
+        \\                .ok as nb => allocator.free(nb),
+        \\                .err as e => allocator.free(buf),
         \\            }
         \\        },
-        \\        .err => |e| std.io.println(e),
+        \\        .err as e => std.io.println(e),
         \\    }
         \\}
         \\fn main() Result(struct {}, ProcessError) {
@@ -8119,15 +8121,15 @@ test "sema accepts ArrayList methods and rejects invalid usage" {
         \\    list.shrinkRetainingCapacity(2)
         \\    const last : Optional(u8) = list.pop()
         \\    switch (last) {
-        \\        .some => |v| std.io.println(v),
+        \\        .some as v => std.io.println(v),
         \\        .none => std.io.println("empty"),
         \\    }
         \\    std.io.println(removed)
         \\    std.io.println(list.items)
         \\    const owned : Result([]u8, AllocError) = list.toOwnedSlice()
         \\    switch (owned) {
-        \\        .ok => |s| std.io.println(s),
-        \\        .err => |e| std.io.println(e),
+        \\        .ok as s => std.io.println(s),
+        \\        .err as e => std.io.println(e),
         \\    }
         \\    return .{ .ok = .{} }
         \\}
@@ -8364,8 +8366,8 @@ test "sema accepts standard library type functions and union(enum)" {
         \\fn main() Result(struct {}, ProcessError) {
         \\    const r: Wrap(i32) = .{ .ok = 7 }
         \\    std.io.println(switch (r) {
-        \\        .ok => |v| v,
-        \\        .err => |e| e,
+        \\        .ok as v => v,
+        \\        .err as e => e,
         \\    })
         \\    const o: Optional(i32) = .{ .some = 3 }
         \\    std.io.println(Optional.isSome(o))
@@ -8691,15 +8693,15 @@ test "sema accepts structs arrays slices pointers switch result optional for" {
         \\    *ptr = 5
         \\    const r: Result(i32, MyError) = parse(p.x)
         \\    const v: i32 = switch (r) {
-        \\        .ok => |okv| okv,
-        \\        .err => |e| switch (e) {
+        \\        .ok as okv => okv,
+        \\        .err as e => switch (e) {
         \\            .A => 0,
         \\            .B => 1,
         \\        },
         \\    }
         \\    const o: Optional(i32) = find(v)
         \\    const x: i32 = switch (o) {
-        \\        .some => |somev| somev,
+        \\        .some as somev => somev,
         \\        .none => 0,
         \\    }
         \\    var total: i32 = 0
@@ -9250,13 +9252,13 @@ test "sema accepts std.thread spawn and join" {
         \\fn main() Result(struct {}, ProcessError) {
         \\    const t : Result(std.thread.Thread, ThreadError) = std.thread.spawn(worker, .{ 7, 42 })
         \\    const handle : std.thread.Thread = switch (t) {
-        \\        .ok => |h| h,
-        \\        .err => |e| return .{ .ok = .{} },
+        \\        .ok as h => h,
+        \\        .err as e => return .{ .ok = .{} },
         \\    }
         \\    const r : Result(struct {}, ThreadError) = handle.join()
         \\    switch (r) {
         \\        .ok => std.io.println("joined"),
-        \\        .err => |e| switch (e) {
+        \\        .err as e => switch (e) {
         \\            .SpawnFailed => std.io.println("spawn failed"),
         \\        },
         \\    }
@@ -9328,8 +9330,8 @@ test "sema rejects unknown method on Thread" {
         \\fn main() Result(struct {}, ProcessError) {
         \\    const t : Result(std.thread.Thread, ThreadError) = std.thread.spawn(worker, .{ 1 })
         \\    const handle : std.thread.Thread = switch (t) {
-        \\        .ok => |h| h,
-        \\        .err => |e| return .{ .ok = .{} },
+        \\        .ok as h => h,
+        \\        .err as e => return .{ .ok = .{} },
         \\    }
         \\    handle.bogus()
         \\    return .{ .ok = .{} }
@@ -9348,13 +9350,13 @@ test "sema accepts std.task spawn and join" {
         \\fn main() Result(struct {}, ProcessError) {
         \\    const t : Result(std.task.Task, TaskError) = std.task.spawn(worker, .{ 5, 9 })
         \\    const handle : std.task.Task = switch (t) {
-        \\        .ok => |h| h,
-        \\        .err => |e| return .{ .ok = .{} },
+        \\        .ok as h => h,
+        \\        .err as e => return .{ .ok = .{} },
         \\    }
         \\    const r : Result(struct {}, TaskError) = handle.join()
         \\    switch (r) {
         \\        .ok => std.io.println("done"),
-        \\        .err => |e| switch (e) {
+        \\        .err as e => switch (e) {
         \\            .SpawnFailed => std.io.println("spawn failed"),
         \\        },
         \\    }
@@ -9412,8 +9414,8 @@ test "sema rejects unknown method on Task" {
         \\fn main() Result(struct {}, ProcessError) {
         \\    const t : Result(std.task.Task, TaskError) = std.task.spawn(worker, .{ 1 })
         \\    const handle : std.task.Task = switch (t) {
-        \\        .ok => |h| h,
-        \\        .err => |e| return .{ .ok = .{} },
+        \\        .ok as h => h,
+        \\        .err as e => return .{ .ok = .{} },
         \\    }
         \\    handle.detach()
         \\    return .{ .ok = .{} }
@@ -9610,8 +9612,8 @@ test "sema accepts std.async start map run" {
         \\    const doubled : std.async.Future(i32) = std.async.map(fut, fn(v: i32) i32 { return v + 1 })
         \\    const result : Result(i32, AsyncError) = std.async.run(doubled)
         \\    switch (result) {
-        \\        .ok => |val| std.io.println(val),
-        \\        .err => |e| switch (e) {
+        \\        .ok as val => std.io.println(val),
+        \\        .err as e => switch (e) {
         \\            .AsyncFailed => std.io.println("failed"),
         \\        },
         \\    }
@@ -9723,7 +9725,7 @@ test "sema accepts std.sync.Channel with pointer and value receivers" {
         \\    ch.send(5)
         \\    const r : Optional(i32) = ch.receive()
         \\    switch (r) {
-        \\        .some => |v| std.io.println(v),
+        \\        .some as v => std.io.println(v),
         \\        .none => std.io.println(0),
         \\    }
         \\    ch.close()
@@ -9809,7 +9811,7 @@ test "sema accepts Channel trySend and tryReceive" {
         \\    std.io.println(ok)
         \\    const r : Optional(i32) = ch.tryReceive()
         \\    switch (r) {
-        \\        .some => |v| std.io.println(v),
+        \\        .some as v => std.io.println(v),
         \\        .none => std.io.println(0),
         \\    }
         \\}
@@ -9895,11 +9897,11 @@ test "sema accepts std.async andThen join race" {
         \\    const joined : std.async.Future((i32, i32)) = std.async.join(a, b)
         \\    const r2 : Result((i32, i32), AsyncError) = std.async.run(joined)
         \\    switch (r2) {
-        \\        .ok => |pair| {
+        \\        .ok as pair => {
         \\            std.io.println(pair.0)
         \\            std.io.println(pair.1)
         \\        },
-        \\        .err => |e| switch (e) {
+        \\        .err as e => switch (e) {
         \\            .AsyncFailed => std.io.println("failed"),
         \\        },
         \\    }
@@ -9994,8 +9996,8 @@ test "sema accepts Result or_else and context" {
         \\    const a : Result(i32, MyError) = makeOk()
         \\    const r1 : Result(i32, OtherError) = Result.or_else(a, recover)
         \\    switch (r1) {
-        \\        .ok => |v| std.io.println(v),
-        \\        .err => |e| switch (e) {
+        \\        .ok as v => std.io.println(v),
+        \\        .err as e => switch (e) {
         \\            .Recovered => std.io.println("recovered"),
         \\            .ContextFailed => std.io.println("ctx"),
         \\        },
@@ -10003,8 +10005,8 @@ test "sema accepts Result or_else and context" {
         \\    const ctx: OtherError = .ContextFailed
         \\    const r2 : Result(i32, OtherError) = Result.context(a, ctx)
         \\    switch (r2) {
-        \\        .ok => |v| std.io.println(v),
-        \\        .err => |e| switch (e) {
+        \\        .ok as v => std.io.println(v),
+        \\        .err as e => switch (e) {
         \\            .Recovered => std.io.println("recovered"),
         \\            .ContextFailed => std.io.println("ctx"),
         \\        },

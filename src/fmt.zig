@@ -81,7 +81,6 @@ pub fn format(allocator: std.mem.Allocator, source: []const u8) error{OutOfMemor
     var prev_unary = false;
     var prev_line: u32 = 0;
     var fn_header = false;
-    var capture_open = false;
     const ImportMode = enum { none, pending, single_path, group };
     var import_mode: ImportMode = .none;
 
@@ -200,29 +199,6 @@ pub fn format(allocator: std.mem.Allocator, source: []const u8) error{OutOfMemor
                 prev = tok.kind;
                 prev_unary = false;
                 prev_line = tok.line;
-                continue;
-            }
-        }
-        if (tok.kind == .pipe) {
-            if (!capture_open and prev != null and prev.? == .fat_arrow) {
-                if (!at_line_start and needsSpace(prev, tok.kind, prev_unary)) {
-                    try buf.append(allocator, ' ');
-                }
-                try buf.append(allocator, '|');
-                capture_open = true;
-                prev = .pipe;
-                prev_unary = true;
-                prev_line = tok.line;
-                at_line_start = false;
-                continue;
-            }
-            if (capture_open) {
-                try buf.append(allocator, '|');
-                capture_open = false;
-                prev = .pipe;
-                prev_unary = false;
-                prev_line = tok.line;
-                at_line_start = false;
                 continue;
             }
         }
@@ -628,7 +604,7 @@ test "format milestone 3 syntax and idempotence" {
         \\const E=error{A,B}
         \\fn main()void{
         \\const r:Result(i32,E)=.{.ok=1}
-        \\const v:i32=switch(r){.ok=>|x|x,.err=>|e|0}
+        \\const v:i32=switch(r){.ok as x => x,.err as e => 0}
         \\for 0..3 as i:usize{std.io.println(i)}
         \\}
         \\
@@ -642,7 +618,7 @@ test "format milestone 3 syntax and idempotence" {
         \\        .ok = 1
         \\    }
         \\    const v: i32 = switch (r) {
-        \\        .ok => |x| x, .err => |e| 0
+        \\        .ok as x => x, .err as e => 0
         \\    }
         \\    for 0..3 as i: usize {
         \\        std.io.println(i)

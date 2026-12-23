@@ -453,7 +453,7 @@ if (condition) {
 
 - 整数分支支持字面量和闭区间 `a...b`（三个点，包含两端），必须有 `else`，分支不能重复或重叠。
 - 可以匹配错误标签、`Result` 的 `.ok`/`.err`、`Optional` 的 `.some`/`.none`，必须穷尽或写 `else`。
-- 用 `=> |name|` 捕获载荷。
+- 用 `as name` 捕获载荷，写作 `.ok as v => ...`；`as _` 表示忽略载荷且不绑定名字。
 - 作表达式时所有非 `return` 分支类型一致。
 
 ### 实例：if 与整数 switch
@@ -501,16 +501,16 @@ fn parse(text: []const u8) Result(i32, ParseError) {
 
 fn main() Result(struct {}, ProcessError) {
     switch (parse("ok")) {
-        .ok => |v| std.io.println(v),
-        .err => |e| std.io.println(e),
+        .ok as v => std.io.println(v),
+        .err as e => std.io.println(e),
     }
     switch (parse("")) {
-        .ok => |v| std.io.println(v),
-        .err => |e| std.io.println(e),
+        .ok as v => std.io.println(v),
+        .err as e => std.io.println(e),
     }
     const maybe: Optional(i32) = .{ .some = 7 }
     switch (maybe) {
-        .some => |v| std.io.println(v),
+        .some as v => std.io.println(v),
         .none => std.io.println("none"),
     }
     return .{ .ok = .{} }
@@ -1317,8 +1317,8 @@ const AnyFileError = FileError | error{Timeout}
 
 ```klang
 const value: i32 = switch (r) {
-    .ok => |v| v,
-    .err => |e| return .{ .err = e },
+    .ok as v => v,
+    .err as e => return .{ .err = e },
 }
 ```
 
@@ -1355,7 +1355,7 @@ fn parse(text: []const u8) Result(i32, ParseError) {
 fn main() Result(struct {}, ProcessError) {
     const r: Result(i32, ParseError) = parse("klang")
     const value: i32 = switch (r) {
-        .ok => |v| v,
+        .ok as v => v,
         .err => return .{ .err = .{ .tag = .Failed, .code = 1, .message = "parse failed" } },
     }
     std.io.println(value)
@@ -1610,7 +1610,7 @@ fn main() Result(struct {}, ProcessError) {
     const allocator: std.mem.Allocator = std.heap.page_allocator
     const mem: Result([]u8, AllocError) = allocator.alloc(u8, 4)
     const buf: []u8 = switch (mem) {
-        .ok => |b| b,
+        .ok as b => b,
         .err => return .{ .err = .{ .tag = .Failed, .code = 1, .message = "out of memory" } },
     }
     defer allocator.free(buf)
@@ -1697,7 +1697,7 @@ fn main() Result(struct {}, ProcessError) {
     const x: i32 = -1
     const r: Result(i64, CastError) = i64.from(x)
     const v: i64 = switch (r) {
-        .ok => |n| n,
+        .ok as n => n,
         .err => 0,
     }
     std.io.println(v)
@@ -1851,9 +1851,9 @@ fn doubleIt(x: i32) Result(i32, WorkError) {
 fn main() Result(struct {}, ProcessError) {
     const spawned: Result(std.task.Task, TaskError) = std.task.spawn(doubleIt, .{ 21 })
     switch (spawned) {
-        .ok => |task| {
+        .ok as task => {
             switch (task.join()) {
-                .ok => |v| std.io.println(v),
+                .ok as v => std.io.println(v),
                 .err => std.io.println("task failed"),
             }
         },
@@ -1887,7 +1887,7 @@ fn worker() Result(struct {}, CoroutineError) {
 fn main() Result(struct {}, ProcessError) {
     const started: Result(Coroutine, CoroutineError) = std.coroutine.start(worker, .{})
     const c: Coroutine = switch (started) {
-        .ok => |v| v,
+        .ok as v => v,
         .err => return .{ .err = .{ .tag = .Failed, .code = 1, .message = "create failed" } },
     }
     c.resume()

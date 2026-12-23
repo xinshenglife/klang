@@ -233,7 +233,7 @@
   assign_op   = "=" | "+=" | "-=" | "*=" | "/=" | "%="
               | "&=" | "|=" | "^=" | "<<=" | ">>=" ;
   ```
-- **静态语义**：运算符优先级与结合性按上面文法从左到右；词法按最长匹配识别 `<<=`、`>>=`、`<<`、`>>`、`&=`、`|=`、`^=`、`~` 等多字符运算符；`&&`、`||` 短路求值且两侧必须为 `bool`；比较运算符返回 `bool`；算术运算符两侧必须为同一数值类型（或字面量可被期望类型吸收），结果类型为操作数类型；位运算 `&`、`|`、`^` 与一元 `~` 仅适用于整数类型，二元运算两侧必须为同一整数类型（或整数字面量被期望类型吸收），结果类型与操作数类型相同；移位 `<<`、`>>` 左操作数必须为整数类型 `T`，右操作数必须为整数类型或整数字面量（字面量按左操作数类型吸收并检查范围），结果类型为 `T`；移位量按无符号值解释并在运行时检查 `0 <= n < bit_width(T)`，不满足时触发运行时失败；位运算符与移位运算符不适用于浮点、布尔或指针类型；一元 `&` 为取地址，二元 `&` 为按位与，按出现位置区分；`|` 在表达式中为按位或，在类型上下文中用于错误集并集，在 `switch` 捕获语法 `|name|` 中保持捕获含义；浮点与整数之间不做隐式算术转换；复合赋值 `&= |= ^= <<= >>=` 的类型与左值要求与 `= += -= *= /= %=` 相同，等价于 `lhs = lhs <op> rhs`（先读后写）。
+- **静态语义**：运算符优先级与结合性按上面文法从左到右；词法按最长匹配识别 `<<=`、`>>=`、`<<`、`>>`、`&=`、`|=`、`^=`、`~` 等多字符运算符；`&&`、`||` 短路求值且两侧必须为 `bool`；比较运算符返回 `bool`；算术运算符两侧必须为同一数值类型（或字面量可被期望类型吸收），结果类型为操作数类型；位运算 `&`、`|`、`^` 与一元 `~` 仅适用于整数类型，二元运算两侧必须为同一整数类型（或整数字面量被期望类型吸收），结果类型与操作数类型相同；移位 `<<`、`>>` 左操作数必须为整数类型 `T`，右操作数必须为整数类型或整数字面量（字面量按左操作数类型吸收并检查范围），结果类型为 `T`；移位量按无符号值解释并在运行时检查 `0 <= n < bit_width(T)`，不满足时触发运行时失败；位运算符与移位运算符不适用于浮点、布尔或指针类型；一元 `&` 为取地址，二元 `&` 为按位与，按出现位置区分；`|` 在表达式中为按位或，在类型上下文中用于错误集并集，`switch` 载荷捕获写作 `pattern as name =>` 且不再使用 `|`；浮点与整数之间不做隐式算术转换；复合赋值 `&= |= ^= <<= >>=` 的类型与左值要求与 `= += -= *= /= %=` 相同，等价于 `lhs = lhs <op> rhs`（先读后写）。
 - **动态语义**：整数除法向零截断，整数取余符号与被除数一致；整数除零与有符号最小整数除以 `-1` 行为未定义；无符号整数加减乘按模 `2^N` 回绕，有符号整数溢出行为未定义；`&`、`|`、`^`、`~` 按二进制补码位模式逐位运算，结果按 `T` 位宽截断；`<<` 左移丢弃高位并在低位补 0，结果按 `T` 位宽取模（不检查溢出）；`>>` 对有符号 `T` 执行算术右移（复制符号位），对无符号 `T` 执行逻辑右移（高位补 0）；移位量越界或为负时运行时输出 `error: shift amount out of range` 并以退出码 1 结束；浮点运算遵循 IEEE 754（`f16`/`f32`/`f64`/`f128` 对应二进制 16/32/64/128 位）。
 - **ABI/降级**：整数/浮点算术直接映射 LLVM `add/sub/mul/sdiv/udiv/srem/urem/fadd/fsub/fmul/fdiv/frem/fcmp/icmp`；位运算降级为 LLVM `and`/`or`/`xor`，`~` 降级为与 `-1` 的 `xor`；`<<` 降级为 `shl`，`>>` 按符号降级为 `ashr`（有符号）或 `lshr`（无符号）；移位前插入移位量范围比较（`n < bit_width`）与失败路径调用（输出 `error: shift amount out of range` 并 `exit(1)`）；复合赋值降级为加载、位运算/移位与存储；短路逻辑以基本块控制流降级。
 - **诊断**：
@@ -638,9 +638,9 @@
   ```ebnf
   switch_expr = "switch" "(" expr ")" "{" prong { "," prong } ","? "}" ;
   prong       = ( INT [ "..." INT ] | "." IDENT | "else" )
-                [ "=>" ( "|" IDENT "|" )? ( expr | block | "return" [ expr ] ) ] ;
+                [ "as" IDENT ] "=>" ( expr | block | "return" [ expr ] ) ;
   ```
-- **静态语义**：整数 `switch` 支持字面量分支与闭区间 `a...b`，必须有 `else`；错误集/`Result`/`Optional`/`enum`/`union(enum)` 的标签分支必须穷尽或写 `else`；`switch` 只允许用于整数、错误集、`Result`、`Optional`、`enum` 与 `union(enum)`，对普通结构体、`struct {}`、无标签 `union` 使用报错；重复或重叠分支报错；`=> |name|` 捕获 payload 并绑定为该标签载荷类型，只能用于带载荷的 `Result`/`Optional`/`union(enum)` 分支，无载荷标签捕获报 `cannot capture payload of unit variant`；`enum` 分支标签可写 `.field` 或 `EnumName.field`，`union(enum)` 分支标签可写 `.field` 或 `UnionName.field`；分支体可为表达式、块或 `return`；`switch` 可作表达式与语句，作表达式时所有非 `return` 分支类型一致；`switch` 标签分支匹配错误标签值、`enum` 标签值、`Result` 的 `ok`/`err`、`Optional` 的 `some`/`none`、`union(enum)` 的变体标签。
+- **静态语义**：整数 `switch` 支持字面量分支与闭区间 `a...b`，必须有 `else`；错误集/`Result`/`Optional`/`enum`/`union(enum)` 的标签分支必须穷尽或写 `else`；`switch` 只允许用于整数、错误集、`Result`、`Optional`、`enum` 与 `union(enum)`，对普通结构体、`struct {}`、无标签 `union` 使用报错；重复或重叠分支报错；`pattern as name => body` 捕获 payload 并绑定为该标签载荷类型（`as _` 表示忽略载荷且不绑定名字），只能用于带载荷的 `Result`/`Optional`/`union(enum)` 分支，无载荷标签捕获报 `cannot capture payload of unit variant`；已移除 `=> |name|` 捕获写法，出现时解析报 `switch payload capture uses 'as name =>' syntax, not '|name|'`；`enum` 分支标签可写 `.field` 或 `EnumName.field`，`union(enum)` 分支标签可写 `.field` 或 `UnionName.field`；分支体可为表达式、块或 `return`；`switch` 可作表达式与语句，作表达式时所有非 `return` 分支类型一致；`switch` 标签分支匹配错误标签值、`enum` 标签值、`Result` 的 `ok`/`err`、`Optional` 的 `some`/`none`、`union(enum)` 的变体标签。
 - **动态语义**：按书写顺序求值分支条件并匹配第一个命中分支；整数范围匹配包含两端；`Result`/`Optional` 标签匹配读取第一个 `i8` tag 字段（`Result` tag `0=ok, 1=err`；`Optional` tag `0=none, 1=some`）；`enum` 匹配比较其底层整数标签；`union(enum)` 匹配比较偏移 0 的标签字段并仅在命中带载荷变体时读取载荷区；无匹配且无 `else` 为未定义，但穷尽检查禁止其通过编译。
 - **ABI/降级**：整数分支降级为条件比较链；`enum` 分支降级为其底层整数标签比较；`union(enum)` 分支降级为读取 tag 字段并做值比较，命中载荷变体时从 payload 区偏移提取；`Result`/`Optional` 标签分支按 R-ABI-003 读取 tag 与载荷。
 - **诊断**：
@@ -648,10 +648,12 @@
   - `duplicate switch case`：重复分支。
   - `non-exhaustive switch`：标签分支不穷尽（含 `enum` 与 `union(enum)`）。
   - `cannot switch on untagged union`：对无标签 `union` 使用 `switch`。
-  - `cannot capture payload of unit variant`：对无载荷标签使用 `|name|` 捕获。
+  - `cannot capture payload of unit variant`：对无载荷标签使用 `as name` 捕获。
+  - `switch payload capture uses 'as name =>' syntax, not '|name|'`：使用已移除的 `=> |name|` 捕获语法。
+  - `expected capture name after 'as'`：`as` 后缺少捕获绑定名。
 - **验收**：
-  - 正向：`e2e: switch integer ranges and tag captures`（待新增）。
-  - 负向：`sema rejects non-exhaustive switch`（待新增）。
+  - 正向：`e2e: switch payload capture uses as binding`、`e2e: switch integer ranges and tag captures`（待新增）。
+  - 负向：`e2e: switch payload capture uses as binding`（旧 `=> |name|` 报错）、`sema rejects non-exhaustive switch`（待新增）。
 - **实现**：`src/parser.zig`、`src/sema.zig`、`src/codegen.zig`（当前未支持 `enum`/`union(enum)` 分支与穷尽检查）
 - **状态**：实现中
 
@@ -719,7 +721,7 @@
   tagged_field      = [ "pub" ] IDENT [ ":" type_expr ] ;
   tagged_literal    = IDENT "{" "." IDENT [ "=" expr ] "}" | ".{" "." IDENT [ "=" expr ] "}" ;
   ```
-- **静态语义**：`union(enum)` 声明带自动枚举标签的联合，至少有一个变体且变体名唯一；每个变体是一个标签，`name: type_expr` 为带载荷变体（载荷类型不能是 `struct {}`），只写 `name` 为无载荷变体（单元变体，不占载荷空间）；自动标签的字段顺序等于变体声明顺序、标签值从 0 依次递增；可选标签底层整数类型写作 `union(enum(u8))`，缺省为 `u32`；变体名不能在联合声明中写显式标签值（`= n` 报错）；字面量必须且只能初始化一个变体：带载荷变体写 `U{ .field = expr }`，单元变体写 `U{ .field }`（不允许给单元变体写 `= expr`，也不允许给带载荷变体省略 `= expr`）；`switch` 必须穷尽所有变体或写 `else`，载荷变体可用 `=> |v|` 捕获载荷，单元变体不允许捕获（报 `cannot capture payload of unit variant`）；读取 `u.field` 时检查当前活动标签是否等于 `field`，不等时运行时失败并输出 `error: invalid union field access`、退出码 1，相等时返回载荷（单元变体返回 `struct {}`）；对带载荷字段赋值 `u.field = expr` 会写入载荷并把标签切换为该字段，对单元变体字段赋值报错；不支持 `==`/`!=`（`cannot compare tagged unions`）；不能直接递归包含自身，须经指针/切片间接；可定义方法；`Result(T, E)` 与 `Optional(T)` 定义使用 `union(enum)` 语法表示，但作为 prelude 内建泛型保持 R-ERR-003/R-OPT-001 的专用布局（`i8` 标签与固定载荷偏移），其它用户声明的 `union(enum)` 使用本规则通用布局。
+- **静态语义**：`union(enum)` 声明带自动枚举标签的联合，至少有一个变体且变体名唯一；每个变体是一个标签，`name: type_expr` 为带载荷变体（载荷类型不能是 `struct {}`），只写 `name` 为无载荷变体（单元变体，不占载荷空间）；自动标签的字段顺序等于变体声明顺序、标签值从 0 依次递增；可选标签底层整数类型写作 `union(enum(u8))`，缺省为 `u32`；变体名不能在联合声明中写显式标签值（`= n` 报错）；字面量必须且只能初始化一个变体：带载荷变体写 `U{ .field = expr }`，单元变体写 `U{ .field }`（不允许给单元变体写 `= expr`，也不允许给带载荷变体省略 `= expr`）；`switch` 必须穷尽所有变体或写 `else`，载荷变体可用 `pattern as v =>` 捕获载荷（`as _` 忽略载荷），单元变体不允许捕获（报 `cannot capture payload of unit variant`）；读取 `u.field` 时检查当前活动标签是否等于 `field`，不等时运行时失败并输出 `error: invalid union field access`、退出码 1，相等时返回载荷（单元变体返回 `struct {}`）；对带载荷字段赋值 `u.field = expr` 会写入载荷并把标签切换为该字段，对单元变体字段赋值报错；不支持 `==`/`!=`（`cannot compare tagged unions`）；不能直接递归包含自身，须经指针/切片间接；可定义方法；`Result(T, E)` 与 `Optional(T)` 定义使用 `union(enum)` 语法表示，但作为 prelude 内建泛型保持 R-ERR-003/R-OPT-001 的专用布局（`i8` 标签与固定载荷偏移），其它用户声明的 `union(enum)` 使用本规则通用布局。
 - **动态语义**：每个值包含一个活动标签与最多一个变体载荷；构造只写入选中变体并设置标签；`switch` 读取标签并仅在命中带载荷变体时读取载荷；字段读取校验标签，失败路径输出 `error: invalid union field access` 并 `exit(1)`；字段赋值切换标签并写入载荷；值复制复制标签与完整载荷存储。
 - **ABI/降级**：布局为 `{ tag: BackingInt, payload: union 存储区 }`：标签固定在偏移 0，大小/对齐等于底层整数类型（默认 `u32` 为 4 字节/对齐 4）；载荷区偏移为 `alignUp(tag_size, max_payload_align)`，载荷区大小按 R-TYPE-010 的联合布局计算最大字段大小并对齐；若所有变体均为单元变体则省略载荷区，联合整体大小/对齐等于标签；整体对齐 = `max(tag_align, payload_align)`；降级为聚合结构体 `{ iN, [payload_size x i8] }`（或对应最大载荷类型）；字段访问先读取标签比较，再按载荷偏移加载/存储；`switch` 降级为标签比较与载荷提取；`Result`/`Optional` 按 R-ABI-003 单独降级。
 - **诊断**：
@@ -732,7 +734,7 @@
   - `tagged union literal has no variant '<name>'`：变体不存在。
   - `payload variant '<name>' requires a value`：带载荷变体省略 `= expr`。
   - `unit variant '<name>' does not accept a payload value`：单元变体写了 `= expr`。
-  - `cannot capture payload of unit variant`：单元变体使用 `|name|` 捕获。
+  - `cannot capture payload of unit variant`：单元变体使用 `as name` 捕获。
   - `non-exhaustive switch`：`switch` 未覆盖所有变体且无 `else`。
   - `cannot compare tagged unions`：对带标签联合使用 `==`/`!=`。
   - 运行期：`error: invalid union field access`（字段读取时标签不匹配，退出码 1）。
@@ -771,7 +773,7 @@
 
 - **级别**：必须
 - **语法**：无
-- **静态语义**：配对的错误载荷写作 `const E = struct { tag: error{...}, ... }`，可作为 `Result(T, E)` 的 `E`；构造使用普通结构体字面量；`switch` 匹配 `Result` 的 `.err => |e|` 后通过 `e.tag` 与其余字段访问载荷；`Result.map_err`、`or_else`、`context` 按普通错误类型处理；打印递归输出 `Name{ .tag = Tag, ... }`。
+- **静态语义**：配对的错误载荷写作 `const E = struct { tag: error{...}, ... }`，可作为 `Result(T, E)` 的 `E`；构造使用普通结构体字面量；`switch` 匹配 `Result` 的 `.err as e =>` 后通过 `e.tag` 与其余字段访问载荷；`Result.map_err`、`or_else`、`context` 按普通错误类型处理；打印递归输出 `Name{ .tag = Tag, ... }`。
 - **动态语义**：与普通结构体相同的字段语义；`tag` 字段保存错误标签 ID。
 - **ABI/降级**：按普通结构体布局（R-ABI-002），不特殊处理；`tag` 字段占 4 字节对齐 4。
 - **诊断**：
