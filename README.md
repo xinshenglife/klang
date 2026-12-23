@@ -130,6 +130,7 @@ klang 是一门底层系统语言：显式优先，隐式付费。完整语言�
 | 109 | `arm-linux-musl` 协程汇编后端 | `-Dtarget=arm-linux-musl` 映射为 `arm-linux-musleabihf`（硬浮点 ABI），`std.coroutine` 使用内嵌 ARM 汇编上下文切换（保存/恢复 `r4`-`r11`/`sp`/`lr`/`d8`-`d15`，`klang_ctx_entry` 经 `r4` 状态与 `r5` trampoline 进入协程），LLVM 目标机配置 `generic` + `+vfp3,+d16,+thumb2,+neon`，不再引用 ucontext 符号；已通过交叉构建与 IR 断言验证 | `e2e: arm musl coroutine backend cross build` | 已完成 |
 | 110 | `x86_64-macos` 协程汇编后端 | `-Dtarget=x86_64-macos` 下 `std.coroutine` 使用内嵌 x86_64 汇编上下文切换（Mach-O 符号 `_klang_ctx_switch`/`_klang_ctx_entry`，64 字节上下文，保存/恢复 `rbx`/`rbp`/`r12`-`r15`/`rsp`/`rip`，`klang_ctx_entry` 经 `r12` 状态与 `r13` trampoline 进入协程），不再引用 ucontext 符号；已通过交叉构建与 IR 断言验证 | `e2e: x86_64 macos coroutine backend cross build` | 已完成 |
 | 111 | `aarch64-macos` 协程汇编后端 | `-Dtarget=aarch64-macos` 下 `std.coroutine` 使用内嵌 aarch64 汇编上下文切换（Mach-O 符号 `_klang_ctx_switch`/`_klang_ctx_entry`，256 字节上下文，保存/恢复 `x19`-`x28`/`x29`/`x30`/`sp`/`d8`-`d15`，`klang_ctx_entry` 经 `x19` 状态与 `x20` trampoline 进入协程），不再引用 ucontext 符号；已通过交叉构建与 IR 断言验证 | `e2e: aarch64 macos coroutine backend cross build` | 已完成 |
+| 112 | `main` 返回 `Result(void, E)` | 按 spec 入口规则支持 `fn main() Result(void, E)`（`E` 为错误集或带 `tag` 错误字段的 payload 错误结构，ok 必须为 `void`）；`.ok` 退出码 0，`.err` 在 defers 后输出 `error: <错误>` 到 stderr 并退出码 1；非法签名与缺失返回报错 | `e2e: main Result ok exits zero`、`e2e: main Result err prints stderr and exits one` | 已完成 |
 
 ## 怎么跑
 

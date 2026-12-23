@@ -10281,3 +10281,108 @@ test "e2e: comptime assignment propagation" {
         \\
     , "not a compile-time constant");
 }
+
+test "e2e: main Result ok exits zero" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\const WorkerError = error{Boom}
+        \\fn helper(ok: bool) Result(void, WorkerError) {
+        \\    if (ok) {
+        \\        return .{ .ok = void }
+        \\    }
+        \\    return .{ .err = .Boom }
+        \\}
+        \\fn main() Result(void, WorkerError) {
+        \\    std.io.println("go")
+        \\    const r = helper(true)
+        \\    switch (r) {
+        \\        .ok => {},
+        \\        .err => |e| return .{ .err = e },
+        \\    }
+        \\    return .{ .ok = void }
+        \\}
+        \\
+    ;
+    try writeProject(&tmp, src);
+    const res = try runKlang(arena, tmp.dir, &.{"run"});
+    defer gpa.free(res.stdout);
+    defer gpa.free(res.stderr);
+    try expectExit(res, 0);
+    try std.testing.expectEqualStrings("go\n", try normalizeNewlines(arena, res.stdout));
+    try std.testing.expectEqualStrings("", res.stderr);
+}
+
+test "e2e: main Result err prints stderr and exits one" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\const WorkerError = error{Boom}
+        \\fn main() Result(void, WorkerError) {
+        \\    std.io.println("start")
+        \\    defer std.io.println("cleanup")
+        \\    return .{ .err = .Boom }
+        \\}
+        \\
+    ;
+    try writeProject(&tmp, src);
+    const err_res = try runKlang(arena, tmp.dir, &.{"run"});
+    defer gpa.free(err_res.stdout);
+    defer gpa.free(err_res.stderr);
+    try expectExit(err_res, 1);
+    try std.testing.expectEqualStrings("start\ncleanup\n", try normalizeNewlines(arena, err_res.stdout));
+    try std.testing.expectEqualStrings("error: Boom\n", try normalizeNewlines(arena, err_res.stderr));
+
+    const payload_src =
+        \\const FailError = struct {
+        \\    tag: error{Bad, Worse},
+        \\    code: i32,
+        \\}
+        \\fn main() Result(void, FailError) {
+        \\    return .{ .err = .{ .tag = .Worse, .code = 7 } }
+        \\}
+        \\
+    ;
+    try writeProject(&tmp, payload_src);
+    const payload_res = try runKlang(arena, tmp.dir, &.{"run"});
+    defer gpa.free(payload_res.stdout);
+    defer gpa.free(payload_res.stderr);
+    try expectExit(payload_res, 1);
+    try std.testing.expectEqualStrings("", payload_res.stdout);
+    try std.testing.expectEqualStrings("error: FailError{ .tag = Worse, .code = 7 }\n", try normalizeNewlines(arena, payload_res.stderr));
+
+    try expectBuildError(arena, &tmp,
+        \\fn main() i32 {
+        \\    return 0
+        \\}
+        \\
+    , "main must return void or 'Result(void, E)'");
+    try expectBuildError(arena, &tmp,
+        \\const WorkerError = error{Boom}
+        \\fn main() Result(i32, WorkerError) {
+        \\    return .{ .ok = 1 }
+        \\}
+        \\
+    , "main 'Result' ok type must be 'void'");
+    try expectBuildError(arena, &tmp,
+        \\fn main() Result(void, i32) {
+        \\    return .{ .ok = void }
+        \\}
+        \\
+    , "main 'Result' error type must be an error set or payload error struct");
+    try expectBuildError(arena, &tmp,
+        \\const WorkerError = error{Boom}
+        \\fn main() Result(void, WorkerError) {
+        \\    std.io.println("missing")
+        \\}
+        \\
+    , "missing return in function 'main'");
+}

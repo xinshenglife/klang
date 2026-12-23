@@ -314,6 +314,16 @@ fn isU8(t: Type) bool {
     };
 }
 
+fn isMainErrorType(t: Type) bool {
+    return switch (t) {
+        .error_set => true,
+        .struct_t => |si| si.fields.len > 0 and
+            std.mem.eql(u8, si.fields[0].name, "tag") and
+            si.fields[0].ty.* == .error_set,
+        else => false,
+    };
+}
+
 fn isPrintableValue(t: Type) bool {
     return switch (t) {
         .void, .bool_t, .str, .int, .float, .error_set, .pointer, .interface_t, .func_t, .allocator => true,
@@ -1893,8 +1903,15 @@ pub const Sema = struct {
             }
             self.current_file_id = main.file_id;
             const main_ret = try self.resolveType(main.return_type);
-            if (main_ret != .void) {
-                return self.fail(main.loc, "main must return void", .{});
+            if (main_ret == .result_t) {
+                if (main_ret.result_t.ok.* != .void) {
+                    return self.fail(main.loc, "main 'Result' ok type must be 'void'", .{});
+                }
+                if (!isMainErrorType(main_ret.result_t.err.*)) {
+                    return self.fail(main.loc, "main 'Result' error type must be an error set or payload error struct", .{});
+                }
+            } else if (main_ret != .void) {
+                return self.fail(main.loc, "main must return void or 'Result(void, E)'", .{});
             }
         } else if (self.require_main) {
             return self.fail(.{ .line = 1, .col = 1 }, "missing main function", .{});
@@ -8025,6 +8042,36 @@ test "sema rejects main with params" {
         \\}
         \\
     , "main must take no parameters");
+}
+
+test "sema validates main Result return type" {
+    var ts = try TestSema.run(std.testing.allocator,
+        \\const ErrorSet = error{Boom}
+        \\fn main() Result(void, ErrorSet) {
+        \\    return .{ .ok = void }
+        \\}
+        \\
+    );
+    defer ts.deinit();
+    try expectSemaError(
+        \\fn main() i32 {
+        \\    return 0
+        \\}
+        \\
+    , "main must return void or 'Result(void, E)'");
+    try expectSemaError(
+        \\const ErrorSet = error{Boom}
+        \\fn main() Result(i32, ErrorSet) {
+        \\    return .{ .ok = 1 }
+        \\}
+        \\
+    , "main 'Result' ok type must be 'void'");
+    try expectSemaError(
+        \\fn main() Result(void, i32) {
+        \\    return .{ .ok = void }
+        \\}
+        \\
+    , "main 'Result' error type must be an error set or payload error struct");
 }
 
 test "sema accepts structs arrays slices pointers switch result optional for" {
