@@ -1903,10 +1903,10 @@
   - `std.iter.toSlice requires an allocator argument`：缺少分配器或首参不是分配合约。
   - `'std.iter.toSlice' expects a ... as second argument`：第二参数不是标准库迭代器（消息中说明期望的迭代器类型）。
 - **验收**：
-  - 正向：`e2e: std.iter.toSlice collects values and exhausts iterator`、`e2e: std.iter map take and skip`、`e2e: run std.iter zip enumerate and filter`、`e2e: run std.iter with range and custom iterator sources`、`e2e: std.iter find position last and nth`。
-  - 负向：`e2e: reject invalid std.iter.toSlice arguments`、`e2e: reject for over custom type interface and std.iter iterator`。
-- **实现**：`src/sema.zig`、`src/codegen.zig`（`toSlice(allocator, it)` 已实现：原地消费迭代器、动态倍增缓冲区并经 allocator 扩容、成功后迭代器耗尽再 `next()` 返回 `.none`、分配失败释放旧缓冲并返回 `.OutOfMemory`；`for` 已拒绝 `std.iter` 迭代器与自定义协议源；当前类型标注仍沿用旧的 `std.iter` 迭代器类型名，尚未支持 `std.iter.Iterator(T)` 语法）
-- **状态**：实现中
+  - 正向：`e2e: std.iter.toSlice collects values and exhausts iterator`、`e2e: std.iter.Iterator annotation and toSlice materialization`、`e2e: std.iter map take and skip`、`e2e: run std.iter zip enumerate and filter`、`e2e: run std.iter with range and custom iterator sources`、`e2e: std.iter find position last and nth`。
+  - 负向：`e2e: reject invalid std.iter.toSlice arguments`、`e2e: reject mismatched abstract type initializer`、`e2e: reject for over custom type interface and std.iter iterator`。
+- **实现**：`src/sema.zig`、`src/codegen.zig`（`toSlice(allocator, it)` 已实现：原地消费迭代器、动态倍增缓冲区并经 allocator 扩容、成功后迭代器耗尽再 `next()` 返回 `.none`、分配失败释放旧缓冲并返回 `.OutOfMemory`；`std.iter.Iterator(T)` 变量注解按元素类型校验初始化值（兼容旧的迭代器类型别名）；`for` 已拒绝 `std.iter` 迭代器与自定义协议源）
+- **状态**：冻结
 
 ### R-STD-007 内建类型名与类型标注校验
 
@@ -1919,9 +1919,9 @@
   - `abstract type '<T>' cannot be initialized with '<U>'`：初始值与抽象类型标注不匹配。
   - `undefined is not allowed for abstract type '<T>'`：抽象类型使用 `undefined`。
 - **验收**：
-  - 正向：`e2e: declarations and for bindings require explicit types`（既有断言覆盖内置类型标注）。
-  - 负向：`e2e: reject mismatched abstract type initializer`（待新增）。
-- **实现**：`src/sema.zig`
+  - 正向：`e2e: declarations and for bindings require explicit types`、`e2e: std.iter.Iterator annotation and toSlice materialization`（覆盖 `std.iter.Iterator(T)` 按元素类型校验初始化）。
+  - 负向：`e2e: reject mismatched abstract type initializer`（覆盖元素类型不匹配、非迭代器初始化、`undefined`、泛型实参数量错误与 `for` 拒绝）。
+- **实现**：`src/sema.zig`（变量声明检查 `std.iter.Iterator(T)` 抽象类型并校验初始化值的具体迭代器元素类型）
 - **状态**：冻结
 
 ### R-STD-008 `std.assert(cond, msg)` 运行时断言
@@ -2024,9 +2024,7 @@
 
 ### 15.1 本版本标记为 `实现中` 的规则
 
-| 规则 | 当前实现差异 | 后续动作 |
-|---|---|---|
-| R-STD-006 | 组合子与 `for` 限制、`toSlice(allocator, it)` 物化均已实现，但迭代器类型标注仍沿用旧的 `std.iter` 迭代器类型名，未支持规范的 `std.iter.Iterator(T)` 语法 | 支持 `std.iter.Iterator(T)` 泛型类型标注与按元素类型的初始化校验，并更新相关验收用例 |
+本版本全部规则均为 `冻结` 或 `非目标`，无 `实现中` 规则。此前差异（`std.Build` 宿主 API、`klang fmt` 100 列折行、`std.iter.toSlice` 与 `std.iter.Iterator(T)` 标注、`klang mod download` 联网预下载、`enum`/`union` 打印）均已补齐并更新验收用例。
 
 ### 15.2 验收总清单
 

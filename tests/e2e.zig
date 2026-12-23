@@ -9861,6 +9861,115 @@ test "e2e: reject invalid std.iter.toSlice arguments" {
     , "'std.iter.toSlice' expects a std.iter.iterator as second argument");
 }
 
+test "e2e: std.iter.Iterator annotation and toSlice materialization" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\fn double(x: i32) i32 {
+        \\    return x * 2
+        \\}
+        \\fn isEven(x: i32) bool {
+        \\    return x % 2 == 0
+        \\}
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    const allocator: std.mem.Allocator = std.heap.page_allocator
+        \\    const nums: [5]i32 = .{ 1, 2, 3, 4, 5 }
+        \\    var it: std.iter.Iterator(i32) = std.iter.filter(nums, isEven)
+        \\    var total: i32 = 0
+        \\    while (true) {
+        \\        switch (it.next()) {
+        \\            .some as v => {
+        \\                total += v
+        \\            },
+        \\            .none => { break },
+        \\        }
+        \\    }
+        \\    std.io.println(total)
+        \\    var vals: std.iter.Iterator(i32) = std.iter.map(nums, double)
+        \\    const r: Result([]i32, AllocError) = std.iter.toSlice(allocator, vals)
+        \\    switch (r) {
+        \\        .ok as xs => {
+        \\            std.io.println(xs.len)
+        \\            std.io.println(xs[4])
+        \\            allocator.free(xs)
+        \\        },
+        \\        .err as e => std.io.println(e),
+        \\    }
+        \\    switch (vals.next()) {
+        \\        .some => std.io.println("unexpected"),
+        \\        .none => std.io.println("none"),
+        \\    }
+        \\    return .{ .ok = .{} }
+        \\}
+        \\
+    ;
+    try writeProject(&tmp, src);
+    const res = try runKlang(arena, tmp.dir, &.{"run"});
+    defer gpa.free(res.stdout);
+    defer gpa.free(res.stderr);
+    try expectExit(res, 0);
+    try std.testing.expectEqualStrings("", res.stderr);
+    try std.testing.expectEqualStrings("6\n5\n10\nnone\n", try normalizeNewlines(arena, res.stdout));
+}
+
+test "e2e: reject mismatched abstract type initializer" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try expectBuildError(arena, &tmp,
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    const nums: [3]i64 = .{ 1, 2, 3 }
+        \\    var it: std.iter.Iterator(i32) = std.iter.filter(nums, fn(x: i64) bool { return true })
+        \\    return .{ .ok = .{} }
+        \\}
+        \\
+    , "abstract type 'std.iter.Iterator(i32)' cannot be initialized with 'std.iter.Iterator(i64)'");
+
+    try expectBuildError(arena, &tmp,
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    var it: std.iter.Iterator(i32) = 42
+        \\    return .{ .ok = .{} }
+        \\}
+        \\
+    , "abstract type 'std.iter.Iterator(i32)' cannot be initialized with 'i64'");
+
+    try expectBuildError(arena, &tmp,
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    var it: std.iter.Iterator(i32) = undefined
+        \\    return .{ .ok = .{} }
+        \\}
+        \\
+    , "undefined is not allowed for abstract type 'std.iter.Iterator(i32)'");
+
+    try expectBuildError(arena, &tmp,
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    const nums: [3]i32 = .{ 1, 2, 3 }
+        \\    var it: std.iter.Iterator(i32, i64) = std.iter.filter(nums, fn(x: i32) bool { return true })
+        \\    return .{ .ok = .{} }
+        \\}
+        \\
+    , "'std.iter.Iterator' expects 1 type argument, found 2");
+
+    try expectBuildError(arena, &tmp,
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    const nums: [3]i32 = .{ 1, 2, 3 }
+        \\    var it: std.iter.Iterator(i32) = std.iter.filter(nums, fn(x: i32) bool { return true })
+        \\    for it as item: i32 {
+        \\        std.io.println(item)
+        \\    }
+        \\    return .{ .ok = .{} }
+        \\}
+        \\
+    , "is not a builtin iterable");
+}
+
 test "e2e: println prints enum and union" {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();

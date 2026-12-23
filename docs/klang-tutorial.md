@@ -1997,7 +1997,7 @@ klang is fun
 - 查找：`find`、`position`、`last`、`nth`
 - 物化：`toSlice(allocator, it)` 消费有限迭代器并返回 `Result([]T, AllocError)`，调用方负责 `allocator.free`；耗尽后迭代器再 `next()` 返回 `.none`，分配失败返回 `.OutOfMemory`
 
-> 实现说明：当前编译器使用 `std.iter.iterator` 作为迭代器类型（规范未来收紧为 `std.iter.Iterator(T)`）；`toSlice(allocator, it)` 已实现。组合子结果必须存入 `var` 变量后用 `while` 显式调用 `next()` 消费，不能直接用于 `for`。
+> 类型标注：可使用 `var it: std.iter.Iterator(i32) = ...` 按元素类型校验初始化值（编译器同时兼容旧的 `std.iter.iterator` 类型别名）；`toSlice(allocator, it)` 已实现。组合子结果必须存入 `var` 变量后用 `while` 显式调用 `next()` 消费，不能直接用于 `for`。
 
 #### 实例：std.iter 常用组合子
 
@@ -2379,10 +2379,12 @@ klang fmt -d
 
 ## 25. 附录：规范与实现状态
 
-规范已经定稿、但当前编译器还在补齐中的功能（遇到报错时不要惊讶）：
+规范已经定稿、且当前编译器已对齐的功能：
 
-| 功能 | 当前状态 |
-|---|---|
-| `std.iter.Iterator(T)` 类型标注语法 | 规范已定义，当前编译器仍使用 `std.iter.iterator` 类型名；组合子消费限制与 `toSlice` 已实现 |
+- `std.iter.Iterator(T)` 类型标注与按元素类型校验、`std.iter.toSlice(allocator, it)` 物化
+- `build.klang` 的 `std.Build` 宿主 API（`standardTargetOptions`/`addExecutable`/`installArtifact`/`linkLib`）
+- `klang fmt` 100 列确定性折行
+- `klang mod download` 联网预下载缺失依赖
+- `enum` / `union` / `union(enum)` 打印
 
 > 本文与正式规范冲突时，以 [spec-v1.1.md](spec-v1.1.md) 为准。

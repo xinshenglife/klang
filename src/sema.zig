@@ -3432,10 +3432,21 @@ pub const Sema = struct {
                 var ty: Type = undefined;
                 if (d.ty) |te| {
                     var abstract_iterator = false;
+                    var abstract_iter_elem: ?Type = null;
                     var abstract_task = false;
                     var abstract_task_result = false;
                     if (te == .named and std.mem.eql(u8, te.named.name, "std.iter.iterator")) {
                         abstract_iterator = true;
+                    } else if (te == .generic and std.mem.eql(u8, te.generic.name, "std.iter.Iterator")) {
+                        if (te.generic.args.len != 1) {
+                            return self.fail(te.generic.loc, "'std.iter.Iterator' expects 1 type argument, found {d}", .{te.generic.args.len});
+                        }
+                        const elem = try self.resolveType(te.generic.args[0].*);
+                        if (elem == .void) {
+                            return self.fail(te.generic.loc, "std.iter.Iterator element type cannot be 'struct {{}}'", .{});
+                        }
+                        abstract_iterator = true;
+                        abstract_iter_elem = elem;
                     } else if (te == .named and (std.mem.eql(u8, te.named.name, "Task") or std.mem.eql(u8, te.named.name, "std.task.Task"))) {
                         abstract_task = true;
                     } else if (te == .generic and std.mem.eql(u8, te.generic.name, "Result") and te.generic.args.len == 2) {
@@ -3448,6 +3459,10 @@ pub const Sema = struct {
                         if (d.is_const) {
                             return self.fail(stmt.loc, "'undefined' is only allowed as uninitialized placeholder of a 'var' declaration", .{});
                         }
+                        if (abstract_iter_elem) |elem| {
+                            const expected_desc = try std.fmt.allocPrint(self.allocator, "std.iter.Iterator({s})", .{try self.typeDesc(elem)});
+                            return self.fail(stmt.loc, "undefined is not allowed for abstract type '{s}'", .{expected_desc});
+                        }
                         if (abstract_iterator or abstract_task or abstract_task_result) {
                             return self.fail(stmt.loc, "'undefined' cannot be used with abstract type annotation", .{});
                         }
@@ -3455,7 +3470,22 @@ pub const Sema = struct {
                         try self.checked.expr_types.put(self.allocator, d.init, ty);
                     } else if (abstract_iterator) {
                         ty = try self.checkExpr(d.init, null);
-                        if (ty != .struct_t or !std.mem.startsWith(u8, ty.struct_t.name, "__klang.iter.")) {
+                        if (abstract_iter_elem) |elem| {
+                            const expected_desc = try std.fmt.allocPrint(self.allocator, "std.iter.Iterator({s})", .{try self.typeDesc(elem)});
+                            if (ty != .struct_t or !std.mem.startsWith(u8, ty.struct_t.name, "__klang.iter.")) {
+                                const actual_desc = try self.typeDesc(ty);
+                                return self.fail(stmt.loc, "abstract type '{s}' cannot be initialized with '{s}'", .{ expected_desc, actual_desc });
+                            }
+                            const ii = self.iter_types.get(ty.struct_t) orelse {
+                                const actual_desc = try self.typeDesc(ty);
+                                return self.fail(stmt.loc, "abstract type '{s}' cannot be initialized with '{s}'", .{ expected_desc, actual_desc });
+                            };
+                            if (!ii.elem.*.eql(elem)) {
+                                const actual_elem_desc = try self.typeDesc(ii.elem.*);
+                                const actual_desc = try std.fmt.allocPrint(self.allocator, "std.iter.Iterator({s})", .{actual_elem_desc});
+                                return self.fail(stmt.loc, "abstract type '{s}' cannot be initialized with '{s}'", .{ expected_desc, actual_desc });
+                            }
+                        } else if (ty != .struct_t or !std.mem.startsWith(u8, ty.struct_t.name, "__klang.iter.")) {
                             return self.fail(stmt.loc, "expected type 'std.iter.iterator'", .{});
                         }
                     } else if (abstract_task) {
