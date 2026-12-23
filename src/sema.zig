@@ -4355,6 +4355,18 @@ pub const Sema = struct {
                             return .{ .bool_t = std.mem.indexOf(u8, a, b) != null };
                         }
                     }
+                    if (rf.base.kind == .ident and std.mem.eql(u8, rf.base.kind.ident, "std") and std.mem.eql(u8, rf.name, "iter")) {
+                        if (std.mem.eql(u8, mc.name, "count")) {
+                            if (mc.args.len != 1) return self.fail(expr.loc, "'std.iter.count' expects 1 argument, found {d}", .{mc.args.len});
+                            const v = try self.evalComptimeExpr(ctx, mc.args[0]);
+                            const len: usize = switch (v) {
+                                .str => |x| x.len,
+                                .array => |x| x.len,
+                                else => return self.fail(mc.args[0].loc, "'std.iter.count' expects string or array argument in comptime expression", .{}),
+                            };
+                            return .{ .int = @intCast(len) };
+                        }
+                    }
                 }
                 return self.fail(expr.loc, "unsupported method call in comptime expression", .{});
             },

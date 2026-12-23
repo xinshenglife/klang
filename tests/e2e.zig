@@ -9570,6 +9570,35 @@ test "e2e: comptime immutable capture evaluation" {
     , "not a compile-time constant");
 }
 
+test "e2e: comptime std iter count" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\fn main() void {
+        \\    const arr: [3]i32 = .{ 1, 2, 3 }
+        \\    const n = comptime std.iter.count(arr)
+        \\    const m = comptime std.iter.count("hello")
+        \\    const buf: [n]i32 = .{ 4, 5, 6 }
+        \\    std.io.println(n)
+        \\    std.io.println(m)
+        \\    std.io.println(buf.len)
+        \\}
+        \\
+    ;
+    try expectRunOutput(arena, &tmp, src, "3\n5\n3\n");
+
+    try expectBuildError(arena, &tmp,
+        \\fn main() void {
+        \\    const x = comptime std.iter.count(1)
+        \\}
+        \\
+    , "string or array argument");
+}
+
 test "e2e: comptime std string functions" {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
