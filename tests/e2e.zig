@@ -9466,8 +9466,43 @@ test "e2e: comptime immutable capture evaluation" {
         \\fn main() void {
         \\    var x = 3
         \\    const f = fn() void {
+        \\        x = 4
         \\        const y = comptime x + 1
         \\    }
+        \\}
+        \\
+    , "not a compile-time constant");
+}
+
+test "e2e: comptime captured mutable read propagation" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\fn main() void {
+        \\    var x = 5
+        \\    const f = fn() i64 {
+        \\        const z = comptime x + 1
+        \\        return z
+        \\    }
+        \\    const y = comptime x * 2
+        \\    std.io.println(y)
+        \\    std.io.println(f())
+        \\}
+        \\
+    ;
+    try expectRunOutput(arena, &tmp, src, "10\n6\n");
+
+    try expectBuildError(arena, &tmp,
+        \\fn main() void {
+        \\    var x = 5
+        \\    const f = fn() void {
+        \\        x = 6
+        \\    }
+        \\    const y = comptime x + 1
         \\}
         \\
     , "not a compile-time constant");

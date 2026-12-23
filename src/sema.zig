@@ -2171,10 +2171,9 @@ pub const Sema = struct {
                     if (captured) {
                         if (v.mutable) {
                             if (self.scopes.items[i].vars.getPtr(name)) |vp| {
-                                vp.const_val = null;
-                                vp.escaped = true;
+                                vp.captured = true;
                             }
-                            return .{ .ty = v.ty, .mutable = v.mutable, .captured = true };
+                            return .{ .ty = v.ty, .mutable = v.mutable, .captured = true, .const_val = v.const_val };
                         }
                         return .{ .ty = v.ty, .mutable = v.mutable, .captured = true, .const_val = v.const_val };
                     }
