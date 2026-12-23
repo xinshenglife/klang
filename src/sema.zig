@@ -4366,6 +4366,48 @@ pub const Sema = struct {
                             };
                             return .{ .int = @intCast(len) };
                         }
+                        if (std.mem.eql(u8, mc.name, "any") or std.mem.eql(u8, mc.name, "all") or std.mem.eql(u8, mc.name, "fold")) {
+                            const is_fold = std.mem.eql(u8, mc.name, "fold");
+                            const need: usize = if (is_fold) 3 else 2;
+                            if (mc.args.len != need) return self.fail(expr.loc, "'std.iter.{s}' expects {d} arguments, found {d}", .{ mc.name, need, mc.args.len });
+                            const srcv = try self.evalComptimeExpr(ctx, mc.args[0]);
+                            var elems: []const ConstVal = &.{};
+                            var str_elems: std.ArrayList(ConstVal) = .empty;
+                            switch (srcv) {
+                                .array => |x| elems = x,
+                                .str => |x| {
+                                    for (x) |ch| try str_elems.append(self.allocator, .{ .int = ch });
+                                    elems = str_elems.items;
+                                },
+                                else => return self.fail(mc.args[0].loc, "'std.iter.{s}' expects string or array argument in comptime expression", .{mc.name}),
+                            }
+                            var acc: ConstVal = .void_val;
+                            if (is_fold) acc = try self.evalComptimeExpr(ctx, mc.args[1]);
+                            const fn_expr = if (is_fold) mc.args[2] else mc.args[1];
+                            const fn_name = switch (fn_expr.kind) {
+                                .ident => |n| n,
+                                else => return self.fail(fn_expr.loc, "'std.iter.{s}' requires a named function in comptime expression", .{mc.name}),
+                            };
+                            if (is_fold) {
+                                for (elems) |el| {
+                                    const vals = [_]ConstVal{ acc, el };
+                                    acc = try self.evalComptimeNamedFunc(ctx, fn_name, &vals, expr.loc);
+                                }
+                                return acc;
+                            }
+                            const is_any = std.mem.eql(u8, mc.name, "any");
+                            for (elems) |el| {
+                                const vals = [_]ConstVal{el};
+                                const r = try self.evalComptimeNamedFunc(ctx, fn_name, &vals, expr.loc);
+                                const b = switch (r) {
+                                    .bool_t => |x| x,
+                                    else => return self.fail(expr.loc, "'std.iter.{s}' predicate must return bool in comptime expression", .{mc.name}),
+                                };
+                                if (is_any and b) return .{ .bool_t = true };
+                                if (!is_any and !b) return .{ .bool_t = false };
+                            }
+                            return .{ .bool_t = !is_any };
+                        }
                     }
                 }
                 return self.fail(expr.loc, "unsupported method call in comptime expression", .{});
@@ -4537,6 +4579,20 @@ pub const Sema = struct {
                 }
             }
             return self.evalComptimeFunction(ctx, g.ast, vals, loc);
+        }
+        return self.fail(loc, "undefined comptime function '{s}'", .{name});
+    }
+
+    fn evalComptimeNamedFunc(self: *Sema, ctx: *EvalCtx, name: []const u8, args: []const ConstVal, loc: ast.Loc) error{ Semantic, OutOfMemory }!ConstVal {
+        if (self.comptime_funcs.get(name)) |cf| {
+            return self.evalComptimeFunction(ctx, cf.ast, args, loc);
+        }
+        for (self.funcs.items, 0..) |f, i| {
+            if (i >= self.func_asts.items.len) break;
+            if (!std.mem.eql(u8, f.name, name)) continue;
+            if (f.is_method) continue;
+            if (!self.isVisible(f.file_id, f.is_pub)) continue;
+            return self.evalComptimeFunction(ctx, self.func_asts.items[i], args, loc);
         }
         return self.fail(loc, "undefined comptime function '{s}'", .{name});
     }

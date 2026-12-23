@@ -9570,6 +9570,49 @@ test "e2e: comptime immutable capture evaluation" {
     , "not a compile-time constant");
 }
 
+test "e2e: comptime std iter reductions" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\fn isEven(x: i64) bool {
+        \\    return x % 2 == 0
+        \\}
+        \\fn add(acc: i64, x: i64) i64 {
+        \\    return acc + x
+        \\}
+        \\fn main() void {
+        \\    const arr: [4]i32 = .{ 1, 2, 3, 4 }
+        \\    const a = comptime std.iter.any(arr, isEven)
+        \\    const b = comptime std.iter.all(arr, isEven)
+        \\    const c = comptime std.iter.fold(arr, 0, add)
+        \\    const d = comptime std.iter.any("abc", isEven)
+        \\    const buf: [c]i32 = .{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 }
+        \\    std.io.println(a)
+        \\    std.io.println(b)
+        \\    std.io.println(c)
+        \\    std.io.println(d)
+        \\    std.io.println(buf.len)
+        \\}
+        \\
+    ;
+    try expectRunOutput(arena, &tmp, src, "true\nfalse\n10\ntrue\n10\n");
+
+    try expectBuildError(arena, &tmp,
+        \\fn bad(x: i64) i64 {
+        \\    return x
+        \\}
+        \\fn main() void {
+        \\    const arr: [2]i32 = .{ 1, 2 }
+        \\    const x = comptime std.iter.any(arr, bad)
+        \\}
+        \\
+    , "predicate must return bool");
+}
+
 test "e2e: comptime std iter count" {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();

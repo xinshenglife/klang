@@ -121,6 +121,7 @@ klang 是一门底层系统语言：显式优先，隐式付费。完整语言�
 | 100 | POSIX 协程后端 | 非 Windows 目标使用 `getcontext`/`makecontext`/`swapcontext` 实现用户态栈切换协程，支持多协程与嵌套恢复；已通过 `x86_64-linux-gnu` 交叉构建与 WSL 运行验证 | `e2e: posix coroutine backend cross build` | 已完成 |
 | 101 | comptime 字符串标准库求值 | comptime 解释器支持 `std.string.eql`/`startsWith`/`endsWith`/`contains`/`trim`，字符串常量可用于 comptime 表达式与数组长度；非法参数报错 | `e2e: comptime std string functions` | 已完成 |
 | 102 | comptime `std.iter.count` 求值 | comptime 解释器支持对字符串与数组常量调用 `std.iter.count`，结果可用于 comptime 表达式与数组长度；非法参数报错 | `e2e: comptime std iter count` | 已完成 |
+| 103 | comptime `std.iter` 归约组合子求值 | comptime 解释器支持对数组/字符串常量与命名纯函数调用 `std.iter.any`/`all`/`fold`（短路与归约），结果可用于 comptime 表达式与数组长度；非法参数报错 | `e2e: comptime std iter reductions` | 已完成 |
 
 ## 怎么跑
 
