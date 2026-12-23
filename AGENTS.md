@@ -142,8 +142,8 @@
 - `src/registry.zig`：注册表 HTTP 下载、`KLANGPKG1` 包解析与缓存写入、包与版本列表 Ed25519 签名校验、Git 浅克隆与子模块拉取及 `.git` 元数据清理。
 - `src/mod.zig`：`klang.mod` 解析与校验（`module`/`version`/`require`/`alias`）与产物名推导。
 - `src/main.zig`：CLI 参数解析、`KLANG_PATH` 环境解析与退出码。
-- `src/sema.zig`：类型检查、作用域、结构体/错误集/接口/`Result`/`Optional` 类型解析（错误集经 `TaggedView` 与 `union(enum)` 共享带标签变体视图、`switch` 标签校验与穷尽检查，同时保留独立错误集规则与 i32 布局）、接口满足检查与 vtable 记录、泛型模板注册/约束检查/单态化、跨文件 `pub` 可见性检查、`for` 内建迭代源检查、整数转换语义、左值与可变性、穷尽性检查、返回路径、调用解析（记录到 `Checked`）。
-- `src/codegen.zig`：LLVM IR 文本生成（结构体/数组/切片/指针、`Result`/`Optional` 标签结构、接口值/vtable/thunk/动态调用、泛型特化函数、整数转换、`switch` 表达式与 `for`/`if` 语句控制流（错误集与 `union(enum)` 共用带标签变体视图的标签比较）、内建 `for` 索引循环、defer、`printf`/`puts` 降级、Windows Fiber / POSIX ucontext / `x86_64-linux-musl`/`aarch64-linux-musl`/`riscv64-linux-musl`/`x86-linux-musl`/`arm-linux-musl` 汇编协程 trampoline 与切换）。
+- `src/sema.zig`：类型检查、作用域、结构体/错误集/接口/`Result`/`Optional` 类型解析（错误集、`Result`、`Optional` 经 `TaggedView` 与 `union(enum)` 共享带标签变体视图、`switch` 标签校验与穷尽检查，同时保留各自独立语言规则与布局（错误集 i32、`Result`/`Optional` i8 标签））、接口满足检查与 vtable 记录、泛型模板注册/约束检查/单态化、跨文件 `pub` 可见性检查、`for` 内建迭代源检查、整数转换语义、左值与可变性、穷尽性检查、返回路径、调用解析（记录到 `Checked`）。
+- `src/codegen.zig`：LLVM IR 文本生成（结构体/数组/切片/指针、`Result`/`Optional` 标签结构、接口值/vtable/thunk/动态调用、泛型特化函数、整数转换、`switch` 表达式与 `for`/`if` 语句控制流（错误集、`Result`、`Optional` 与 `union(enum)` 共用带标签变体视图的标签比较）、内建 `for` 索引循环、defer、`printf`/`puts` 降级、Windows Fiber / POSIX ucontext / `x86_64-linux-musl`/`aarch64-linux-musl`/`riscv64-linux-musl`/`x86-linux-musl`/`arm-linux-musl` 汇编协程 trampoline 与切换）。
 - `src/llvm_c.zig`：LLVM-C API 绑定：解析 IR、验证、优化、生成目标文件与 LLVM bitcode。
 - `src/fmt.zig`：规范化格式化与行级 LCS diff（支持 `pub`、`import` 与分组导入、分组导入路径字典序排序、既有语法）。
 - `src/driver.zig`：`build`/`run`/`test`/`get`/`fmt` 工具链流程；递归收集根目录与子包文件、加载本地缓存依赖与传递依赖、生成/校验 `klang.lock`、按文件报告诊断、`klang test` 链接同模块库文件、子包与外部依赖文件。

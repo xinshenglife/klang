@@ -3045,20 +3045,6 @@ const Gen = struct {
                     else => unreachable,
                 }
             },
-            .result_t, .optional_t => {
-                const tag_ptr = try self.newTemp();
-                try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i32 0\n", .{ tag_ptr, scrut_ty_str, scrut_ptr.? });
-                const tag = try self.newTemp();
-                try self.emit("  {s} = load i8, ptr {s}\n", .{ tag, tag_ptr });
-                const want: []const u8 = switch (st) {
-                    .result_t => if (std.mem.eql(u8, pattern.tag, "ok")) "0" else "1",
-                    .optional_t => if (std.mem.eql(u8, pattern.tag, "some")) "1" else "0",
-                    else => unreachable,
-                };
-                const t = try self.newTemp();
-                try self.emit("  {s} = icmp eq i8 {s}, {s}\n", .{ t, tag, want });
-                return t;
-            },
             .enum_t => |e| {
                 const lt = try self.llvmTypeAlloc(st);
                 var value: i128 = 0;
@@ -3072,22 +3058,15 @@ const Gen = struct {
                 try self.emit("  {s} = icmp eq {s} {s}, {d}\n", .{ t, lt, scrut_repr, value });
                 return t;
             },
-            .error_set, .union_t => unreachable,
+            .error_set, .union_t, .result_t, .optional_t => unreachable,
             else => unreachable,
         }
     }
 
     fn prongCaptureType(self: *Gen, st: Type, pattern: ast.Pattern) Type {
-        _ = self;
-        switch (st) {
-            .result_t => |ri| return if (std.mem.eql(u8, pattern.tag, "ok")) ri.ok.* else ri.err.*,
-            .optional_t => |oi| return oi.payload.*,
-            .union_t => |ui| {
-                const idx = sema.unionFieldPos(ui, pattern.tag).?;
-                return ui.fields[idx].ty.?.*;
-            },
-            else => unreachable,
-        }
+        const view = sema.taggedView(st).?;
+        const idx = view.find(pattern.tag).?;
+        return view.fieldAt(self.checked, idx).payload.?.*;
     }
 
     fn genSwitch(self: *Gen, expr: *const ast.Expr) anyerror!Val {
@@ -3102,8 +3081,8 @@ const Gen = struct {
         var scrut_ty_str: []const u8 = "";
 
         const tagged = sema.taggedView(st);
-        const st_is_tagged_union = if (tagged) |tv| tv.kind == .union_enum else false;
-        if (st == .result_t or st == .optional_t or st_is_tagged_union) {
+        const tagged_is_aggregate = if (tagged) |tv| tv.kind != .error_set else false;
+        if (tagged_is_aggregate) {
             const sv = try self.genExpr(sw.scrutinee);
             scrut_ty_str = try self.llvmTypeAlloc(st);
             const p = try self.newAlloca(scrut_ty_str);

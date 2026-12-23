@@ -4088,6 +4088,51 @@ test "e2e: error set and union(enum) share tagged switch mechanics" {
     try expectRunOutput(arena, &tmp, src, "err-A\nA\nu-none\n7\n");
 }
 
+test "e2e: result and optional share tagged switch mechanics" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\const DecodeError = error{Bad}
+        \\fn parse(ok: bool) Result(i32, DecodeError) {
+        \\    if (ok) {
+        \\        return .{ .ok = 9 }
+        \\    }
+        \\    return .{ .err = .Bad }
+        \\}
+        \\fn maybe(flag: bool) Optional(i32) {
+        \\    if (flag) {
+        \\        return .{ .some = 4 }
+        \\    }
+        \\    return .{ .none }
+        \\}
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    switch (parse(true)) {
+        \\        .ok as v => std.io.println(v),
+        \\        .err as e => std.io.println(e),
+        \\    }
+        \\    switch (parse(false)) {
+        \\        .ok as v => std.io.println(v),
+        \\        .err as e => std.io.println(e),
+        \\    }
+        \\    switch (maybe(true)) {
+        \\        .some as v => std.io.println(v),
+        \\        .none => std.io.println("none"),
+        \\    }
+        \\    switch (maybe(false)) {
+        \\        .some as v => std.io.println(v),
+        \\        .none => std.io.println("none"),
+        \\    }
+        \\    return .{ .ok = .{} }
+        \\}
+        \\
+    ;
+    try expectRunOutput(arena, &tmp, src, "9\nBad\n4\nnone\n");
+}
+
 test "e2e: runtime array and slice bounds checks" {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();

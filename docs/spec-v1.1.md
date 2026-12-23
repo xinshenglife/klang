@@ -800,7 +800,7 @@
 - **验收**：
   - 正向：`e2e: optional and result combinators`（既有断言）。
   - 负向：`sema rejects non-exhaustive Result switch`（待新增）。
-- **实现**：`src/std/prelude.klang`、`src/sema.zig`、`src/codegen.zig`
+- **实现**：`src/std/prelude.klang`、`src/sema.zig`、`src/codegen.zig`（内部经 `TaggedView` 与 `union(enum)` 共享变体视图、`switch` 标签模式校验与标签比较；保留 prelude 定义与 i8 标签专用布局）
 - **状态**：冻结
 
 ### R-OPT-001 `Optional(T)`
@@ -819,7 +819,7 @@
 - **验收**：
   - 正向：`e2e: run Optional construction switch and combinators`（待新增）。
   - 负向：`sema rejects non-exhaustive Optional switch`（待新增）。
-- **实现**：`src/std/prelude.klang`、`src/sema.zig`、`src/codegen.zig`
+- **实现**：`src/std/prelude.klang`、`src/sema.zig`、`src/codegen.zig`（内部经 `TaggedView` 与 `union(enum)` 共享变体视图、`switch` 标签模式校验与标签比较；保留 prelude 定义与 i8 标签专用布局）
 - **状态**：冻结
 
 ## 6. 函数、入口与方法
