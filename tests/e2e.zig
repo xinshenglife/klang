@@ -9405,6 +9405,8 @@ test "e2e: comptime aggregate field index propagation" {
 
     const src =
         \\const Pair = struct { x: i32, y: i32 }
+        \\const Inner = struct { v: i32 }
+        \\const Outer = struct { inner: Inner, arr: [2]i32 }
         \\fn main() void {
         \\    var p = Pair{ .x = 1, .y = 2 }
         \\    p.x = 5
@@ -9415,15 +9417,25 @@ test "e2e: comptime aggregate field index propagation" {
         \\    arr[1] *= 2
         \\    const b = comptime arr[1] + 1
         \\    const big: [p.x]i32 = .{ 1, 2, 3, 4, 5, 6, 7, 8 }
+        \\    var o = Outer{ .inner = Inner{ .v = 1 }, .arr = .{ 2, 3 } }
+        \\    o.inner.v = 5
+        \\    o.inner.v += 1
+        \\    o.arr[1] = 9
+        \\    const n = comptime o.inner.v + o.arr[1]
+        \\    var (x, y) = (1, 2)
+        \\    (x, y) = (7, 8)
+        \\    const t = comptime x + y
         \\    std.io.println(a)
         \\    std.io.println(b)
         \\    std.io.println(p.y)
         \\    std.io.println(arr[0])
         \\    std.io.println(big.len)
+        \\    std.io.println(n)
+        \\    std.io.println(t)
         \\}
         \\
     ;
-    try expectRunOutput(arena, &tmp, src, "16\n19\n2\n1\n8\n");
+    try expectRunOutput(arena, &tmp, src, "16\n19\n2\n1\n8\n15\n15\n");
 
     try expectBuildError(arena, &tmp,
         \\const Box = struct { v: i64 }

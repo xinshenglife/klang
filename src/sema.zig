@@ -2051,6 +2051,39 @@ pub const Sema = struct {
         return true;
     }
 
+    fn assignTupleConst(self: *Sema, target: *const ast.Expr, value_val: ConstVal) !bool {
+        if (target.kind == .tuple_lit) {
+            const elems = target.kind.tuple_lit.elems;
+            if (value_val != .array or value_val.array.len != elems.len) return false;
+            var all_ok = true;
+            for (elems, 0..) |el, i| {
+                if (el.kind == .ident and std.mem.eql(u8, el.kind.ident, "_")) continue;
+                if (el.kind == .tuple_lit) {
+                    if (!(try self.assignTupleConst(el, value_val.array[i]))) all_ok = false;
+                } else if (!(try self.applyConstTarget(el, value_val.array[i]))) {
+                    self.invalidateLValueRoot(el);
+                    all_ok = false;
+                }
+            }
+            return all_ok;
+        }
+        return self.applyConstTarget(target, value_val);
+    }
+
+    fn updateTupleAssignedConst(self: *Sema, target: *const ast.Expr, value: *const ast.Expr) void {
+        const saved_diag = self.diagnostic;
+        var ectx = EvalCtx{};
+        const eval_res = self.evalComptimeExpr(&ectx, value);
+        self.deinitEvalCtx(&ectx);
+        if (eval_res) |v| {
+            const ok = self.assignTupleConst(target, v) catch false;
+            if (!ok) self.invalidateLValueRoot(target);
+        } else |_| {
+            self.invalidateLValueRoot(target);
+        }
+        self.diagnostic = saved_diag;
+    }
+
     fn updateAssignedConst(self: *Sema, target: *const ast.Expr, value: *const ast.Expr) void {
         const saved_diag = self.diagnostic;
         var ectx = EvalCtx{};
@@ -2269,7 +2302,7 @@ pub const Sema = struct {
                 if (a.target.kind == .tuple_lit) {
                     if (a.op != .assign) return self.fail(stmt.loc, "tuple destructuring assignment requires '='", .{});
                     _ = try self.checkTupleAssignPair(a.target, a.value, null);
-                    self.invalidateLValueRoot(a.target);
+                    self.updateTupleAssignedConst(a.target, a.value);
                     return false;
                 }
                 _ = try self.checkExpr(a.target, null);

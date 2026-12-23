@@ -111,7 +111,7 @@ klang 是一门底层系统语言：显式优先，隐式付费。完整语言�
 | 90 | comptime 可变局部变量常量传播 | 局部 `var` 初始化值编译期可求值时可用于 comptime 表达式/数组长度，赋值、取可变地址或被闭包捕获后失效并报 `not a compile-time constant` | `e2e: comptime local const evaluation` | 已完成 |
 | 91 | comptime 赋值常量传播 | 简单赋值右值编译期可求值且变量未被取址/捕获时更新常量值（支持 `x = x + 1` 链式传播）；运行时赋值使常量失效；取址/捕获后失效 | `e2e: comptime assignment propagation` | 已完成 |
 | 92 | comptime 复合赋值常量传播 | `+=`/`-=`/`*=`/`/=`/`%=` 在变量常量值有效且右值编译期可求值时计算结果并更新常量值；运行时右值使常量失效 | `e2e: comptime compound assignment propagation` | 已完成 |
-| 93 | comptime 聚合字段/索引赋值传播 | 结构体字段与数组索引的简单/复合赋值在路径与右值编译期可求值时更新局部变量常量值（支持嵌套路径）；运行时右值使常量失效 | `e2e: comptime aggregate field index propagation` | 已完成 |
+| 93 | comptime 聚合字段/索引赋值传播 | 结构体字段与数组索引的简单/复合赋值、嵌套路径与元组解构赋值在路径与右值编译期可求值时更新局部变量常量值；运行时右值使常量失效 | `e2e: comptime aggregate field index propagation` | 已完成 |
 
 ## 怎么跑
 
