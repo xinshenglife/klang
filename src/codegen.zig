@@ -124,6 +124,15 @@ const Gen = struct {
         return std.fmt.allocPrint(self.allocator, "bb{d}", .{id});
     }
 
+    fn callocIntType(self: *const Gen) []const u8 {
+        return if (self.ptr_bits == 32) "i32" else "i64";
+    }
+
+    fn emitCalloc(self: *Gen, dst: []const u8, count: usize, size: usize) !void {
+        const it = self.callocIntType();
+        try self.emit("  {s} = call ptr @calloc({s} {d}, {s} {d})\n", .{ dst, it, count, it, size });
+    }
+
     fn emit(self: *Gen, comptime fmt: []const u8, args: anytype) !void {
         try self.body.print(self.allocator, fmt, args);
     }
@@ -1858,7 +1867,7 @@ const Gen = struct {
 
     fn emitAsyncStateInit(self: *Gen) ![]const u8 {
         const state = try self.newTemp();
-        try self.emit("  {s} = call ptr @calloc(i64 1, i64 256)\n", .{state});
+        try self.emitCalloc(state, 1, 256);
         const mptr = try self.newTemp();
         try self.emit("  {s} = getelementptr i8, ptr {s}, i64 0\n", .{ mptr, state });
         const mrc = try self.newTemp();
@@ -4530,7 +4539,7 @@ const Gen = struct {
                 const chan_struct_lt = try std.fmt.allocPrint(self.allocator, "%struct.{s}", .{result_ty.struct_t.name});
                 const elem_lt = try self.llvmTypeAlloc(elem);
                 const inner = try self.newTemp();
-                try self.emit("  {s} = call ptr @calloc(i64 1, i64 256)\n", .{inner});
+                try self.emitCalloc(inner, 1, 256);
                 const mptr = try self.newTemp();
                 try self.emit("  {s} = getelementptr i8, ptr {s}, i64 0\n", .{ mptr, inner });
                 const mrc = try self.newTemp();
@@ -5060,7 +5069,7 @@ const Gen = struct {
                 try self.trampolines.append(self.allocator, try tr.toOwnedSlice(self.allocator));
 
                 const state = try self.newTemp();
-                try self.emit("  {s} = call ptr @calloc(i64 1, i64 256)\n", .{state});
+                try self.emitCalloc(state, 1, 256);
                 const mptr = try self.newTemp();
                 try self.emit("  {s} = getelementptr i8, ptr {s}, i64 0\n", .{ mptr, state });
                 const mrc = try self.newTemp();
@@ -5741,7 +5750,7 @@ const Gen = struct {
                 const si = result_ty.struct_t;
                 const struct_lt = try std.fmt.allocPrint(self.allocator, "%struct.{s}", .{si.name});
                 const mem = try self.newTemp();
-                try self.emit("  {s} = call ptr @calloc(i64 1, i64 256)\n", .{mem});
+                try self.emitCalloc(mem, 1, 256);
                 const mrc = try self.newTemp();
                 try self.emit("  {s} = call i32 @pthread_mutex_init(ptr {s}, ptr null)\n", .{ mrc, mem });
                 const cptr = try self.newTemp();
@@ -5762,7 +5771,7 @@ const Gen = struct {
                 const si = result_ty.struct_t;
                 const struct_lt = try std.fmt.allocPrint(self.allocator, "%struct.{s}", .{si.name});
                 const mem = try self.newTemp();
-                try self.emit("  {s} = call ptr @calloc(i64 1, i64 80)\n", .{mem});
+                try self.emitCalloc(mem, 1, 80);
                 const crc = try self.newTemp();
                 try self.emit("  {s} = call i32 @pthread_cond_init(ptr {s}, ptr null)\n", .{ crc, mem });
                 const ptr = try self.newAlloca(lt);
@@ -6208,8 +6217,8 @@ const Gen = struct {
                     try self.emit("  br label %{s}\n", .{have_lbl});
                 } else if (self.coro_asm != 0) {
                     const new_main = try self.newTemp();
-                    const main_bytes: i64 = if (self.coro_asm >= 2) 256 else 64;
-                    try self.emit("  {s} = call ptr @calloc(i64 1, i64 {d})\n", .{ new_main, main_bytes });
+                    const main_bytes: i64 = if (self.coro_asm == 2 or self.coro_asm == 3) 256 else 64;
+                    try self.emitCalloc(new_main, 1, @intCast(main_bytes));
                     const main_ok = try self.newTemp();
                     try self.emit("  {s} = icmp ne ptr {s}, null\n", .{ main_ok, new_main });
                     const main_err_lbl = try self.newLabel();
@@ -6222,7 +6231,7 @@ const Gen = struct {
                     try self.emit("  br label %{s}\n", .{have_lbl});
                 } else {
                     const new_main = try self.newTemp();
-                    try self.emit("  {s} = call ptr @calloc(i64 1, i64 1024)\n", .{new_main});
+                    try self.emitCalloc(new_main, 1, 1024);
                     const main_ok = try self.newTemp();
                     try self.emit("  {s} = icmp ne ptr {s}, null\n", .{ main_ok, new_main });
                     const main_err_lbl = try self.newLabel();
@@ -6240,8 +6249,8 @@ const Gen = struct {
                 if (self.windows) {
                     try self.emit("  {s} = call ptr @CreateFiber(i64 65536, ptr @{s}, ptr {s})\n", .{ fiber, tramp_name, state });
                 } else if (self.coro_asm != 0) {
-                    const ctx_bytes: i64 = if (self.coro_asm >= 2) 256 else 64;
-                    try self.emit("  {s} = call ptr @calloc(i64 1, i64 {d})\n", .{ fiber, ctx_bytes });
+                    const ctx_bytes: i64 = if (self.coro_asm == 2 or self.coro_asm == 3) 256 else 64;
+                    try self.emitCalloc(fiber, 1, @intCast(ctx_bytes));
                     const ctx_ok = try self.newTemp();
                     try self.emit("  {s} = icmp ne ptr {s}, null\n", .{ ctx_ok, fiber });
                     const ctx_err_lbl = try self.newLabel();
@@ -6296,6 +6305,21 @@ const Gen = struct {
                         const s1_ptr = try self.newTemp();
                         try self.emit("  {s} = getelementptr i8, ptr {s}, i64 8\n", .{ s1_ptr, fiber });
                         try self.emit("  store i64 {s}, ptr {s}\n", .{ tr_i, s1_ptr });
+                    } else if (self.coro_asm == 4) {
+                        const sp_i = try self.newTemp();
+                        try self.emit("  {s} = and i64 {s}, -16\n", .{ sp_i, top_i });
+                        const esp_ptr = try self.newTemp();
+                        try self.emit("  {s} = getelementptr i8, ptr {s}, i64 32\n", .{ esp_ptr, fiber });
+                        try self.emit("  store i64 {s}, ptr {s}\n", .{ sp_i, esp_ptr });
+                        const eip_ptr = try self.newTemp();
+                        try self.emit("  {s} = getelementptr i8, ptr {s}, i64 40\n", .{ eip_ptr, fiber });
+                        try self.emit("  store i64 {s}, ptr {s}\n", .{ entry_i, eip_ptr });
+                        const esi_ptr = try self.newTemp();
+                        try self.emit("  {s} = getelementptr i8, ptr {s}, i64 8\n", .{ esi_ptr, fiber });
+                        try self.emit("  store i64 {s}, ptr {s}\n", .{ st_i, esi_ptr });
+                        const edi_ptr = try self.newTemp();
+                        try self.emit("  {s} = getelementptr i8, ptr {s}, i64 16\n", .{ edi_ptr, fiber });
+                        try self.emit("  store i64 {s}, ptr {s}\n", .{ tr_i, edi_ptr });
                     } else {
                         const rsp_ptr = try self.newTemp();
                         try self.emit("  {s} = getelementptr i8, ptr {s}, i64 48\n", .{ rsp_ptr, fiber });
@@ -6311,7 +6335,7 @@ const Gen = struct {
                         try self.emit("  store i64 {s}, ptr {s}\n", .{ tr_i, r13_ptr });
                     }
                 } else {
-                    try self.emit("  {s} = call ptr @calloc(i64 1, i64 1024)\n", .{fiber});
+                    try self.emitCalloc(fiber, 1, 1024);
                     const ctx_ok = try self.newTemp();
                     try self.emit("  {s} = icmp ne ptr {s}, null\n", .{ ctx_ok, fiber });
                     const ctx_err_lbl = try self.newLabel();
@@ -9030,6 +9054,36 @@ pub fn emit(allocator: std.mem.Allocator, checked: *const sema.Checked, program:
                 \\module asm "ebreak\0A"
                 \\
             );
+        } else if (gen.coro_asm == 4) {
+            try out.appendSlice(allocator,
+                \\module asm ".text\0A"
+                \\module asm ".globl klang_ctx_switch\0A"
+                \\module asm "klang_ctx_switch:\0A"
+                \\module asm "mov 4(%esp), %eax\0A"
+                \\module asm "mov %ebx, 0(%eax)\0A"
+                \\module asm "mov %esi, 8(%eax)\0A"
+                \\module asm "mov %edi, 16(%eax)\0A"
+                \\module asm "mov %ebp, 24(%eax)\0A"
+                \\module asm "lea 4(%esp), %ecx\0A"
+                \\module asm "mov %ecx, 32(%eax)\0A"
+                \\module asm "mov (%esp), %ecx\0A"
+                \\module asm "mov %ecx, 40(%eax)\0A"
+                \\module asm "mov 8(%esp), %eax\0A"
+                \\module asm "mov 0(%eax), %ebx\0A"
+                \\module asm "mov 8(%eax), %esi\0A"
+                \\module asm "mov 16(%eax), %edi\0A"
+                \\module asm "mov 24(%eax), %ebp\0A"
+                \\module asm "mov 40(%eax), %ecx\0A"
+                \\module asm "mov 32(%eax), %esp\0A"
+                \\module asm "jmp *%ecx\0A"
+                \\module asm ".globl klang_ctx_entry\0A"
+                \\module asm "klang_ctx_entry:\0A"
+                \\module asm "sub $12, %esp\0A"
+                \\module asm "push %esi\0A"
+                \\module asm "call *%edi\0A"
+                \\module asm "ud2\0A"
+                \\
+            );
         } else {
             try out.appendSlice(allocator,
                 \\module asm ".text\0A"
@@ -9068,7 +9122,8 @@ pub fn emit(allocator: std.mem.Allocator, checked: *const sema.Checked, program:
     try out.appendSlice(allocator, "declare i32 @pthread_create(ptr, ptr, ptr, ptr)\n");
     try out.print(allocator, "declare i32 @pthread_join({s}, ptr)\n", .{gen.pthreadType()});
     try out.print(allocator, "declare i32 @pthread_detach({s})\n", .{gen.pthreadType()});
-    try out.appendSlice(allocator, "declare i32 @pthread_mutex_init(ptr, ptr)\ndeclare i32 @pthread_mutex_lock(ptr)\ndeclare i32 @pthread_mutex_unlock(ptr)\ndeclare i32 @pthread_mutex_destroy(ptr)\ndeclare i32 @pthread_mutex_trylock(ptr)\ndeclare i32 @pthread_cond_init(ptr, ptr)\ndeclare i32 @pthread_cond_wait(ptr, ptr)\ndeclare i32 @pthread_cond_signal(ptr)\ndeclare i32 @pthread_cond_broadcast(ptr)\ndeclare i32 @pthread_cond_destroy(ptr)\ndeclare ptr @calloc(i64, i64)\n");
+    try out.appendSlice(allocator, "declare i32 @pthread_mutex_init(ptr, ptr)\ndeclare i32 @pthread_mutex_lock(ptr)\ndeclare i32 @pthread_mutex_unlock(ptr)\ndeclare i32 @pthread_mutex_destroy(ptr)\ndeclare i32 @pthread_mutex_trylock(ptr)\ndeclare i32 @pthread_cond_init(ptr, ptr)\ndeclare i32 @pthread_cond_wait(ptr, ptr)\ndeclare i32 @pthread_cond_signal(ptr)\ndeclare i32 @pthread_cond_broadcast(ptr)\ndeclare i32 @pthread_cond_destroy(ptr)\n");
+    try out.print(allocator, "declare ptr @calloc({s}, {s})\n", .{ gen.callocIntType(), gen.callocIntType() });
     if (gen.windows) {
         try out.appendSlice(allocator, "declare i32 @_setmode(i32, i32)\n");
     }

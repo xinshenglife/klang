@@ -194,12 +194,14 @@ fn targetCoroAsm(resolved: ?ResolvedTarget) u8 {
         if (std.mem.startsWith(u8, rt.llvm_triple, "x86_64-")) return 1;
         if (std.mem.startsWith(u8, rt.llvm_triple, "aarch64-")) return 2;
         if (std.mem.startsWith(u8, rt.llvm_triple, "riscv64-")) return 3;
+        if (std.mem.startsWith(u8, rt.llvm_triple, "i386-")) return 4;
         return 0;
     }
     if (builtin.abi == .musl) {
         if (builtin.cpu.arch == .x86_64) return 1;
         if (builtin.cpu.arch == .aarch64) return 2;
         if (builtin.cpu.arch == .riscv64) return 3;
+        if (builtin.cpu.arch == .x86) return 4;
     }
     return 0;
 }
