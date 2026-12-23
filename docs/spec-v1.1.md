@@ -766,8 +766,8 @@
 - **验收**：
   - 正向：`e2e: run error set union and switch exhaustiveness`（待新增）。
   - 负向：`sema rejects unknown error tag`（待新增）。
-- **实现**：`src/sema.zig`、`src/codegen.zig`（内部经 `TaggedView` 与 `union(enum)` 共享变体视图、`switch` 标签检查与标签比较；当前标签 ID 为顺序分配，需改为哈希 ID）
-- **状态**：实现中
+- **实现**：`src/sema.zig`、`src/codegen.zig`（内部经 `TaggedView` 与 `union(enum)` 共享变体视图、`switch` 标签检查与标签比较）
+- **状态**：冻结
 
 ### R-ERR-002 带载荷错误结构
 
@@ -1857,7 +1857,6 @@
 
 | 规则 | 当前实现差异 | 后续动作 |
 |---|---|---|
-| R-ERR-001 | 错误标签 ID 当前按注册顺序分配 | 按 UTF-8 名称 32 位 FNV-1a 哈希生成并加冲突诊断 |
 | R-THREAD-002 | 未实现 `thread_local` 顶层声明与 TLS 降级 | 词法/解析/sema/codegen 增加 `thread_local` 支持与验收 e2e |
 | R-TASK-001 | `std.task` 当前为固定 4 工作线程池，无 `std.runtime` 统一调度器 | 实现统一调度器与栈式任务、`Task(T)` 泛型句柄 |
 | R-ASYNC-001 | `std.async` 当前独立 OS 线程执行，未接入 `std.runtime` | 接入统一调度器并保持 Future 组合子语义 |

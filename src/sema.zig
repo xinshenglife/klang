@@ -556,6 +556,7 @@ pub const Checked = struct {
     for_item_types: std.AutoHashMapUnmanaged(*const ast.Stmt, Type) = .empty,
     switch_diverges: std.AutoHashMapUnmanaged(*const ast.Expr, bool) = .empty,
     error_tag_ids: std.StringHashMapUnmanaged(i32) = .empty,
+    error_tag_id_names: std.AutoHashMapUnmanaged(i32, []const u8) = .empty,
     funcs: []const FuncInfo = &.{},
     func_asts: []const *const ast.Func = &.{},
     structs: []const *StructInfo = &.{},
@@ -812,6 +813,15 @@ fn parseComptimeIntText(raw_in: []const u8) !i128 {
     return @intCast(v);
 }
 
+fn fnv1a32(name: []const u8) u32 {
+    var hash: u32 = 2166136261;
+    for (name) |b| {
+        hash ^= b;
+        hash *%= 16777619;
+    }
+    return hash;
+}
+
 fn binaryOpText(op: ast.BinaryOp) []const u8 {
     return switch (op) {
         .bit_and => "&",
@@ -900,7 +910,6 @@ pub const Sema = struct {
     require_main: bool = true,
     resolving_types: std.StringHashMapUnmanaged(void) = .empty,
     loop_depth: usize = 0,
-    next_error_tag_id: i32 = 0,
     array_list_cache: std.StringHashMapUnmanaged(Type) = .empty,
     array_list_unmanaged_cache: std.StringHashMapUnmanaged(Type) = .empty,
     next_list_id: usize = 0,
@@ -1088,11 +1097,17 @@ pub const Sema = struct {
             if (containsString(tags.items, t)) {
                 return self.fail(loc, "duplicate error tag '{s}'", .{t});
             }
-            try tags.append(self.allocator, t);
             if (!self.checked.error_tag_ids.contains(t)) {
-                try self.checked.error_tag_ids.put(self.allocator, t, self.next_error_tag_id);
-                self.next_error_tag_id += 1;
+                const id: i32 = @bitCast(fnv1a32(t));
+                if (self.checked.error_tag_id_names.get(id)) |existing| {
+                    if (!std.mem.eql(u8, existing, t)) {
+                        return self.fail(loc, "error tag id collision between '{s}' and '{s}'", .{ existing, t });
+                    }
+                }
+                try self.checked.error_tag_ids.put(self.allocator, t, id);
+                try self.checked.error_tag_id_names.put(self.allocator, id, t);
             }
+            try tags.append(self.allocator, t);
         }
         const info = try self.allocator.create(ErrorSetInfo);
         info.* = .{ .name = name, .tags = try tags.toOwnedSlice(self.allocator) };
@@ -3429,6 +3444,9 @@ pub const Sema = struct {
             if (!exp.isAssignableFrom(actual)) {
                 const d1 = try self.typeDesc(exp);
                 const d2 = try self.typeDesc(actual);
+                if (exp == .error_set and actual == .error_set) {
+                    return self.fail(expr.loc, "error set '{s}' cannot be assigned to '{s}'", .{ d2, d1 });
+                }
                 return self.fail(expr.loc, "expected type '{s}', found '{s}'", .{ d1, d2 });
             }
         }
@@ -3566,7 +3584,7 @@ pub const Sema = struct {
                 switch (exp) {
                     .error_set => |es| {
                         if (!errorSetHas(es, tag)) {
-                            return self.fail(expr.loc, "error set has no tag '{s}'", .{tag});
+                            return self.fail(expr.loc, "unknown error tag '{s}'", .{tag});
                         }
                     },
                     .enum_t => |e| {
@@ -3983,7 +4001,7 @@ pub const Sema = struct {
                             return self.fail(entry.loc, "array literal tag '.{s}' requires an error set element type, found '{s}'", .{ nm, d });
                         }
                         if (!errorSetHas(a.elem.error_set, nm)) {
-                            return self.fail(entry.loc, "error set has no tag '{s}'", .{nm});
+                            return self.fail(entry.loc, "unknown error tag '{s}'", .{nm});
                         }
                     } else {
                         const v = entry.value orelse return self.fail(entry.loc, "array literal element is missing a value", .{});
@@ -4079,7 +4097,7 @@ pub const Sema = struct {
                     },
                 };
                 const idx = view.find(tag) orelse switch (view.kind) {
-                    .error_set => return self.fail(prong.loc, "error set has no tag '{s}'", .{tag}),
+                    .error_set => return self.fail(prong.loc, "unknown error tag '{s}'", .{tag}),
                     .union_enum => return self.fail(prong.loc, "union(enum) '{s}' has no variant '{s}'", .{ view.displayName(), tag }),
                     .result => return self.fail(prong.loc, "Result has no variant '{s}'", .{tag}),
                     .optional => return self.fail(prong.loc, "Optional has no variant '{s}'", .{tag}),
@@ -9527,6 +9545,30 @@ test "sema rejects unknown field" {
         \\}
         \\
     , "type 'Point' has no field 'y'");
+}
+
+test "sema rejects unknown error tag" {
+    try expectSemaError(
+        \\const E = error{A}
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    const e: E = .Nope
+        \\    return .{ .ok = .{} }
+        \\}
+        \\
+    , "unknown error tag 'Nope'");
+}
+
+test "sema rejects incompatible error set assignment" {
+    try expectSemaError(
+        \\const A = error{A}
+        \\const B = error{B}
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    const b: B = .B
+        \\    const a: A = b
+        \\    return .{ .ok = .{} }
+        \\}
+        \\
+    , "error set 'B' cannot be assigned to 'A'");
 }
 
 test "sema rejects non-exhaustive switch" {

@@ -2158,7 +2158,7 @@ test "e2e: build errors for milestone 3 types and switch" {
         \\    return .{ .ok = .{} }
         \\}
         \\
-    , "error set has no tag 'Nope'");
+    , "unknown error tag 'Nope'");
 
     try expectBuildError(arena, &tmp,
         \\fn main() Result(struct {}, ProcessError) {
@@ -4263,6 +4263,77 @@ test "e2e: run error set println" {
         \\BadInput
         \\
     );
+}
+
+test "e2e: run error set union and switch exhaustiveness" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\const A = error{Alpha, Beta}
+        \\const B = error{Gamma, Delta}
+        \\fn fail(kind: i32) Result(i32, A | B) {
+        \\    if (kind == 0) {
+        \\        return .{ .err = .Alpha }
+        \\    }
+        \\    if (kind == 1) {
+        \\        return .{ .err = .Gamma }
+        \\    }
+        \\    if (kind == 2) {
+        \\        return .{ .err = .Beta }
+        \\    }
+        \\    return .{ .err = .Delta }
+        \\}
+        \\fn describe(e: A | B) []const u8 {
+        \\    return switch (e) {
+        \\        .Alpha => "alpha",
+        \\        .Beta => "beta",
+        \\        .Gamma => "gamma",
+        \\        .Delta => "delta",
+        \\    }
+        \\}
+        \\fn report(r: Result(i32, A | B)) struct {} {
+        \\    switch (r) {
+        \\        .ok as v => std.io.println(v),
+        \\        .err as e => std.io.println(describe(e)),
+        \\    }
+        \\    return .{}
+        \\}
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    const narrow: A = .Beta
+        \\    const wide: A | B = narrow
+        \\    std.io.println(wide)
+        \\    std.io.println(describe(wide))
+        \\    report(fail(0))
+        \\    report(fail(1))
+        \\    report(fail(2))
+        \\    report(fail(3))
+        \\    return .{ .ok = .{} }
+        \\}
+        \\
+    ;
+    try expectRunOutput(arena, &tmp, src, "Beta\nbeta\nalpha\ngamma\nbeta\ndelta\n");
+}
+
+test "e2e: reject error tag id collision" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try expectBuildError(arena, &tmp,
+        \\const Bad = error{TE9393D0C, TEA20F30A}
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    const e: Bad = .TE9393D0C
+        \\    std.io.println(e)
+        \\    return .{ .ok = .{} }
+        \\}
+        \\
+    , "error tag id collision between 'TE9393D0C' and 'TEA20F30A'");
 }
 
 test "e2e: error set and union(enum) share tagged switch mechanics" {
