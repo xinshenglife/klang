@@ -8,33 +8,35 @@ klang 是一门底层系统编程语言，核心口号是：**显式优先，隐
 
 ## 目录
 
-1. klang 简介
-2. 安装与第一个程序
-3. klang 基础语法
-4. klang 变量与常量
-5. klang 数据类型
-6. klang 运算符
-7. klang 条件语句
-8. klang 循环
-9. klang 函数
-10. klang 结构体
-11. klang 数组、切片与字符串
-12. klang 指针
-13. klang 错误处理
-14. klang 接口与泛型
-15. klang comptime 编译期计算
-16. klang 内存与分配器
-17. klang 类型转换
-18. klang 标准库常用模块
-19. klang 并发
-20. klang 模块与包
-21. klang 构建与工具链
-22. 新手常见错误清单
-23. klang 与 Go 的对比
-24. 练习与下一步
-25. 附录：规范与实现状态
+1. [klang 简介](#ch1)
+2. [安装与第一个程序](#ch2)
+3. [klang 基础语法](#ch3)
+4. [klang 变量与常量](#ch4)
+5. [klang 数据类型](#ch5)
+6. [klang 运算符](#ch6)
+7. [klang 条件语句](#ch7)
+8. [klang 循环](#ch8)
+9. [klang 函数](#ch9)
+10. [klang 结构体](#ch10)
+11. [klang 数组、切片与字符串](#ch11)
+12. [klang 指针](#ch12)
+13. [klang 错误处理](#ch13)
+14. [klang 接口与泛型](#ch14)
+15. [klang comptime 编译期计算](#ch15)
+16. [klang 内存与分配器](#ch16)
+17. [klang 类型转换](#ch17)
+18. [klang 标准库常用模块](#ch18)
+19. [klang 并发](#ch19)
+20. [klang 模块与包](#ch20)
+21. [klang 构建与工具链](#ch21)
+22. [新手常见错误清单](#ch22)
+23. [klang 与 Go 的对比](#ch23)
+24. [练习与下一步](#ch24)
+25. [附录：规范与实现状态](#ch25)
 
 ---
+
+<a id="ch1"></a>
 
 ## 1. klang 简介
 
@@ -64,6 +66,8 @@ klang 是一门静态类型、编译到原生代码的系统编程语言。它�
 | 堆分配 | 隐式，靠 GC | 显式 `Allocator`，无 GC |
 
 ---
+
+<a id="ch2"></a>
 
 ## 2. 安装与第一个程序
 
@@ -124,6 +128,8 @@ klang build -Dtarget=aarch64-linux         # 交叉构建
 > 注意：`main` 写成 `fn main() struct {}`、`fn main() i32`、带参数或裸 `return` 都会编译报错。
 
 ---
+
+<a id="ch3"></a>
 
 ## 3. klang 基础语法
 
@@ -206,6 +212,8 @@ true
 
 ---
 
+<a id="ch4"></a>
+
 ## 4. klang 变量与常量
 
 ### 声明语法
@@ -279,6 +287,8 @@ var buf: [4096]u8 = undefined      // 正确
 - 分支按路径敏感检查：所有能到达读取点的路径都赋值后，才可以读取。
 
 ---
+
+<a id="ch5"></a>
 
 ## 5. klang 数据类型
 
@@ -358,6 +368,8 @@ klang
 
 ---
 
+<a id="ch6"></a>
+
 ## 6. klang 运算符
 
 ### 算术与比较
@@ -430,6 +442,8 @@ true
 ```
 
 ---
+
+<a id="ch7"></a>
 
 ## 7. klang 条件语句
 
@@ -526,6 +540,8 @@ Empty
 ```
 
 ---
+
+<a id="ch8"></a>
 
 ## 8. klang 循环
 
@@ -624,6 +640,8 @@ fn main() Result(struct {}, ProcessError) {
 
 ---
 
+<a id="ch9"></a>
+
 ## 9. klang 函数
 
 ### 函数定义
@@ -689,6 +707,8 @@ start
 - 闭包按**引用**捕获外层局部变量；捕获可变变量后，闭包里赋值会写回外层；捕获不可变变量后赋值会报 `cannot assign to captured constant`。
 
 ---
+
+<a id="ch10"></a>
 
 ## 10. klang 结构体
 
@@ -1181,6 +1201,8 @@ error: field 'password_hash' of struct 'User' is private to its file
 
 ---
 
+<a id="ch11"></a>
+
 ## 11. klang 数组、切片与字符串
 
 ### 数组
@@ -1243,6 +1265,8 @@ true
 
 ---
 
+<a id="ch12"></a>
+
 ## 12. klang 指针
 
 - `&lvalue` 取地址，得到 `*T`（不可变左值为 `*const T`）。
@@ -1289,6 +1313,8 @@ fn main() Result(struct {}, ProcessError) {
 ```
 
 ---
+
+<a id="ch13"></a>
 
 ## 13. klang 错误处理
 
@@ -1424,6 +1450,8 @@ error: NotFound: file not found
 
 ---
 
+<a id="ch14"></a>
+
 ## 14. klang 接口与泛型
 
 ### 接口
@@ -1554,6 +1582,8 @@ klang
 
 ---
 
+<a id="ch15"></a>
+
 ## 15. klang comptime 编译期计算
 
 `comptime` 是“让编译器先帮你算”，它是**部分求值**，不是宏系统，也不会生成字符串拼接代码。
@@ -1589,6 +1619,8 @@ fn main() Result(struct {}, ProcessError) {
 说明：`square(2)` 在编译期算出 4，所以数组类型是 `[4]i32`；如果写成 `[comptime square(3)]i32`，就需要 9 个元素。编译期能做的包括整数/布尔/浮点/字符串运算、局部变量与赋值、`if`/`while`/`for`/`switch`/`defer`、数组/结构体/元组字面量与访问、调用 `comptime fn` 与纯函数、泛型调用与值参数。
 
 ---
+
+<a id="ch16"></a>
 
 ## 16. klang 内存与分配器
 
@@ -1677,6 +1709,8 @@ some(30)
 
 ---
 
+<a id="ch17"></a>
+
 ## 17. klang 类型转换
 
 klang 没有 `@intCast`、`@truncate` 这类编译器魔法，所有数值转换都是写在目标类型上的标准库函数。普通赋值不会自动转换：`const a: i64 = i32Value` 不会编译通过。
@@ -1725,6 +1759,8 @@ fn main() Result(struct {}, ProcessError) {
 ```
 
 ---
+
+<a id="ch18"></a>
 
 ## 18. klang 标准库常用模块
 
@@ -1823,6 +1859,8 @@ false
 
 ---
 
+<a id="ch19"></a>
+
 ## 19. klang 并发
 
 klang 没有 `go`、`async`、`await` 关键字，线程、任务、协程、异步都是标准库能力。`wasm32` 和 `freestanding` 目标不能使用线程、任务、异步、同步原语。
@@ -1915,6 +1953,8 @@ true
 
 ---
 
+<a id="ch20"></a>
+
 ## 20. klang 模块与包
 
 ### 目录结构
@@ -2003,6 +2043,8 @@ alias (
 
 ---
 
+<a id="ch21"></a>
+
 ## 21. klang 构建与工具链
 
 ### 常用构建命令
@@ -2048,6 +2090,8 @@ klang build -Dlto                           # 启用 LTO
 
 ---
 
+<a id="ch22"></a>
+
 ## 22. 新手常见错误清单
 
 | 现象/报错 | 原因 | 怎么改 |
@@ -2084,6 +2128,8 @@ klang build -Dlto                           # 启用 LTO
 
 ---
 
+<a id="ch23"></a>
+
 ## 23. klang 与 Go 的对比
 
 | 特性 | Go | klang |
@@ -2105,6 +2151,8 @@ klang build -Dlto                           # 启用 LTO
 | 编译期能力 | 常量表达式 | `comptime fn` + 编译期部分求值 |
 
 ---
+
+<a id="ch24"></a>
 
 ## 24. 练习与下一步
 
@@ -2131,9 +2179,11 @@ klang test
 klang fmt -d
 ```
 
-下一步：阅读 [klang-beginner-guide.md](klang-beginner-guide.md) 的专题速查与 [spec-v1.1.md](spec-v1.1.md) 的完整规则和 ABI 说明。
+下一步：阅读 [spec-v1.1.md](spec-v1.1.md) 的完整规则、ABI 说明与实现状态。
 
 ---
+
+<a id="ch25"></a>
 
 ## 25. 附录：规范与实现状态
 

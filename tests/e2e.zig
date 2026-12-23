@@ -11159,68 +11159,6 @@ test "spec rule format is machine checkable" {
     );
 }
 
-test "beginner guide document covers core language topics" {
-    var arena_state = std.heap.ArenaAllocator.init(gpa);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    const guide = try Io.Dir.cwd().readFileAlloc(io, "docs/klang-beginner-guide.md", arena, .limited(1 << 20));
-    try std.testing.expect(std.mem.startsWith(u8, guide, "# klang 语言入门规范 v0.1（菜鸟文档）"));
-    try std.testing.expect(guide.len > 20000);
-    try std.testing.expect(std.mem.indexOf(u8, guide, "<!-- APPEND -->") == null);
-
-    const headings = [_][]const u8{
-        "## 0. 怎么用这份文档",
-        "## 1. 第一个程序与运行命令",
-        "## 2. 语法速查（先记住这些）",
-        "## 3. 变量、常量与作用域",
-        "## 4. 类型、结构体与容器",
-        "## 5. 控制流：if、while、for、switch、defer",
-        "## 6. 位运算与移位",
-        "## 7. 错误处理与可选值",
-        "## 8. 函数、方法与接口",
-        "## 9. comptime：编译期计算",
-        "## 10. 内存与分配器",
-        "## 11. 类型转换",
-        "## 12. 标准库速查",
-        "## 13. 并发：线程、任务、协程、异步",
-        "## 14. 模块、包与依赖",
-        "## 15. 构建、格式化与工具链",
-        "## 16. 进阶背景（了解即可）",
-        "## 17. 新手常见错误清单",
-        "## 18. 练习路线",
-        "## 19. 与正式规范的对应关系",
-    };
-    for (headings) |heading| {
-        try std.testing.expect(std.mem.indexOf(u8, guide, heading) != null);
-    }
-
-    const snippets = [_][]const u8{
-        "fn main() Result(struct {}, ProcessError)",
-        "return .{ .ok = .{} }",
-        "for xs as x: i32",
-        "std.iter.Iterator(T)",
-        "std.iter.toSlice(allocator, it)",
-        "thread_local var counter: usize = 0",
-        "Interface.from(T, value)",
-        "T.from(x)",
-        "& | ^ ~",
-    };
-    for (snippets) |snippet| {
-        try std.testing.expect(std.mem.indexOf(u8, guide, snippet) != null);
-    }
-    try std.testing.expect(std.mem.indexOf(u8, guide, "### 4.8 `enum` 枚举（学 Zig）") != null);
-    try std.testing.expect(std.mem.indexOf(u8, guide, "### 4.9 `union` 无标签联合（学 Zig）") != null);
-    try std.testing.expect(std.mem.indexOf(u8, guide, "### 4.10 `union(enum)` 带标签联合（学 Zig）") != null);
-    try std.testing.expect(std.mem.indexOf(u8, guide, "### 5.1 `if`：只能当语句") != null);
-    try std.testing.expect(std.mem.indexOf(u8, guide, "### 5.1 `if`：既能当语句，也能当表达式") == null);
-    try std.testing.expect(std.mem.indexOf(u8, guide, "当表达式用，两边类型一致") == null);
-    try std.testing.expect(std.mem.indexOf(u8, guide, "return if (a.gt(b)) a else b") == null);
-    try std.testing.expect(std.mem.indexOf(u8, guide, "error: invalid union field access") != null);
-    try std.testing.expect(std.mem.indexOf(u8, guide, "Color.fromInt") != null);
-    try std.testing.expect(std.mem.indexOf(u8, guide, "union(enum(u8))") != null);
-}
-
 test "tutorial document covers runoob-style klang chapters" {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
@@ -11261,6 +11199,41 @@ test "tutorial document covers runoob-style klang chapters" {
     for (headings) |heading| {
         try std.testing.expect(std.mem.indexOf(u8, tutorial, heading) != null);
     }
+
+    const anchors = [_][]const u8{
+        "<a id=\"ch1\"></a>",
+        "<a id=\"ch2\"></a>",
+        "<a id=\"ch3\"></a>",
+        "<a id=\"ch4\"></a>",
+        "<a id=\"ch5\"></a>",
+        "<a id=\"ch6\"></a>",
+        "<a id=\"ch7\"></a>",
+        "<a id=\"ch8\"></a>",
+        "<a id=\"ch9\"></a>",
+        "<a id=\"ch10\"></a>",
+        "<a id=\"ch11\"></a>",
+        "<a id=\"ch12\"></a>",
+        "<a id=\"ch13\"></a>",
+        "<a id=\"ch14\"></a>",
+        "<a id=\"ch15\"></a>",
+        "<a id=\"ch16\"></a>",
+        "<a id=\"ch17\"></a>",
+        "<a id=\"ch18\"></a>",
+        "<a id=\"ch19\"></a>",
+        "<a id=\"ch20\"></a>",
+        "<a id=\"ch21\"></a>",
+        "<a id=\"ch22\"></a>",
+        "<a id=\"ch23\"></a>",
+        "<a id=\"ch24\"></a>",
+        "<a id=\"ch25\"></a>",
+    };
+    for (anchors) |anchor| {
+        try std.testing.expect(std.mem.indexOf(u8, tutorial, anchor) != null);
+    }
+    try std.testing.expect(std.mem.indexOf(u8, tutorial, "[klang 简介](#ch1)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, tutorial, "[klang 结构体](#ch10)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, tutorial, "[附录：规范与实现状态](#ch25)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, tutorial, "klang-beginner-guide.md") == null);
 
     const struct_sections = [_][]const u8{
         "### 定义结构体",
