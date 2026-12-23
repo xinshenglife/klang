@@ -9396,6 +9396,39 @@ test "e2e: comptime local const evaluation" {
     , "not a compile-time constant");
 }
 
+test "e2e: comptime immutable capture evaluation" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\fn main() void {
+        \\    const base = 4
+        \\    const f = fn() void {
+        \\        const doubled = comptime base * 2
+        \\        const arr: [base]i32 = .{ 1, 2, 3, 4 }
+        \\        std.io.println(doubled)
+        \\        std.io.println(arr.len)
+        \\    }
+        \\    f()
+        \\}
+        \\
+    ;
+    try expectRunOutput(arena, &tmp, src, "8\n4\n");
+
+    try expectBuildError(arena, &tmp,
+        \\fn main() void {
+        \\    var x = 3
+        \\    const f = fn() void {
+        \\        const y = comptime x + 1
+        \\    }
+        \\}
+        \\
+    , "not a compile-time constant");
+}
+
 test "e2e: comptime aggregate field index propagation" {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();

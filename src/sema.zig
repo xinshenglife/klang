@@ -2158,11 +2158,14 @@ pub const Sema = struct {
                         }
                     }
                     if (captured) {
-                        if (self.scopes.items[i].vars.getPtr(name)) |vp| {
-                            vp.const_val = null;
-                            vp.escaped = true;
+                        if (v.mutable) {
+                            if (self.scopes.items[i].vars.getPtr(name)) |vp| {
+                                vp.const_val = null;
+                                vp.escaped = true;
+                            }
+                            return .{ .ty = v.ty, .mutable = v.mutable, .captured = true };
                         }
-                        return .{ .ty = v.ty, .mutable = v.mutable, .captured = true };
+                        return .{ .ty = v.ty, .mutable = v.mutable, .captured = true, .const_val = v.const_val };
                     }
                 }
                 return v;
