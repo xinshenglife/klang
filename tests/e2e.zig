@@ -11220,3 +11220,81 @@ test "beginner guide document covers core language topics" {
     try std.testing.expect(std.mem.indexOf(u8, guide, "Color.fromInt") != null);
     try std.testing.expect(std.mem.indexOf(u8, guide, "union(enum(u8))") != null);
 }
+
+test "tutorial document covers runoob-style klang chapters" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const tutorial = try Io.Dir.cwd().readFileAlloc(io, "docs/klang-tutorial.md", arena, .limited(1 << 20));
+    try std.testing.expect(std.mem.startsWith(u8, tutorial, "# klang 教程"));
+    try std.testing.expect(tutorial.len > 20000);
+    try std.testing.expect(std.mem.indexOf(u8, tutorial, "<!-- APPEND -->") == null);
+
+    const headings = [_][]const u8{
+        "## 1. klang 简介",
+        "## 2. 安装与第一个程序",
+        "## 3. klang 基础语法",
+        "## 4. klang 变量与常量",
+        "## 5. klang 数据类型",
+        "## 6. klang 运算符",
+        "## 7. klang 条件语句",
+        "## 8. klang 循环",
+        "## 9. klang 函数",
+        "## 10. klang 结构体",
+        "## 11. klang 数组、切片与字符串",
+        "## 12. klang 指针",
+        "## 13. klang 错误处理",
+        "## 14. klang 接口与泛型",
+        "## 15. klang comptime 编译期计算",
+        "## 16. klang 内存与分配器",
+        "## 17. klang 类型转换",
+        "## 18. klang 标准库常用模块",
+        "## 19. klang 并发",
+        "## 20. klang 模块与包",
+        "## 21. klang 构建与工具链",
+        "## 22. 新手常见错误清单",
+        "## 23. klang 与 Go 的对比",
+        "## 24. 练习与下一步",
+        "## 25. 附录：规范与实现状态",
+    };
+    for (headings) |heading| {
+        try std.testing.expect(std.mem.indexOf(u8, tutorial, heading) != null);
+    }
+
+    const struct_sections = [_][]const u8{
+        "### 定义结构体",
+        "### 访问结构体成员",
+        "### 结构体作为函数参数",
+        "### 结构体指针",
+        "### 结构体方法",
+        "### 结构体是值语义",
+        "### 嵌套结构体",
+        "### 结构体数组",
+        "### 泛型结构体",
+    };
+    for (struct_sections) |section| {
+        try std.testing.expect(std.mem.indexOf(u8, tutorial, section) != null);
+    }
+
+    const snippets = [_][]const u8{
+        "fn main() Result(struct {}, ProcessError)",
+        "return .{ .ok = .{} }",
+        "输出结果为：",
+        "const Book = struct {",
+        "const book1: Book = Book{",
+        "const ptr: *Book = &book1",
+        "fn rename(book: *Book, title: []const u8) struct {}",
+        "fn (self: *Counter) inc() struct {}",
+        "struct(comptime T: type)",
+        "for xs as x: i32",
+        "Interface.from(T, value)",
+        "T.from(x)",
+        "std.iter.filter",
+        "std.coroutine.start",
+        "（实现中）",
+    };
+    for (snippets) |snippet| {
+        try std.testing.expect(std.mem.indexOf(u8, tutorial, snippet) != null);
+    }
+}

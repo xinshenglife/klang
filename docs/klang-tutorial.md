@@ -1,0 +1,2156 @@
+# klang 教程
+
+klang 是一门底层系统编程语言，核心口号是：**显式优先，隐式付费**。类型写出来、错误写出来、分配写出来、清理写出来、接口构造写出来。
+
+本教程采用 Runoob（菜鸟教程）的体例：每章先讲概念和语法，再给出完整**实例**，最后给出**输出结果为**。所有带输出结果的实例都可以直接放进 `main.klang` 用 `klang run` 运行。
+
+> 版本说明：本教程依据 `docs/spec-v1.1.md`（规范内容版本 v0.1）与当前编译器 `klang 0.1.0-dev` 编写。规范已定稿但编译器还在实现中的功能，会在对应位置标注「（实现中）」。
+
+## 目录
+
+1. klang 简介
+2. 安装与第一个程序
+3. klang 基础语法
+4. klang 变量与常量
+5. klang 数据类型
+6. klang 运算符
+7. klang 条件语句
+8. klang 循环
+9. klang 函数
+10. klang 结构体
+11. klang 数组、切片与字符串
+12. klang 指针
+13. klang 错误处理
+14. klang 接口与泛型
+15. klang comptime 编译期计算
+16. klang 内存与分配器
+17. klang 类型转换
+18. klang 标准库常用模块
+19. klang 并发
+20. klang 模块与包
+21. klang 构建与工具链
+22. 新手常见错误清单
+23. klang 与 Go 的对比
+24. 练习与下一步
+25. 附录：规范与实现状态
+
+---
+
+## 1. klang 简介
+
+klang 是一门静态类型、编译到原生代码的系统编程语言。它没有类、没有继承、没有隐式类型转换、没有隐式堆分配，也没有 `try`/`?` 这类隐式错误传播语法。
+
+### klang 的特点
+
+- **显式类型**：`var` / `const`、函数参数、返回值、`for` 绑定都必须写明类型，编译器不做类型推断。
+- **无分号**：语句用换行分隔，写 `;` 会直接报语法错误。
+- **显式错误**：错误集、`Result(T, E)`、`Optional(T)` 都要用 `switch` 显式拆包。
+- **显式内存**：需要堆内存时传入 `std.mem.Allocator`，离开作用域用 `defer` 显式释放。
+- **值语义结构体**：结构体赋值、传参、返回都会复制一份值。
+- **编译期泛型**：`comptime` 类型参数与 `where` 接口约束，编译期单态化，没有运行时类型对象。
+- **显式接口构造**：动态接口值必须写 `Interface.from(T, value)`，不存在隐式转换。
+
+### klang 与 Go 的初步印象
+
+| 对比项 | Go | klang |
+|---|---|---|
+| 语句分隔 | 换行或分号 | 只用换行，禁止分号 |
+| 类型声明 | `var x int = 1`，可推断 | `var x: i32 = 1`，必须显式写 |
+| 结构体定义 | `type T struct { ... }` | `const T = struct { ... }` |
+| 错误处理 | `error` + `if err != nil` | `error{...}` + `Result(T, E)` + `switch` |
+| 接口 | 隐式实现 | `where` 静态约束 + `Interface.from` 显式构造动态值 |
+| 泛型 | 类型参数方括号 | `comptime T: type` + 单态化 |
+| 并发 | goroutine + channel | 标准库线程/任务/协程/通道，没有专用关键字 |
+| 堆分配 | 隐式，靠 GC | 显式 `Allocator`，无 GC |
+
+---
+
+## 2. 安装与第一个程序
+
+### 项目目录
+
+一个最小的 klang 项目包含两个文件：
+
+```text
+myapp/
+  klang.mod     # 项目清单：模块路径与版本
+  main.klang    # 程序入口
+```
+
+`klang.mod` 内容：
+
+```text
+module example.com/hello
+version v0.1.0
+```
+
+### 第一个程序
+
+把下面的代码保存为 `main.klang`：
+
+```klang
+fn main() Result(struct {}, ProcessError) {
+    std.io.println("Hello, klang!")
+    return .{ .ok = .{} }
+}
+```
+
+输出结果为：
+
+```text
+Hello, klang!
+```
+
+逐行说明：
+
+- `fn main() Result(struct {}, ProcessError)`：可执行项目的**唯一合法入口签名**。没有参数，返回 `Result`，成功载荷是空结构体 `struct {}`，失败类型是内置的 `ProcessError`。
+- `std.io.println("Hello, klang!")`：调用标准库打印一行。
+- `return .{ .ok = .{} }`：显式返回成功。klang 没有“函数末尾自动成功返回”的魔法，`main` 的每条路径都要显式返回。
+- 每行末尾没有分号。
+
+### 运行命令
+
+在项目目录下执行：
+
+```bash
+klang run                                  # 构建并运行
+klang build                                # 只构建，产物在 .klang/out/
+klang test                                 # 运行测试文件
+klang fmt                                  # 格式化代码
+klang build -Doptimize=ReleaseFast         # 选择优化级别
+klang build -Dtarget=aarch64-linux         # 交叉构建
+```
+
+> 注意：`main` 写成 `fn main() struct {}`、`fn main() i32`、带参数或裸 `return` 都会编译报错。
+
+---
+
+## 3. klang 基础语法
+
+### 注释
+
+注释从 `//` 开始到行尾结束，没有多行注释语法。
+
+```klang
+// 这是一行注释
+const x: i32 = 1 // 行尾也可以写注释
+```
+
+### 语句分隔
+
+klang 用换行分隔语句，**不允许写分号**。写 `;` 会报：
+
+```text
+error: semicolons are not allowed in klang
+```
+
+二元运算符或后缀运算符必须和左边的操作数写在同一行；太长时用括号包起来：
+
+```klang
+const total: i32 = a +
+    b                       // 错误：加号和左侧不在同一行
+
+const total2: i32 = (a
+    + b)                    // 可以：括号内部允许换行
+```
+
+### 标识符与关键字
+
+标识符只能由 ASCII 字母、数字、下划线组成，且不能以数字开头。
+
+保留字：
+
+`fn`、`const`、`var`、`return`、`if`、`else`、`while`、`defer`、`true`、`false`、`struct`、`error`、`switch`、`for`、`as`、`break`、`continue`、`interface`、`comptime`、`where`、`pub`、`import`、`extern`、`enum`、`union`，以及（实现中）`thread_local`。
+
+### 字面量
+
+实例：
+
+```klang
+fn main() Result(struct {}, ProcessError) {
+    const dec: i32 = 42
+    const hex: u32 = 0xFF
+    const bin: u32 = 0b1010_0101
+    const flt: f64 = 3.14
+    const text: []const u8 = "hello klang"
+    const yes: bool = true
+
+    std.io.println(dec)
+    std.io.println(hex)
+    std.io.println(bin)
+    std.io.println(flt)
+    std.io.println(text)
+    std.io.println(yes)
+    return .{ .ok = .{} }
+}
+```
+
+输出结果为：
+
+```text
+42
+255
+165
+3.140000
+hello klang
+true
+```
+
+说明：
+
+- 整数支持十进制、`0x` 十六进制、`0b` 二进制和下划线分隔。
+- 浮点数必须带小数点，也可以写指数形式。
+- 字符串转义支持 `\n`、`\t`、`\r`、`\"`、`\\`、`\0`。
+- 字符串字面量类型是 `[]const u8`。
+- 没有期望类型的整数字面量默认是 `i64`，浮点字面量默认是 `f64`。
+
+---
+
+## 4. klang 变量与常量
+
+### 声明语法
+
+```klang
+var name: Type = value       // 变量：可以重新赋值
+const name: Type = value     // 常量：不能重新赋值
+```
+
+`var` 和 `const` **必须写明类型**，省略类型会报：
+
+```text
+error: variable declaration 'x' requires an explicit type annotation
+```
+
+类型声明不是变量，不写 `: type`：
+
+```klang
+const Point = struct { x: i32, y: i32 }
+```
+
+### 实例
+
+```klang
+fn main() Result(struct {}, ProcessError) {
+    const answer: i32 = 42
+    var counter: i32 = 0
+    counter = counter + 1
+    counter += 2
+
+    std.io.println(answer)
+    std.io.println(counter)
+
+    var x: i32 = 1
+    {
+        x = 2
+    }
+    std.io.println(x)
+
+    var buf: [4]u8 = undefined
+    buf[0] = 65
+    std.io.println(buf[0])
+    return .{ .ok = .{} }
+}
+```
+
+输出结果为：
+
+```text
+42
+3
+2
+65
+```
+
+### 作用域：不许遮蔽外层变量
+
+- 块、`if`/`else`、`while`、`for` 体、`switch` 捕获分支、闭包体都是内部作用域。
+- 内部作用域禁止声明与任何外层作用域同名的变量，报 `redeclaration of '...' in inner scope is not allowed`。
+- 对已声明的 `var` 重新赋值（包括在内部作用域赋值）是合法的。
+
+### `undefined`：只给未初始化的 `var` 用
+
+```klang
+var buf: [4096]u8 = undefined      // 正确
+// const x: i32 = undefined        // 错误
+```
+
+- `undefined` 只能出现在 `var name: T = undefined` 里。
+- 读取未初始化变量会报 `use of uninitialized variable '...'`。
+- 分支按路径敏感检查：所有能到达读取点的路径都赋值后，才可以读取。
+
+---
+
+## 5. klang 数据类型
+
+### 基础类型
+
+| 类别 | 类型 |
+|---|---|
+| 有符号整数 | `i8` `i16` `i32` `i64` `i128` |
+| 无符号整数 | `u8` `u16` `u32` `u64` `u128` |
+| 浮点数 | `f16` `f32` `f64` `f128` |
+| 布尔 | `bool`（只有 `true` / `false`） |
+| 平台无关大小 | `usize` 固定等于 `u64`，`isize` 固定等于 `i64` |
+
+klang **没有 `void`**。所有“没有返回值 / 没有载荷”的场景统一用空结构体 `struct {}` 和它的唯一值 `.{}` 表示。
+
+### 复合类型速览
+
+```klang
+struct {}          // 空结构体，唯一值写 .{}
+[N]T               // 长度为 N 的数组，如 [4]i32
+[]T []const T      // 可变切片 / 只读切片
+*T *const T        // 可变指针 / 只读指针
+(T1, T2)           // 元组
+fn(T1, T2) R       // 函数类型
+error{A, B}        // 错误集
+enum { red, green }            // 枚举（实现中）
+union { a: i32, b: f32 }       // 无标签联合（实现中）
+union(enum) { none, some: i32 } // 带标签联合（实现中）
+```
+
+### 实例
+
+```klang
+fn main() Result(struct {}, ProcessError) {
+    const small: u8 = 200
+    const big: i64 = -123456789
+    const ratio: f64 = 2.5
+    const flag: bool = true
+    const empty: struct {} = .{}
+    const name: []const u8 = "klang"
+    const nums: [3]i32 = .{ 1, 2, 3 }
+    const view: []const i32 = nums[0..]
+    const pair: (i32, []const u8) = (1, "one")
+
+    std.io.println(small)
+    std.io.println(big)
+    std.io.println(ratio)
+    std.io.println(flag)
+    std.io.println(name)
+    std.io.println(nums)
+    std.io.println(view.len)
+    std.io.println(pair)
+    return .{ .ok = .{} }
+}
+```
+
+输出结果为：
+
+```text
+200
+-123456789
+2.500000
+true
+klang
+[1, 2, 3]
+3
+(1, "one")
+```
+
+说明：空结构体 `struct {}` 用作“没有载荷”的返回值，但当前 `std.io.println` 不接受 `struct {}` 参数，别直接打印它。
+
+记住两件事：**数组是 `[N]T`，不是 `[T; N]`**；**没有 `void`，空的东西写 `struct {}` 和 `.{}`**。
+
+### enum 与 union（实现中）
+
+规范 v0.1 已参照 Zig 加入 `enum`、`union`、`union(enum)` 的语法与语义（`enum Color { red, green }`、`union(enum) { none, circle: f64 }`），但当前编译器尚未实现，写它们会报语法错误。初学阶段可以先跳过。
+
+---
+
+## 6. klang 运算符
+
+### 算术与比较
+
+- 算术：`+` `-` `*` `/` `%`，支持对应复合赋值 `+=` `-=` `*=` `/=` `%=`
+- 比较：`==` `!=` `<` `<=` `>` `>=`
+- 逻辑：`&&` `||`（短路）、`!`
+
+整数除法向零截断；不同类型之间不会隐式转换。
+
+### 位运算与移位（实现中）
+
+规范已定义按位与 `&`、按位或 `|`、按位异或 `^`、按位取反 `~`、左移 `<<`、右移 `>>` 及复合赋值 `&=` `|=` `^=` `<<=` `>>=`，只适用于整数类型；移位量必须在 `[0, 位宽)` 内，越界运行时输出 `error: shift amount out of range` 并以退出码 1 结束。当前编译器尚未实现，下面的写法是规范目标形态：
+
+```klang
+const a: u32 = 0b1010
+const b: u32 = 0b0110
+const andv: u32 = a & b
+const left: u32 = a << 1
+```
+
+### 优先级（从高到低）
+
+| 优先级 | 运算符 | 说明 |
+|---|---|---|
+| 1 | `()` `[]` `.` 调用 | 括号、索引、字段、函数调用 |
+| 2 | `-` `!` `~` `&` `*`（一元） | 取负、逻辑非、按位取反、取地址、解引用 |
+| 3 | `*` `/` `%` | 乘、除、取余 |
+| 4 | `+` `-` | 加、减 |
+| 5 | `<<` `>>` | 左移、右移 |
+| 6 | `&` | 按位与 |
+| 7 | `^` | 按位异或 |
+| 8 | `\|` | 按位或 |
+| 9 | `<` `<=` `>` `>=` | 大小比较 |
+| 10 | `==` `!=` | 相等比较 |
+| 11 | `&&` | 逻辑与（短路） |
+| 12 | `\|\|` | 逻辑或（短路） |
+
+### 实例
+
+```klang
+fn main() Result(struct {}, ProcessError) {
+    const a: i32 = 7
+    const b: i32 = 3
+    std.io.println(a + b)
+    std.io.println(a - b)
+    std.io.println(a * b)
+    std.io.println(a / b)
+    std.io.println(a % b)
+    std.io.println(a > b)
+    std.io.println(a == 7 && b < 5)
+    std.io.println(a < 0 || b == 3)
+    std.io.println(!(a == b))
+    return .{ .ok = .{} }
+}
+```
+
+输出结果为：
+
+```text
+10
+4
+21
+2
+1
+true
+true
+true
+true
+```
+
+---
+
+## 7. klang 条件语句
+
+### if / else if / else
+
+条件必须是 `bool`，分支体用花括号包起来。规范 v0.1 规定 `if` **只能作语句**（实现中：当前编译器仍允许 `if` 当表达式用，但请不要依赖这种写法）。
+
+```klang
+if (condition) {
+    // ...
+} else if (other) {
+    // ...
+} else {
+    // ...
+}
+```
+
+### switch
+
+`switch` 既可以当语句，也可以当表达式：
+
+- 整数分支支持字面量和闭区间 `a...b`（三个点，包含两端），必须有 `else`，分支不能重复或重叠。
+- 可以匹配错误标签、`Result` 的 `.ok`/`.err`、`Optional` 的 `.some`/`.none`，必须穷尽或写 `else`。
+- 用 `=> |name|` 捕获载荷。
+- 作表达式时所有非 `return` 分支类型一致。
+
+### 实例：if 与整数 switch
+
+```klang
+fn main() Result(struct {}, ProcessError) {
+    const score: i32 = 85
+    if (score >= 90) {
+        std.io.println("优秀")
+    } else if (score >= 60) {
+        std.io.println("及格")
+    } else {
+        std.io.println("不及格")
+    }
+
+    const n: i32 = 5
+    const name: []const u8 = switch (n) {
+        1...3 => "small",
+        4...6 => "medium",
+        else => "large",
+    }
+    std.io.println(name)
+    return .{ .ok = .{} }
+}
+```
+
+输出结果为：
+
+```text
+及格
+medium
+```
+
+### 实例：switch 匹配 Result 与 Optional
+
+```klang
+const ParseError = error{Empty, InvalidChar}
+
+fn parse(text: []const u8) Result(i32, ParseError) {
+    if (text.len == 0) {
+        return .{ .err = .Empty }
+    }
+    return .{ .ok = 42 }
+}
+
+fn main() Result(struct {}, ProcessError) {
+    switch (parse("ok")) {
+        .ok => |v| std.io.println(v),
+        .err => |e| std.io.println(e),
+    }
+    switch (parse("")) {
+        .ok => |v| std.io.println(v),
+        .err => |e| std.io.println(e),
+    }
+    const maybe: Optional(i32) = .{ .some = 7 }
+    switch (maybe) {
+        .some => |v| std.io.println(v),
+        .none => std.io.println("none"),
+    }
+    return .{ .ok = .{} }
+}
+```
+
+输出结果为：
+
+```text
+42
+Empty
+7
+```
+
+---
+
+## 8. klang 循环
+
+### while
+
+`while (条件)` 在条件为 `true` 时重复执行循环体。`break` 跳出循环，`continue` 进入下一次迭代：
+
+```klang
+var i: usize = 0
+while (i < 3) {
+    i += 1
+}
+```
+
+### for
+
+规范 v0.1 的 `for` 只支持**内建迭代源**：
+
+- 数组 `[N]T`
+- 切片 `[]T` / `[]const T`
+- 字符串 / 字节切片 `[]const u8`
+- 整数范围 `a..b`（左闭右开）
+
+语法：
+
+```klang
+for iterable as item: T {
+    // ...
+}
+
+for iterable as item: T, idx: usize {
+    // ...
+}
+```
+
+规则：
+
+- 元素绑定必须写类型；索引绑定（如果写了）必须写 `usize`。
+- **`for` 绑定不允许写 `_`**。
+- 索引从 0 开始，由编译器独立计数。
+- 如果写成 `a..b` 且 `a >= b`，循环体一次都不执行。
+- 没有隐式迭代协议：不调用用户自定义的 `iterate()` / `next()`，也不识别接口值。
+
+> 实现中说明：当前编译器仍保留旧版自定义迭代器协议与 `for` 遍历 `std.iter` 结果的能力；规范 v0.1 已收紧为仅内建源，`std.iter` 组合子结果改用 `while` 显式消费（见第 18 章）。
+
+### 实例
+
+```klang
+fn main() Result(struct {}, ProcessError) {
+    var i: usize = 0
+    while (i < 4) {
+        i += 1
+        if (i == 2) {
+            continue
+        }
+        if (i == 4) {
+            break
+        }
+        std.io.println(i)
+    }
+
+    const xs: [3]i32 = .{ 10, 20, 30 }
+    for xs as x: i32 {
+        std.io.println(x)
+    }
+    for xs as x: i32, idx: usize {
+        std.io.println(idx)
+        std.io.println(x)
+    }
+    const n: usize = 3
+    for 0..n as k: usize {
+        std.io.println(k)
+    }
+    return .{ .ok = .{} }
+}
+```
+
+输出结果为：
+
+```text
+1
+3
+10
+20
+30
+0
+10
+1
+20
+2
+30
+0
+1
+2
+```
+
+---
+
+## 9. klang 函数
+
+### 函数定义
+
+```klang
+fn name(param: Type, ...) ReturnType {
+    // ...
+}
+```
+
+- 参数和返回值类型都必须显式写。
+- 返回非 `struct {}` 类型的函数，必须在所有可能继续的路径上显式 `return`，否则报 `missing return in function '...'`。
+- 返回 `struct {}` 的函数可以执行到函数体末尾，隐式返回 `.{}`。
+- 支持递归和先调用后定义（同一模块内）。
+
+### 实例：函数、递归与闭包
+
+```klang
+fn add(a: i32, b: i32) i32 {
+    return a + b
+}
+
+fn fact(n: i32) i32 {
+    if (n <= 1) {
+        return 1
+    }
+    return n * fact(n - 1)
+}
+
+fn log(msg: []const u8) struct {} {
+    std.io.println(msg)
+}
+
+fn makeAdder(base: i32) fn(i32) i32 {
+    return fn(x: i32) i32 {
+        return x + base
+    }
+}
+
+fn main() Result(struct {}, ProcessError) {
+    log("start")
+    std.io.println(add(2, 3))
+    std.io.println(fact(5))
+    const add10: fn(i32) i32 = makeAdder(10)
+    std.io.println(add10(5))
+    return .{ .ok = .{} }
+}
+```
+
+输出结果为：
+
+```text
+start
+5
+120
+15
+```
+
+说明：
+
+- 函数类型写作 `fn(T1, T2) R`。
+- 具名函数、非捕获函数字面量、捕获函数字面量都可以作为函数值。
+- 闭包按**引用**捕获外层局部变量；捕获可变变量后，闭包里赋值会写回外层；捕获不可变变量后赋值会报 `cannot assign to captured constant`。
+
+---
+
+## 10. klang 结构体
+
+Go 语言中数组只能存储同一类型的数据；在结构体中，我们可以为不同项定义不同的数据类型。结构体是由一系列具有相同类型或不同类型的数据构成的数据集合。
+
+结构体表示一项记录，比如保存图书馆的书籍记录，每本书有以下属性：
+
+- `title`：标题
+- `author`：作者
+- `subject`：学科
+- `book_id`：书籍 ID
+
+### 定义结构体
+
+klang 用 `const 名字 = struct { ... }` 定义结构体，字段必须写明类型：
+
+```klang
+const Book = struct {
+    title: []const u8,
+    author: []const u8,
+    subject: []const u8,
+    book_id: i32,
+}
+```
+
+和 Go 不同，klang 没有 `type Books struct` 这种写法，也没有零值自动填充：结构体字面量必须写全所有字段。
+
+#### 实例：定义并创建结构体
+
+```klang
+const Book = struct {
+    title: []const u8,
+    author: []const u8,
+    subject: []const u8,
+    book_id: i32,
+}
+
+fn main() Result(struct {}, ProcessError) {
+    const book1: Book = Book{
+        .title = "klang 语言",
+        .author = "klang.dev",
+        .subject = "klang 语言教程",
+        .book_id = 6495407,
+    }
+    const book2: Book = .{
+        .title = "Go 语言",
+        .author = "runoob.com",
+        .subject = "Go 语言教程",
+        .book_id = 6495700,
+    }
+    std.io.println(book1)
+    std.io.println(book2)
+    std.io.println(book1.title)
+    return .{ .ok = .{} }
+}
+```
+
+输出结果为：
+
+```text
+Book{ .title = "klang 语言", .author = "klang.dev", .subject = "klang 语言教程", .book_id = 6495407 }
+Book{ .title = "Go 语言", .author = "runoob.com", .subject = "Go 语言教程", .book_id = 6495700 }
+klang 语言
+```
+
+要点：
+
+- 结构体字面量字段顺序随意，但必须写全、不能重复。缺字段会报 `struct 'Book' expects 4 field(s), found ...`。
+- `Book{ ... }` 和 `.{ ... }` 在已知目标类型时等价。
+- 结构体是**值语义**：赋值、传参、返回都会复制一份值。
+- 递归结构体必须通过指针或切片间接，不能直接包含自己。
+
+### 访问结构体成员
+
+使用点号 `.` 访问成员，格式为 `结构体.成员名`。只有 `var` 声明的结构体才能修改字段；对 `const` 结构体字段赋值会报 `cannot assign to immutable target`。
+
+#### 实例
+
+```klang
+const Book = struct {
+    title: []const u8,
+    author: []const u8,
+    subject: []const u8,
+    book_id: i32,
+}
+
+fn main() Result(struct {}, ProcessError) {
+    var book1: Book = Book{
+        .title = "",
+        .author = "",
+        .subject = "",
+        .book_id = 0,
+    }
+    var book2: Book = Book{
+        .title = "",
+        .author = "",
+        .subject = "",
+        .book_id = 0,
+    }
+
+    book1.title = "klang 语言"
+    book1.author = "klang.dev"
+    book1.subject = "klang 语言教程"
+    book1.book_id = 6495407
+
+    book2.title = "Python 教程"
+    book2.author = "runoob.com"
+    book2.subject = "Python 语言教程"
+    book2.book_id = 6495700
+
+    std.io.println(book1.title)
+    std.io.println(book1.author)
+    std.io.println(book1.subject)
+    std.io.println(book1.book_id)
+    std.io.println(book2.title)
+    std.io.println(book2.author)
+    std.io.println(book2.subject)
+    std.io.println(book2.book_id)
+    return .{ .ok = .{} }
+}
+```
+
+输出结果为：
+
+```text
+klang 语言
+klang.dev
+klang 语言教程
+6495407
+Python 教程
+runoob.com
+Python 语言教程
+6495700
+```
+
+也可以先声明未初始化的结构体，再逐个字段赋值：
+
+```klang
+var book: Book = undefined
+book.title = "klang 语言"
+book.author = "klang.dev"
+book.subject = "klang 语言教程"
+book.book_id = 6495407
+```
+
+### 结构体作为函数参数
+
+你可以像其他数据类型一样把结构体作为参数传给函数。klang 的结构体参数是**值传递**：函数拿到的是副本，修改副本不会影响原来的变量。需要修改原变量时，传指针 `*Book`。
+
+#### 实例
+
+```klang
+const Book = struct {
+    title: []const u8,
+    author: []const u8,
+    subject: []const u8,
+    book_id: i32,
+}
+
+fn printBook(book: Book) struct {} {
+    std.io.println(book.title)
+    std.io.println(book.author)
+    std.io.println(book.subject)
+    std.io.println(book.book_id)
+}
+
+fn main() Result(struct {}, ProcessError) {
+    const book1: Book = Book{
+        .title = "klang 语言",
+        .author = "klang.dev",
+        .subject = "klang 语言教程",
+        .book_id = 6495407,
+    }
+    printBook(book1)
+    return .{ .ok = .{} }
+}
+```
+
+输出结果为：
+
+```text
+klang 语言
+klang.dev
+klang 语言教程
+6495407
+```
+
+### 结构体指针
+
+结构体指针的写法和其他指针一样：声明一个 `*Book` 类型的变量，再用 `&` 指向结构体变量：
+
+```klang
+var ptr: *Book = &book1
+```
+
+如果只需要读取，通常写只读指针 `const ptr: *const Book = &book1`。
+
+通过结构体指针访问成员仍然使用 `.`，klang 会自动解引用：
+
+```klang
+ptr.title
+```
+
+#### 实例：通过指针修改结构体
+
+```klang
+const Book = struct {
+    title: []const u8,
+    author: []const u8,
+    subject: []const u8,
+    book_id: i32,
+}
+
+fn rename(book: *Book, title: []const u8) struct {} {
+    book.title = title
+}
+
+fn main() Result(struct {}, ProcessError) {
+    var book1: Book = Book{
+        .title = "klang 语言",
+        .author = "klang.dev",
+        .subject = "klang 语言教程",
+        .book_id = 6495407,
+    }
+    rename(&book1, "klang 新标题")
+    std.io.println(book1.title)
+
+    const ptr: *Book = &book1
+    std.io.println(ptr.title)
+    std.io.println(ptr.author)
+    std.io.println(ptr.book_id)
+    return .{ .ok = .{} }
+}
+```
+
+输出结果为：
+
+```text
+klang 新标题
+klang 新标题
+klang.dev
+6495407
+```
+
+说明：
+
+- `*Book` 可读写，`*const Book` 只读。
+- `ptr.field` 自动解引用，不需要写 `(*ptr).field`。
+- 不能对临时值取地址，只能对左值取地址。
+
+### 结构体方法
+
+klang 没有类、没有 `impl` 块、没有方法重载。方法只是“第一个参数是接收者的普通函数”：
+
+```klang
+fn (self: *Counter) inc() struct {} {
+    self.value += 1
+}
+```
+
+它完全等价于：
+
+```klang
+fn inc(self: *Counter) struct {} {
+    self.value += 1
+}
+```
+
+调用 `c.inc()` 时，如果接收者 `self` 是 `*T` 且 `c` 是可变左值，编译器自动取地址；如果接收者是值类型而调用者是指针，编译器自动解引用。
+
+#### 实例：结构体方法
+
+```klang
+const Counter = struct {
+    value: i32,
+}
+
+fn (self: *Counter) inc() struct {} {
+    self.value += 1
+}
+
+fn (self: Counter) get() i32 {
+    return self.value
+}
+
+fn main() Result(struct {}, ProcessError) {
+    var c: Counter = Counter{ .value = 0 }
+    c.inc()
+    c.inc()
+    std.io.println(c.get())
+    std.io.println(c.value)
+    return .{ .ok = .{} }
+}
+```
+
+输出结果为：
+
+```text
+2
+2
+```
+
+说明：
+
+- 任何模块都可以给任何类型写函数，没有孤儿规则。
+- 接收者首参是 `*T` 用于修改字段；只需要读取时可以用值接收者 `T` 或只读指针 `*const T`。
+- 静态方法写作 `fn Type.name(...)`；泛型结构体的静态方法必须带 `comptime` 参数。
+
+### 结构体是值语义
+
+把结构体赋给另一个变量、作为参数传入或返回，都会复制一份值。下面的例子中，修改副本不会影响原值。
+
+#### 实例
+
+```klang
+const Point = struct {
+    x: i32,
+    y: i32,
+}
+
+fn movePoint(p: Point) Point {
+    var q: Point = p
+    q.x += 10
+    return q
+}
+
+fn main() Result(struct {}, ProcessError) {
+    const origin: Point = Point{ .x = 1, .y = 2 }
+    const moved: Point = movePoint(origin)
+    std.io.println(origin)
+    std.io.println(moved)
+
+    var copy: Point = origin
+    copy.x = 99
+    std.io.println(origin.x)
+    std.io.println(copy.x)
+    return .{ .ok = .{} }
+}
+```
+
+输出结果为：
+
+```text
+Point{ .x = 1, .y = 2 }
+Point{ .x = 11, .y = 2 }
+1
+99
+```
+
+### 嵌套结构体
+
+结构体字段可以是另一个结构体，通过连续的点号访问。
+
+#### 实例
+
+```klang
+const Author = struct {
+    name: []const u8,
+    country: []const u8,
+}
+
+const Book = struct {
+    title: []const u8,
+    author: Author,
+    price: f64,
+}
+
+fn main() Result(struct {}, ProcessError) {
+    var b: Book = Book{
+        .title = "klang 语言",
+        .author = Author{ .name = "klang.dev", .country = "中国" },
+        .price = 39.5,
+    }
+    std.io.println(b.author.name)
+    b.author.name = "klang 团队"
+    std.io.println(b.author.name)
+    std.io.println(b)
+    return .{ .ok = .{} }
+}
+```
+
+输出结果为：
+
+```text
+klang.dev
+klang 团队
+Book{ .title = "klang 语言", .author = Author{ .name = "klang 团队", .country = "中国" }, .price = 39.500000 }
+```
+
+### 结构体数组
+
+多个结构体可以放进固定长度数组，再用 `for` 遍历。
+
+#### 实例
+
+```klang
+const Point = struct {
+    x: i32,
+    y: i32,
+}
+
+fn main() Result(struct {}, ProcessError) {
+    const points: [2]Point = .{
+        Point{ .x = 1, .y = 2 },
+        Point{ .x = 3, .y = 4 },
+    }
+    for points as p: Point {
+        std.io.println(p)
+    }
+    return .{ .ok = .{} }
+}
+```
+
+输出结果为：
+
+```text
+Point{ .x = 1, .y = 2 }
+Point{ .x = 3, .y = 4 }
+```
+
+### 泛型结构体
+
+`struct(comptime T: type)` 可以声明类型参数，编译期按具体类型单态化：
+
+```klang
+const Box = struct(comptime T: type) {
+    value: T,
+}
+```
+
+#### 实例
+
+```klang
+const Box = struct(comptime T: type) {
+    value: T,
+}
+
+fn main() Result(struct {}, ProcessError) {
+    const a: Box(i32) = Box(i32){ .value = 7 }
+    const b: Box([]const u8) = Box{ .value = "klang" }
+    std.io.println(a.value)
+    std.io.println(b.value)
+    std.io.println(a.value + 1)
+    return .{ .ok = .{} }
+}
+```
+
+输出结果为：
+
+```text
+7
+klang
+8
+```
+
+说明：泛型结构体字面量可以写 `Box(i32){ ... }`，也可以省略类型实参写成 `Box{ ... }` 由字段值推断；推断不出来会报错。
+
+### 字段可见性 pub（进阶）
+
+同一模块内 `pub` 字段跨文件可访问，非 `pub` 字段只在定义文件内可访问：
+
+```klang
+// model.klang
+pub const User = struct {
+    pub name: []const u8,
+    password_hash: u64,
+}
+```
+
+其他文件可以直接读写 `user.name`，但访问 `user.password_hash` 会报：
+
+```text
+error: field 'password_hash' of struct 'User' is private to its file
+```
+
+### klang 结构体与 Go 结构体对比
+
+| 对比项 | Go | klang |
+|---|---|---|
+| 定义语法 | `type Books struct { ... }` | `const Book = struct { ... }` |
+| 字段类型 | 可省略（同类型字段写在一起） | 每个字段必须写 `: 类型` |
+| 字面量 | 支持位置字面量 `Books{"a", 1}` 与字段字面量 | 只支持字段字面量 `Book{ .title = "a", .id = 1 }` |
+| 省略字段 | 省略字段取零值 | 必须写全，或 `var b: Book = undefined` 后逐字段赋值 |
+| 值语义 | 值类型，传参复制 | 值类型，传参、赋值、返回都复制 |
+| 修改原值 | 传 `&book` 指针 | 传 `*Book` 指针，`ptr.field` 自动解引用 |
+| 方法 | `func (b Books) Method()` | `fn (self: *Book) method() struct {}`，与普通函数首参等价 |
+| 继承/嵌入 | 支持结构体嵌入 | 不支持嵌入，用嵌套字段组合 |
+| 字段可见性 | 首字母大小写 | `pub` 修饰符 |
+| 零值 | 自动零值 | 无自动零值，未初始化必须写 `undefined` 或完整字面量 |
+
+---
+
+## 11. klang 数组、切片与字符串
+
+### 数组
+
+- `[N]T` 是固定长度数组，`N` 必须是编译期常量。
+- 初始化用 `.{ e1, e2, ... }`。
+- `.len` 返回长度。
+- `a[i]` 访问元素；越界会在运行时输出 `error: index out of bounds` 并以退出码 1 结束。
+
+### 切片
+
+- `[]T` 是可变切片，`[]const T` 是只读切片。
+- 切片本质是“指针 + 长度”的视图，不拥有元素内存。
+- 用 `a[start..end]` 或 `a[start..]` 切片。
+- 数组可以自动退化为切片；`[]T` 可以退化为 `[]const T`。
+
+### 字符串
+
+- 字符串字面量类型是 `[]const u8`，也可以按字节切片使用。
+- 常用函数在 `std.string`：`eql`、`startsWith`、`endsWith`、`contains`、`indexOf`、`trim`。
+
+### 实例
+
+```klang
+fn main() Result(struct {}, ProcessError) {
+    const arr: [4]i32 = .{ 1, 2, 3, 4 }
+    const s: []const i32 = arr[1..3]
+    std.io.println(arr.len)
+    std.io.println(s.len)
+    std.io.println(s[0])
+    std.io.println(s[1])
+    std.io.println(arr)
+
+    const text: []const u8 = "  klang  "
+    const trimmed: []const u8 = std.string.trim(text)
+    std.io.println(std.string.eql(trimmed, "klang"))
+    std.io.println(std.string.startsWith(trimmed, "kl"))
+    std.io.println(std.string.endsWith(trimmed, "ng"))
+    std.io.println(std.string.contains(trimmed, "an"))
+    const pos: Optional(usize) = std.string.indexOf(trimmed, "an")
+    std.io.println(Optional.unwrapOr(pos, 0))
+    return .{ .ok = .{} }
+}
+```
+
+输出结果为：
+
+```text
+4
+2
+2
+3
+[1, 2, 3, 4]
+true
+true
+true
+true
+2
+```
+
+---
+
+## 12. klang 指针
+
+- `&lvalue` 取地址，得到 `*T`（不可变左值为 `*const T`）。
+- `*p` 解引用，可读可写（只读指针不能写）。
+- `*T` 可隐式转成 `*const T`，反过来不行。
+- 不能对临时值取地址。
+- 指针到结构体可以用 `p.field` 自动解引用；指针到数组/切片/字符串也支持索引、切片、`.len`。
+
+### 实例
+
+```klang
+fn swap(a: *i32, b: *i32) struct {} {
+    const tmp: i32 = *a
+    *a = *b
+    *b = tmp
+}
+
+fn main() Result(struct {}, ProcessError) {
+    var x: i32 = 1
+    var y: i32 = 2
+    swap(&x, &y)
+    std.io.println(x)
+    std.io.println(y)
+
+    const p: *i32 = &x
+    std.io.println(*p)
+    *p = 10
+    std.io.println(x)
+
+    const cp: *const i32 = p
+    std.io.println(*cp)
+    return .{ .ok = .{} }
+}
+```
+
+输出结果为：
+
+```text
+2
+1
+2
+10
+10
+```
+
+---
+
+## 13. klang 错误处理
+
+klang 的错误处理由三部分组成：**错误集**、**`Result(T, E)`**、**`Optional(T)`**。错误不会被自动推断，也不会隐式传播。
+
+### 错误集
+
+```klang
+const FileError = error{NotFound, PermissionDenied, Io}
+const AnyFileError = FileError | error{Timeout}
+```
+
+- 错误标签字面量写作 `.NotFound`。
+- 窄错误集可以赋值给包含它全部标签的宽错误集，反过来不行。
+- 带详细信息的错误可以定义成带 `tag` 字段的结构体。
+
+### Result(T, E)
+
+构造：
+
+- 成功：`return .{ .ok = 值 }`
+- 失败：`return .{ .err = 错误 }`
+- 成功载荷是空结构体：`return .{ .ok = .{} }`
+
+拆包必须显式使用 `switch`：
+
+```klang
+const value: i32 = switch (r) {
+    .ok => |v| v,
+    .err => |e| return .{ .err = e },
+}
+```
+
+klang **没有** `try`、`?`、`catch`，也没有 `errdefer`。错误要传播，就写 `switch` 加 `return .{ .err = ... }`。
+
+常用组合子：
+
+- `Result.isOk(r)` / `Result.isErr(r)` → `bool`
+- `Result.unwrapOr(r, 默认值)`
+- `Result.toOptional(r)`
+- `Result.map(r, f)` / `Result.map_err(r, f)` / `Result.or_else(r, f)` / `Result.context(r, ctx)`
+
+### Optional(T)
+
+```klang
+const maybe: Optional(i32) = .{ .some = 5 }
+const empty: Optional(i32) = .{ .none }
+```
+
+同样必须用 `switch` 显式拆包。数字 0 不会自动变成 `.none`。组合子有 `Optional.unwrapOr`、`Optional.map`、`Optional.mapOr`、`Optional.isSome`、`Optional.isNone`。
+
+### 实例：Result 与 Optional
+
+```klang
+const ParseError = error{Empty, InvalidChar}
+
+fn parse(text: []const u8) Result(i32, ParseError) {
+    if (text.len == 0) {
+        return .{ .err = .Empty }
+    }
+    return .{ .ok = 42 }
+}
+
+fn main() Result(struct {}, ProcessError) {
+    const r: Result(i32, ParseError) = parse("klang")
+    const value: i32 = switch (r) {
+        .ok => |v| v,
+        .err => return .{ .err = .{ .tag = .Failed, .code = 1, .message = "parse failed" } },
+    }
+    std.io.println(value)
+    std.io.println(Result.isOk(r))
+    std.io.println(Result.unwrapOr(r, 0))
+
+    const opt: Optional(i32) = Result.toOptional(r)
+    std.io.println(Optional.unwrapOr(opt, 0))
+
+    const none: Optional(i32) = .{ .none }
+    std.io.println(Optional.isNone(none))
+    std.io.println(Optional.mapOr(none, 100, fn(v: i32) i32 { return v * 2 }))
+    return .{ .ok = .{} }
+}
+```
+
+输出结果为：
+
+```text
+42
+true
+42
+42
+true
+100
+```
+
+### main 与内置 ProcessError
+
+可执行项目的入口只有一种合法签名：
+
+```klang
+fn main() Result(struct {}, ProcessError) {
+    return .{ .ok = .{} }
+}
+```
+
+`ProcessError` 是内置固定结构：
+
+```klang
+struct {
+    tag: error{Usage, NotFound, Io, Failed},
+    code: u8,
+    message: []const u8,
+}
+```
+
+- 成功写 `return .{ .ok = .{} }`，进程退出码为 0。
+- 失败写 `return .{ .err = .{ .tag = .NotFound, .code = 2, .message = "file not found" } }`。
+- 返回 `.err` 时，运行时把 stdout 刷新并重定向到 stderr，输出 `error: <Tag>: <message>`，以 `code` 退出（`code` 为 0 时按 1 处理）。
+- 业务错误（如 `ParseError`）必须在 `main` 里显式映射为 `ProcessError`，没有隐式转换。
+
+返回错误示例：
+
+```klang
+fn main() Result(struct {}, ProcessError) {
+    return .{ .err = .{ .tag = .NotFound, .code = 2, .message = "file not found" } }
+}
+```
+
+输出结果为（写入 stderr，退出码 2）：
+
+```text
+error: NotFound: file not found
+```
+
+---
+
+## 14. klang 接口与泛型
+
+### 接口
+
+`interface` 只声明方法签名（和关联类型 `type Item`），不存数据，不支持继承。方法签名里的 `Self` 表示“将来实现这个接口的具体类型”。
+
+动态接口值必须通过 `Interface.from(T, value)` **显式构造**，构造点会检查 `T` 的方法集：
+
+```klang
+interface Greeter {
+    fn greet(self: *Self) []const u8
+}
+```
+
+- 传 `*T` / `*const T` 时，接口共享原来的具体值。
+- 传具体值 `T` 时，运行时会堆拷贝一份并由接口值持有。
+- 动态调用走 vtable；接口值非法时运行时报 `error: invalid interface value`。
+
+#### 实例：接口与动态分发
+
+```klang
+interface Greeter {
+    fn greet(self: *Self) []const u8
+}
+
+const Person = struct {
+    name: []const u8,
+}
+
+fn (self: *Person) greet() []const u8 {
+    return self.name
+}
+
+fn main() Result(struct {}, ProcessError) {
+    var p: Person = Person{ .name = "klang" }
+    const g: Greeter = Greeter.from(Person, &p)
+    std.io.println(g.greet())
+    return .{ .ok = .{} }
+}
+```
+
+输出结果为：
+
+```text
+klang
+```
+
+### where 静态约束
+
+`where T: Interface` 是编译期约束，写在函数签名里。调用时编译器检查实参类型是否满足接口方法集；满足就直接单态化调用，不产生 vtable，也不需要写 `implements`。
+
+#### 实例：where 约束
+
+```klang
+interface Ordered {
+    fn gt(self: Self, other: Self) bool
+}
+
+const Score = struct {
+    value: i32,
+}
+
+fn (self: Score) gt(other: Score) bool {
+    return self.value > other.value
+}
+
+fn max(comptime T: type where T: Ordered, a: T, b: T) T {
+    if (a.gt(b)) {
+        return a
+    }
+    return b
+}
+
+fn main() Result(struct {}, ProcessError) {
+    const s1: Score = Score{ .value = 10 }
+    const s2: Score = Score{ .value = 20 }
+    const m: Score = max(Score, s1, s2)
+    std.io.println(m.value)
+    return .{ .ok = .{} }
+}
+```
+
+输出结果为：
+
+```text
+20
+```
+
+### 泛型函数
+
+泛型参数写在 `comptime` 后面：类型参数写 `: type`，值参数写具体类型（如 `comptime N: i32`）。调用时可以显式写实参，也可以省略并从运行时实参推断。
+
+#### 实例
+
+```klang
+fn identity(comptime T: type, value: T) T {
+    return value
+}
+
+const Box = struct(comptime T: type) {
+    value: T,
+}
+
+fn main() Result(struct {}, ProcessError) {
+    const a: i32 = identity(i32, 7)
+    const b: i32 = identity(i32, 8)
+    const box: Box([]const u8) = Box([]const u8){ .value = "klang" }
+    std.io.println(a)
+    std.io.println(b)
+    std.io.println(box.value)
+    return .{ .ok = .{} }
+}
+```
+
+输出结果为：
+
+```text
+7
+8
+klang
+```
+
+说明：
+
+- 本版本 `where` 限制：一个参数只能写一个约束，只支持单个类型参数与单个接口约束；多约束、联合约束写了会报错。
+- 泛型参数也可以用于数组长度等类型位置，例如 `fn make(comptime N: i32) [N]i32`。
+- 单态化在编译期完成，运行时没有类型对象，也没有动态分发（显式构造的接口除外）。
+
+---
+
+## 15. klang comptime 编译期计算
+
+`comptime` 是“让编译器先帮你算”，它是**部分求值**，不是宏系统，也不会生成字符串拼接代码。
+
+- `comptime fn` 只能在编译期上下文调用，运行时调用会报错。
+- `comptime 表达式` 在语义分析阶段求值并替换成常量。
+- 编译期循环最多 100000 次，超了报 `comptime loop iteration limit exceeded`。
+- 编译期常见错误：除零 `division by zero in comptime expression`、整数溢出 `integer overflow in comptime expression`。
+
+### 实例
+
+```klang
+comptime fn square(x: i32) i32 {
+    return x * x
+}
+
+fn main() Result(struct {}, ProcessError) {
+    const n: i32 = comptime square(5)
+    std.io.println(n)
+    const arr: [comptime square(2)]i32 = .{ 1, 2, 3, 4 }
+    std.io.println(arr.len)
+    return .{ .ok = .{} }
+}
+```
+
+输出结果为：
+
+```text
+25
+4
+```
+
+说明：`square(2)` 在编译期算出 4，所以数组类型是 `[4]i32`；如果写成 `[comptime square(3)]i32`，就需要 9 个元素。编译期能做的包括整数/布尔/浮点/字符串运算、局部变量与赋值、`if`/`while`/`for`/`switch`/`defer`、数组/结构体/元组字面量与访问、调用 `comptime fn` 与纯函数、泛型调用与值参数。
+
+---
+
+## 16. klang 内存与分配器
+
+klang **没有隐式堆分配**。需要堆内存时，必须显式传入一个 `std.mem.Allocator`，并显式释放。
+
+内置的 `std.heap.page_allocator` 可以直接使用，`Allocator` 常用方法：
+
+- `alloc(T, n)` → `Result([]T, AllocError)`：分配 `n` 个 `T`。
+- `dupe(T, slice)` → `Result([]T, AllocError)`：分配并复制切片。
+- `realloc(slice, n)` → `Result([]T, AllocError)`：调整大小，失败时保留原切片。
+- `free(slice)` → `struct {}`：释放内存。
+
+分配后马上 `defer allocator.free(...)`，这是 klang 的资源清理习惯。
+
+### 实例：显式分配与释放
+
+```klang
+fn main() Result(struct {}, ProcessError) {
+    const allocator: std.mem.Allocator = std.heap.page_allocator
+    const mem: Result([]u8, AllocError) = allocator.alloc(u8, 4)
+    const buf: []u8 = switch (mem) {
+        .ok => |b| b,
+        .err => return .{ .err = .{ .tag = .Failed, .code = 1, .message = "out of memory" } },
+    }
+    defer allocator.free(buf)
+    buf[0] = 65
+    buf[1] = 66
+    std.io.println(buf[0])
+    std.io.println(buf[1])
+    return .{ .ok = .{} }
+}
+```
+
+输出结果为：
+
+```text
+65
+66
+```
+
+### 容器：ArrayList
+
+`std.ArrayList(T)` 自带 allocator，适合大多数场景：
+
+```klang
+var list: std.ArrayList(i32) = std.ArrayList(i32).init(allocator)
+defer list.deinit()
+list.append(10)
+```
+
+常用方法：`append`、`appendSlice`、`pop`、`get`、`set`、`first`、`last`、`indexOf`、`contains`、`insert`、`orderedRemove`、`swapRemove`、`reverse`、`clearRetainingCapacity`、`ensureTotalCapacity`、`ensureUnusedCapacity`、`resize`、`shrinkRetainingCapacity`、`toOwnedSlice`；`.items` 是当前元素的切片视图。
+
+`std.ArrayListUnmanaged(T)` 不存 allocator，每个需要分配的方法都要显式传 `allocator`，例如 `append(allocator, v)`、`deinit(allocator)`。
+
+#### 实例：ArrayList
+
+```klang
+fn main() Result(struct {}, ProcessError) {
+    const allocator: std.mem.Allocator = std.heap.page_allocator
+    var list: std.ArrayList(i32) = std.ArrayList(i32).init(allocator)
+    defer list.deinit()
+    list.append(10)
+    list.append(20)
+    list.append(30)
+    std.io.println(list.items.len)
+    std.io.println(list.get(0))
+    std.io.println(list.first())
+    std.io.println(list.last())
+    const popped: Optional(i32) = list.pop()
+    std.io.println(Optional.unwrapOr(popped, 0))
+    std.io.println(list.items.len)
+    return .{ .ok = .{} }
+}
+```
+
+输出结果为：
+
+```text
+3
+10
+some(10)
+some(30)
+30
+2
+```
+
+---
+
+## 17. klang 类型转换
+
+klang 没有 `@intCast`、`@truncate` 这类编译器魔法，所有数值转换都是写在目标类型上的标准库函数。普通赋值不会自动转换：`const a: i64 = i32Value` 不会编译通过。
+
+| 函数 | 适用类型 | 检查 | 返回 |
+|---|---|---|---|
+| `T.from(x)` | 整数↔整数、整数↔浮点、浮点↔浮点 | 检查范围 | `Result(T, CastError)` |
+| `T.truncate(x)` | 同类整数或同类浮点，目标更窄 | 不检查，高位丢弃 | `T` |
+| `T.bitCast(x)` | 同宽整数↔整数、整数↔浮点、浮点↔浮点 | 无检查，位模式重解释 | `T` |
+| `T.wrap(x)` | 仅整数，目标不宽于源 | 无检查，按模截断 | `T` |
+
+`CastError = error{Overflow}`。
+
+### 实例
+
+```klang
+fn main() Result(struct {}, ProcessError) {
+    const x: i32 = -1
+    const r: Result(i64, CastError) = i64.from(x)
+    const v: i64 = switch (r) {
+        .ok => |n| n,
+        .err => 0,
+    }
+    std.io.println(v)
+
+    const small: u8 = u8.truncate(x)
+    std.io.println(small)
+
+    const wrapped: u8 = u8.wrap(300)
+    std.io.println(wrapped)
+
+    const f: f32 = 1.5
+    const bits: u32 = u32.bitCast(f)
+    std.io.println(bits)
+    return .{ .ok = .{} }
+}
+```
+
+输出结果为：
+
+```text
+-1
+255
+44
+1069547520
+```
+
+---
+
+## 18. klang 标准库常用模块
+
+### std.io
+
+`std.io.print(x)` 不换行，`std.io.println(x)` 追加换行。它们支持字符串/字节切片、`bool`、所有整数、所有浮点、错误集标签、命名结构体、空结构体、元组、`Optional`、`Result`、非 `u8` 数组/切片、指针、函数值、接口值和 `Allocator`。
+
+```klang
+fn main() Result(struct {}, ProcessError) {
+    std.io.print("klang ")
+    std.io.print("is ")
+    std.io.println("fun")
+    return .{ .ok = .{} }
+}
+```
+
+输出结果为：
+
+```text
+klang is fun
+```
+
+### std.string
+
+- `std.string.eql(a, b)` → `bool`
+- `std.string.startsWith(s, prefix)` → `bool`
+- `std.string.endsWith(s, suffix)` → `bool`
+- `std.string.contains(s, needle)` → `bool`
+- `std.string.indexOf(s, needle)` → `Optional(usize)`
+- `std.string.trim(s)` → 去除首尾 ASCII 空白的子切片
+
+### std.time
+
+- `std.time.timestamp()` → 当前 Unix 秒数 `i64`
+- `std.time.nanoTimestamp()` / `std.time.millis()` → 纳秒/毫秒时间戳 `i64`
+- `std.time.sleep(ms)` → 休眠指定毫秒数，参数为非负整数
+
+### std.iter
+
+`std.iter` 提供惰性迭代器组合子，源支持数组、切片、字符串、整数范围。常用组合子：
+
+- `zip(a, b)` → 元素为 `(A, B)` 元组，长度取较短者
+- `enumerate(src)` → 元素为 `(usize, T)` 元组
+- `filter(src, pred)`：`pred: fn(T) bool`
+- `map(src, f)`：`f: fn(T) U`，`U` 不能是 `struct {}`
+- `take(src, n)` / `skip(src, n)`
+- 归约：`fold`、`any`、`all`、`count`
+- 查找：`find`、`position`、`last`、`nth`
+
+> 实现中说明：规范 v0.1 规定 `for` 只认内建源，`std.iter` 结果改为标准库迭代器类型 `std.iter.Iterator(T)`，用 `while` 显式调用 `next()` 消费，或用 `toSlice` 物化后再 `for`。当前编译器可用 `std.iter.iterator` 加 `for` 或 `while` + `next()`。
+
+#### 实例：std.iter 常用组合子
+
+```klang
+fn isEven(v: i32) bool {
+    return v % 2 == 0
+}
+
+fn add(acc: i32, v: i32) i32 {
+    return acc + v
+}
+
+fn main() Result(struct {}, ProcessError) {
+    const nums: [4]i32 = .{ 1, 2, 3, 4 }
+    for std.iter.filter(nums, isEven) as v: i32 {
+        std.io.println(v)
+    }
+    const zero: i32 = 0
+    std.io.println(std.iter.fold(nums, zero, add))
+    std.io.println(std.iter.count(nums))
+    std.io.println(std.iter.any(nums, isEven))
+    std.io.println(std.iter.all(nums, isEven))
+    const found: Optional(i32) = std.iter.find(nums, isEven)
+    std.io.println(Optional.unwrapOr(found, 0))
+    const pos: Optional(usize) = std.iter.position(nums, isEven)
+    std.io.println(Optional.unwrapOr(pos, 99))
+    const last: Optional(i32) = std.iter.last(nums)
+    std.io.println(Optional.unwrapOr(last, 0))
+    return .{ .ok = .{} }
+}
+```
+
+输出结果为：
+
+```text
+2
+4
+10
+4
+true
+false
+2
+1
+4
+```
+
+---
+
+## 19. klang 并发
+
+klang 没有 `go`、`async`、`await` 关键字，线程、任务、协程、异步都是标准库能力。`wasm32` 和 `freestanding` 目标不能使用线程、任务、异步、同步原语。
+
+### std.thread
+
+- `std.thread.spawn(worker, args)`：`worker` 返回 `Result(struct {}, E)`，`args` 是与参数匹配的元组，返回 `Result(Thread, ThreadError)`。
+- `Thread.join()` → `Result(struct {}, ThreadError)`。
+- `Thread.detach()` → `struct {}`。
+
+### std.task
+
+- `std.task.spawn(worker, args)`：`worker` 返回 `Result(T, E)`，返回 `Result(Task(T), TaskError)`（当前类型名 `std.task.Task`）。
+- `Task.join()` → `Result(T, TaskError)`，成功时传播 worker 的 ok 载荷。
+- `Task.isDone()` → `bool`。
+
+#### 实例：任务
+
+```klang
+const WorkError = error{Failed}
+
+fn doubleIt(x: i32) Result(i32, WorkError) {
+    return .{ .ok = x * 2 }
+}
+
+fn main() Result(struct {}, ProcessError) {
+    const spawned: Result(std.task.Task, TaskError) = std.task.spawn(doubleIt, .{ 21 })
+    switch (spawned) {
+        .ok => |task| {
+            switch (task.join()) {
+                .ok => |v| std.io.println(v),
+                .err => std.io.println("task failed"),
+            }
+        },
+        .err => std.io.println("spawn failed"),
+    }
+    return .{ .ok = .{} }
+}
+```
+
+输出结果为：
+
+```text
+42
+```
+
+### std.coroutine
+
+- `std.coroutine.start(worker, args)` → `Result(Coroutine, CoroutineError)`，只创建不执行。
+- `Coroutine.resume()`：恢复执行直到 `std.coroutine.yield()` 或完成。
+- `Coroutine.isDone()` → `bool`。
+- `std.coroutine.yield()`：暂停当前协程并切回调用方。
+
+#### 实例：协程
+
+```klang
+fn worker() Result(struct {}, CoroutineError) {
+    std.coroutine.yield()
+    return .{ .ok = .{} }
+}
+
+fn main() Result(struct {}, ProcessError) {
+    const started: Result(Coroutine, CoroutineError) = std.coroutine.start(worker, .{})
+    const c: Coroutine = switch (started) {
+        .ok => |v| v,
+        .err => return .{ .err = .{ .tag = .Failed, .code = 1, .message = "create failed" } },
+    }
+    c.resume()
+    c.resume()
+    std.io.println(c.isDone())
+    return .{ .ok = .{} }
+}
+```
+
+输出结果为：
+
+```text
+true
+```
+
+### std.sync 与 std.async
+
+- `std.sync.Mutex`：`init`、`lock`、`unlock`、`tryLock`、`deinit`。
+- `std.sync.RwLock`：多读者单写者，写者优先。
+- `std.sync.Condvar`：`wait(mutex)`、`signal`、`broadcast`。
+- `std.sync.Atomic(T)`：`load`、`store`、`fetchAdd`、`fetchSub`、`swap`、`fetchAnd`、`fetchOr`、`fetchXor`、`cmpxchg`，所有操作 `seq_cst`。
+- `std.sync.Channel(T)`：无界或带容量，`send`、`trySend`、`receive`、`tryReceive`、`close`、`len`、`isEmpty`、`isClosed`。
+- `std.async.Future(T)`：`start`、`map`、`andThen`、`join`、`race`、`run`。
+- `thread_local var name: T = init`：每个线程独立副本（实现中）。
+
+---
+
+## 20. klang 模块与包
+
+### 目录结构
+
+```text
+myapp/
+  klang.mod            # 项目清单
+  klang.lock           # 自动生成的锁文件（不要手写）
+  main.klang           # 可执行入口
+  lib.klang            # 可选库文件，可与 main.klang 共存
+  helper.klang         # 同模块的其他源文件
+  test/
+    math_test.klang    # 测试文件
+  net/
+    http.klang         # 子包 net
+  .klang/out/          # 构建产物目录（自动生成）
+```
+
+- 根目录所有非测试 `.klang` 文件属于同一个模块，共享顶层命名空间，重名会报错。
+- 同一模块里 `pub` 顶层声明自动相互可见，**不需要 import**；非 `pub` 只在定义文件内可见。
+- 根目录下的普通子目录（排除 `test/` 和产物目录）各自是一个子包，子包不需要自己的 `klang.mod`。
+- 跨文件/跨包访问要求声明带 `pub`，否则报私有访问错误。
+- 测试文件是 `*_test.klang` 或 `test/` 下的 `.klang`，`klang test` 会逐个编译运行。
+
+### 同模块多文件示例
+
+`helper.klang`：
+
+```klang
+pub fn twice(x: i32) i32 {
+    return x * 2
+}
+```
+
+`main.klang`（需要与 helper.klang 一起编译）：
+
+```klang
+fn main() Result(struct {}, ProcessError) {
+    std.io.println(twice(21))
+    return .{ .ok = .{} }
+}
+```
+
+输出结果（与 helper.klang 同目录运行）：
+
+```text
+42
+```
+
+### 子包与 import
+
+子包的别名取目录名最后一段，文件按文件名访问：
+
+```klang
+import "my.net"
+import "my.net.http.client"
+
+const timeout: i32 = net.http.client.getTimeout()
+```
+
+- 路径必须用双引号字符串字面量，不能为空、不能带转义、不能带版本段。
+- 先查 `klang.mod` 的 `alias`；不命中则把路径当完整模块路径取默认版本。
+- 依赖图不能出现环，否则报 `circular module dependency`。
+
+### klang.mod
+
+```klang
+module github.com/user1/myapp
+version v1.0.0
+
+require (
+    github.com/user1/http v1.2.3
+    github.com/user1/http v2.0.0 as http2
+)
+
+alias (
+    http2 = github.com/user1/http v2.0.0
+)
+```
+
+- `require` 支持精确版本，也支持版本范围：`^1.2.3`、`~1.2.3`、`>=1.0.0`、`<2.0.0`、`1.x`、`1.2.x`、`*`。
+- 依赖可以指定 Git 源：`git <url>` 或 `git <url> ref <ref>`。
+- `klang.lock` 由工具链自动生成并校验哈希，缓存被改过会报 `lock hash mismatch`。
+- 缓存默认在 `~/.klang`，可用环境变量 `KLANG_PATH` 修改位置。
+- 需要拉远程依赖时设置 `KLANG_REGISTRY` 与 `KLANG_REGISTRY_PUBKEY`（Ed25519 公钥校验签名）。
+
+---
+
+## 21. klang 构建与工具链
+
+### 常用构建命令
+
+```bash
+klang build                                  # 默认 Debug
+klang run
+klang test
+klang build -Doptimize=ReleaseSafe
+klang build -Doptimize=ReleaseFast
+klang build -Doptimize=ReleaseSmall
+klang build -Dtarget=aarch64-linux          # 交叉构建
+klang build -Dlto                           # 启用 LTO
+```
+
+- 支持的目标架构：`x86_64`、`x86`、`aarch64`、`arm`、`riscv64`、`wasm32`；OS：`linux`、`windows`、`macos`、`freestanding`；ABI：`gnu`、`musl`、`none`、`msvc`。
+- 增量缓存位于 `.klang/out/<name>.cache`，输入没变就跳过重建。
+- `klang fmt` 缩进 4 空格、左花括号不换行、运算符两侧空格、无分号、格式化幂等；规范要求的 100 列折行还在实现中。
+
+### 命令行工具一览
+
+| 命令 | 作用 |
+|---|---|
+| `klang build` | 构建当前项目到 `.klang/out/` |
+| `klang run` | 构建并运行可执行文件 |
+| `klang test` | 发现并运行测试文件 |
+| `klang fmt` / `klang fmt -d` / `klang fmt -w` | 格式化 / 显示差异 / 写回 |
+| `klang vet` | 只做解析和语义检查，不写产物 |
+| `klang get` | 校验本地缓存并重写锁文件 |
+| `klang get <module>@<version> [as <alias>]` | 拉取/校验指定版本并更新清单与锁文件 |
+| `klang mod tidy` | 清理未使用依赖、补齐缺失依赖、规范化清单 |
+| `klang mod download` | 预下载全部依赖（实现中：当前离线校验缓存） |
+| `klang doc [pkg]` | 输出声明签名 |
+| `klang version` | 输出版本信息 |
+| `klang list` | 列出依赖树与别名映射 |
+
+### 编译错误怎么看
+
+- 文件级错误格式：`<path>:<line>:<col>: error: <message>`。
+- 命令行级错误格式：`error: <message>`。
+- 编译失败时错误在 stderr，退出码为 1。
+- 运行时失败路径（越界、非法接口值、移位越界、`main` 返回 `.err`）会输出对应 `error: ...` 并以约定退出码结束。
+
+---
+
+## 22. 新手常见错误清单
+
+| 现象/报错 | 原因 | 怎么改 |
+|---|---|---|
+| `semicolons are not allowed in klang` | 行尾写了 `;` | 删掉分号，用换行分隔语句 |
+| `variable declaration '...' requires an explicit type annotation` | `var x = 1` / `const x = 1` | 写成 `var x: i32 = 1` / `const x: i32 = 1` |
+| `tuple destructuring requires an explicit type annotation` | `const (a, b) = pair` | 写成 `const (a, b): (i32, i32) = pair` |
+| `for item binding '...' requires an explicit type` | `for xs as x` 或用了 `_` | 写 `for xs as x: i32`，不要用 `_` |
+| `redeclaration of '...' in inner scope is not allowed` | 内层块重新声明了外层同名变量 | 改个名字，或去掉类型只做赋值 |
+| `'undefined' is only allowed as uninitialized placeholder of a 'var' declaration` | 在 `const`、参数、返回值、字段里用了 `undefined` | 只在 `var name: T = undefined` 里用 |
+| `use of uninitialized variable '...'` | 读取前还没在所有路径上初始化 | 先赋值，确保分支都覆盖 |
+| `undefined type 'void'` / `undefined identifier 'void'` | 使用已移除的 `void` | 改用 `struct {}` 和 `.{}` |
+| `missing return in function '...'` | 非 `struct {}` 函数存在没返回的路径 | 所有路径显式 `return` |
+| `main must return 'Result(struct {}, ProcessError)'` | 入口签名不对 | 改成规范唯一签名 |
+| `cannot assign to immutable variable '...'` / `cannot assign to immutable target` | 给 `const` 变量或 `const` 结构体字段赋值 | 需要修改就改成 `var` |
+| `cannot assign to captured constant` | 闭包给捕获的不可变变量赋值 | 外层改成 `var` |
+| `expected type '...', found '...'` | 类型不匹配或做了不允许的隐式转换 | 用 `T.from`/`truncate`/`bitCast`/`wrap` 显式转换 |
+| `struct '...' expects N field(s), found M` | 结构体字面量缺少字段 | 写全所有字段，或先用 `undefined` 再逐字段赋值 |
+| `field '...' of struct '...' is private to its file` | 跨文件访问了非 `pub` 字段 | 给字段加 `pub`，或提供同文件静态构造函数 |
+| `type '...' does not satisfy interface '...'` | 接口 `from` 时方法签名不完全匹配 | 对齐接收者形式、参数、返回类型与 `Self` |
+| `error: index out of bounds` | 数组/切片索引越界或切片逆序 | 检查下标与长度；保证 `start <= end` |
+| `error: invalid interface value` | 接口值为空 data 或未知 vtable | 只用合法 `Interface.from` 构造接口值 |
+| `not a compile-time constant` | `comptime` 引用了运行时才确定的值 | 改成运行期代码 |
+| `std.iter.map function must not return struct {}` | `map` 回调返回空结构体 | 让回调返回有载荷的类型 |
+| `not supported on wasm32/freestanding targets` | 目标平台不支持线程/协程/同步原语 | 换目标平台或去掉相关代码 |
+
+额外注意：
+
+- 没有 `try` / `?` / `catch`，错误传播必须显式 `switch` + `return`。
+- 没有 `errdefer`，错误清理必须显式写。
+- 接口不会自动转换：`const g: Greeter = p` 是错的，要写 `Greeter.from(Person, &p)`。
+- `T.from` 返回 `Result`，不是直接返回 `T`。
+- 数组是 `[N]T`，不是 `[T; N]`。
+
+---
+
+## 23. klang 与 Go 的对比
+
+| 特性 | Go | klang |
+|---|---|---|
+| 源文件扩展名 | `.go` | `.klang` |
+| 入口函数 | `func main()` | `fn main() Result(struct {}, ProcessError)` |
+| 语句分隔 | 分号可选 | 禁止分号，只能用换行 |
+| 变量声明 | `x := 1` / `var x int = 1` | `const x: i32 = 1` / `var x: i32 = 1` |
+| 结构体定义 | `type Book struct { Title string }` | `const Book = struct { title: []const u8 }` |
+| 结构体零值 | 字段自动零值 | 必须完整字面量或 `undefined` |
+| 方法定义 | `func (b *Book) Print()` | `fn (self: *Book) print() struct {}` |
+| 错误处理 | `error` 接口 + `if err != nil` | 错误集 + `Result(T, E)` + `switch` |
+| 泛型 | 类型参数方括号 | `comptime T: type` + `where` 约束 |
+| 接口 | 隐式实现 | `where` 静态约束 + `Interface.from` 显式构造 |
+| 内存管理 | GC + 隐式堆分配 | 显式 `Allocator` + `defer` 释放 + 容器 |
+| 并发模型 | goroutine + channel | 标准库线程/任务/协程/异步/通道 |
+| 可变性 | 默认可变 | `var` 可变、`const` 不可变，且必须显式声明 |
+| 类型转换 | 显式 `T(x)` | `T.from` / `truncate` / `bitCast` / `wrap` |
+| 编译期能力 | 常量表达式 | `comptime fn` + 编译期部分求值 |
+
+---
+
+## 24. 练习与下一步
+
+按顺序做，每步都能独立运行：
+
+1. **Hello 与算术**：写 `main` 打印 `1 + 2 * 3`，体会入口签名、无分号和显式返回。
+2. **变量与作用域**：写一个外层 `var x: i32`，在内部块里给它赋值，再故意在内部重新声明同名变量观察报错。
+3. **结构体与方法**：定义 `Point` 结构体，写 `fn (self: *Point) move(dx: i32, dy: i32) struct {}` 修改字段，打印结果。
+4. **`for` 与 `while`**：分别用 `for` 遍历数组和 `0..n` 范围；写一个不用 `for` 的 `while` 索引循环。
+5. **`switch` 与 `Result`**：实现 `parse(text: []const u8) Result(i32, ParseError)`，在 `main` 里用 `switch` 拆包并映射为 `ProcessError`。
+6. **`Optional` 与组合子**：用 `Optional.unwrapOr`、`Optional.mapOr`、`Result.isOk` 处理有值和空值。
+7. **接口**：定义 `Greeter` 接口和 `Person` 类型，用 `Greeter.from(Person, &p)` 构造接口值并调用方法。
+8. **泛型与 comptime**：写一个带 `where` 约束的泛型函数，再写一个 `comptime fn` 平方函数并用于数组长度。
+9. **分配器与 `defer`**：用 `std.heap.page_allocator` 分配一段 `[]u8`，写入内容并打印，用 `defer allocator.free` 释放。
+10. **类型转换**：分别演示 `i64.from`、`u8.truncate`、`u32.bitCast`、`u8.wrap` 的成功与失败路径。
+11. **模块与包**：建一个带 `klang.mod` 的项目，写 `helper.klang`、子包目录和测试文件，运行 `klang test`。
+12. **并发**：用 `std.task.spawn` 启动任务并取回结果，用 `std.coroutine` 体验 `yield`/`resume`。
+
+常用验证命令：
+
+```bash
+klang run
+klang test
+klang fmt -d
+```
+
+下一步：阅读 [klang-beginner-guide.md](klang-beginner-guide.md) 的专题速查与 [spec-v1.1.md](spec-v1.1.md) 的完整规则和 ABI 说明。
+
+---
+
+## 25. 附录：规范与实现状态
+
+规范已经定稿、但当前编译器还在补齐中的功能（遇到报错时不要惊讶）：
+
+| 功能 | 当前状态 |
+|---|---|
+| `enum` / `union` / `union(enum)` | 规范已定义，编译器尚未实现 |
+| 位运算与移位 `& \| ^ ~ << >>` 及复合赋值 | 规范已定义，编译器尚未实现 |
+| `if` 只能作语句 | 规范已收紧，当前编译器仍允许 `if` 表达式 |
+| `for` 只支持内建迭代源 | 规范已收紧，当前编译器仍支持旧自定义迭代协议 |
+| `std.iter.Iterator(T)` 新消费模型 | 规范已定义，当前编译器使用 `std.iter.iterator` |
+| `thread_local` | 规范已定义，编译器尚未实现 |
+| 统一调度器 `std.runtime` 与栈式 `std.task` | 规范已定义，当前仍是固定线程池/独立 OS 线程实现 |
+| `build.klang` 的 `std.Build` API | 规范已定义，当前仍是旧 stdout 指令协议 |
+| `klang mod download` 联网预下载 | 实现中，当前离线校验缓存 |
+| `klang fmt` 100 列折行 | 实现中 |
+| 错误标签哈希 ID（32 位 FNV-1a） | 实现中，当前按注册顺序编号 |
+
+> 本文与正式规范冲突时，以 [spec-v1.1.md](spec-v1.1.md) 为准。
