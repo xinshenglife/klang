@@ -61,6 +61,7 @@
 // hello.klang
 fn main() Result(void, ProcessError) {
     std.io.println("Hello, klang!")
+    return .{ .ok = void }
 }
 ```
 
@@ -153,9 +154,10 @@ fn parse(src: []const u8) Result(i32, ParseError) {
 
 ### 入口函数 `main`
 
-可执行项目的入口只允许：
+可执行项目的入口只允许两种签名（无参数，不可为泛型或 comptime 函数）：
 
-- `fn main() Result(void, ProcessError)`：返回 `.ok` 时进程退出码为 0；返回 `.err` 时运行时按下述规则输出到 stderr 并按 `code` 退出。
+- `fn main() void`：正常返回时进程退出码为 0；
+- `fn main() Result(void, ProcessError)`：必须显式返回；返回 `.ok` 时进程退出码为 0；返回 `.err` 时运行时按下述规则输出到 stderr 并按 `code` 退出。
 
 `ProcessError` 是标准库内建的进程边界错误结构：
 
@@ -167,7 +169,7 @@ const ProcessError = struct {
 }
 ```
 
-- `Result(void, ProcessError)` 入口允许省略成功返回：执行到函数体末尾，或执行不带值的 `return`，等价于返回 `.ok = void`（进程退出码 0）；只有需要报告失败时才显式返回 `.err`。显式 `return .{ .ok = void }` 同样允许。
+- `Result(void, ProcessError)` 入口必须保证每条路径显式返回：成功必须写 `return .{ .ok = void }`（进程退出码 0），失败必须写 `return .{ .err = .{ .tag = ..., .code = ..., .message = ... } }`；执行到函数体末尾未返回、或使用不带值的裸 `return` 均由编译器报错。
 - `.err` 时运行时在函数内 `defer` 执行完成后刷新 stdout，并向 stderr 输出 `error: <Tag>: <message>`（`message` 为空时输出 `error: <Tag>`），随后以 `code` 作为退出码结束；`code` 为 0（越界）时归一为 1。
 - 领域错误（如 `ReadError`、`ThreadError`、`http.Error`）必须在 `main` 内显式映射为 `ProcessError`，不做隐式转换。
 - 其他返回类型由编译器报错；
@@ -903,6 +905,7 @@ fn main() Result(void, ProcessError) {
     const c2: http2.Client = http2.Client.init()      // v2
     // c1 和 c2 不能互相赋值，类型不同
     ...
+    return .{ .ok = void }
 }
 ```
 

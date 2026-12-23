@@ -10292,6 +10292,7 @@ test "e2e: main Result ok exits zero" {
     const src =
         \\fn main() Result(void, ProcessError) {
         \\    std.io.println("go")
+        \\    return .{ .ok = void }
         \\}
         \\
     ;
@@ -10303,20 +10304,18 @@ test "e2e: main Result ok exits zero" {
     try std.testing.expectEqualStrings("go\n", try normalizeNewlines(arena, res.stdout));
     try std.testing.expectEqualStrings("", res.stderr);
 
-    const bare_src =
+    try expectBuildError(arena, &tmp,
         \\fn main() Result(void, ProcessError) {
-        \\    std.io.println("early")
+        \\    std.io.println("missing")
+        \\}
+        \\
+    , "missing return in function 'main'");
+    try expectBuildError(arena, &tmp,
+        \\fn main() Result(void, ProcessError) {
         \\    return
         \\}
         \\
-    ;
-    try writeProject(&tmp, bare_src);
-    const bare_res = try runKlang(arena, tmp.dir, &.{"run"});
-    defer gpa.free(bare_res.stdout);
-    defer gpa.free(bare_res.stderr);
-    try expectExit(bare_res, 0);
-    try std.testing.expectEqualStrings("early\n", try normalizeNewlines(arena, bare_res.stdout));
-    try std.testing.expectEqualStrings("", bare_res.stderr);
+    , "missing return value in function returning 'Result(void, ProcessError)'");
 }
 
 test "e2e: main ProcessError prints stderr and maps exit code" {
