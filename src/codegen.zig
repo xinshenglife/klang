@@ -92,6 +92,7 @@ const Gen = struct {
     uses_bool_puts: bool = false,
     uses_bounds_check: bool = false,
     uses_iface_check: bool = false,
+    uses_union_check: bool = false,
     uses_allocator_init: bool = false,
     emitted_err_tags: std.AutoHashMapUnmanaged(i32, void) = .empty,
     last_switch_diverged: bool = false,
@@ -225,6 +226,8 @@ const Gen = struct {
             .slice => "%klang.slice",
             .pointer => "ptr",
             .struct_t => |s| try std.fmt.allocPrint(self.allocator, "%struct.{s}", .{s.name}),
+            .enum_t => |e| try std.fmt.allocPrint(self.allocator, "i{d}", .{e.backing.bits}),
+            .union_t => |u| try std.fmt.allocPrint(self.allocator, "%union.{s}", .{u.name}),
             .error_set => "i32",
             .result_t => |r| try std.fmt.allocPrint(self.allocator, "{{ i8, {s}, {s} }}", .{ try self.payloadType(r.ok.*), try self.payloadType(r.err.*) }),
             .optional_t => |o| try std.fmt.allocPrint(self.allocator, "{{ i8, {s} }}", .{try self.payloadType(o.payload.*)}),
@@ -263,6 +266,20 @@ const Gen = struct {
                 try self.globals.appendSlice(self.allocator, try self.llvmTypeAlloc(f.ty.*));
             }
             try self.globals.appendSlice(self.allocator, " }\n");
+        }
+        for (self.checked.unions) |ui| {
+            const lay = try self.unionLayout(ui);
+            if (!ui.is_tagged) {
+                const storage = try self.unionStorageType(lay.alignment, lay.size);
+                try self.globals.print(self.allocator, "%union.{s} = type {{ {s} }}\n", .{ ui.name, storage });
+            } else if (!lay.has_payload) {
+                const tag_lt = try self.llvmTypeAlloc(.{ .int = ui.backing });
+                try self.globals.print(self.allocator, "%union.{s} = type {{ {s} }}\n", .{ ui.name, tag_lt });
+            } else {
+                const tag_lt = try self.llvmTypeAlloc(.{ .int = ui.backing });
+                const storage = try self.unionStorageType(lay.payload_align, lay.payload_size);
+                try self.globals.print(self.allocator, "%union.{s} = type {{ {s}, {s} }}\n", .{ ui.name, tag_lt, storage });
+            }
         }
         for (self.checked.interfaces) |iface| {
             try self.globals.print(self.allocator, "%klang.iface.{s} = type {{ ptr, ptr }}\n", .{iface.name});
@@ -771,6 +788,184 @@ const Gen = struct {
         return t;
     }
 
+    const SizeAlign = struct { size: u64, alignment: u64 };
+    const UnionLayout = struct {
+        size: u64,
+        alignment: u64,
+        payload_offset: u64,
+        payload_size: u64,
+        payload_align: u64,
+        has_payload: bool,
+    };
+
+    fn roundUpTo(v: u64, a: u64) u64 {
+        if (a <= 1) return v;
+        return (v + a - 1) / a * a;
+    }
+
+    fn intSizeAlign(it: sema.IntType) SizeAlign {
+        const bytes: u64 = (@as(u64, it.bits) + 7) / 8;
+        const al: u64 = if (bytes <= 1) 1 else if (bytes <= 2) 2 else if (bytes <= 4) 4 else if (bytes <= 8) 8 else 16;
+        return .{ .size = bytes, .alignment = al };
+    }
+
+    fn typeSizeAlign(self: *Gen, t: Type) anyerror!SizeAlign {
+        switch (t) {
+            .void => return .{ .size = 0, .alignment = 1 },
+            .bool_t => return .{ .size = 1, .alignment = 1 },
+            .int => |it| return intSizeAlign(it),
+            .float => |ft| return .{ .size = ft.bits / 8, .alignment = ft.bits / 8 },
+            .str, .slice => {
+                const p: u64 = self.ptr_bits / 8;
+                return .{ .size = p * 2, .alignment = p };
+            },
+            .pointer, .func_t, .interface_t => {
+                const p: u64 = self.ptr_bits / 8;
+                return .{ .size = p, .alignment = p };
+            },
+            .allocator => {
+                const p: u64 = self.ptr_bits / 8;
+                return .{ .size = p * 4, .alignment = p };
+            },
+            .error_set => return .{ .size = 4, .alignment = 4 },
+            .array => |a| {
+                const el = try self.typeSizeAlign(a.elem.*);
+                return .{ .size = el.size * a.len, .alignment = el.alignment };
+            },
+            .struct_t => |si| {
+                var off: u64 = 0;
+                var ma: u64 = 1;
+                for (si.fields) |f| {
+                    const fl = try self.typeSizeAlign(f.ty.*);
+                    off = roundUpTo(off, fl.alignment) + fl.size;
+                    if (fl.alignment > ma) ma = fl.alignment;
+                }
+                return .{ .size = roundUpTo(off, ma), .alignment = ma };
+            },
+            .enum_t => |e| return intSizeAlign(e.backing),
+            .union_t => |ui| {
+                const lay = try self.unionLayout(ui);
+                return .{ .size = lay.size, .alignment = lay.alignment };
+            },
+            .result_t => |r| {
+                var off: u64 = 0;
+                var ma: u64 = 1;
+                off = roundUpTo(off, 1) + 1;
+                const ok_sa = if (r.ok.* == .void) SizeAlign{ .size = 1, .alignment = 1 } else try self.typeSizeAlign(r.ok.*);
+                off = roundUpTo(off, ok_sa.alignment) + ok_sa.size;
+                if (ok_sa.alignment > ma) ma = ok_sa.alignment;
+                const err_sa = try self.typeSizeAlign(r.err.*);
+                off = roundUpTo(off, err_sa.alignment) + err_sa.size;
+                if (err_sa.alignment > ma) ma = err_sa.alignment;
+                return .{ .size = roundUpTo(off, ma), .alignment = ma };
+            },
+            .optional_t => |o| {
+                var off: u64 = 1;
+                var ma: u64 = 1;
+                const pay_sa = if (o.payload.* == .void) SizeAlign{ .size = 1, .alignment = 1 } else try self.typeSizeAlign(o.payload.*);
+                off = roundUpTo(off, pay_sa.alignment) + pay_sa.size;
+                if (pay_sa.alignment > ma) ma = pay_sa.alignment;
+                return .{ .size = roundUpTo(off, ma), .alignment = ma };
+            },
+            .self_t, .assoc_t => unreachable,
+        }
+    }
+
+    fn unionLayout(self: *Gen, ui: *const sema.UnionInfo) anyerror!UnionLayout {
+        if (!ui.is_tagged) {
+            var max_size: u64 = 0;
+            var max_align: u64 = 1;
+            for (ui.fields) |f| {
+                if (f.ty) |ft| {
+                    const sa = try self.typeSizeAlign(ft.*);
+                    if (sa.size > max_size) max_size = sa.size;
+                    if (sa.alignment > max_align) max_align = sa.alignment;
+                }
+            }
+            return .{
+                .size = roundUpTo(max_size, max_align),
+                .alignment = max_align,
+                .payload_offset = 0,
+                .payload_size = max_size,
+                .payload_align = max_align,
+                .has_payload = true,
+            };
+        }
+        const tag = intSizeAlign(ui.backing);
+        var max_size: u64 = 0;
+        var max_align: u64 = 1;
+        var has_payload = false;
+        for (ui.fields) |f| {
+            if (f.ty) |ft| {
+                has_payload = true;
+                const sa = try self.typeSizeAlign(ft.*);
+                if (sa.size > max_size) max_size = sa.size;
+                if (sa.alignment > max_align) max_align = sa.alignment;
+            }
+        }
+        if (!has_payload) {
+            return .{
+                .size = tag.size,
+                .alignment = tag.alignment,
+                .payload_offset = 0,
+                .payload_size = 0,
+                .payload_align = 1,
+                .has_payload = false,
+            };
+        }
+        const poff = roundUpTo(tag.size, max_align);
+        const psize = roundUpTo(max_size, max_align);
+        const oalign = @max(tag.alignment, max_align);
+        return .{
+            .size = roundUpTo(poff + psize, oalign),
+            .alignment = oalign,
+            .payload_offset = poff,
+            .payload_size = psize,
+            .payload_align = max_align,
+            .has_payload = true,
+        };
+    }
+
+    fn unionStorageType(self: *Gen, al: u64, size: u64) ![]const u8 {
+        // stored as an LLVM struct with explicit alignment carrier and byte padding
+        const carrier: []const u8 = switch (al) {
+            1 => "i8",
+            2 => "i16",
+            4 => "i32",
+            8 => "i64",
+            16 => "<2 x i64>",
+            else => "i8",
+        };
+        const carrier_size: u64 = if (al <= 16) al else 1;
+        if (size <= carrier_size) return carrier;
+        return std.fmt.allocPrint(self.allocator, "{{ {s}, [{d} x i8] }}", .{ carrier, size - carrier_size });
+    }
+
+    fn enumDisplayName(e: *const sema.EnumInfo) []const u8 {
+        if (e.display_name) |d| return d;
+        if (std.mem.lastIndexOfScalar(u8, e.name, '$')) |i| return e.name[i + 1 ..];
+        return e.name;
+    }
+
+    fn emitUnionTagCheck(self: *Gen, ui: *const sema.UnionInfo, base_ptr: []const u8, field_name: []const u8) !void {
+        self.uses_union_check = true;
+        const union_lt = try self.llvmTypeAlloc(.{ .union_t = ui });
+        const tag_ptr = try self.newTemp();
+        try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i32 0\n", .{ tag_ptr, union_lt, base_ptr });
+        const tag_lt = try self.llvmTypeAlloc(.{ .int = ui.backing });
+        const tag = try self.newTemp();
+        try self.emit("  {s} = load {s}, ptr {s}\n", .{ tag, tag_lt, tag_ptr });
+        const idx = sema.unionFieldPos(ui, field_name).?;
+        const ok = try self.newTemp();
+        try self.emit("  {s} = icmp eq {s} {s}, {d}\n", .{ ok, tag_lt, tag, idx });
+        const ok_lbl = try self.newLabel();
+        const fail_lbl = try self.newLabel();
+        try self.emit("  br i1 {s}, label %{s}, label %{s}\n", .{ ok, ok_lbl, fail_lbl });
+        self.startBlock(fail_lbl);
+        try self.emit("  call void @klang.union_fail()\n  unreachable\n", .{});
+        self.startBlock(ok_lbl);
+    }
+
     fn emitBoundsFailIf(self: *Gen, cond: []const u8) !void {
         self.uses_bounds_check = true;
         const fail_lbl = try self.newLabel();
@@ -839,6 +1034,7 @@ const Gen = struct {
                     const bt = self.checked.exprType(f.base);
                     var cur = bt;
                     if (cur == .pointer) cur = cur.pointer.elem.*;
+                    if (cur == .union_t) return self.genLVal(expr);
                     if (cur != .struct_t or fieldIndex(cur.struct_t, f.name) == null) {
                         const v = try self.genExpr(expr);
                         const ptr = try self.materialize(v);
@@ -868,6 +1064,27 @@ const Gen = struct {
             },
             .field => |f| {
                 const base_ty = self.checked.exprType(f.base);
+                var cur = base_ty;
+                if (cur == .pointer) cur = cur.pointer.elem.*;
+                if (cur == .union_t) {
+                    const ui = cur.union_t;
+                    const base_ptr = if (base_ty == .pointer) (try self.genExpr(f.base)).repr else (try self.genAddr(f.base)).ptr;
+                    const idx = sema.unionFieldPos(ui, f.name).?;
+                    const fi = ui.fields[idx];
+                    if (!ui.is_tagged or fi.ty != null) {
+                        if (ui.is_tagged) {
+                            const union_lt = try self.llvmTypeAlloc(cur);
+                            const p = try self.newTemp();
+                            try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i32 1\n", .{ p, union_lt, base_ptr });
+                            return .{ .ptr = p, .ty = fi.ty.?.* };
+                        }
+                        return .{ .ptr = base_ptr, .ty = fi.ty.?.* };
+                    }
+                    const union_lt = try self.llvmTypeAlloc(cur);
+                    const p = try self.newTemp();
+                    try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i32 1\n", .{ p, union_lt, base_ptr });
+                    return .{ .ptr = p, .ty = .void };
+                }
                 var si: *const sema.StructInfo = undefined;
                 var base_ptr: []const u8 = undefined;
                 if (base_ty == .pointer and base_ty.pointer.elem.* == .struct_t) {
@@ -1097,6 +1314,49 @@ const Gen = struct {
                     try self.genTupleAssignFrom(a.target, tmp, vt);
                     return false;
                 }
+                if (a.target.kind == .field) {
+                    const tf = a.target.kind.field;
+                    const base_ty = self.checked.exprType(tf.base);
+                    var cur = base_ty;
+                    if (cur == .pointer) cur = cur.pointer.elem.*;
+                    if (cur == .union_t and cur.union_t.is_tagged) {
+                        const ui = cur.union_t;
+                        const base_ptr = if (base_ty == .pointer) (try self.genExpr(tf.base)).repr else (try self.genAddr(tf.base)).ptr;
+                        const idx = sema.unionFieldPos(ui, tf.name).?;
+                        const fi = ui.fields[idx];
+                        if (fi.ty != null) {
+                            const fty = fi.ty.?.*;
+                            const union_lt = try self.llvmTypeAlloc(cur);
+                            const pptr = try self.newTemp();
+                            try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i32 1\n", .{ pptr, union_lt, base_ptr });
+                            const flt = try self.llvmTypeAlloc(fty);
+                            const val = if (a.op == .assign) try self.genArgVal(a.value, fty) else try self.genExpr(a.value);
+                            if (a.op == .assign) {
+                                try self.emit("  store {s} {s}, ptr {s}\n", .{ flt, val.repr, pptr });
+                            } else {
+                                const old = try self.newTemp();
+                                try self.emit("  {s} = load {s}, ptr {s}\n", .{ old, flt, pptr });
+                                const res = try self.newTemp();
+                                const signed = if (fty == .int) fty.int.signed else false;
+                                const opcode: []const u8 = switch (a.op) {
+                                    .add => "add",
+                                    .sub => "sub",
+                                    .mul => "mul",
+                                    .div => if (signed) "sdiv" else "udiv",
+                                    .mod => if (signed) "srem" else "urem",
+                                    .assign => unreachable,
+                                };
+                                try self.emit("  {s} = {s} {s} {s}, {s}\n", .{ res, opcode, flt, old, val.repr });
+                                try self.emit("  store {s} {s}, ptr {s}\n", .{ flt, res, pptr });
+                            }
+                            const tag_lt = try self.llvmTypeAlloc(.{ .int = ui.backing });
+                            const tag_ptr = try self.newTemp();
+                            try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i32 0\n", .{ tag_ptr, union_lt, base_ptr });
+                            try self.emit("  store {s} {d}, ptr {s}\n", .{ tag_lt, idx, tag_ptr });
+                            return false;
+                        }
+                    }
+                }
                 const lv = try self.genLVal(a.target);
                 if (lv.ty == .void) {
                     _ = try self.genExpr(a.value);
@@ -1209,88 +1469,8 @@ const Gen = struct {
         }
     }
 
-    fn genForCustom(self: *Gen, stmt: *const ast.Stmt, f: anytype, iter_call: *const ast.Expr, next_call: *const ast.Expr) anyerror!void {
-        const item_ty = self.checked.for_item_types.get(stmt).?;
-        const item_lt = try self.payloadType(item_ty);
-        const item_alloca = try self.newAlloca(item_lt);
-
-        const iter_ty = self.checked.exprType(iter_call);
-        const iter_val = try self.genExpr(iter_call);
-        const iter_lt = try self.llvmTypeAlloc(iter_ty);
-        const iter_alloca = try self.newAlloca(iter_lt);
-        try self.emit("  store {s} {s}, ptr {s}\n", .{ iter_lt, iter_val.repr, iter_alloca });
-
-        try self.pushScope();
-        try self.bindVar("__klang_iter", .{ .alloca = iter_alloca, .ty = iter_ty });
-
-        const next_ty = self.checked.exprType(next_call);
-        const opt_lt = try self.llvmTypeAlloc(next_ty);
-        const opt_alloca = try self.newAlloca(opt_lt);
-
-        var idx_alloca: ?[]const u8 = null;
-        if (f.index_name != null) {
-            idx_alloca = try self.newAlloca("i64");
-            try self.emit("  store i64 0, ptr {s}\n", .{idx_alloca.?});
-        }
-
-        const cond_lbl = try self.newLabel();
-        const body_lbl = try self.newLabel();
-        const inc_lbl = try self.newLabel();
-        const exit_lbl = try self.newLabel();
-        try self.emit("  br label %{s}\n", .{cond_lbl});
-        self.startBlock(cond_lbl);
-        const next_val = try self.genExpr(next_call);
-        try self.emit("  store {s} {s}, ptr {s}\n", .{ opt_lt, next_val.repr, opt_alloca });
-        const tag_ptr = try self.newTemp();
-        try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i32 0\n", .{ tag_ptr, opt_lt, opt_alloca });
-        const tag = try self.newTemp();
-        try self.emit("  {s} = load i8, ptr {s}\n", .{ tag, tag_ptr });
-        const is_some = try self.newTemp();
-        try self.emit("  {s} = icmp eq i8 {s}, 1\n", .{ is_some, tag });
-        try self.emit("  br i1 {s}, label %{s}, label %{s}\n", .{ is_some, body_lbl, exit_lbl });
-
-        self.startBlock(body_lbl);
-        const payload_ptr = try self.newTemp();
-        try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i32 1\n", .{ payload_ptr, opt_lt, opt_alloca });
-        const payload_val = try self.newTemp();
-        try self.emit("  {s} = load {s}, ptr {s}\n", .{ payload_val, item_lt, payload_ptr });
-        try self.emit("  store {s} {s}, ptr {s}\n", .{ item_lt, payload_val, item_alloca });
-
-        try self.loops.append(self.allocator, .{
-            .break_label = exit_lbl,
-            .continue_label = inc_lbl,
-            .scope_depth = self.scopes.items.len,
-        });
-        try self.pushScope();
-        try self.bindVar(f.item_name, .{ .alloca = item_alloca, .ty = item_ty });
-        if (f.index_name) |iname| {
-            try self.bindVar(iname, .{ .alloca = idx_alloca.?, .ty = .{ .int = .{ .signed = false, .bits = 64 } } });
-        }
-        const body_term = try self.genBlock(f.body);
-        self.popScope();
-        _ = self.loops.pop();
-        if (!body_term) {
-            try self.emit("  br label %{s}\n", .{inc_lbl});
-        }
-        self.startBlock(inc_lbl);
-        if (idx_alloca) |ia| {
-            const ic = try self.newTemp();
-            try self.emit("  {s} = load i64, ptr {s}\n", .{ ic, ia });
-            const inxt = try self.newTemp();
-            try self.emit("  {s} = add i64 {s}, 1\n", .{ inxt, ic });
-            try self.emit("  store i64 {s}, ptr {s}\n", .{ inxt, ia });
-        }
-        try self.emit("  br label %{s}\n", .{cond_lbl});
-        self.startBlock(exit_lbl);
-        self.popScope();
-    }
-
     fn genFor(self: *Gen, stmt: *const ast.Stmt) anyerror!void {
         const f = stmt.kind.for_stmt;
-        if (self.checked.for_iter_calls.get(stmt)) |iter_call| {
-            const next_call = self.checked.for_next_calls.get(stmt).?;
-            return self.genForCustom(stmt, f, iter_call, next_call);
-        }
         const item_ty = self.checked.for_item_types.get(stmt).?;
         const item_lt = try self.llvmTypeAlloc(item_ty);
         const item_alloca = try self.newAlloca(item_lt);
@@ -1320,37 +1500,20 @@ const Gen = struct {
                 try self.emit("  store i64 0, ptr {s}\n", .{ia});
             }
         } else {
-            const it = self.checked.exprType(f.iterable);
-            var base = it;
-            var ptr_base: ?[]const u8 = null;
-            if (it == .pointer) {
-                base = it.pointer.elem.*;
-                ptr_base = (try self.genExpr(f.iterable)).repr;
-            }
+            const base = self.checked.exprType(f.iterable);
             switch (base) {
                 .array => |a| {
                     kind = .array;
                     array_lt = try self.llvmTypeAlloc(base);
-                    if (ptr_base) |pb| {
-                        data_ptr = pb;
-                    } else {
-                        const lv = try self.genAddr(f.iterable);
-                        data_ptr = lv.ptr;
-                    }
+                    const lv = try self.genAddr(f.iterable);
+                    data_ptr = lv.ptr;
                     len_repr = try std.fmt.allocPrint(self.allocator, "{d}", .{a.len});
                 },
                 .slice => |s| {
                     kind = .slice;
                     _ = s;
                     const st_lt = try self.llvmTypeAlloc(base);
-                    var sv: Val = undefined;
-                    if (ptr_base) |pb| {
-                        const tmp = try self.newTemp();
-                        try self.emit("  {s} = load {s}, ptr {s}\n", .{ tmp, st_lt, pb });
-                        sv = .{ .repr = tmp, .ty = base };
-                    } else {
-                        sv = try self.genExpr(f.iterable);
-                    }
+                    const sv = try self.genExpr(f.iterable);
                     data_ptr = try self.newTemp();
                     len_repr = try self.newTemp();
                     try self.emit("  {s} = extractvalue {s} {s}, 0\n", .{ data_ptr, st_lt, sv.repr });
@@ -1358,14 +1521,7 @@ const Gen = struct {
                 },
                 .str => {
                     kind = .slice;
-                    var sv: Val = undefined;
-                    if (ptr_base) |pb| {
-                        const tmp = try self.newTemp();
-                        try self.emit("  {s} = load %klang.str, ptr {s}\n", .{ tmp, pb });
-                        sv = .{ .repr = tmp, .ty = base };
-                    } else {
-                        sv = try self.genExpr(f.iterable);
-                    }
+                    const sv = try self.genExpr(f.iterable);
                     data_ptr = try self.newTemp();
                     len_repr = try self.newTemp();
                     try self.emit("  {s} = extractvalue %klang.str {s}, 0\n", .{ data_ptr, sv.repr });
@@ -2393,9 +2549,39 @@ const Gen = struct {
             },
             .generic_type_value, .type_expr => unreachable,
             .enum_lit => |tag| {
+                const et = self.checked.exprType(expr);
+                if (et == .enum_t) {
+                    for (et.enum_t.fields) |ef| {
+                        if (std.mem.eql(u8, ef.name, tag)) {
+                            const repr = try std.fmt.allocPrint(self.allocator, "{d}", .{ef.value});
+                            return .{ .repr = repr, .ty = et };
+                        }
+                    }
+                    unreachable;
+                }
+                if (et == .union_t) {
+                    const ui = et.union_t;
+                    const idx = sema.unionFieldPos(ui, tag).?;
+                    const union_lt = try self.llvmTypeAlloc(et);
+                    const slot = try self.newAlloca(union_lt);
+                    const tag_lt = try self.llvmTypeAlloc(.{ .int = ui.backing });
+                    const tag_ptr = try self.newTemp();
+                    try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i32 0\n", .{ tag_ptr, union_lt, slot });
+                    try self.emit("  store {s} {d}, ptr {s}\n", .{ tag_lt, idx, tag_ptr });
+                    const lay = try self.unionLayout(ui);
+                    if (lay.has_payload) {
+                        const storage = try self.unionStorageType(lay.payload_align, lay.payload_size);
+                        const pptr = try self.newTemp();
+                        try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i32 1\n", .{ pptr, union_lt, slot });
+                        try self.emit("  store {s} zeroinitializer, ptr {s}\n", .{ storage, pptr });
+                    }
+                    const out = try self.newTemp();
+                    try self.emit("  {s} = load {s}, ptr {s}\n", .{ out, union_lt, slot });
+                    return .{ .repr = out, .ty = et };
+                }
                 const id = self.checked.errorTagId(tag).?;
                 const repr = try std.fmt.allocPrint(self.allocator, "{d}", .{id});
-                return .{ .repr = repr, .ty = self.checked.exprType(expr) };
+                return .{ .repr = repr, .ty = et };
             },
             .composite => return self.genComposite(expr),
             .generic_composite => return self.genComposite(expr),
@@ -2424,9 +2610,42 @@ const Gen = struct {
                         return .{ .repr = t0, .ty = .allocator };
                     }
                 }
+                if (f.base.kind == .ident and self.lookupVar(f.base.kind.ident) == null) {
+                    const et = self.checked.exprType(expr);
+                    if (et == .enum_t) {
+                        for (et.enum_t.fields) |ef| {
+                            if (std.mem.eql(u8, ef.name, f.name)) {
+                                const repr = try std.fmt.allocPrint(self.allocator, "{d}", .{ef.value});
+                                return .{ .repr = repr, .ty = et };
+                            }
+                        }
+                        unreachable;
+                    }
+                }
                 const bt = self.checked.exprType(f.base);
                 var cur = bt;
                 if (cur == .pointer) cur = cur.pointer.elem.*;
+                if (cur == .union_t) {
+                    const ui = cur.union_t;
+                    const base_ptr = if (bt == .pointer) (try self.genExpr(f.base)).repr else (try self.genAddr(f.base)).ptr;
+                    const idx = sema.unionFieldPos(ui, f.name).?;
+                    const fi = ui.fields[idx];
+                    if (ui.is_tagged) {
+                        try self.emitUnionTagCheck(ui, base_ptr, f.name);
+                        if (fi.ty == null) return .{ .repr = "", .ty = .void };
+                    }
+                    const fty = fi.ty.?.*;
+                    const flt = try self.llvmTypeAlloc(fty);
+                    const fptr = if (ui.is_tagged) blk: {
+                        const union_lt = try self.llvmTypeAlloc(cur);
+                        const p = try self.newTemp();
+                        try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i32 1\n", .{ p, union_lt, base_ptr });
+                        break :blk p;
+                    } else base_ptr;
+                    const fval = try self.newTemp();
+                    try self.emit("  {s} = load {s}, ptr {s}\n", .{ fval, flt, fptr });
+                    return .{ .repr = fval, .ty = fty };
+                }
                 if (cur == .struct_t and (std.mem.startsWith(u8, cur.struct_t.name, "__klang.ArrayList_") or std.mem.startsWith(u8, cur.struct_t.name, "__klang.ArrayListUnmanaged_")) and std.mem.eql(u8, f.name, "items")) {
                     const base_ptr = if (bt == .pointer) (try self.genExpr(f.base)).repr else (try self.genAddr(f.base)).ptr;
                     const list_lt = try self.llvmTypeAlloc(cur);
@@ -2456,7 +2675,6 @@ const Gen = struct {
             },
             .range => unreachable,
             .switch_expr => return self.genSwitch(expr),
-            .if_expr => return self.genIfExpr(expr),
             .func_lit => {
                 const symbol = self.checked.func_lit_symbols.get(expr).?;
                 const result_ty = self.checked.exprType(expr);
@@ -2561,32 +2779,6 @@ const Gen = struct {
             return out.toOwnedSlice(self.allocator);
         }
         return std.fmt.allocPrint(self.allocator, "{s}.0", .{stripped});
-    }
-
-    fn genIfExpr(self: *Gen, expr: *const ast.Expr) anyerror!Val {
-        const ie = expr.kind.if_expr;
-        const ty = self.checked.exprType(expr);
-        const cond = try self.genExpr(ie.cond);
-        const then_lbl = try self.newLabel();
-        const else_lbl = try self.newLabel();
-        const merge_lbl = try self.newLabel();
-        const lt = try self.llvmTypeAlloc(ty);
-        var res_ptr: []const u8 = "";
-        if (ty != .void) res_ptr = try self.newAlloca(lt);
-        try self.emit("  br i1 {s}, label %{s}, label %{s}\n", .{ cond.repr, then_lbl, else_lbl });
-        self.startBlock(then_lbl);
-        const tv = try self.genExpr(ie.then_expr);
-        if (ty != .void) try self.emit("  store {s} {s}, ptr {s}\n", .{ lt, tv.repr, res_ptr });
-        try self.emit("  br label %{s}\n", .{merge_lbl});
-        self.startBlock(else_lbl);
-        const ev = try self.genExpr(ie.else_expr);
-        if (ty != .void) try self.emit("  store {s} {s}, ptr {s}\n", .{ lt, ev.repr, res_ptr });
-        try self.emit("  br label %{s}\n", .{merge_lbl});
-        self.startBlock(merge_lbl);
-        if (ty == .void) return .{ .repr = "", .ty = .void };
-        const t = try self.newTemp();
-        try self.emit("  {s} = load {s}, ptr {s}\n", .{ t, lt, res_ptr });
-        return .{ .repr = t, .ty = ty };
     }
 
     fn genLen(self: *Gen, base: *const ast.Expr, bt: Type) anyerror!Val {
@@ -2752,6 +2944,38 @@ const Gen = struct {
                     try self.emit("  store {s} {s}, ptr {s}\n", .{ plt, val.repr, pptr });
                 }
             },
+            .union_t => |ui| {
+                const entry = entries[0];
+                const nm = entry.name.?;
+                const idx = sema.unionFieldPos(ui, nm).?;
+                const fi = ui.fields[idx];
+                if (ui.is_tagged) {
+                    const tag_lt = try self.llvmTypeAlloc(.{ .int = ui.backing });
+                    const tag_ptr = try self.newTemp();
+                    try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i32 0\n", .{ tag_ptr, lt, ptr });
+                    try self.emit("  store {s} {d}, ptr {s}\n", .{ tag_lt, idx, tag_ptr });
+                    if (fi.ty) |fty| {
+                        const val = try self.genArgVal(entry.value.?, fty.*);
+                        const flt = try self.llvmTypeAlloc(fty.*);
+                        const pptr = try self.newTemp();
+                        try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i32 1\n", .{ pptr, lt, ptr });
+                        try self.emit("  store {s} {s}, ptr {s}\n", .{ flt, val.repr, pptr });
+                    } else {
+                        const lay = try self.unionLayout(ui);
+                        if (lay.has_payload) {
+                            const storage = try self.unionStorageType(lay.payload_align, lay.payload_size);
+                            const pptr = try self.newTemp();
+                            try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i32 1\n", .{ pptr, lt, ptr });
+                            try self.emit("  store {s} zeroinitializer, ptr {s}\n", .{ storage, pptr });
+                        }
+                    }
+                } else {
+                    const fty = fi.ty.?.*;
+                    const val = try self.genArgVal(entry.value.?, fty);
+                    const flt = try self.llvmTypeAlloc(fty);
+                    try self.emit("  store {s} {s}, ptr {s}\n", .{ flt, val.repr, ptr });
+                }
+            },
             .optional_t => |oi| {
                 const entry = entries[0];
                 const is_some = std.mem.eql(u8, entry.name.?, "some");
@@ -2825,6 +3049,30 @@ const Gen = struct {
                 try self.emit("  {s} = icmp eq i8 {s}, {s}\n", .{ t, tag, want });
                 return t;
             },
+            .enum_t => |e| {
+                const lt = try self.llvmTypeAlloc(st);
+                var value: i128 = 0;
+                for (e.fields) |ef| {
+                    if (std.mem.eql(u8, ef.name, pattern.tag)) {
+                        value = ef.value;
+                        break;
+                    }
+                }
+                const t = try self.newTemp();
+                try self.emit("  {s} = icmp eq {s} {s}, {d}\n", .{ t, lt, scrut_repr, value });
+                return t;
+            },
+            .union_t => |ui| {
+                const tag_ptr = try self.newTemp();
+                try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i32 0\n", .{ tag_ptr, scrut_ty_str, scrut_ptr.? });
+                const tag_lt = try self.llvmTypeAlloc(.{ .int = ui.backing });
+                const tag = try self.newTemp();
+                try self.emit("  {s} = load {s}, ptr {s}\n", .{ tag, tag_lt, tag_ptr });
+                const idx = sema.unionFieldPos(ui, pattern.tag).?;
+                const t = try self.newTemp();
+                try self.emit("  {s} = icmp eq {s} {s}, {d}\n", .{ t, tag_lt, tag, idx });
+                return t;
+            },
             else => unreachable,
         }
     }
@@ -2834,6 +3082,10 @@ const Gen = struct {
         switch (st) {
             .result_t => |ri| return if (std.mem.eql(u8, pattern.tag, "ok")) ri.ok.* else ri.err.*,
             .optional_t => |oi| return oi.payload.*,
+            .union_t => |ui| {
+                const idx = sema.unionFieldPos(ui, pattern.tag).?;
+                return ui.fields[idx].ty.?.*;
+            },
             else => unreachable,
         }
     }
@@ -2849,13 +3101,14 @@ const Gen = struct {
         var scrut_ptr: ?[]const u8 = null;
         var scrut_ty_str: []const u8 = "";
 
-        if (st == .result_t or st == .optional_t) {
+        const st_is_tagged_union = st == .union_t and st.union_t.is_tagged;
+        if (st == .result_t or st == .optional_t or st_is_tagged_union) {
             const sv = try self.genExpr(sw.scrutinee);
             scrut_ty_str = try self.llvmTypeAlloc(st);
             const p = try self.newAlloca(scrut_ty_str);
             try self.emit("  store {s} {s}, ptr {s}\n", .{ scrut_ty_str, sv.repr, p });
             scrut_ptr = p;
-        } else if (st == .error_set or st == .int) {
+        } else if (st == .error_set or st == .int or st == .enum_t) {
             const sv = try self.genExpr(sw.scrutinee);
             scrut_repr = sv.repr;
             scrut_ty_str = try self.llvmTypeAlloc(st);
@@ -2888,13 +3141,20 @@ const Gen = struct {
                 const cap_ty = self.prongCaptureType(st, prong.pattern);
                 const clt = try self.llvmTypeAlloc(cap_ty);
                 const cptr = try self.newAlloca(clt);
-                const field_idx: usize = switch (st) {
-                    .result_t => if (std.mem.eql(u8, prong.pattern.tag, "ok")) 1 else 2,
-                    .optional_t => 1,
-                    else => unreachable,
+                const pptr = if (st == .union_t) blk: {
+                    const p = try self.newTemp();
+                    try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i32 1\n", .{ p, scrut_ty_str, scrut_ptr.? });
+                    break :blk p;
+                } else blk: {
+                    const field_idx: usize = switch (st) {
+                        .result_t => if (std.mem.eql(u8, prong.pattern.tag, "ok")) 1 else 2,
+                        .optional_t => 1,
+                        else => unreachable,
+                    };
+                    const p = try self.newTemp();
+                    try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i32 {d}\n", .{ p, scrut_ty_str, scrut_ptr.?, field_idx });
+                    break :blk p;
                 };
-                const pptr = try self.newTemp();
-                try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i32 {d}\n", .{ pptr, scrut_ty_str, scrut_ptr.?, field_idx });
                 const pval = try self.newTemp();
                 try self.emit("  {s} = load {s}, ptr {s}\n", .{ pval, clt, pptr });
                 try self.emit("  store {s} {s}, ptr {s}\n", .{ clt, pval, cptr });
@@ -3050,13 +3310,18 @@ const Gen = struct {
                     };
                     try self.emit("  {s} = fcmp {s} {s} {s}, {s}\n", .{ t, pred, lt, l.repr, r.repr });
                 } else {
+                    const signed: bool = switch (ty) {
+                        .int => |it| it.signed,
+                        .enum_t => |e| e.backing.signed,
+                        else => false,
+                    };
                     const pred: []const u8 = switch (op) {
                         .eq => "eq",
                         .ne => "ne",
-                        .lt => if (ty.int.signed) "slt" else "ult",
-                        .le => if (ty.int.signed) "sle" else "ule",
-                        .gt => if (ty.int.signed) "sgt" else "ugt",
-                        .ge => if (ty.int.signed) "sge" else "uge",
+                        .lt => if (signed) "slt" else "ult",
+                        .le => if (signed) "sle" else "ule",
+                        .gt => if (signed) "sgt" else "ugt",
+                        .ge => if (signed) "sge" else "uge",
                         else => unreachable,
                     };
                     try self.emit("  {s} = icmp {s} {s} {s}, {s}\n", .{ t, pred, lt, l.repr, r.repr });
@@ -3512,6 +3777,55 @@ const Gen = struct {
             else => {},
         }
         switch (target) {
+            .enum_to_int => {
+                const arg = if (receiver.kind == .ident and self.lookupVar(receiver.kind.ident) == null) args[0] else receiver;
+                const rv = try self.genExpr(arg);
+                return .{ .repr = rv.repr, .ty = self.checked.exprType(expr) };
+            },
+            .enum_from_int => |e| {
+                const arg = args[0];
+                const av = try self.genExpr(arg);
+                const at = self.checked.exprType(arg);
+                var int_repr = av.repr;
+                if (at == .int and at.int.bits != e.backing.bits) {
+                    const t = try self.newTemp();
+                    if (at.int.bits < e.backing.bits) {
+                        try self.emit("  {s} = {s} i{d} {s} to i{d}\n", .{ t, if (at.int.signed) "sext" else "zext", at.int.bits, int_repr, e.backing.bits });
+                    } else {
+                        try self.emit("  {s} = trunc i{d} {s} to i{d}\n", .{ t, at.int.bits, int_repr, e.backing.bits });
+                    }
+                    int_repr = t;
+                }
+                const result_ty = self.checked.exprType(expr);
+                const rlt = try self.llvmTypeAlloc(result_ty);
+                const slot = try self.newAlloca(rlt);
+                const tag_lt = try self.llvmTypeAlloc(.{ .int = e.backing });
+                const done_lbl = try self.newLabel();
+                for (e.fields) |ef| {
+                    const cmp = try self.newTemp();
+                    try self.emit("  {s} = icmp eq {s} {s}, {d}\n", .{ cmp, tag_lt, int_repr, ef.value });
+                    const hit_lbl = try self.newLabel();
+                    const miss_lbl = try self.newLabel();
+                    try self.emit("  br i1 {s}, label %{s}, label %{s}\n", .{ cmp, hit_lbl, miss_lbl });
+                    self.startBlock(hit_lbl);
+                    const r0 = try self.newTemp();
+                    try self.emit("  {s} = insertvalue {s} zeroinitializer, i8 0, 0\n", .{ r0, rlt });
+                    const r1 = try self.newTemp();
+                    try self.emit("  {s} = insertvalue {s} {s}, {s} {d}, 1\n", .{ r1, rlt, r0, tag_lt, ef.value });
+                    try self.emit("  store {s} {s}, ptr {s}\n  br label %{s}\n", .{ rlt, r1, slot, done_lbl });
+                    self.startBlock(miss_lbl);
+                }
+                const e0 = try self.newTemp();
+                try self.emit("  {s} = insertvalue {s} zeroinitializer, i8 1, 0\n", .{ e0, rlt });
+                const err_id = self.checked.errorTagId("Overflow") orelse 0;
+                const e1 = try self.newTemp();
+                try self.emit("  {s} = insertvalue {s} {s}, i32 {d}, 2\n", .{ e1, rlt, e0, err_id });
+                try self.emit("  store {s} {s}, ptr {s}\n  br label %{s}\n", .{ rlt, e1, slot, done_lbl });
+                self.startBlock(done_lbl);
+                const out = try self.newTemp();
+                try self.emit("  {s} = load {s}, ptr {s}\n", .{ out, rlt, slot });
+                return .{ .repr = out, .ty = result_ty };
+            },
             .inline_asm => return self.genCall(expr, "", args),
             .array_list_unmanaged_init, .array_list_unmanaged_append, .array_list_unmanaged_append_slice, .array_list_unmanaged_deinit, .array_list_unmanaged_to_owned, .array_list_unmanaged_insert, .array_list_unmanaged_ordered_remove, .array_list_unmanaged_swap_remove, .array_list_unmanaged_ensure_total, .array_list_unmanaged_ensure_unused, .array_list_unmanaged_resize, .array_list_unmanaged_shrink => unreachable,
             .optional_is_some, .optional_is_none => {
@@ -6659,7 +6973,7 @@ const Gen = struct {
                 if (target == .builtin_println) {
                     try self.emitPrintln(val, ty);
                 } else switch (ty) {
-                    .optional_t, .result_t, .struct_t, .array, .pointer, .interface_t, .func_t, .allocator => try self.emitPrintValue(val, ty),
+                    .optional_t, .result_t, .struct_t, .array, .pointer, .interface_t, .func_t, .allocator, .enum_t => try self.emitPrintValue(val, ty),
                     .slice => |sl| if (isU8Type(sl.elem.*)) try self.emitPrintScalar(val, ty, false) else try self.emitPrintValue(val, ty),
                     else => try self.emitPrintScalar(val, ty, false),
                 }
@@ -7998,7 +8312,7 @@ const Gen = struct {
 
     fn emitPrintln(self: *Gen, val: Val, ty: Type) !void {
         switch (ty) {
-            .optional_t, .result_t, .struct_t, .array, .pointer, .interface_t, .func_t, .allocator => {
+            .optional_t, .result_t, .struct_t, .array, .pointer, .interface_t, .func_t, .allocator, .enum_t => {
                 try self.emitPrintValue(val, ty);
                 try self.emit("  call i32 @putchar(i32 10)\n", .{});
             },
@@ -8045,6 +8359,25 @@ const Gen = struct {
                 try self.emit("  br label %{s}\n", .{done_lbl});
                 self.startBlock(none_lbl);
                 try self.emitPrintLiteral("none");
+                try self.emit("  br label %{s}\n", .{done_lbl});
+                self.startBlock(done_lbl);
+            },
+            .enum_t => |e| {
+                const lt = try self.llvmTypeAlloc(ty);
+                const done_lbl = try self.newLabel();
+                for (e.fields) |ef| {
+                    const cmp = try self.newTemp();
+                    try self.emit("  {s} = icmp eq {s} {s}, {d}\n", .{ cmp, lt, val.repr, ef.value });
+                    const hit_lbl = try self.newLabel();
+                    const miss_lbl = try self.newLabel();
+                    try self.emit("  br i1 {s}, label %{s}, label %{s}\n", .{ cmp, hit_lbl, miss_lbl });
+                    self.startBlock(hit_lbl);
+                    const text = try std.fmt.allocPrint(self.allocator, "{s}.{s}", .{ enumDisplayName(e), ef.name });
+                    try self.emitPrintLiteral(text);
+                    try self.emit("  br label %{s}\n", .{done_lbl});
+                    self.startBlock(miss_lbl);
+                }
+                try self.emitPrintLiteral(enumDisplayName(e));
                 try self.emit("  br label %{s}\n", .{done_lbl});
                 self.startBlock(done_lbl);
             },
@@ -8809,6 +9142,20 @@ pub fn emit(allocator: std.mem.Allocator, checked: *const sema.Checked, program:
             \\define void @klang.iface_fail() {
             \\entry:
             \\  %r = call i32 @puts(ptr @.iface.msg)
+            \\  call void @exit(i32 1)
+            \\  unreachable
+            \\}
+            \\
+            \\
+        );
+    }
+
+    if (gen.uses_union_check) {
+        try gen.globals.appendSlice(allocator, "@.union.msg = private unnamed_addr constant [34 x i8] c\"error: invalid union field access\\00\", align 1\n");
+        try gen.funcs.appendSlice(allocator,
+            \\define void @klang.union_fail() {
+            \\entry:
+            \\  %r = call i32 @puts(ptr @.union.msg)
             \\  call void @exit(i32 1)
             \\  unreachable
             \\}

@@ -304,9 +304,9 @@ struct {}          // 空结构体，唯一值写 .{}
 (T1, T2)           // 元组
 fn(T1, T2) R       // 函数类型
 error{A, B}        // 错误集
-enum { red, green }            // 枚举（实现中）
-union { a: i32, b: f32 }       // 无标签联合（实现中）
-union(enum) { none, some: i32 } // 带标签联合（实现中）
+enum { red, green }            // 枚举
+union { a: i32, b: f32 }       // 无标签联合
+union(enum) { none, some: i32 } // 带标签联合
 ```
 
 ### 实例
@@ -352,9 +352,46 @@ klang
 
 记住两件事：**数组是 `[N]T`，不是 `[T; N]`**；**没有 `void`，空的东西写 `struct {}` 和 `.{}`**。
 
-### enum 与 union（实现中）
+### enum 与 union
 
-规范 v0.1 已参照 Zig 加入 `enum`、`union`、`union(enum)` 的语法与语义（`enum Color { red, green }`、`union(enum) { none, circle: f64 }`），但当前编译器尚未实现，写它们会报语法错误。初学阶段可以先跳过。
+枚举、无标签联合和带标签联合都可以用顶层 `const` 声明，用法与 Zig 类似：
+
+```klang
+const Color = enum { red, green, blue }
+const Small = enum(u8) { a = 1, b = 5 }
+const U = union { i: i32, f: f64 }
+const Shape = union(enum) { none, circle: f64 }
+
+fn main() Result(struct {}, ProcessError) {
+    const c: Color = Color.green
+    const d: Color = .blue
+    std.io.println(c)              // 输出 Color.green
+    std.io.println(c == .green)    // true
+    std.io.println(c.toInt())      // 1
+    switch (c) {
+        .red => std.io.println("R"),
+        .green => std.io.println("G"),
+        .blue => std.io.println("B"),
+    }
+
+    var u: U = U{ .i = 42 }
+    std.io.println(u.i)            // 42
+    u.f = 1.5
+    std.io.println(u.f)            // 1.500000
+
+    var s: Shape = Shape{ .circle = 2.5 }
+    switch (s) {
+        .none => std.io.println("none"),
+        .circle as r => std.io.println(r),
+    }
+    return .{ .ok = .{} }
+}
+```
+
+要点：
+- `enum` 默认底层类型是 `u32`，可写 `enum(u8)` 指定；支持 `==`/`!=`、`switch` 穷尽匹配、`v.toInt()` 与 `EnumName.fromInt(x)`。
+- 无标签 `union` 的字段共享同一块存储，字面量一次只初始化一个字段，不能 `switch` 或比较。
+- `union(enum)` 自带标签，**必须**用 `switch`（或 `else`）穷尽匹配；读取 `u.field` 会检查当前标签，不匹配时运行期输出 `error: invalid union field access` 并退出；载荷变体可用 `as v` 捕获（`as _` 忽略）。
 
 ---
 
@@ -435,7 +472,7 @@ true
 
 ### if / else if / else
 
-条件必须是 `bool`，分支体用花括号包起来。规范 v0.1 规定 `if` **只能作语句**（实现中：当前编译器仍允许 `if` 当表达式用，但请不要依赖这种写法）。
+条件必须是 `bool`，分支体用花括号包起来。`if` **只能作语句**，不能出现在变量初始化、赋值右值、函数实参、`return` 表达式、运算操作数、数组/结构体/元组字面量等需要值的位置，否则报 `if is a statement and cannot be used as an expression`。需要按条件得到值时，在分支中给显式类型变量赋值，或使用 `switch` 表达式。
 
 ```klang
 if (condition) {
@@ -567,9 +604,8 @@ for iterable as item: T, idx: usize {
 - **`for` 绑定不允许写 `_`**。
 - 索引从 0 开始，由编译器独立计数。
 - 如果写成 `a..b` 且 `a >= b`，循环体一次都不执行。
-- 没有隐式迭代协议：不调用用户自定义的 `iterate()` / `next()`，也不识别接口值。
-
-> 实现中说明：当前编译器仍保留旧版自定义迭代器协议与 `for` 遍历 `std.iter` 结果的能力；规范 v0.1 已收紧为仅内建源，`std.iter` 组合子结果改用 `while` 显式消费（见第 18 章）。
+- 只支持内建迭代源：数组 `[N]T`、切片 `[]T`/`[]const T`、字符串/字节切片、整数范围 `a..b`。不调用用户自定义的 `iterate()` / `next()`，也不识别接口值或 `std.iter` 迭代器；对非内建源使用 `for` 报 `type '<T>' is not a builtin iterable`。
+- 自定义迭代或 `std.iter` 组合子结果请使用 `while` 显式循环消费元素（`std.iter` 迭代器用 `next()` 返回 `Optional(T)`，见第 18 章）。
 
 ### 实例
 
@@ -1774,7 +1810,7 @@ klang is fun
 - 归约：`fold`、`any`、`all`、`count`
 - 查找：`find`、`position`、`last`、`nth`
 
-> 实现中说明：规范 v0.1 规定 `for` 只认内建源，`std.iter` 结果改为标准库迭代器类型 `std.iter.Iterator(T)`，用 `while` 显式调用 `next()` 消费，或用 `toSlice` 物化后再 `for`。当前编译器可用 `std.iter.iterator` 加 `for` 或 `while` + `next()`。
+> 实现中说明：当前编译器使用 `std.iter.iterator` 作为迭代器类型（规范未来收紧为 `std.iter.Iterator(T)` 并新增 `toSlice`）。组合子结果必须存入 `var` 变量后用 `while` 显式调用 `next()` 消费，不能直接用于 `for`。
 
 #### 实例：std.iter 常用组合子
 
@@ -1789,8 +1825,12 @@ fn add(acc: i32, v: i32) i32 {
 
 fn main() Result(struct {}, ProcessError) {
     const nums: [4]i32 = .{ 1, 2, 3, 4 }
-    for std.iter.filter(nums, isEven) as v: i32 {
-        std.io.println(v)
+    var evens: std.iter.iterator = std.iter.filter(nums, isEven)
+    while (true) {
+        switch (evens.next()) {
+            .some as v => std.io.println(v),
+            .none => break,
+        }
     }
     const zero: i32 = 0
     std.io.println(std.iter.fold(nums, zero, add))
@@ -2141,10 +2181,7 @@ klang fmt -d
 
 | 功能 | 当前状态 |
 |---|---|
-| `enum` / `union` / `union(enum)` | 规范已定义，编译器尚未实现 |
 | 位运算与移位 `& \| ^ ~ << >>` 及复合赋值 | 规范已定义，编译器尚未实现 |
-| `if` 只能作语句 | 规范已收紧，当前编译器仍允许 `if` 表达式 |
-| `for` 只支持内建迭代源 | 规范已收紧，当前编译器仍支持旧自定义迭代协议 |
 | `std.iter.Iterator(T)` 新消费模型 | 规范已定义，当前编译器使用 `std.iter.iterator` |
 | `thread_local` | 规范已定义，编译器尚未实现 |
 | 统一调度器 `std.runtime` 与栈式 `std.task` | 规范已定义，当前仍是固定线程池/独立 OS 线程实现 |

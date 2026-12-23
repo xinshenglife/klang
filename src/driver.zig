@@ -1562,6 +1562,30 @@ fn appendDocType(out: *std.ArrayList(u8), arena: std.mem.Allocator, te: ast.Type
             }
             try out.appendSlice(arena, " }");
         },
+        .inline_enum => |e| {
+            try out.appendSlice(arena, "enum { ");
+            for (e.fields, 0..) |f, i| {
+                if (i > 0) try out.appendSlice(arena, ", ");
+                try out.appendSlice(arena, f.name);
+                if (f.value) |v| {
+                    try out.appendSlice(arena, " = ");
+                    try out.appendSlice(arena, v);
+                }
+            }
+            try out.appendSlice(arena, " }");
+        },
+        .inline_union => |u| {
+            try out.appendSlice(arena, if (u.is_tagged) "union(enum) { " else "union { ");
+            for (u.fields, 0..) |f, i| {
+                if (i > 0) try out.appendSlice(arena, ", ");
+                try out.appendSlice(arena, f.name);
+                if (f.ty) |ft| {
+                    try out.appendSlice(arena, ": ");
+                    try appendDocType(out, arena, ft);
+                }
+            }
+            try out.appendSlice(arena, " }");
+        },
         .empty_struct => try out.appendSlice(arena, "struct {}"),
         .slice => |s| {
             try out.appendSlice(arena, "[]");
@@ -1711,6 +1735,39 @@ fn writeDocProgram(arena: std.mem.Allocator, stdout: *Io.Writer, program: ast.Pr
                 try stdout.print("    pub {s}: {s}\n", .{ field.name, try docTypeString(arena, field.ty) });
             } else {
                 try stdout.print("    {s}: {s}\n", .{ field.name, try docTypeString(arena, field.ty) });
+            }
+        }
+        try stdout.writeAll("}\n");
+    }
+    for (program.enums) |e| {
+        if (e.is_pub) try stdout.writeAll("pub ");
+        try stdout.print("const {s} = enum", .{e.name});
+        if (e.backing) |b| try stdout.print("({s})", .{b});
+        try stdout.writeAll(" {\n");
+        for (e.fields) |field| {
+            if (field.value) |v| {
+                try stdout.print("    {s} = {s}\n", .{ field.name, v });
+            } else {
+                try stdout.print("    {s}\n", .{field.name});
+            }
+        }
+        try stdout.writeAll("}\n");
+    }
+    for (program.unions) |u| {
+        if (u.is_pub) try stdout.writeAll("pub ");
+        try stdout.print("const {s} = union", .{u.name});
+        if (u.is_tagged) {
+            try stdout.writeAll("(enum");
+            if (u.backing) |b| try stdout.print("({s})", .{b});
+            try stdout.writeAll(")");
+        }
+        try stdout.writeAll(" {\n");
+        for (u.fields) |field| {
+            if (field.is_pub) try stdout.writeAll("    pub ");
+            if (field.ty) |ft| {
+                try stdout.print("{s}: {s}\n", .{ field.name, try docTypeString(arena, ft) });
+            } else {
+                try stdout.print("{s}\n", .{field.name});
             }
         }
         try stdout.writeAll("}\n");

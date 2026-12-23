@@ -120,12 +120,16 @@ pub const Parser = struct {
     pub fn parse(self: *Parser) error{ Syntax, OutOfMemory }!ast.Program {
         try self.lexAll();
         var structs: std.ArrayList(ast.StructDecl) = .empty;
+        var enums: std.ArrayList(ast.EnumDecl) = .empty;
+        var unions: std.ArrayList(ast.UnionDecl) = .empty;
         var error_sets: std.ArrayList(ast.ErrorSetDecl) = .empty;
         var interfaces: std.ArrayList(ast.InterfaceDecl) = .empty;
         var funcs: std.ArrayList(ast.Func) = .empty;
         var imports: std.ArrayList(ast.ImportDecl) = .empty;
         errdefer {
             structs.deinit(self.allocator);
+            enums.deinit(self.allocator);
+            unions.deinit(self.allocator);
             error_sets.deinit(self.allocator);
             interfaces.deinit(self.allocator);
             funcs.deinit(self.allocator);
@@ -218,10 +222,14 @@ pub const Parser = struct {
                 const kind_tok = self.peek();
                 if (kind_tok.kind == .keyword_struct) {
                     try structs.append(self.allocator, try self.parseStructDecl(name_tok, is_pub));
+                } else if (kind_tok.kind == .keyword_enum) {
+                    try enums.append(self.allocator, try self.parseEnumDecl(name_tok, is_pub));
+                } else if (kind_tok.kind == .keyword_union) {
+                    try unions.append(self.allocator, try self.parseUnionDecl(name_tok, is_pub));
                 } else if (kind_tok.kind == .keyword_error) {
                     try error_sets.append(self.allocator, try self.parseErrorSetDecl(name_tok, is_pub));
                 } else {
-                    return self.fail(locOf(kind_tok), "top-level const must declare a struct or error set in milestone 3");
+                    return self.fail(locOf(kind_tok), "top-level const must declare a struct, enum, union, or error set");
                 }
                 try self.checkNoSemicolon();
                 continue;
@@ -230,6 +238,8 @@ pub const Parser = struct {
         }
         return .{
             .structs = try structs.toOwnedSlice(self.allocator),
+            .enums = try enums.toOwnedSlice(self.allocator),
+            .unions = try unions.toOwnedSlice(self.allocator),
             .error_sets = try error_sets.toOwnedSlice(self.allocator),
             .interfaces = try interfaces.toOwnedSlice(self.allocator),
             .funcs = try funcs.toOwnedSlice(self.allocator),
@@ -394,6 +404,145 @@ pub const Parser = struct {
             .file_id = self.file_id,
             .type_params = try type_params.toOwnedSlice(self.allocator),
         };
+    }
+
+    fn parseEnumDecl(self: *Parser, name_tok: lexer.Token, is_pub: bool) error{ Syntax, OutOfMemory }!ast.EnumDecl {
+        _ = try self.expect(.keyword_enum, "expected 'enum'");
+        var backing: ?[]const u8 = null;
+        if (self.peek().kind == .l_paren) {
+            _ = self.nextToken();
+            const btok = try self.expect(.identifier, "expected integer type name in enum backing type");
+            backing = btok.lexeme;
+            _ = try self.expect(.r_paren, "expected ')' after enum backing type");
+        }
+        const fields = try self.parseEnumFields(locOf(name_tok));
+        return .{
+            .name = name_tok.lexeme,
+            .backing = backing,
+            .fields = fields,
+            .loc = locOf(name_tok),
+            .is_pub = is_pub,
+            .file_id = self.file_id,
+        };
+    }
+
+    fn parseEnumFields(self: *Parser, loc: ast.Loc) error{ Syntax, OutOfMemory }![]const ast.EnumFieldDecl {
+        _ = try self.expect(.l_brace, "expected '{' after 'enum'");
+        var fields: std.ArrayList(ast.EnumFieldDecl) = .empty;
+        errdefer fields.deinit(self.allocator);
+        while (true) {
+            if (self.peek().kind == .r_brace) {
+                _ = self.nextToken();
+                break;
+            }
+            if (self.peek().kind == .eof) {
+                return self.fail(loc, "unterminated enum declaration: expected '}'");
+            }
+            if (self.peek().kind == .semicolon) {
+                return self.fail(locOf(self.peek()), "semicolons are not allowed in klang");
+            }
+            const name_tok = try self.expect(.identifier, "expected enum field name");
+            var value: ?[]const u8 = null;
+            if (self.peek().kind == .eq) {
+                _ = self.nextToken();
+                const vtok = try self.expect(.int_literal, "expected integer value after '=' in enum field");
+                value = vtok.lexeme;
+            }
+            try fields.append(self.allocator, .{ .name = name_tok.lexeme, .value = value, .loc = locOf(name_tok) });
+            if (self.peek().kind == .comma) {
+                _ = self.nextToken();
+                continue;
+            }
+            if (self.peek().kind == .r_brace) {
+                _ = self.nextToken();
+                break;
+            }
+            return self.fail(locOf(self.peek()), "expected ',' or '}' after enum field");
+        }
+        return fields.toOwnedSlice(self.allocator);
+    }
+
+    fn parseUnionDecl(self: *Parser, name_tok: lexer.Token, is_pub: bool) error{ Syntax, OutOfMemory }!ast.UnionDecl {
+        _ = try self.expect(.keyword_union, "expected 'union'");
+        var is_tagged = false;
+        var backing: ?[]const u8 = null;
+        if (self.peek().kind == .l_paren) {
+            _ = self.nextToken();
+            _ = try self.expect(.keyword_enum, "expected 'enum' in union");
+            if (self.peek().kind == .l_paren) {
+                _ = self.nextToken();
+                const btok = try self.expect(.identifier, "expected integer type name in union(enum) backing type");
+                backing = btok.lexeme;
+                _ = try self.expect(.r_paren, "expected ')' after union(enum) backing type");
+            }
+            _ = try self.expect(.r_paren, "expected ')' after 'union(enum)'");
+            is_tagged = true;
+        }
+        const fields = try self.parseUnionFields(locOf(name_tok), is_tagged);
+        return .{
+            .name = name_tok.lexeme,
+            .is_tagged = is_tagged,
+            .backing = backing,
+            .fields = fields,
+            .loc = locOf(name_tok),
+            .is_pub = is_pub,
+            .file_id = self.file_id,
+        };
+    }
+
+    fn parseUnionFields(self: *Parser, loc: ast.Loc, is_tagged: bool) error{ Syntax, OutOfMemory }![]const ast.UnionFieldDecl {
+        _ = try self.expect(.l_brace, "expected '{' after 'union'");
+        var fields: std.ArrayList(ast.UnionFieldDecl) = .empty;
+        errdefer fields.deinit(self.allocator);
+        while (true) {
+            if (self.peek().kind == .r_brace) {
+                _ = self.nextToken();
+                break;
+            }
+            if (self.peek().kind == .eof) {
+                return self.fail(loc, "unterminated union declaration: expected '}'");
+            }
+            if (self.peek().kind == .semicolon) {
+                return self.fail(locOf(self.peek()), "semicolons are not allowed in klang");
+            }
+            var field_pub = false;
+            if (self.peek().kind == .keyword_pub) {
+                _ = self.nextToken();
+                field_pub = true;
+            }
+            const name_tok = try self.expect(.identifier, if (is_tagged) "expected union variant name" else "expected union field name");
+            var ty: ?ast.TypeExpr = null;
+            if (self.peek().kind == .colon) {
+                _ = self.nextToken();
+                ty = try self.parseType();
+            } else if (!is_tagged) {
+                return self.fail(locOf(self.peek()), "expected ':' after union field name");
+            }
+            var tag_value: ?[]const u8 = null;
+            if (self.peek().kind == .eq) {
+                _ = self.nextToken();
+                if (!is_tagged) return self.fail(locOf(self.peek()), "untagged union field cannot have an explicit tag value");
+                const vtok = try self.expect(.int_literal, "expected integer value after '=' in union variant");
+                tag_value = vtok.lexeme;
+            }
+            try fields.append(self.allocator, .{
+                .name = name_tok.lexeme,
+                .ty = ty,
+                .tag_value = tag_value,
+                .loc = locOf(name_tok),
+                .is_pub = field_pub,
+            });
+            if (self.peek().kind == .comma) {
+                _ = self.nextToken();
+                continue;
+            }
+            if (self.peek().kind == .r_brace) {
+                _ = self.nextToken();
+                break;
+            }
+            return self.fail(locOf(self.peek()), "expected ',' or '}' after union field");
+        }
+        return fields.toOwnedSlice(self.allocator);
     }
 
     fn parseErrorSetDecl(self: *Parser, name_tok: lexer.Token, is_pub: bool) error{ Syntax, OutOfMemory }!ast.ErrorSetDecl {
@@ -712,13 +861,33 @@ pub const Parser = struct {
                 if (elems.items.len == 0) return self.fail(loc, "empty tuple type is not allowed");
                 return .{ .tuple = .{ .elems = try elems.toOwnedSlice(self.allocator), .loc = loc } };
             },
+            .keyword_enum => {
+                _ = self.nextToken();
+                var backing: ?[]const u8 = null;
+                if (self.peek().kind == .l_paren) {
+                    _ = self.nextToken();
+                    const btok = try self.expect(.identifier, "expected integer type name in enum backing type");
+                    backing = btok.lexeme;
+                    _ = try self.expect(.r_paren, "expected ')' after enum backing type");
+                }
+                const fields = try self.parseEnumFields(loc);
+                return .{ .inline_enum = .{ .backing = backing, .fields = fields, .loc = loc } };
+            },
+            .keyword_union => {
+                _ = self.nextToken();
+                if (self.peek().kind == .l_paren) {
+                    return try self.parseUnionEnumType(loc);
+                }
+                if (self.peek().kind != .l_brace) {
+                    return self.fail(loc, "expected '{' or '(' after 'union' in type");
+                }
+                const fields = try self.parseUnionFields(loc, false);
+                return .{ .inline_union = .{ .is_tagged = false, .fields = fields, .loc = loc } };
+            },
             .identifier => {
                 _ = self.nextToken();
                 if (std.mem.eql(u8, tok.lexeme, "type") and self.peek().kind != .l_paren) {
                     return .{ .type_kw = .{ .loc = loc } };
-                }
-                if (std.mem.eql(u8, tok.lexeme, "union") and self.peek().kind == .l_paren) {
-                    return try self.parseUnionEnumType(loc);
                 }
                 const full_name = try self.parseDottedName(tok);
                 if (self.peek().kind == .l_paren) {
@@ -748,9 +917,13 @@ pub const Parser = struct {
 
     fn parseUnionEnumType(self: *Parser, loc: ast.Loc) error{ Syntax, OutOfMemory }!ast.TypeExpr {
         _ = try self.expect(.l_paren, "expected '(' after 'union'");
-        const enum_tok = try self.expect(.identifier, "expected 'enum' in union");
-        if (!std.mem.eql(u8, enum_tok.lexeme, "enum")) {
-            return self.fail(locOf(enum_tok), "only 'union(enum)' is supported");
+        _ = try self.expect(.keyword_enum, "expected 'enum' in union");
+        var backing: ?[]const u8 = null;
+        if (self.peek().kind == .l_paren) {
+            _ = self.nextToken();
+            const btok = try self.expect(.identifier, "expected integer type name in union(enum) backing type");
+            backing = btok.lexeme;
+            _ = try self.expect(.r_paren, "expected ')' after union(enum) backing type");
         }
         _ = try self.expect(.r_paren, "expected ')' after 'union(enum)'");
         _ = try self.expect(.l_brace, "expected '{' after 'union(enum)'");
@@ -771,7 +944,13 @@ pub const Parser = struct {
                 const vt = try self.parseType();
                 ty = try self.allocType(vt);
             }
-            try variants.append(self.allocator, .{ .name = name_tok.lexeme, .ty = ty, .loc = locOf(name_tok) });
+            var tag_value: ?[]const u8 = null;
+            if (self.peek().kind == .eq) {
+                _ = self.nextToken();
+                const vtok = try self.expect(.int_literal, "expected integer value after '=' in union variant");
+                tag_value = vtok.lexeme;
+            }
+            try variants.append(self.allocator, .{ .name = name_tok.lexeme, .ty = ty, .loc = locOf(name_tok), .tag_value = tag_value });
             if (self.peek().kind == .comma) {
                 _ = self.nextToken();
                 continue;
@@ -782,7 +961,7 @@ pub const Parser = struct {
             }
             return self.fail(locOf(self.peek()), "expected ',' or '}' after union variant");
         }
-        return .{ .union_enum = .{ .variants = try variants.toOwnedSlice(self.allocator), .loc = loc } };
+        return .{ .union_enum = .{ .variants = try variants.toOwnedSlice(self.allocator), .backing = backing, .loc = loc } };
     }
 
     fn parseGenericTypeArg(self: *Parser) error{ Syntax, OutOfMemory }!*ast.TypeExpr {
@@ -1030,7 +1209,7 @@ pub const Parser = struct {
                 _ = self.nextToken();
                 var value: ?*ast.Expr = null;
                 if (self.peek().kind != .r_brace and self.peek().kind != .eof and self.peek().kind != .comma) {
-                    if (self.peek().kind == .identifier and std.mem.eql(u8, self.peek().lexeme, "union")) {
+                    if (self.peek().kind == .keyword_union) {
                         const te = try self.parsePrimaryType();
                         const te_ptr = try self.allocType(te);
                         value = try self.makeExpr(loc, .{ .type_expr = te_ptr });
@@ -1109,6 +1288,9 @@ pub const Parser = struct {
         const cond = try self.parseExpr();
         self.nesting -= 1;
         _ = try self.expect(.r_paren, "expected ')' after if condition");
+        if (self.peek().kind != .l_brace) {
+            return self.fail(locOf(self.peek()), "expected block after if condition");
+        }
         const then_block = try self.parseBlock();
         var else_branch: ?ast.ElseBranch = null;
         if (self.peek().kind == .keyword_else) {
@@ -1321,6 +1503,16 @@ pub const Parser = struct {
                     _ = self.nextToken();
                     const tag_tok = try self.expect(.identifier, "expected tag name after '.' in switch pattern");
                     pattern = .{ .tag = tag_tok.lexeme };
+                },
+                .identifier => {
+                    _ = self.nextToken();
+                    _ = try self.expect(.dot, "expected '.' after type name in switch pattern");
+                    var last_tok = try self.expect(.identifier, "expected tag name after '.' in switch pattern");
+                    while (self.peek().kind == .dot) {
+                        _ = self.nextToken();
+                        last_tok = try self.expect(.identifier, "expected tag name after '.' in switch pattern");
+                    }
+                    pattern = .{ .tag = last_tok.lexeme };
                 },
                 .int_literal => {
                     _ = self.nextToken();
@@ -1565,10 +1757,7 @@ pub const Parser = struct {
                 self.pos -= 1;
                 return self.parseSwitch();
             },
-            .keyword_if => {
-                self.pos -= 1;
-                return self.parseIfExpr();
-            },
+            .keyword_if => return self.fail(loc, "if is a statement and cannot be used as an expression"),
             .keyword_fn => {
                 self.pos -= 1;
                 return self.parseFuncLit();
@@ -1624,23 +1813,6 @@ pub const Parser = struct {
             .params = try params.toOwnedSlice(self.allocator),
             .return_type = ret_ty,
             .body = body,
-        } });
-    }
-
-    fn parseIfExpr(self: *Parser) error{ Syntax, OutOfMemory }!*ast.Expr {
-        const if_tok = try self.expect(.keyword_if, "expected 'if'");
-        _ = try self.expect(.l_paren, "expected '(' after 'if'");
-        self.nesting += 1;
-        const cond = try self.parseExpr();
-        self.nesting -= 1;
-        _ = try self.expect(.r_paren, "expected ')' after if condition");
-        const then_expr = try self.parseExpr();
-        _ = try self.expect(.keyword_else, "expected 'else' in if expression");
-        const else_expr = try self.parseExpr();
-        return self.makeExpr(locOf(if_tok), .{ .if_expr = .{
-            .cond = cond,
-            .then_expr = then_expr,
-            .else_expr = else_expr,
         } });
     }
 };
@@ -1790,7 +1962,7 @@ test "parse interface declaration and static method calls" {
     try std.testing.expectEqualStrings("Reader", mc.receiver.kind.ident);
 }
 
-test "parse generic function where constraint and if expression" {
+test "parse generic function where constraint and if statement" {
     const allocator = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
@@ -1798,7 +1970,10 @@ test "parse generic function where constraint and if expression" {
 
     const src =
         \\fn max(comptime T: type where T: Ordered, a: T, b: T) T {
-        \\    return if (a.gt(b)) a else b
+        \\    if (a.gt(b)) {
+        \\        return a
+        \\    }
+        \\    return b
         \\}
         \\fn main() struct {} {
         \\}
@@ -1813,11 +1988,23 @@ test "parse generic function where constraint and if expression" {
     try std.testing.expectEqualStrings("Ordered", max_fn.params[0].constraint.?);
     try std.testing.expect(max_fn.params[0].ty == .type_kw);
     try std.testing.expectEqualStrings("T", max_fn.return_type.named.name);
-    const ret = max_fn.body.stmts[0].kind.return_stmt.?;
-    const ie = ret.kind.if_expr;
-    try std.testing.expectEqualStrings("a", ie.then_expr.kind.ident);
-    try std.testing.expectEqualStrings("b", ie.else_expr.kind.ident);
-    try std.testing.expectEqualStrings("gt", ie.cond.kind.method_call.name);
+    const ifs = max_fn.body.stmts[0].kind.if_stmt;
+    try std.testing.expectEqualStrings("gt", ifs.cond.kind.method_call.name);
+    const then_ret = ifs.then_block.stmts[0].kind.return_stmt.?;
+    try std.testing.expectEqualStrings("a", then_ret.kind.ident);
+    const final_ret = max_fn.body.stmts[1].kind.return_stmt.?;
+    try std.testing.expectEqualStrings("b", final_ret.kind.ident);
+
+    const bad =
+        \\fn f() i32 {
+        \\    const x: i32 = if (true) 1 else 2
+        \\    return x
+        \\}
+        \\
+    ;
+    var bp = Parser.init(a, bad);
+    try std.testing.expectError(error.Syntax, bp.parse());
+    try std.testing.expectEqualStrings("if is a statement and cannot be used as an expression", bp.diagnostic.?.message);
 }
 
 test "parse import statements and dotted types" {

@@ -9,12 +9,48 @@ pub const UnionVariant = struct {
     name: []const u8,
     ty: ?*TypeExpr,
     loc: Loc,
+    tag_value: ?[]const u8 = null,
+};
+
+pub const EnumFieldDecl = struct {
+    name: []const u8,
+    value: ?[]const u8 = null,
+    loc: Loc,
+};
+
+pub const EnumDecl = struct {
+    name: []const u8,
+    backing: ?[]const u8 = null,
+    fields: []const EnumFieldDecl,
+    loc: Loc,
+    is_pub: bool = false,
+    file_id: u32 = 0,
+};
+
+pub const UnionFieldDecl = struct {
+    name: []const u8,
+    ty: ?TypeExpr = null,
+    tag_value: ?[]const u8 = null,
+    loc: Loc,
+    is_pub: bool = false,
+};
+
+pub const UnionDecl = struct {
+    name: []const u8,
+    is_tagged: bool = false,
+    backing: ?[]const u8 = null,
+    fields: []const UnionFieldDecl,
+    loc: Loc,
+    is_pub: bool = false,
+    file_id: u32 = 0,
 };
 
 pub const TypeExpr = union(enum) {
     named: struct { name: []const u8, loc: Loc },
     type_kw: struct { loc: Loc },
-    union_enum: struct { variants: []const UnionVariant, loc: Loc },
+    union_enum: struct { variants: []const UnionVariant, backing: ?[]const u8 = null, loc: Loc },
+    inline_enum: struct { backing: ?[]const u8 = null, fields: []const EnumFieldDecl, loc: Loc },
+    inline_union: struct { is_tagged: bool, backing: ?[]const u8 = null, fields: []const UnionFieldDecl, loc: Loc },
     slice: struct { elem: *TypeExpr, is_const: bool, loc: Loc },
     array: struct { len_expr: *Expr, elem: *TypeExpr, loc: Loc },
     pointer: struct { elem: *TypeExpr, is_const: bool, loc: Loc },
@@ -105,7 +141,6 @@ pub const Expr = struct {
         index: struct { base: *Expr, index: *Expr },
         range: struct { start: ?*Expr, end: ?*Expr },
         switch_expr: struct { scrutinee: *Expr, prongs: []const Prong },
-        if_expr: struct { cond: *Expr, then_expr: *Expr, else_expr: *Expr },
         func_lit: struct { params: []const Param, return_type: TypeExpr, body: *Block },
         tuple_lit: struct { elems: []const *Expr },
         comptime_expr: *Expr,
@@ -216,6 +251,8 @@ pub const ImportDecl = struct {
 
 pub const Program = struct {
     structs: []const StructDecl = &.{},
+    enums: []const EnumDecl = &.{},
+    unions: []const UnionDecl = &.{},
     error_sets: []const ErrorSetDecl = &.{},
     interfaces: []const InterfaceDecl = &.{},
     funcs: []const Func = &.{},
@@ -253,9 +290,19 @@ pub fn cloneTypeExpr(a: std.mem.Allocator, te: TypeExpr, subst: *const TypeSubst
                     nt.* = try cloneTypeExpr(a, vt.*, subst);
                     nty = nt;
                 }
-                variants[i] = .{ .name = v.name, .ty = nty, .loc = v.loc };
+                variants[i] = .{ .name = v.name, .ty = nty, .loc = v.loc, .tag_value = v.tag_value };
             }
-            break :blk .{ .union_enum = .{ .variants = variants, .loc = u.loc } };
+            break :blk .{ .union_enum = .{ .variants = variants, .backing = u.backing, .loc = u.loc } };
+        },
+        .inline_enum => |e| .{ .inline_enum = .{ .backing = e.backing, .fields = e.fields, .loc = e.loc } },
+        .inline_union => |u| blk: {
+            const fields = try a.alloc(UnionFieldDecl, u.fields.len);
+            for (u.fields, 0..) |f, i| {
+                var nty: ?TypeExpr = null;
+                if (f.ty) |ft| nty = try cloneTypeExpr(a, ft, subst);
+                fields[i] = .{ .name = f.name, .ty = nty, .tag_value = f.tag_value, .loc = f.loc, .is_pub = f.is_pub };
+            }
+            break :blk .{ .inline_union = .{ .is_tagged = u.is_tagged, .backing = u.backing, .fields = fields, .loc = u.loc } };
         },
         .slice => |s| blk: {
             const elem = try a.create(TypeExpr);
@@ -419,11 +466,6 @@ pub fn cloneExpr(a: std.mem.Allocator, expr: *const Expr, subst: *const TypeSubs
                 .prongs = prongs,
             } };
         },
-        .if_expr => |ie| .{ .if_expr = .{
-            .cond = try cloneExpr(a, ie.cond, subst),
-            .then_expr = try cloneExpr(a, ie.then_expr, subst),
-            .else_expr = try cloneExpr(a, ie.else_expr, subst),
-        } },
         .func_lit => |fl| blk: {
             const params = try a.alloc(Param, fl.params.len);
             for (fl.params, 0..) |p, i| {

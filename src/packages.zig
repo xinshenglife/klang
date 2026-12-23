@@ -16,7 +16,7 @@ pub const ModuleSpec = struct {
     aliases: []const mod.Alias = &.{},
 };
 
-const DeclKind = enum { struct_decl, error_set, interface, function };
+const DeclKind = enum { struct_decl, enum_decl, union_decl, error_set, interface, function };
 
 const DeclInfo = struct {
     name: []const u8,
@@ -296,6 +296,36 @@ pub fn prepare(
             try pkg.decls.put(arena, orig, info);
             try pkg.file_decls.put(arena, try declKey(arena, stem, orig), info);
         }
+        const enums = @constCast(program.enums);
+        for (enums) |*ed| {
+            const orig = ed.name;
+            const mangled = try mangledName(arena, pkg.id, orig);
+            ed.name = mangled;
+            const info: DeclInfo = .{
+                .name = orig,
+                .mangled = mangled,
+                .kind = .enum_decl,
+                .file_id = @intCast(i),
+                .is_pub = ed.is_pub,
+            };
+            try pkg.decls.put(arena, orig, info);
+            try pkg.file_decls.put(arena, try declKey(arena, stem, orig), info);
+        }
+        const unions = @constCast(program.unions);
+        for (unions) |*ud| {
+            const orig = ud.name;
+            const mangled = try mangledName(arena, pkg.id, orig);
+            ud.name = mangled;
+            const info: DeclInfo = .{
+                .name = orig,
+                .mangled = mangled,
+                .kind = .union_decl,
+                .file_id = @intCast(i),
+                .is_pub = ud.is_pub,
+            };
+            try pkg.decls.put(arena, orig, info);
+            try pkg.file_decls.put(arena, try declKey(arena, stem, orig), info);
+        }
         const error_sets = @constCast(program.error_sets);
         for (error_sets) |*es| {
             const orig = es.name;
@@ -411,17 +441,23 @@ pub fn prepare(
     }
 
     var structs: std.ArrayList(ast.StructDecl) = .empty;
+    var enums: std.ArrayList(ast.EnumDecl) = .empty;
+    var unions: std.ArrayList(ast.UnionDecl) = .empty;
     var error_sets: std.ArrayList(ast.ErrorSetDecl) = .empty;
     var interfaces: std.ArrayList(ast.InterfaceDecl) = .empty;
     var funcs: std.ArrayList(ast.Func) = .empty;
     for (programs) |program| {
         try structs.appendSlice(arena, program.structs);
+        try enums.appendSlice(arena, program.enums);
+        try unions.appendSlice(arena, program.unions);
         try error_sets.appendSlice(arena, program.error_sets);
         try interfaces.appendSlice(arena, program.interfaces);
         try funcs.appendSlice(arena, program.funcs);
     }
     return .{
         .structs = try structs.toOwnedSlice(arena),
+        .enums = try enums.toOwnedSlice(arena),
+        .unions = try unions.toOwnedSlice(arena),
         .error_sets = try error_sets.toOwnedSlice(arena),
         .interfaces = try interfaces.toOwnedSlice(arena),
         .funcs = try funcs.toOwnedSlice(arena),
@@ -609,6 +645,13 @@ const Rewriter = struct {
                 try self.rewriteType(&fd.ty);
             }
         }
+        const unions = @constCast(program.unions);
+        for (unions) |*ud| {
+            const fields = @constCast(ud.fields);
+            for (fields) |*fd| {
+                if (fd.ty) |*ft| try self.rewriteType(ft);
+            }
+        }
         const interfaces = @constCast(program.interfaces);
         for (interfaces) |*id| {
             const methods = @constCast(id.methods);
@@ -653,6 +696,13 @@ const Rewriter = struct {
             .union_enum => |*u| {
                 for (u.variants) |*v| {
                     if (v.ty) |vt| try self.rewriteType(@constCast(vt));
+                }
+            },
+            .inline_enum => {},
+            .inline_union => |*u| {
+                const fields = @constCast(u.fields);
+                for (fields) |*f| {
+                    if (f.ty) |*ft| try self.rewriteType(ft);
                 }
             },
             .empty_struct => {},
@@ -807,12 +857,22 @@ const Rewriter = struct {
                 const f = &expr.kind.field;
                 if (try self.pathSegments(expr)) |segs| {
                     if (segs.len >= 2 and !self.scopes.isLocal(segs[0]) and self.imports().aliases.contains(segs[0])) {
-                        const d = self.lookupQualified(segs) orelse {
-                            return self.fail(expr.loc, "unknown declaration '{s}'", .{try self.joinSegs(segs)});
-                        };
-                        try self.checkQualifiedVisible(d, expr.loc, if (d.kind == .function) "function" else "type");
-                        expr.kind = .{ .ident = d.mangled };
-                        return;
+                        if (self.lookupQualified(segs)) |d| {
+                            try self.checkQualifiedVisible(d, expr.loc, if (d.kind == .function) "function" else "type");
+                            expr.kind = .{ .ident = d.mangled };
+                            return;
+                        }
+                        if (segs.len >= 3) {
+                            const d = self.lookupQualified(segs[0 .. segs.len - 1]) orelse {
+                                return self.fail(expr.loc, "unknown declaration '{s}'", .{try self.joinSegs(segs)});
+                            };
+                            try self.checkQualifiedVisible(d, expr.loc, "type");
+                            const base_expr = try self.arena.create(ast.Expr);
+                            base_expr.* = .{ .loc = expr.loc, .kind = .{ .ident = d.mangled } };
+                            expr.kind = .{ .field = .{ .base = base_expr, .name = segs[segs.len - 1] } };
+                            return;
+                        }
+                        return self.fail(expr.loc, "unknown declaration '{s}'", .{try self.joinSegs(segs)});
                     }
                 }
                 try self.rewriteExpr(@constCast(f.base));
@@ -837,12 +897,6 @@ const Rewriter = struct {
                     try self.rewriteProngBody(&prong.body);
                     self.scopes.pop();
                 }
-            },
-            .if_expr => {
-                const ie = &expr.kind.if_expr;
-                try self.rewriteExpr(@constCast(ie.cond));
-                try self.rewriteExpr(@constCast(ie.then_expr));
-                try self.rewriteExpr(@constCast(ie.else_expr));
             },
             .func_lit => {
                 const fl = &expr.kind.func_lit;
@@ -905,7 +959,7 @@ const Rewriter = struct {
                 return;
             }
             if (pkg.decls.get(rest[0])) |d| {
-                if (d.kind == .struct_decl or d.kind == .interface) {
+                if (d.kind == .struct_decl or d.kind == .enum_decl or d.kind == .union_decl or d.kind == .interface) {
                     try self.checkQualifiedVisible(d, expr.loc, "type");
                     expr.kind.method_call.receiver.kind = .{ .ident = d.mangled };
                     for (args) |arg| try self.rewriteExpr(@constCast(arg));
@@ -917,9 +971,21 @@ const Rewriter = struct {
         if (rest.len == 2) {
             const key = try declKey(self.arena, rest[0], rest[1]);
             if (pkg.file_decls.get(key)) |d| {
-                if (d.kind == .struct_decl or d.kind == .interface) {
+                if (d.kind == .struct_decl or d.kind == .enum_decl or d.kind == .union_decl or d.kind == .interface) {
                     try self.checkQualifiedVisible(d, expr.loc, "type");
                     expr.kind.method_call.receiver.kind = .{ .ident = d.mangled };
+                    for (args) |arg| try self.rewriteExpr(@constCast(arg));
+                    return;
+                }
+            }
+            if (pkg.decls.get(rest[0])) |d| {
+                if (d.kind == .struct_decl or d.kind == .enum_decl or d.kind == .union_decl or d.kind == .interface) {
+                    try self.checkQualifiedVisible(d, expr.loc, "type");
+                    const base_expr = try self.arena.create(ast.Expr);
+                    base_expr.* = .{ .loc = expr.loc, .kind = .{ .ident = d.mangled } };
+                    const recv_expr = try self.arena.create(ast.Expr);
+                    recv_expr.* = .{ .loc = expr.loc, .kind = .{ .field = .{ .base = base_expr, .name = rest[1] } } };
+                    expr.kind.method_call.receiver = recv_expr;
                     for (args) |arg| try self.rewriteExpr(@constCast(arg));
                     return;
                 }

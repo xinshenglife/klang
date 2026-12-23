@@ -444,20 +444,22 @@ test "format interface declaration and conversions idempotent" {
     }
 }
 
-test "format generic function where constraint and if expression idempotent" {
+test "format generic function where constraint and if statement idempotent" {
     const allocator = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const a = arena.allocator();
 
-    const source = "fn max(comptime T:type where T:Ordered,a:T,b:T)T{return if(a.gt(b))a else b}";
+    const source = "fn max(comptime T:type where T:Ordered,a:T,b:T)T{if(a.gt(b)){return a} return b}";
     const first = try format(a, source);
     const text = switch (first) {
         .formatted => |out| out,
         .diagnostic => return error.TestUnexpectedResult,
     };
     try std.testing.expect(std.mem.indexOf(u8, text, "fn max(comptime T: type where T: Ordered, a: T, b: T) T {") != null);
-    try std.testing.expect(std.mem.indexOf(u8, text, "return if (a.gt(b)) a else b") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "if (a.gt(b)) {") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "return a") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "return b") != null);
     const second = try format(a, text);
     switch (second) {
         .formatted => |out| try std.testing.expectEqualStrings(text, out),

@@ -24,6 +24,8 @@ pub const TokenKind = enum {
     keyword_pub,
     keyword_import,
     keyword_extern,
+    keyword_enum,
+    keyword_union,
     identifier,
     int_literal,
     float_literal,
@@ -110,6 +112,8 @@ fn keywordKind(lexeme: []const u8) ?TokenKind {
         .{ "pub", TokenKind.keyword_pub },
         .{ "extern", TokenKind.keyword_extern },
         .{ "import", TokenKind.keyword_import },
+        .{ "enum", TokenKind.keyword_enum },
+        .{ "union", TokenKind.keyword_union },
     };
     inline for (table) |entry| {
         if (std.mem.eql(u8, lexeme, entry[0])) return entry[1];

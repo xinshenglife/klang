@@ -43,7 +43,7 @@
 | 字符串与字面量 | 字符串字面量类型为 `[]const u8`；无期望类型整数字面量默认 `i64`，浮点默认 `f64` | 与已冻结实现约定一致 |
 | 位运算与移位 | 支持位运算 `& | ^ ~`、移位 `<< >>` 及复合赋值 `&= |= ^= <<= >>=`；当前实现缺失，标记为 `实现中` | 见 R-EXPR-002 |
 | `if` 形态 | `if` 只能作语句，禁止作表达式；需要值时先在分支里赋值或改用 `switch` 表达式 | 减少表达式类型合并与求值顺序歧义，见 R-CTRL-004 |
-| `enum` / `union` / `union(enum)` | 参照 Zig 语义新增枚举值、无标签联合与带标签联合；当前实现未支持，标记为 `实现中` | 见 R-TYPE-009～R-TYPE-011 |
+| `enum` / `union` / `union(enum)` | 参照 Zig 语义新增枚举值、无标签联合与带标签联合；已实现并通过 e2e 验收 | 见 R-TYPE-009～R-TYPE-011 |
 
 ### 0.3 术语
 
@@ -77,10 +77,10 @@
   - `unexpected character '<c>'`：出现词法字符集外字符。
   - `unexpected token`：保留字出现在需要标识符的位置。
 - **验收**：
-  - 正向：`e2e: lex keywords and identifiers`（待新增）。
-  - 负向：`lex rejects invalid character`（待新增）。
-- **实现**：`src/lexer.zig`（当前尚未把 `enum`/`union` 设为保留字）
-- **状态**：实现中
+  - 正向：`e2e: lex keywords and identifiers`。
+  - 负向：`e2e: lex rejects invalid character`。
+- **实现**：`src/lexer.zig`
+- **状态**：冻结
 
 ### R-LEX-002 注释
 
@@ -563,10 +563,10 @@
   - `if is a statement and cannot be used as an expression`：把 `if` 放进表达式位置。
   - `expected block after if condition`：条件后缺失 `{ ... }` 分支体。
 - **验收**：
-  - 正向：`e2e: if else and else if statements`（待新增）。
-  - 负向：`e2e: reject if expression in value position`（待新增）。
-- **实现**：`src/parser.zig`、`src/sema.zig`、`src/codegen.zig`（当前实现仍允许 `if` 作表达式，需按本规则限制并同步修改调用点）
-- **状态**：实现中
+  - 正向：`e2e: if else and else if statements`。
+  - 负向：`e2e: reject if expression in value position`。
+- **实现**：`src/parser.zig`、`src/sema.zig`、`src/codegen.zig`
+- **状态**：冻结
 
 ### R-CTRL-001 `while`、`break` 与 `continue`
 
@@ -607,10 +607,10 @@
   - `for index binding '<name>' requires an explicit type`：索引绑定缺类型或写 `_`。
   - `range bounds must have the same integer type`：范围两端类型不同或非整数。
 - **验收**：
-  - 正向：`e2e: for over array slice string and integer range`（待新增）。
-  - 负向：`e2e: reject for over custom type interface and std.iter iterator`（待新增）。
-- **实现**：`src/parser.zig`、`src/sema.zig`、`src/codegen.zig`（当前实现仍允许自定义 `iterate`/`next` 源并对组合子结果做 `for` 展开，需移除）
-- **状态**：实现中
+  - 正向：`e2e: for over array slice string and integer range`。
+  - 负向：`e2e: reject for over custom type interface and std.iter iterator`。
+- **实现**：`src/parser.zig`、`src/sema.zig`、`src/codegen.zig`
+- **状态**：冻结
 
 ### R-CTRL-003 `defer`
 
@@ -654,8 +654,8 @@
 - **验收**：
   - 正向：`e2e: switch payload capture uses as binding`、`e2e: switch integer ranges and tag captures`（待新增）。
   - 负向：`e2e: switch payload capture uses as binding`（旧 `=> |name|` 报错）、`sema rejects non-exhaustive switch`（待新增）。
-- **实现**：`src/parser.zig`、`src/sema.zig`、`src/codegen.zig`（当前未支持 `enum`/`union(enum)` 分支与穷尽检查）
-- **状态**：实现中
+- **实现**：`src/parser.zig`、`src/sema.zig`、`src/codegen.zig`
+- **状态**：冻结
 
 ### R-TYPE-009 `enum` 枚举
 
@@ -680,10 +680,10 @@
   - `cannot compare enum '<A>' with '<B>'`：不同枚举类型或枚举与整数比较。
   - `non-exhaustive switch`：`switch` 未覆盖所有枚举字段且无 `else`。
 - **验收**：
-  - 正向：`e2e: run enum declaration switch and conversions`（待新增）。
-  - 负向：`e2e: reject duplicate or out of range enum values`（待新增）。
-- **实现**：`src/lexer.zig`、`src/parser.zig`、`src/sema.zig`、`src/codegen.zig`（当前未实现 `enum` 类型，需补齐）
-- **状态**：实现中
+  - 正向：`e2e: run enum declaration switch and conversions`。
+  - 负向：`e2e: reject duplicate or out of range enum values`。
+- **实现**：`src/lexer.zig`、`src/parser.zig`、`src/sema.zig`、`src/codegen.zig`
+- **状态**：冻结
 
 ### R-TYPE-010 `union` 无标签联合
 
@@ -707,10 +707,10 @@
   - `cannot switch on untagged union`：对无标签联合使用 `switch`。
   - `cannot compare untagged unions`：对无标签联合使用 `==`/`!=`。
 - **验收**：
-  - 正向：`e2e: run untagged union literal field access and layout`（待新增）。
-  - 负向：`e2e: reject invalid union literal and switch on untagged union`（待新增）。
-- **实现**：`src/lexer.zig`、`src/parser.zig`、`src/sema.zig`、`src/codegen.zig`（当前未实现 `union` 类型，需补齐）
-- **状态**：实现中
+  - 正向：`e2e: run untagged union literal field access and layout`。
+  - 负向：`e2e: reject invalid union literal and switch on untagged union`。
+- **实现**：`src/lexer.zig`、`src/parser.zig`、`src/sema.zig`、`src/codegen.zig`
+- **状态**：冻结
 
 ### R-TYPE-011 `union(enum)` 带标签联合
 
@@ -740,10 +740,10 @@
   - 运行期：`error: invalid union field access`（字段读取时标签不匹配，退出码 1）。
   - `recursive union '<U>' must be indirected through pointer or slice`：非法递归联合。
 - **验收**：
-  - 正向：`e2e: run tagged union construction switch field access and layout`（待新增）。
-  - 负向：`e2e: reject invalid tagged union literals captures and field access`（待新增）。
-- **实现**：`src/lexer.zig`、`src/parser.zig`、`src/sema.zig`、`src/codegen.zig`（当前未实现通用 `union(enum)` 类型，需补齐；`Result`/`Optional` 已有专用 lowering）
-- **状态**：实现中
+  - 正向：`e2e: run tagged union construction switch field access and layout`。
+  - 负向：`e2e: reject invalid tagged union literals captures and field access`。
+- **实现**：`src/lexer.zig`、`src/parser.zig`、`src/sema.zig`、`src/codegen.zig`（`Result`/`Optional` 保持专用 lowering）
+- **状态**：冻结
 
 ## 5. 错误与可选
 
@@ -1597,8 +1597,8 @@
 - **验收**：
   - 正向：`e2e: struct tuple and array layout offsets`（待新增）。
   - 负向：`e2e: C ABI structs extern function values and asm operands`（既有断言，覆盖布局检查）。
-- **实现**：`src/codegen.zig`、`src/llvm_c.zig`（当前未支持 `enum`/`union`/`union(enum)` 布局）
-- **状态**：实现中
+- **实现**：`src/codegen.zig`、`src/llvm_c.zig`
+- **状态**：冻结
 
 ### R-ABI-003 标记联合、接口与函数值布局
 
@@ -1864,11 +1864,9 @@
 | R-BUILD-002 | `build.klang` 当前使用 stdout 指令协议（`name`/`optimize`/`target`/`extra-exe`/`link-lib`） | 提供 `std.Build` 宿主模块并替换指令协议 |
 | R-CLI-001 | `klang mod download` 当前仅离线校验缓存 | 支持配置 `KLANG_REGISTRY` 时联网预下载 |
 | R-FMT-001 | `klang fmt` 未实现 100 列确定性折行 | 实现折行规则并补 100 列用例 |
-| R-CTRL-002 | `for` 当前支持自定义 `iterate`/`next` 源及 `std.iter` 组合子直接迭代 | 移除自定义源支持，仅保留数组/切片/字符串/整数范围，非内建源报 `is not a builtin iterable` |
 | R-STD-006 | `std.iter` 当前返回可被 `for` 展开的迭代器并支持自定义协议源 | 改为 `std.iter.Iterator(T)` + `while` 显式 `next()` 消费，新增 `toSlice(allocator, it)` 物化，禁止 `for` 直接迭代 |
 | R-EXPR-002 | 当前词法/解析/语义/代码生成不支持 `~`、`^`、`<<`、`>>`、`&=`、`|=`、`^=`、`<<=`、`>>=` 与位运算/移位语义 | 按 R-EXPR-002 补齐词法最长匹配、优先级、整数类型检查、LLVM 位运算/移位降级、移位量范围检查与验收用例 |
 | R-LEX-001 | 当前 `enum`/`union` 仍作为普通标识符而非保留字 | 词法器将 `enum`/`union` 识别为关键字并补充词法用例 |
-| R-CTRL-004 | 当前解析/语义/代码生成仍允许 `if` 作表达式 | 限制 `if` 只能作语句，表达式位置报 `if is a statement and cannot be used as an expression`，同步修改所有调用点与测试 |
 | R-TYPE-009～R-TYPE-011 | 当前未实现 `enum`、`union`、`union(enum)` 类型 | 按规则补齐词法/语法/语义/ABI 降级/打印/switch 穷尽/诊断与验收用例 |
 
 ### 15.2 验收总清单

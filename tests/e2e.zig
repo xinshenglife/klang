@@ -1447,6 +1447,278 @@ test "e2e: run for loops over array slice string range" {
     );
 }
 
+test "e2e: for over array slice string and integer range" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    const arr: [3]i32 = .{ 4, 5, 6 }
+        \\    for arr as item: i32, idx: usize {
+        \\        std.io.println(item)
+        \\        std.io.println(idx)
+        \\    }
+        \\    var sl: []i32 = arr[0..]
+        \\    for sl as v: i32 {
+        \\        std.io.println(v)
+        \\    }
+        \\    const text: []const u8 = "hi"
+        \\    for text as b: u8, idx: usize {
+        \\        std.io.println(b)
+        \\        std.io.println(idx)
+        \\    }
+        \\    for "ab" as b: u8 {
+        \\        std.io.println(b)
+        \\    }
+        \\    for 2..5 as n: i32 {
+        \\        std.io.println(n)
+        \\    }
+        \\    for 0..3 as n: usize, idx: usize {
+        \\        std.io.println(n)
+        \\        std.io.println(idx)
+        \\    }
+        \\    return .{ .ok = .{} }
+        \\}
+        \\
+    ;
+    try expectRunOutput(arena, &tmp, src,
+        \\4
+        \\0
+        \\5
+        \\1
+        \\6
+        \\2
+        \\4
+        \\5
+        \\6
+        \\104
+        \\0
+        \\105
+        \\1
+        \\97
+        \\98
+        \\2
+        \\3
+        \\4
+        \\0
+        \\0
+        \\1
+        \\1
+        \\2
+        \\2
+        \\
+    );
+}
+
+test "e2e: reject for over custom type interface and std.iter iterator" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try expectBuildError(arena, &tmp,
+        \\const Counter = struct {
+        \\    limit: i32,
+        \\}
+        \\const CounterIter = struct {
+        \\    cur: i32,
+        \\    limit: i32,
+        \\}
+        \\fn (self: *Counter) iterate() CounterIter {
+        \\    return .{ .cur = 0, .limit = self.limit }
+        \\}
+        \\fn (self: *CounterIter) next() Optional(i32) {
+        \\    return .{ .none }
+        \\}
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    var c: Counter = .{ .limit = 3 }
+        \\    for c as item: i32 {
+        \\        std.io.println(item)
+        \\    }
+        \\    return .{ .ok = .{} }
+        \\}
+        \\
+    , "type 'Counter' is not a builtin iterable");
+
+    try expectBuildError(arena, &tmp,
+        \\interface Iterable(comptime Tag: type) {
+        \\    type Iter
+        \\    fn iterate(self: *const Self) Self.Iter
+        \\}
+        \\const RangeIter = struct {
+        \\    n: i32,
+        \\}
+        \\const Range = struct {
+        \\    n: i32,
+        \\}
+        \\fn (self: *const Range) iterate() RangeIter {
+        \\    return RangeIter{ .n = 0 }
+        \\}
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    var r: Range = Range{ .n = 0 }
+        \\    const it: Iterable(i32) = Iterable(i32).from(Range, &r)
+        \\    for it as item: i32 {
+        \\        std.io.println(item)
+        \\    }
+        \\    return .{ .ok = .{} }
+        \\}
+        \\
+    , "is not a builtin iterable");
+
+    try expectBuildError(arena, &tmp,
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    const nums: [3]i32 = .{ 1, 2, 3 }
+        \\    var it : std.iter.iterator = std.iter.filter(nums, fn(x: i32) bool { return x > 1 })
+        \\    for it as item: i32 {
+        \\        std.io.println(item)
+        \\    }
+        \\    return .{ .ok = .{} }
+        \\}
+        \\
+    , "is not a builtin iterable");
+
+    try expectBuildError(arena, &tmp,
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    const arr: [2]i32 = .{ 1, 2 }
+        \\    const p: *const [2]i32 = &arr
+        \\    for p as item: i32 {
+        \\        std.io.println(item)
+        \\    }
+        \\    return .{ .ok = .{} }
+        \\}
+        \\
+    , "is not a builtin iterable");
+}
+
+test "e2e: if else and else if statements" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\fn log(v: i32) struct {} {
+        \\    std.io.println(v)
+        \\}
+        \\fn classify(n: i32) struct {} {
+        \\    if (n < 0) {
+        \\        defer log(100)
+        \\        log(-1)
+        \\    } else if (n == 0) {
+        \\        log(0)
+        \\    } else {
+        \\        log(1)
+        \\    }
+        \\}
+        \\fn pick(n: i32) i32 {
+        \\    if (n > 0) {
+        \\        return 10
+        \\    }
+        \\    return 20
+        \\}
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    classify(-5)
+        \\    classify(0)
+        \\    classify(7)
+        \\    std.io.println(pick(3))
+        \\    std.io.println(pick(0))
+        \\    return .{ .ok = .{} }
+        \\}
+        \\
+    ;
+    try expectRunOutput(arena, &tmp, src, "-1\n100\n0\n1\n10\n20\n");
+}
+
+test "e2e: reject if expression in value position" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try expectBuildError(arena, &tmp,
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    const x: i32 = if (true) 1 else 2
+        \\    std.io.println(x)
+        \\    return .{ .ok = .{} }
+        \\}
+        \\
+    , "if is a statement and cannot be used as an expression");
+
+    try expectBuildError(arena, &tmp,
+        \\fn pick() i32 {
+        \\    return if (true) 1 else 2
+        \\}
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    std.io.println(pick())
+        \\    return .{ .ok = .{} }
+        \\}
+        \\
+    , "if is a statement and cannot be used as an expression");
+
+    try expectBuildError(arena, &tmp,
+        \\fn id(x: i32) i32 {
+        \\    return x
+        \\}
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    const y: i32 = id(if (true) 1 else 2)
+        \\    std.io.println(y)
+        \\    return .{ .ok = .{} }
+        \\}
+        \\
+    , "if is a statement and cannot be used as an expression");
+
+    try expectBuildError(arena, &tmp,
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    const y: i32 = 1 + if (true) 2 else 3
+        \\    std.io.println(y)
+        \\    return .{ .ok = .{} }
+        \\}
+        \\
+    , "if is a statement and cannot be used as an expression");
+
+    try expectBuildError(arena, &tmp,
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    const a: [2]i32 = .{ if (true) 1 else 2, 3 }
+        \\    std.io.println(a[0])
+        \\    return .{ .ok = .{} }
+        \\}
+        \\
+    , "if is a statement and cannot be used as an expression");
+
+    try expectBuildError(arena, &tmp,
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    var x: i32 = 0
+        \\    x = if (true) 1 else 2
+        \\    std.io.println(x)
+        \\    return .{ .ok = .{} }
+        \\}
+        \\
+    , "if is a statement and cannot be used as an expression");
+
+    try expectBuildError(arena, &tmp,
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    const x: i32 = if (true) { 1 } else { 2 }
+        \\    std.io.println(x)
+        \\    return .{ .ok = .{} }
+        \\}
+        \\
+    , "if is a statement and cannot be used as an expression");
+
+    try expectBuildError(arena, &tmp,
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    if (true) return .{ .ok = .{} }
+        \\    return .{ .ok = .{} }
+        \\}
+        \\
+    , "expected block after if condition");
+}
+
 test "e2e: run defer with switch return and loop break" {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
@@ -2152,7 +2424,7 @@ test "e2e: fmt milestone 4 interface and conversions idempotent and runnable" {
     try std.testing.expectEqualStrings("7\n9\n", try normalizeNewlines(arena, res.stdout));
 }
 
-test "e2e: run generic functions static dispatch and if expressions" {
+test "e2e: run generic functions static dispatch and if statements" {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -2173,7 +2445,10 @@ test "e2e: run generic functions static dispatch and if expressions" {
         \\    return self.x > other.x
         \\}
         \\fn max(comptime T: type where T: Ordered, a: T, b: T) T {
-        \\    return if (a.gt(b)) a else b
+        \\    if (a.gt(b)) {
+        \\        return a
+        \\    }
+        \\    return b
         \\}
         \\fn max3(comptime T: type where T: Ordered, a: T, b: T, c: T) T {
         \\    return max(T, max(T, a, b), c)
@@ -2203,7 +2478,7 @@ test "e2e: run generic functions static dispatch and if expressions" {
     try expectContains(ir, "@gt__");
 }
 
-test "e2e: build errors for milestone 5 generics and if expressions" {
+test "e2e: build errors for milestone 5 generics and if statements" {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -2218,7 +2493,10 @@ test "e2e: build errors for milestone 5 generics and if expressions" {
         \\    x: i32,
         \\}
         \\fn max(comptime T: type where T: Ordered, a: T, b: T) T {
-        \\    return if (a.gt(b)) a else b
+        \\    if (a.gt(b)) {
+        \\        return a
+        \\    }
+        \\    return b
         \\}
         \\fn main() Result(struct {}, ProcessError) {
         \\    const a: Plain = .{ .x = 1 }
@@ -2241,7 +2519,10 @@ test "e2e: build errors for milestone 5 generics and if expressions" {
 
     try expectBuildError(arena, &tmp,
         \\fn max(comptime T: type, a: T, b: T) T {
-        \\    return if (a > b) a else b
+        \\    if (a > b) {
+        \\        return a
+        \\    }
+        \\    return b
         \\}
         \\fn main() Result(struct {}, ProcessError) {
         \\    const x: i32 = max(i32, 1)
@@ -2256,7 +2537,7 @@ test "e2e: build errors for milestone 5 generics and if expressions" {
         \\    return .{ .ok = .{} }
         \\}
         \\
-    , "expected type 'i32', found '[]const u8'");
+    , "if is a statement and cannot be used as an expression");
 
     try expectBuildError(arena, &tmp,
         \\fn main(comptime T: type) struct {} {
@@ -2265,7 +2546,7 @@ test "e2e: build errors for milestone 5 generics and if expressions" {
     , "main cannot be generic");
 }
 
-test "e2e: fmt milestone 5 generics and if expression idempotent and runnable" {
+test "e2e: fmt milestone 5 generics and if statement idempotent and runnable" {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -2275,7 +2556,7 @@ test "e2e: fmt milestone 5 generics and if expression idempotent and runnable" {
     const src =
         \\interface Ordered{fn gt(self:Self,other:Self)bool}
         \\fn(self:i32)gt(other:i32)bool{return self>other}
-        \\fn max(comptime T:type where T:Ordered,a:T,b:T)T{return if(a.gt(b))a else b}
+        \\fn max(comptime T:type where T:Ordered,a:T,b:T)T{if(a.gt(b)){return a} return b}
         \\fn main()Result(struct {}, ProcessError) {
         \\std.io.println(max(i32,3,7))
         \\std.io.println(max(i32,9,2))
@@ -2343,7 +2624,10 @@ test "e2e: run multi-file module with pub visibility" {
         \\    return self > other
         \\}
         \\pub fn max(comptime T: type where T: Ordered, a: T, b: T) T {
-        \\    return if (a.gt(b)) a else b
+        \\    if (a.gt(b)) {
+        \\        return a
+        \\    }
+        \\    return b
         \\}
         \\
     ;
@@ -2477,7 +2761,7 @@ test "e2e: test command includes module pub declarations" {
     try std.testing.expectEqualStrings("ok util_test.klang\n", try normalizeNewlines(arena, res.stdout));
 }
 
-test "e2e: run custom iterator protocol" {
+test "e2e: run custom iterator methods with while and reject for" {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -2505,27 +2789,65 @@ test "e2e: run custom iterator protocol" {
         \\}
         \\fn main() Result(struct {}, ProcessError) {
         \\    var c: Counter = .{ .limit = 3 }
-        \\    for c as item: i32, idx: usize {
-        \\        std.io.println(item)
-        \\        std.io.println(idx)
+        \\    var it: CounterIter = c.iterate()
+        \\    var idx: usize = 0
+        \\    while (true) {
+        \\        switch (it.next()) {
+        \\            .some as item => {
+        \\                std.io.println(item)
+        \\                std.io.println(idx)
+        \\                idx += 1
+        \\            },
+        \\            .none => { break },
+        \\        }
         \\    }
-        \\    for c as item: i32 {
-        \\        if (item == 1) {
-        \\            continue
+        \\    var it2: CounterIter = c.iterate()
+        \\    while (true) {
+        \\        switch (it2.next()) {
+        \\            .some as item => {
+        \\                if (item == 1) {
+        \\                    continue
+        \\                }
+        \\                if (item == 2) {
+        \\                    break
+        \\                }
+        \\                std.io.println(item)
+        \\            },
+        \\            .none => { break },
         \\        }
-        \\        if (item == 2) {
-        \\            break
-        \\        }
-        \\        std.io.println(item)
         \\    }
         \\    return .{ .ok = .{} }
         \\}
         \\
     ;
     try expectRunOutput(arena, &tmp, src, "0\n0\n1\n1\n2\n2\n0\n");
+
+    try expectBuildError(arena, &tmp,
+        \\const Counter = struct {
+        \\    limit: i32,
+        \\}
+        \\const CounterIter = struct {
+        \\    cur: i32,
+        \\    limit: i32,
+        \\}
+        \\fn (self: *Counter) iterate() CounterIter {
+        \\    return .{ .cur = 0, .limit = self.limit }
+        \\}
+        \\fn (self: *CounterIter) next() Optional(i32) {
+        \\    return .{ .none }
+        \\}
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    var c: Counter = .{ .limit = 3 }
+        \\    for c as item: i32 {
+        \\        std.io.println(item)
+        \\    }
+        \\    return .{ .ok = .{} }
+        \\}
+        \\
+    , "type 'Counter' is not a builtin iterable");
 }
 
-test "e2e: build errors for custom iterator protocol" {
+test "e2e: build errors for for over custom iterator types" {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -2543,7 +2865,7 @@ test "e2e: build errors for custom iterator protocol" {
         \\    return .{ .ok = .{} }
         \\}
         \\
-    , "type 'X' is not iterable: missing method 'iterate'");
+    , "type 'X' is not a builtin iterable");
 
     try expectBuildError(arena, &tmp,
         \\const X = struct {
@@ -2562,7 +2884,7 @@ test "e2e: build errors for custom iterator protocol" {
         \\    return .{ .ok = .{} }
         \\}
         \\
-    , "iterator type 'I' is missing method 'next'");
+    , "type 'X' is not a builtin iterable");
 
     try expectBuildError(arena, &tmp,
         \\const X = struct {
@@ -2584,7 +2906,7 @@ test "e2e: build errors for custom iterator protocol" {
         \\    return .{ .ok = .{} }
         \\}
         \\
-    , "iterator method 'next' must return Optional(T), found 'i32' on type 'I'");
+    , "type 'X' is not a builtin iterable");
 
     try expectBuildError(arena, &tmp,
         \\const X = struct {
@@ -2606,7 +2928,7 @@ test "e2e: build errors for custom iterator protocol" {
         \\    return .{ .ok = .{} }
         \\}
         \\
-    , "for binding type 'u8' does not match element type 'i32'");
+    , "type 'X' is not a builtin iterable");
 }
 
 test "e2e: run subpackage imports and pub declarations" {
@@ -2655,7 +2977,10 @@ test "e2e: run subpackage imports and pub declarations" {
         \\    return self > other
         \\}
         \\pub fn max(comptime T: type where T: Ordered, a: T, b: T) T {
-        \\    return if (a.gt(b)) a else b
+        \\    if (a.gt(b)) {
+        \\        return a
+        \\    }
+        \\    return b
         \\}
         \\
     ;
@@ -4729,22 +5054,38 @@ test "e2e: run std.iter zip enumerate and filter" {
         \\fn main() Result(struct {}, ProcessError) {
         \\    const a: [3]i32 = .{ 1, 2, 3 }
         \\    const b: [2]i32 = .{ 10, 20 }
-        \\    const zipped : std.iter.iterator = std.iter.zip(a, b)
-        \\    for zipped as pair: (i32, i32) {
-        \\        std.io.println(pair.0 + pair.1)
+        \\    var zipped : std.iter.iterator = std.iter.zip(a, b)
+        \\    while (true) {
+        \\        switch (zipped.next()) {
+        \\            .some as pair => std.io.println(pair.0 + pair.1),
+        \\            .none => { break },
+        \\        }
         \\    }
         \\    const names: [2][]const u8 = .{ "alpha", "beta" }
-        \\    for std.iter.enumerate(names) as pair: (usize, []const u8) {
-        \\        std.io.println(pair.0)
-        \\        std.io.println(pair.1)
+        \\    var names_it : std.iter.iterator = std.iter.enumerate(names)
+        \\    while (true) {
+        \\        switch (names_it.next()) {
+        \\            .some as pair => {
+        \\                std.io.println(pair.0)
+        \\                std.io.println(pair.1)
+        \\            },
+        \\            .none => { break },
+        \\        }
         \\    }
         \\    const nums: [4]i32 = .{ 1, 2, 3, 4 }
-        \\    const evens : std.iter.iterator = std.iter.filter(nums, fn(x: i32) bool { return x % 2 == 0 })
-        \\    for evens as v: i32 {
-        \\        std.io.println(v)
+        \\    var evens : std.iter.iterator = std.iter.filter(nums, fn(x: i32) bool { return x % 2 == 0 })
+        \\    while (true) {
+        \\        switch (evens.next()) {
+        \\            .some as v => std.io.println(v),
+        \\            .none => { break },
+        \\        }
         \\    }
-        \\    for std.iter.filter(nums, fn(x: i32) bool { return x > 2 }) as v: i32 {
-        \\        std.io.println(v)
+        \\    var gt2 : std.iter.iterator = std.iter.filter(nums, fn(x: i32) bool { return x > 2 })
+        \\    while (true) {
+        \\        switch (gt2.next()) {
+        \\            .some as v => std.io.println(v),
+        \\            .none => { break },
+        \\        }
         \\    }
         \\    return .{ .ok = .{} }
         \\}
@@ -4799,27 +5140,55 @@ test "e2e: run std.iter with range and custom iterator sources" {
         \\fn main() Result(struct {}, ProcessError) {
         \\    const lo: i32 = 1
         \\    const hi: i32 = 5
-        \\    for std.iter.enumerate(lo..hi) as pair: (usize, i32) {
-        \\        std.io.println(pair)
+        \\    var p1 : std.iter.iterator = std.iter.enumerate(lo..hi)
+        \\    while (true) {
+        \\        switch (p1.next()) {
+        \\            .some as pair => std.io.println(pair),
+        \\            .none => { break },
+        \\        }
         \\    }
-        \\    for std.iter.zip(0..3, 10..20) as pair: (i64, i64) {
-        \\        std.io.println(pair)
+        \\    var p2 : std.iter.iterator = std.iter.zip(0..3, 10..20)
+        \\    while (true) {
+        \\        switch (p2.next()) {
+        \\            .some as pair => std.io.println(pair),
+        \\            .none => { break },
+        \\        }
         \\    }
-        \\    for std.iter.filter(0..6, isEven) as v: i64 {
-        \\        std.io.println(v)
+        \\    var p3 : std.iter.iterator = std.iter.filter(0..6, isEven)
+        \\    while (true) {
+        \\        switch (p3.next()) {
+        \\            .some as v => std.io.println(v),
+        \\            .none => { break },
+        \\        }
         \\    }
         \\    const c: Countdown = .{ .n = 4 }
-        \\    for std.iter.enumerate(c) as pair: (usize, i32) {
-        \\        std.io.println(pair)
+        \\    var p4 : std.iter.iterator = std.iter.enumerate(c)
+        \\    while (true) {
+        \\        switch (p4.next()) {
+        \\            .some as pair => std.io.println(pair),
+        \\            .none => { break },
+        \\        }
         \\    }
-        \\    for std.iter.filter(c, isOdd) as v: i32 {
-        \\        std.io.println(v)
+        \\    var p5 : std.iter.iterator = std.iter.filter(c, isOdd)
+        \\    while (true) {
+        \\        switch (p5.next()) {
+        \\            .some as v => std.io.println(v),
+        \\            .none => { break },
+        \\        }
         \\    }
-        \\    for std.iter.zip(c, 10..13) as pair: (i32, i64) {
-        \\        std.io.println(pair)
+        \\    var p6 : std.iter.iterator = std.iter.zip(c, 10..13)
+        \\    while (true) {
+        \\        switch (p6.next()) {
+        \\            .some as pair => std.io.println(pair),
+        \\            .none => { break },
+        \\        }
         \\    }
-        \\    for std.iter.enumerate(std.iter.filter(c, isOdd)) as pair: (usize, i32) {
-        \\        std.io.println(pair)
+        \\    var p7 : std.iter.iterator = std.iter.enumerate(std.iter.filter(c, isOdd))
+        \\    while (true) {
+        \\        switch (p7.next()) {
+        \\            .some as pair => std.io.println(pair),
+        \\            .none => { break },
+        \\        }
         \\    }
         \\    return .{ .ok = .{} }
         \\}
@@ -6697,8 +7066,14 @@ test "e2e: cross-target feature matrix" {
         \\    const v : Value = Value.from(i32, &x)
         \\    std.io.println(v.get())
         \\    var total: i64 = 0
-        \\    for std.iter.filter(0..5, isEven) as n: i64 {
-        \\        total += n
+        \\    var evens_it : std.iter.iterator = std.iter.filter(0..5, isEven)
+        \\    while (true) {
+        \\        switch (evens_it.next()) {
+        \\            .some as n => {
+        \\                total += n
+        \\            },
+        \\            .none => { break },
+        \\        }
         \\    }
         \\    std.io.println(total)
         \\    return .{ .ok = .{} }
@@ -8481,21 +8856,43 @@ test "e2e: std.iter map take and skip" {
         \\fn main() Result(struct {}, ProcessError) {
         \\    const arr: [5]i32 = .{ 1, 2, 3, 4, 5 }
         \\    var total: i32 = 0
-        \\    for std.iter.map(arr, double) as v: i32 {
-        \\        total += v
+        \\    var mapped : std.iter.iterator = std.iter.map(arr, double)
+        \\    while (true) {
+        \\        switch (mapped.next()) {
+        \\            .some as v => {
+        \\                total += v
+        \\            },
+        \\            .none => { break },
+        \\        }
         \\    }
         \\    std.io.println(total)
-        \\    for std.iter.take(arr, 3) as v: i32 {
-        \\        std.io.println(v)
+        \\    var taken : std.iter.iterator = std.iter.take(arr, 3)
+        \\    while (true) {
+        \\        switch (taken.next()) {
+        \\            .some as v => std.io.println(v),
+        \\            .none => { break },
+        \\        }
         \\    }
-        \\    for std.iter.skip(arr, 3) as v: i32 {
-        \\        std.io.println(v)
+        \\    var skipped : std.iter.iterator = std.iter.skip(arr, 3)
+        \\    while (true) {
+        \\        switch (skipped.next()) {
+        \\            .some as v => std.io.println(v),
+        \\            .none => { break },
+        \\        }
         \\    }
-        \\    for std.iter.map(std.iter.filter(arr, even), double) as v: i32 {
-        \\        std.io.println(v)
+        \\    var filtered_mapped : std.iter.iterator = std.iter.map(std.iter.filter(arr, even), double)
+        \\    while (true) {
+        \\        switch (filtered_mapped.next()) {
+        \\            .some as v => std.io.println(v),
+        \\            .none => { break },
+        \\        }
         \\    }
-        \\    for std.iter.take(std.iter.skip(arr, 1), 2) as v: i32 {
-        \\        std.io.println(v)
+        \\    var sliced : std.iter.iterator = std.iter.take(std.iter.skip(arr, 1), 2)
+        \\    while (true) {
+        \\        switch (sliced.next()) {
+        \\            .some as v => std.io.println(v),
+        \\            .none => { break },
+        \\        }
         \\    }
         \\    return .{ .ok = .{} }
         \\}
@@ -8734,7 +9131,7 @@ test "e2e: generic interface constraints and associated type dispatch" {
     try expectBuildError(arena, &tmp, assoc_mismatch, "associated type");
 }
 
-test "e2e: generic iterator protocol and tuple destructuring" {
+test "e2e: generic interface with associated type and tuple destructuring" {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -8766,10 +9163,14 @@ test "e2e: generic iterator protocol and tuple destructuring" {
         \\    return x + y
         \\}
         \\fn main() Result(struct {}, ProcessError) {
-        \\    const r : Range = Range{ .n = 0 }
+        \\    var r : Range = Range{ .n = 0 }
         \\    const it: Iterable(i32) = Iterable(i32).from(Range, &r)
-        \\    for it as x: i32 {
-        \\        std.io.println(x)
+        \\    var iter: RangeIter = r.iterate()
+        \\    while (true) {
+        \\        switch (iter.next()) {
+        \\            .some as x => std.io.println(x),
+        \\            .none => { break },
+        \\        }
         \\    }
         \\    var a: i32 = 0
         \\    var b: i32 = 0
@@ -8805,7 +9206,7 @@ test "e2e: generic iterator protocol and tuple destructuring" {
         \\}
         \\
     ;
-    try expectBuildError(arena, &tmp, missing_iterate, "missing method 'iterate'");
+    try expectBuildError(arena, &tmp, missing_iterate, "is not a builtin iterable");
 
     const missing_next =
         \\interface Iterable(comptime Iter: type) {
@@ -8830,7 +9231,7 @@ test "e2e: generic iterator protocol and tuple destructuring" {
         \\}
         \\
     ;
-    try expectBuildError(arena, &tmp, missing_next, "missing method 'next'");
+    try expectBuildError(arena, &tmp, missing_next, "is not a builtin iterable");
 
     const item_mismatch =
         \\interface Iterable(comptime Iter: type) {
@@ -8858,7 +9259,7 @@ test "e2e: generic iterator protocol and tuple destructuring" {
         \\}
         \\
     ;
-    try expectBuildError(arena, &tmp, item_mismatch, "does not match element type");
+    try expectBuildError(arena, &tmp, item_mismatch, "is not a builtin iterable");
 
     const tuple_count =
         \\fn main() Result(struct {}, ProcessError) {
@@ -11354,5 +11755,741 @@ test "tutorial document covers runoob-style klang chapters" {
     };
     for (snippets) |snippet| {
         try std.testing.expect(std.mem.indexOf(u8, tutorial, snippet) != null);
+    }
+}
+
+test "e2e: lex keywords and identifiers" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try expectRunOutput(arena, &tmp,
+            \\fn main() Result(struct {}, ProcessError) {
+            \\    const unify: i32 = 1
+            \\    const enumerate: i32 = 2
+            \\    const enum1: i32 = 3
+            \\    const union2: i32 = 4
+            \\    std.io.println(unify + enumerate + enum1 + union2)
+            \\    return .{ .ok = .{} }
+            \\}
+            \\
+        , "10\n");
+    }
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try expectBuildError(arena, &tmp,
+            \\fn main() Result(struct {}, ProcessError) {
+            \\    const enum: i32 = 1
+            \\    std.io.println(enum)
+            \\    return .{ .ok = .{} }
+            \\}
+            \\
+        , "expected variable name");
+    }
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try expectBuildError(arena, &tmp,
+            \\fn main() Result(struct {}, ProcessError) {
+            \\    const union: i32 = 1
+            \\    std.io.println(union)
+            \\    return .{ .ok = .{} }
+            \\}
+            \\
+        , "expected variable name");
+    }
+}
+
+test "e2e: lex rejects invalid character" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try expectBuildError(arena, &tmp,
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    const x: i32 = 1 # 2
+        \\    std.io.println(x)
+        \\    return .{ .ok = .{} }
+        \\}
+        \\
+    , "unexpected character");
+}
+
+test "e2e: run enum declaration switch and conversions" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\const Color = enum { red, green, blue }
+        \\const Small = enum(u8) { a = 1, b = 5, c = 9 }
+        \\fn (self: Color) code() u32 {
+        \\    return self.toInt()
+        \\}
+        \\fn Color.first() Color {
+        \\    return .red
+        \\}
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    const c: Color = Color.green
+        \\    const d: Color = .blue
+        \\    std.io.println(c)
+        \\    std.io.println(d)
+        \\    std.io.println(c == .green)
+        \\    std.io.println(c != d)
+        \\    std.io.println(c.toInt())
+        \\    std.io.println(Color.toInt(d))
+        \\    std.io.println(c.code())
+        \\    std.io.println(Color.first())
+        \\    std.io.println(Small.toInt(Small.c))
+        \\    switch (Color.fromInt(2)) {
+        \\        .ok as got => std.io.println(got),
+        \\        .err as e => std.io.println(e),
+        \\    }
+        \\    switch (Small.fromInt(5)) {
+        \\        .ok as got => std.io.println(got),
+        \\        .err as e => std.io.println(e),
+        \\    }
+        \\    switch (Small.fromInt(6)) {
+        \\        .ok as got => std.io.println(got),
+        \\        .err as e => std.io.println(e),
+        \\    }
+        \\    switch (c) {
+        \\        Color.red => std.io.println("R"),
+        \\        Color.green => std.io.println("G"),
+        \\        Color.blue => std.io.println("B"),
+        \\    }
+        \\    return .{ .ok = .{} }
+        \\}
+        \\
+    ;
+    try writeProject(&tmp, src);
+    const res = try runKlang(arena, tmp.dir, &.{"run"});
+    defer gpa.free(res.stdout);
+    defer gpa.free(res.stderr);
+    try expectExit(res, 0);
+    try std.testing.expectEqualStrings("", res.stderr);
+    try std.testing.expectEqualStrings(
+        "Color.green\nColor.blue\ntrue\ntrue\n1\n2\n1\nColor.red\n9\nColor.blue\nSmall.b\nOverflow\nG\n",
+        try normalizeNewlines(arena, res.stdout),
+    );
+}
+
+test "e2e: reject duplicate or out of range enum values" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const cases = [_]struct { src: []const u8, needle: []const u8 }{
+        .{
+            .src =
+            \\const E = enum { }
+            \\fn main() Result(struct {}, ProcessError) {
+            \\    return .{ .ok = .{} }
+            \\}
+            \\
+            ,
+            .needle = "enum must have at least one field",
+        },
+        .{
+            .src =
+            \\const E = enum(str) { a }
+            \\fn main() Result(struct {}, ProcessError) {
+            \\    return .{ .ok = .{} }
+            \\}
+            \\
+            ,
+            .needle = "enum backing type must be an integer type",
+        },
+        .{
+            .src =
+            \\const E = enum { a, a }
+            \\fn main() Result(struct {}, ProcessError) {
+            \\    return .{ .ok = .{} }
+            \\}
+            \\
+            ,
+            .needle = "duplicate enum field 'a'",
+        },
+        .{
+            .src =
+            \\const E = enum { a = 1, b = 1 }
+            \\fn main() Result(struct {}, ProcessError) {
+            \\    return .{ .ok = .{} }
+            \\}
+            \\
+            ,
+            .needle = "duplicate enum value 1 for field 'b'",
+        },
+        .{
+            .src =
+            \\const E = enum(u8) { a = 256 }
+            \\fn main() Result(struct {}, ProcessError) {
+            \\    return .{ .ok = .{} }
+            \\}
+            \\
+            ,
+            .needle = "enum value 256 is out of range for type 'u8'",
+        },
+        .{
+            .src =
+            \\const E = enum { a }
+            \\fn main() Result(struct {}, ProcessError) {
+            \\    const x: E = E.b
+            \\    std.io.println(x)
+            \\    return .{ .ok = .{} }
+            \\}
+            \\
+            ,
+            .needle = "enum 'E' has no field 'b'",
+        },
+        .{
+            .src =
+            \\const E = enum { a }
+            \\fn main() Result(struct {}, ProcessError) {
+            \\    const x: i32 = .a
+            \\    std.io.println(x)
+            \\    return .{ .ok = .{} }
+            \\}
+            \\
+            ,
+            .needle = "expected enum or error set type for '.a' literal",
+        },
+        .{
+            .src =
+            \\const E = enum { a }
+            \\const F = enum { a }
+            \\fn main() Result(struct {}, ProcessError) {
+            \\    const x: E = .a
+            \\    const y: F = .a
+            \\    std.io.println(x == y)
+            \\    return .{ .ok = .{} }
+            \\}
+            \\
+            ,
+            .needle = "cannot compare enum 'E' with 'F'",
+        },
+        .{
+            .src =
+            \\const E = enum { a }
+            \\fn main() Result(struct {}, ProcessError) {
+            \\    const x: E = .a
+            \\    std.io.println(x == 0)
+            \\    return .{ .ok = .{} }
+            \\}
+            \\
+            ,
+            .needle = "cannot compare enum 'E' with 'i64'",
+        },
+        .{
+            .src =
+            \\const E = enum { a, b }
+            \\fn main() Result(struct {}, ProcessError) {
+            \\    const x: E = .a
+            \\    switch (x) {
+            \\        .a => std.io.println("a"),
+            \\    }
+            \\    return .{ .ok = .{} }
+            \\}
+            \\
+            ,
+            .needle = "non-exhaustive switch: missing '.b'",
+        },
+    };
+    for (cases) |case| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try expectBuildError(arena, &tmp, case.src, case.needle);
+    }
+}
+
+test "e2e: run untagged union literal field access and layout" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\const U = union {
+        \\    i: i32,
+        \\    f: f64,
+        \\    bytes: [3]u8,
+        \\}
+        \\const Mixed = union {
+        \\    bytes: [3]u8,
+        \\    half: i16,
+        \\}
+        \\fn (self: U) asInt() i32 {
+        \\    return self.i
+        \\}
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    var u: U = U{ .i = 42 }
+        \\    std.io.println(u.i)
+        \\    std.io.println(u.asInt())
+        \\    u.i += 1
+        \\    std.io.println(u.i)
+        \\    u.f = 1.5
+        \\    std.io.println(u.f)
+        \\    const v: U = .{ .i = 7 }
+        \\    std.io.println(v.i)
+        \\    var m: Mixed = Mixed{ .half = 258 }
+        \\    std.io.println(m.half)
+        \\    m.bytes = .{ 1, 2, 3 }
+        \\    std.io.println(m.bytes[2])
+        \\    u.i = 44
+        \\    const copy: U = u
+        \\    std.io.println(copy.i)
+        \\    return .{ .ok = .{} }
+        \\}
+        \\
+    ;
+    try writeProject(&tmp, src);
+    const res = try runKlang(arena, tmp.dir, &.{"run"});
+    defer gpa.free(res.stdout);
+    defer gpa.free(res.stderr);
+    try expectExit(res, 0);
+    try std.testing.expectEqualStrings("", res.stderr);
+    try std.testing.expectEqualStrings(
+        "42\n42\n43\n1.500000\n7\n258\n3\n44\n",
+        try normalizeNewlines(arena, res.stdout),
+    );
+
+    const ir = try tmp.dir.readFileAlloc(io, ".klang/out/myapp.ll", arena, .limited(1 << 20));
+    try expectContains(ir, "%union.U = type { i64 }");
+    try expectContains(ir, "%union.Mixed = type { { i16, [2 x i8] } }");
+}
+
+test "e2e: reject invalid union literal and switch on untagged union" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const cases = [_]struct { src: []const u8, needle: []const u8 }{
+        .{
+            .src =
+            \\const U = union { }
+            \\fn main() Result(struct {}, ProcessError) {
+            \\    return .{ .ok = .{} }
+            \\}
+            \\
+            ,
+            .needle = "union must have at least one field",
+        },
+        .{
+            .src =
+            \\const U = union { a: i32, a: i64 }
+            \\fn main() Result(struct {}, ProcessError) {
+            \\    return .{ .ok = .{} }
+            \\}
+            \\
+            ,
+            .needle = "duplicate union field 'a'",
+        },
+        .{
+            .src =
+            \\const U = union { empty: struct {} }
+            \\fn main() Result(struct {}, ProcessError) {
+            \\    return .{ .ok = .{} }
+            \\}
+            \\
+            ,
+            .needle = "union field 'empty' cannot be struct {}",
+        },
+        .{
+            .src =
+            \\const U = union { bad: U }
+            \\fn main() Result(struct {}, ProcessError) {
+            \\    return .{ .ok = .{} }
+            \\}
+            \\
+            ,
+            .needle = "recursive union 'U' must be indirected through pointer or slice",
+        },
+        .{
+            .src =
+            \\const U = union { a: i32, b: i64 }
+            \\fn main() Result(struct {}, ProcessError) {
+            \\    const u: U = U{}
+            \\    std.io.println(u.a)
+            \\    return .{ .ok = .{} }
+            \\}
+            \\
+            ,
+            .needle = "union literal must initialize exactly one field",
+        },
+        .{
+            .src =
+            \\const U = union { a: i32, b: i64 }
+            \\fn main() Result(struct {}, ProcessError) {
+            \\    const u: U = U{ .a = 1, .b = 2 }
+            \\    std.io.println(u.a)
+            \\    return .{ .ok = .{} }
+            \\}
+            \\
+            ,
+            .needle = "union literal must initialize exactly one field",
+        },
+        .{
+            .src =
+            \\const U = union { a: i32 }
+            \\fn main() Result(struct {}, ProcessError) {
+            \\    const u: U = U{ .c = 1 }
+            \\    std.io.println(u.a)
+            \\    return .{ .ok = .{} }
+            \\}
+            \\
+            ,
+            .needle = "union literal has no field 'c'",
+        },
+        .{
+            .src =
+            \\const U = union { a: i32, b: i64 }
+            \\fn main() Result(struct {}, ProcessError) {
+            \\    const u: U = U{ .a = 1 }
+            \\    switch (u) {
+            \\        else => std.io.println("x"),
+            \\    }
+            \\    return .{ .ok = .{} }
+            \\}
+            \\
+            ,
+            .needle = "cannot switch on untagged union",
+        },
+        .{
+            .src =
+            \\const U = union { a: i32, b: i64 }
+            \\fn main() Result(struct {}, ProcessError) {
+            \\    const u: U = U{ .a = 1 }
+            \\    const v: U = U{ .b = 2 }
+            \\    std.io.println(u == v)
+            \\    return .{ .ok = .{} }
+            \\}
+            \\
+            ,
+            .needle = "cannot compare untagged unions",
+        },
+        .{
+            .src =
+            \\const U = union { a: i32 }
+            \\fn main() Result(struct {}, ProcessError) {
+            \\    const u: U = .{}
+            \\    std.io.println(u.a)
+            \\    return .{ .ok = .{} }
+            \\}
+            \\
+            ,
+            .needle = "union literal must initialize exactly one field",
+        },
+    };
+    for (cases) |case| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try expectBuildError(arena, &tmp, case.src, case.needle);
+    }
+}
+
+test "e2e: run tagged union construction switch field access and layout" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\const Shape = union(enum) {
+        \\    none,
+        \\    circle: f64,
+        \\    count: i32,
+        \\}
+        \\const Code = union(enum(u8)) {
+        \\    empty,
+        \\    full: i32,
+        \\}
+        \\fn (self: Shape) describe() i32 {
+        \\    switch (self) {
+        \\        .none => return 0,
+        \\        .circle as r => return 1,
+        \\        .count as n => return n,
+        \\    }
+        \\}
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    const a: Shape = Shape{ .none }
+        \\    const b: Shape = Shape{ .circle = 2.5 }
+        \\    const c: Shape = .{ .count = 9 }
+        \\    std.io.println(a.describe())
+        \\    std.io.println(b.describe())
+        \\    std.io.println(c.describe())
+        \\    switch (b) {
+        \\        .none => std.io.println("none"),
+        \\        .circle as r => std.io.println(r),
+        \\        .count as n => std.io.println(n),
+        \\    }
+        \\    switch (c) {
+        \\        .none => std.io.println("none"),
+        \\        .circle as _ => std.io.println("circle"),
+        \\        .count as n => std.io.println(n),
+        \\    }
+        \\    std.io.println(b.circle)
+        \\    var d: Shape = Shape{ .count = 1 }
+        \\    d.circle = 3.5
+        \\    std.io.println(d.circle)
+        \\    std.io.println(d.describe())
+        \\    const unit: struct {} = a.none
+        \\    const copy: Shape = d
+        \\    std.io.println(copy.circle)
+        \\    const short: Shape = .none
+        \\    std.io.println(short.describe())
+        \\    const cs: Code = Code{ .empty }
+        \\    switch (cs) {
+        \\        .empty => std.io.println("empty"),
+        \\        .full as v => std.io.println(v),
+        \\    }
+        \\    const cf: Code = Code{ .full = 7 }
+        \\    switch (cf) {
+        \\        .empty => std.io.println("empty"),
+        \\        .full as v => std.io.println(v),
+        \\    }
+        \\    switch (b) {
+        \\        Shape.none => std.io.println("x"),
+        \\        Shape.circle as r => std.io.println(r),
+        \\        Shape.count as n => std.io.println(n),
+        \\    }
+        \\    return .{ .ok = unit }
+        \\}
+        \\
+    ;
+    try writeProject(&tmp, src);
+    const res = try runKlang(arena, tmp.dir, &.{"run"});
+    defer gpa.free(res.stdout);
+    defer gpa.free(res.stderr);
+    try expectExit(res, 0);
+    try std.testing.expectEqualStrings("", res.stderr);
+    try std.testing.expectEqualStrings(
+        "0\n1\n9\n2.500000\n9\n2.500000\n3.500000\n1\n3.500000\n0\nempty\n7\n2.500000\n",
+        try normalizeNewlines(arena, res.stdout),
+    );
+
+    const ir = try tmp.dir.readFileAlloc(io, ".klang/out/myapp.ll", arena, .limited(1 << 20));
+    try expectContains(ir, "%union.Shape = type { i32, i64 }");
+    try expectContains(ir, "%union.Code = type { i8, i32 }");
+}
+
+test "e2e: reject invalid tagged union literals captures and field access" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const cases = [_]struct { src: []const u8, needle: []const u8 }{
+        .{
+            .src =
+            \\const U = union(enum) { }
+            \\fn main() Result(struct {}, ProcessError) {
+            \\    return .{ .ok = .{} }
+            \\}
+            \\
+            ,
+            .needle = "union(enum) must have at least one variant",
+        },
+        .{
+            .src =
+            \\const U = union(enum) { a, a: i32 }
+            \\fn main() Result(struct {}, ProcessError) {
+            \\    return .{ .ok = .{} }
+            \\}
+            \\
+            ,
+            .needle = "duplicate union variant 'a'",
+        },
+        .{
+            .src =
+            \\const U = union(enum) { a: struct {} }
+            \\fn main() Result(struct {}, ProcessError) {
+            \\    return .{ .ok = .{} }
+            \\}
+            \\
+            ,
+            .needle = "union payload cannot be struct {}",
+        },
+        .{
+            .src =
+            \\const U = union(enum) { a = 1 }
+            \\fn main() Result(struct {}, ProcessError) {
+            \\    return .{ .ok = .{} }
+            \\}
+            \\
+            ,
+            .needle = "tagged union variant cannot have an explicit tag value",
+        },
+        .{
+            .src =
+            \\const U = union(enum(str)) { a }
+            \\fn main() Result(struct {}, ProcessError) {
+            \\    return .{ .ok = .{} }
+            \\}
+            \\
+            ,
+            .needle = "union(enum) backing type must be an integer type",
+        },
+        .{
+            .src =
+            \\const U = union(enum) { a, b: i32 }
+            \\fn main() Result(struct {}, ProcessError) {
+            \\    const x: U = U{}
+            \\    return .{ .ok = .{} }
+            \\}
+            \\
+            ,
+            .needle = "tagged union literal must initialize exactly one variant",
+        },
+        .{
+            .src =
+            \\const U = union(enum) { a, b: i32 }
+            \\fn main() Result(struct {}, ProcessError) {
+            \\    const x: U = U{ .a, .b = 1 }
+            \\    return .{ .ok = .{} }
+            \\}
+            \\
+            ,
+            .needle = "tagged union literal must initialize exactly one variant",
+        },
+        .{
+            .src =
+            \\const U = union(enum) { a, b: i32 }
+            \\fn main() Result(struct {}, ProcessError) {
+            \\    const x: U = U{ .c }
+            \\    return .{ .ok = .{} }
+            \\}
+            \\
+            ,
+            .needle = "tagged union literal has no variant 'c'",
+        },
+        .{
+            .src =
+            \\const U = union(enum) { a, b: i32 }
+            \\fn main() Result(struct {}, ProcessError) {
+            \\    const x: U = U{ .b }
+            \\    return .{ .ok = .{} }
+            \\}
+            \\
+            ,
+            .needle = "payload variant 'b' requires a value",
+        },
+        .{
+            .src =
+            \\const U = union(enum) { a, b: i32 }
+            \\fn main() Result(struct {}, ProcessError) {
+            \\    const x: U = .b
+            \\    return .{ .ok = .{} }
+            \\}
+            \\
+            ,
+            .needle = "payload variant 'b' requires a value",
+        },
+        .{
+            .src =
+            \\const U = union(enum) { a, b: i32 }
+            \\fn main() Result(struct {}, ProcessError) {
+            \\    const x: U = U{ .a = 1 }
+            \\    return .{ .ok = .{} }
+            \\}
+            \\
+            ,
+            .needle = "unit variant 'a' does not accept a payload value",
+        },
+        .{
+            .src =
+            \\const U = union(enum) { a, b: i32 }
+            \\fn main() Result(struct {}, ProcessError) {
+            \\    const x: U = U{ .a }
+            \\    switch (x) {
+            \\        .a as v => std.io.println(v),
+            \\        .b as v => std.io.println(v),
+            \\    }
+            \\    return .{ .ok = .{} }
+            \\}
+            \\
+            ,
+            .needle = "cannot capture payload of unit variant",
+        },
+        .{
+            .src =
+            \\const U = union(enum) { a, b: i32 }
+            \\fn main() Result(struct {}, ProcessError) {
+            \\    const x: U = U{ .a }
+            \\    switch (x) {
+            \\        .a => std.io.println("a"),
+            \\    }
+            \\    return .{ .ok = .{} }
+            \\}
+            \\
+            ,
+            .needle = "non-exhaustive switch: missing '.b'",
+        },
+        .{
+            .src =
+            \\const U = union(enum) { a, b: i32 }
+            \\fn main() Result(struct {}, ProcessError) {
+            \\    const x: U = U{ .a }
+            \\    const y: U = U{ .b = 1 }
+            \\    std.io.println(x == y)
+            \\    return .{ .ok = .{} }
+            \\}
+            \\
+            ,
+            .needle = "cannot compare tagged unions",
+        },
+        .{
+            .src =
+            \\const U = union(enum) { next: U }
+            \\fn main() Result(struct {}, ProcessError) {
+            \\    return .{ .ok = .{} }
+            \\}
+            \\
+            ,
+            .needle = "recursive union 'U' must be indirected through pointer or slice",
+        },
+        .{
+            .src =
+            \\const U = union(enum) { a, b: i32 }
+            \\fn main() Result(struct {}, ProcessError) {
+            \\    var x: U = U{ .a }
+            \\    x.a = .{}
+            \\    return .{ .ok = .{} }
+            \\}
+            \\
+            ,
+            .needle = "cannot assign to unit variant 'a'",
+        },
+    };
+    for (cases) |case| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try expectBuildError(arena, &tmp, case.src, case.needle);
+    }
+
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try writeProject(&tmp,
+            \\const Shape = union(enum) { none, circle: f64 }
+            \\fn main() Result(struct {}, ProcessError) {
+            \\    const s: Shape = Shape{ .none }
+            \\    std.io.println(s.circle)
+            \\    return .{ .ok = .{} }
+            \\}
+            \\
+        );
+        const res = try runKlang(arena, tmp.dir, &.{"run"});
+        defer gpa.free(res.stdout);
+        defer gpa.free(res.stderr);
+        try expectExit(res, 1);
+        try expectContains(try normalizeNewlines(arena, res.stdout), "error: invalid union field access");
     }
 }

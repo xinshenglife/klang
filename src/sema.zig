@@ -33,6 +33,39 @@ pub const StructInfo = struct {
     generic_args: []const ComptimeArg = &.{},
 };
 
+pub const EnumEntry = struct {
+    name: []const u8,
+    value: i128,
+};
+
+pub const EnumInfo = struct {
+    name: []const u8,
+    backing: IntType = .{ .signed = false, .bits = 32 },
+    fields: []const EnumEntry = &.{},
+    loc: ast.Loc = .{ .line = 1, .col = 1 },
+    file_id: u32 = 0,
+    is_pub: bool = false,
+    display_name: ?[]const u8 = null,
+};
+
+pub const UnionFieldInfo = struct {
+    name: []const u8,
+    ty: ?*const Type = null,
+    is_pub: bool = true,
+    file_id: u32 = 0,
+};
+
+pub const UnionInfo = struct {
+    name: []const u8,
+    is_tagged: bool = false,
+    backing: IntType = .{ .signed = false, .bits = 32 },
+    fields: []const UnionFieldInfo = &.{},
+    loc: ast.Loc = .{ .line = 1, .col = 1 },
+    file_id: u32 = 0,
+    is_pub: bool = false,
+    display_name: ?[]const u8 = null,
+};
+
 pub const ErrorSetInfo = struct {
     name: ?[]const u8,
     tags: []const []const u8,
@@ -191,6 +224,8 @@ pub const Type = union(enum) {
     slice: SliceType,
     pointer: PtrType,
     struct_t: *const StructInfo,
+    enum_t: *const EnumInfo,
+    union_t: *const UnionInfo,
     error_set: *const ErrorSetInfo,
     result_t: *const ResultInfo,
     optional_t: *const OptionalInfo,
@@ -227,6 +262,14 @@ pub const Type = union(enum) {
             },
             .struct_t => |as| switch (b) {
                 .struct_t => |bs| as == bs,
+                else => false,
+            },
+            .enum_t => |ae| switch (b) {
+                .enum_t => |be| ae == be,
+                else => false,
+            },
+            .union_t => |au| switch (b) {
+                .union_t => |bu| au == bu,
                 else => false,
             },
             .error_set => |ae| switch (b) {
@@ -330,6 +373,7 @@ fn isPrintableValue(t: Type) bool {
             }
             break :blk true;
         },
+        .enum_t => true,
         else => false,
     };
 }
@@ -479,6 +523,8 @@ pub const CallTarget = union(enum) {
     channel_len,
     channel_is_empty,
     channel_is_closed,
+    enum_to_int: *const EnumInfo,
+    enum_from_int: *const EnumInfo,
 };
 
 pub const FuncInfo = struct {
@@ -508,13 +554,13 @@ pub const Checked = struct {
     decl_types: std.AutoHashMapUnmanaged(*const ast.Stmt, Type) = .empty,
     param_types: std.AutoHashMapUnmanaged(*const ast.Param, Type) = .empty,
     for_item_types: std.AutoHashMapUnmanaged(*const ast.Stmt, Type) = .empty,
-    for_iter_calls: std.AutoHashMapUnmanaged(*const ast.Stmt, *const ast.Expr) = .empty,
-    for_next_calls: std.AutoHashMapUnmanaged(*const ast.Stmt, *const ast.Expr) = .empty,
     switch_diverges: std.AutoHashMapUnmanaged(*const ast.Expr, bool) = .empty,
     error_tag_ids: std.StringHashMapUnmanaged(i32) = .empty,
     funcs: []const FuncInfo = &.{},
     func_asts: []const *const ast.Func = &.{},
     structs: []const *StructInfo = &.{},
+    enums: []const *EnumInfo = &.{},
+    unions: []const *UnionInfo = &.{},
     interfaces: []const *InterfaceInfo = &.{},
     iface_vtables: []const IfaceVtable = &.{},
     iter_infos: std.AutoHashMapUnmanaged(*const StructInfo, *const IterInfo) = .empty,
@@ -683,6 +729,9 @@ pub const Sema = struct {
     type_vis: std.StringHashMapUnmanaged(TypeVis) = .empty,
     current_file_id: u32 = 0,
     struct_infos: std.ArrayList(*StructInfo) = .empty,
+    enum_infos: std.ArrayList(*EnumInfo) = .empty,
+    union_infos: std.ArrayList(*UnionInfo) = .empty,
+    next_anon_type_id: usize = 0,
     iface_infos: std.ArrayList(*InterfaceInfo) = .empty,
     iface_vtables: std.ArrayList(IfaceVtable) = .empty,
     generic_funcs: std.ArrayList(GenericFuncInfo) = .empty,
@@ -775,6 +824,8 @@ pub const Sema = struct {
             .array => |a| try std.fmt.allocPrint(self.allocator, "[{d}]{s}", .{ a.len, try self.typeDesc(a.elem.*) }),
             .slice => |s| try std.fmt.allocPrint(self.allocator, "[]{s}{s}", .{ if (s.is_const) "const " else "", try self.typeDesc(s.elem.*) }),
             .pointer => |p| try std.fmt.allocPrint(self.allocator, "*{s}{s}", .{ if (p.is_const) "const " else "", try self.typeDesc(p.elem.*) }),
+            .enum_t => |e| e.display_name orelse e.name,
+            .union_t => |u| u.display_name orelse u.name,
             .struct_t => |s| blk: {
                 if (s.generic_desc) |gd| break :blk gd;
                 if (std.mem.startsWith(u8, s.name, "__klang.tuple.")) {
@@ -902,12 +953,189 @@ pub const Sema = struct {
         return info;
     }
 
+    fn enumDisplayName(e: *const EnumInfo) []const u8 {
+        if (e.display_name) |d| return d;
+        if (std.mem.lastIndexOfScalar(u8, e.name, '$')) |i| return e.name[i + 1 ..];
+        return e.name;
+    }
+
+    fn unionDisplayName(u: *const UnionInfo) []const u8 {
+        if (u.display_name) |d| return d;
+        if (std.mem.lastIndexOfScalar(u8, u.name, '$')) |i| return u.name[i + 1 ..];
+        return u.name;
+    }
+
+    fn unionFieldIndex(u: *const UnionInfo, name: []const u8) ?usize {
+        for (u.fields, 0..) |f, i| {
+            if (std.mem.eql(u8, f.name, name)) return i;
+        }
+        return null;
+    }
+
+    fn enumFieldIndex(e: *const EnumInfo, name: []const u8) ?usize {
+        for (e.fields, 0..) |f, i| {
+            if (std.mem.eql(u8, f.name, name)) return i;
+        }
+        return null;
+    }
+
+    fn parseBackingType(self: *Sema, name: ?[]const u8, loc: ast.Loc, comptime msg: []const u8) error{ Semantic, OutOfMemory }!IntType {
+        if (name) |bn| {
+            return parseBuiltinIntTypeName(bn) orelse return self.fail(loc, msg, .{});
+        }
+        return .{ .signed = false, .bits = 32 };
+    }
+
+    fn fillEnumInfo(
+        self: *Sema,
+        info: *EnumInfo,
+        name: []const u8,
+        backing_name: ?[]const u8,
+        fields: []const ast.EnumFieldDecl,
+        loc: ast.Loc,
+        file_id: u32,
+        is_pub: bool,
+    ) error{ Semantic, OutOfMemory }!void {
+        const backing = try self.parseBackingType(backing_name, loc, "enum backing type must be an integer type");
+        if (fields.len == 0) return self.fail(loc, "enum must have at least one field", .{});
+        const entries = try self.allocator.alloc(EnumEntry, fields.len);
+        var prev: i128 = -1;
+        for (fields, 0..) |f, i| {
+            for (entries[0..i]) |e| {
+                if (std.mem.eql(u8, e.name, f.name)) {
+                    return self.fail(f.loc, "duplicate enum field '{s}'", .{f.name});
+                }
+            }
+            var v: i128 = 0;
+            if (f.value) |raw| {
+                const parsed = lexer.parseIntLiteral(raw) catch return self.fail(f.loc, "invalid enum value", .{});
+                if (parsed > std.math.maxInt(i128)) {
+                    return self.fail(f.loc, "enum value {d} is out of range for type '{s}'", .{ parsed, backing_name orelse "u32" });
+                }
+                v = @intCast(parsed);
+            } else {
+                if (prev == std.math.maxInt(i128)) {
+                    return self.fail(f.loc, "enum value {d} is out of range for type '{s}'", .{ prev + 1, backing_name orelse "u32" });
+                }
+                v = prev + 1;
+            }
+            if (!comptimeIntFits(v, backing)) {
+                return self.fail(f.loc, "enum value {d} is out of range for type '{s}'", .{ v, backing_name orelse "u32" });
+            }
+            for (entries[0..i]) |e| {
+                if (e.value == v) {
+                    return self.fail(f.loc, "duplicate enum value {d} for field '{s}'", .{ v, f.name });
+                }
+            }
+            entries[i] = .{ .name = f.name, .value = v };
+            prev = v;
+        }
+        info.* = .{
+            .name = name,
+            .backing = backing,
+            .fields = entries,
+            .loc = loc,
+            .file_id = file_id,
+            .is_pub = is_pub,
+        };
+    }
+
+    fn createAnonEnum(self: *Sema, backing_name: ?[]const u8, fields: []const ast.EnumFieldDecl, loc: ast.Loc) error{ Semantic, OutOfMemory }!Type {
+        const id = self.next_anon_type_id;
+        self.next_anon_type_id += 1;
+        const name = try std.fmt.allocPrint(self.allocator, "__klang.enum.{d}", .{id});
+        const info = try self.allocator.create(EnumInfo);
+        info.* = .{ .name = name };
+        try self.fillEnumInfo(info, name, backing_name, fields, loc, self.current_file_id, true);
+        try self.enum_infos.append(self.allocator, info);
+        return .{ .enum_t = info };
+    }
+
+    fn fillUnionInfoFromDecl(self: *Sema, info: *UnionInfo, ud: *const ast.UnionDecl) error{ Semantic, OutOfMemory }!void {
+        if (ud.is_tagged) {
+            const backing = try self.parseBackingType(ud.backing, ud.loc, "union(enum) backing type must be an integer type");
+            if (ud.fields.len == 0) return self.fail(ud.loc, "union(enum) must have at least one variant", .{});
+            const fields = try self.allocator.alloc(UnionFieldInfo, ud.fields.len);
+            for (ud.fields, 0..) |fd, i| {
+                for (fields[0..i]) |f| {
+                    if (std.mem.eql(u8, f.name, fd.name)) {
+                        return self.fail(fd.loc, "duplicate union variant '{s}'", .{fd.name});
+                    }
+                }
+                if (fd.tag_value != null) {
+                    return self.fail(fd.loc, "tagged union variant cannot have an explicit tag value", .{});
+                }
+                var ty: ?*const Type = null;
+                if (fd.ty) |te| {
+                    const rt = try self.resolveType(te);
+                    if (rt == .void) return self.fail(fd.loc, "union payload cannot be struct {{}}", .{});
+                    ty = try self.allocType(rt);
+                }
+                fields[i] = .{ .name = fd.name, .ty = ty, .is_pub = fd.is_pub, .file_id = ud.file_id };
+            }
+            info.* = .{
+                .name = ud.name,
+                .is_tagged = true,
+                .backing = backing,
+                .fields = fields,
+                .loc = ud.loc,
+                .file_id = ud.file_id,
+                .is_pub = ud.is_pub,
+            };
+        } else {
+            if (ud.fields.len == 0) return self.fail(ud.loc, "union must have at least one field", .{});
+            const fields = try self.allocator.alloc(UnionFieldInfo, ud.fields.len);
+            for (ud.fields, 0..) |fd, i| {
+                for (fields[0..i]) |f| {
+                    if (std.mem.eql(u8, f.name, fd.name)) {
+                        return self.fail(fd.loc, "duplicate union field '{s}'", .{fd.name});
+                    }
+                }
+                const te = fd.ty orelse return self.fail(fd.loc, "union field '{s}' requires a type", .{fd.name});
+                const rt = try self.resolveType(te);
+                if (rt == .void) return self.fail(fd.loc, "union field '{s}' cannot be struct {{}}", .{fd.name});
+                fields[i] = .{ .name = fd.name, .ty = try self.allocType(rt), .is_pub = fd.is_pub, .file_id = ud.file_id };
+            }
+            info.* = .{
+                .name = ud.name,
+                .is_tagged = false,
+                .fields = fields,
+                .loc = ud.loc,
+                .file_id = ud.file_id,
+                .is_pub = ud.is_pub,
+            };
+        }
+    }
+
+    fn createInlineUnion(self: *Sema, is_tagged: bool, backing_name: ?[]const u8, fields: []const ast.UnionFieldDecl, loc: ast.Loc) error{ Semantic, OutOfMemory }!Type {
+        const id = self.next_anon_type_id;
+        self.next_anon_type_id += 1;
+        const name = try std.fmt.allocPrint(self.allocator, "__klang.union.{d}", .{id});
+        const ud = ast.UnionDecl{
+            .name = name,
+            .is_tagged = is_tagged,
+            .backing = backing_name,
+            .fields = fields,
+            .loc = loc,
+            .is_pub = true,
+            .file_id = self.current_file_id,
+        };
+        const info = try self.allocator.create(UnionInfo);
+        info.* = .{ .name = name };
+        try self.fillUnionInfoFromDecl(info, &ud);
+        try self.union_infos.append(self.allocator, info);
+        return .{ .union_t = info };
+    }
+
     fn resolveType(self: *Sema, te: ast.TypeExpr) error{ Semantic, OutOfMemory }!Type {
         return self.resolveTypeCtx(te, false);
     }
 
     fn resolveUnionEnumType(self: *Sema, te: ast.TypeExpr, loc: ast.Loc) error{ Semantic, OutOfMemory }!Type {
         const variants = te.union_enum.variants;
+        for (variants) |v| {
+            if (v.tag_value != null) return self.fail(v.loc, "tagged union variant cannot have an explicit tag value", .{});
+        }
         if (variants.len == 2 and
             std.mem.eql(u8, variants[0].name, "ok") and variants[0].ty != null and
             std.mem.eql(u8, variants[1].name, "err") and variants[1].ty != null)
@@ -929,7 +1157,39 @@ pub const Sema = struct {
             info.* = .{ .payload = try self.allocType(payload) };
             return .{ .optional_t = info };
         }
-        return self.fail(loc, "union(enum) type must match the standard library 'Result(ok/err)' or 'Optional(some/none)' layout", .{});
+        if (variants.len == 0) return self.fail(loc, "union(enum) must have at least one variant", .{});
+        const id = self.next_anon_type_id;
+        self.next_anon_type_id += 1;
+        const name = try std.fmt.allocPrint(self.allocator, "__klang.union.{d}", .{id});
+        const info = try self.allocator.create(UnionInfo);
+        info.* = .{ .name = name };
+        const backing = try self.parseBackingType(te.union_enum.backing, loc, "union(enum) backing type must be an integer type");
+        const fields = try self.allocator.alloc(UnionFieldInfo, variants.len);
+        for (variants, 0..) |v, i| {
+            for (fields[0..i]) |f| {
+                if (std.mem.eql(u8, f.name, v.name)) {
+                    return self.fail(v.loc, "duplicate union variant '{s}'", .{v.name});
+                }
+            }
+            var ty: ?*const Type = null;
+            if (v.ty) |vt| {
+                const rt = try self.resolveType(vt.*);
+                if (rt == .void) return self.fail(v.loc, "union payload cannot be struct {{}}", .{});
+                ty = try self.allocType(rt);
+            }
+            fields[i] = .{ .name = v.name, .ty = ty, .is_pub = true, .file_id = self.current_file_id };
+        }
+        info.* = .{
+            .name = name,
+            .is_tagged = true,
+            .backing = backing,
+            .fields = fields,
+            .loc = loc,
+            .file_id = self.current_file_id,
+            .is_pub = true,
+        };
+        try self.union_infos.append(self.allocator, info);
+        return .{ .union_t = info };
     }
 
     fn registerTypeFunc(self: *Sema, func: *const ast.Func) error{ Semantic, OutOfMemory }!void {
@@ -984,6 +1244,8 @@ pub const Sema = struct {
         switch (te) {
             .empty_struct => return .void,
             .union_enum => return try self.resolveUnionEnumType(te, te.union_enum.loc),
+            .inline_enum => |e| return try self.createAnonEnum(e.backing, e.fields, e.loc),
+            .inline_union => |u| return try self.createInlineUnion(u.is_tagged, u.backing, u.fields, u.loc),
             .named => |n| {
                 const name = n.name;
                 var si = self.type_subst_frames.items.len;
@@ -1042,6 +1304,9 @@ pub const Sema = struct {
                     }
                     if (t == .struct_t and !behind and self.resolving_types.contains(name)) {
                         return self.fail(n.loc, "recursive struct '{s}' must contain a pointer", .{name});
+                    }
+                    if (t == .union_t and !behind and self.resolving_types.contains(name)) {
+                        return self.fail(n.loc, "recursive union '{s}' must be indirected through pointer or slice", .{name});
                     }
                     return t;
                 }
@@ -1191,9 +1456,22 @@ pub const Sema = struct {
         try state.put(self.allocator, info.name, 2);
     }
 
+    fn visitUnionCycle(self: *Sema, info: *const UnionInfo, state: *std.StringHashMapUnmanaged(u8)) error{ Semantic, OutOfMemory }!void {
+        if (state.get(info.name)) |s| {
+            if (s == 1) return self.fail(info.loc, "recursive union '{s}' must be indirected through pointer or slice", .{info.name});
+            if (s == 2) return;
+        }
+        try state.put(self.allocator, info.name, 1);
+        for (info.fields) |f| {
+            if (f.ty) |ft| try self.visitTypeEdges(ft.*, state);
+        }
+        try state.put(self.allocator, info.name, 2);
+    }
+
     fn visitTypeEdges(self: *Sema, t: Type, state: *std.StringHashMapUnmanaged(u8)) error{ Semantic, OutOfMemory }!void {
         switch (t) {
             .struct_t => |si| try self.visitStructCycle(si, state),
+            .union_t => |ui| try self.visitUnionCycle(ui, state),
             .array => |a| try self.visitTypeEdges(a.elem.*, state),
             .result_t => |r| {
                 try self.visitTypeEdges(r.ok.*, state);
@@ -1297,6 +1575,8 @@ pub const Sema = struct {
             .named => |n| n.loc,
             .type_kw => |k| k.loc,
             .union_enum => |u| u.loc,
+            .inline_enum => |e| e.loc,
+            .inline_union => |u| u.loc,
             .slice => |s| s.loc,
             .array => |a| a.loc,
             .pointer => |p| p.loc,
@@ -1637,6 +1917,48 @@ pub const Sema = struct {
             try self.type_vis.put(self.allocator, es.name, .{ .file_id = es.file_id, .is_pub = es.is_pub });
         }
 
+        // Pass 1.5: pre-register enum and union names, then resolve bodies.
+        for (program.enums) |*ed| {
+            self.current_file_id = ed.file_id;
+            if (self.typeNameTaken(ed.name)) {
+                return self.fail(ed.loc, "duplicate type '{s}'", .{ed.name});
+            }
+            const info = try self.allocator.create(EnumInfo);
+            info.* = .{ .name = ed.name, .loc = ed.loc, .file_id = ed.file_id, .is_pub = ed.is_pub };
+            try self.enum_infos.append(self.allocator, info);
+            try self.types.put(self.allocator, ed.name, .{ .enum_t = info });
+            try self.type_vis.put(self.allocator, ed.name, .{ .file_id = ed.file_id, .is_pub = ed.is_pub });
+        }
+        for (program.unions) |*ud| {
+            self.current_file_id = ud.file_id;
+            if (self.typeNameTaken(ud.name)) {
+                return self.fail(ud.loc, "duplicate type '{s}'", .{ud.name});
+            }
+            const info = try self.allocator.create(UnionInfo);
+            info.* = .{ .name = ud.name, .is_tagged = ud.is_tagged, .loc = ud.loc, .file_id = ud.file_id, .is_pub = ud.is_pub };
+            try self.union_infos.append(self.allocator, info);
+            try self.types.put(self.allocator, ud.name, .{ .union_t = info });
+            try self.type_vis.put(self.allocator, ud.name, .{ .file_id = ud.file_id, .is_pub = ud.is_pub });
+        }
+        {
+            var enum_idx: usize = 0;
+            for (program.enums) |*ed| {
+                self.current_file_id = ed.file_id;
+                const info = self.enum_infos.items[enum_idx];
+                enum_idx += 1;
+                try self.fillEnumInfo(info, ed.name, ed.backing, ed.fields, ed.loc, ed.file_id, ed.is_pub);
+            }
+            var union_idx: usize = 0;
+            for (program.unions) |*ud| {
+                self.current_file_id = ud.file_id;
+                const info = self.union_infos.items[union_idx];
+                union_idx += 1;
+                try self.resolving_types.put(self.allocator, ud.name, {});
+                try self.fillUnionInfoFromDecl(info, ud);
+                _ = self.resolving_types.remove(ud.name);
+            }
+        }
+
         // Pass 2: pre-register struct names, then resolve fields.
         for (program.structs) |*sd| {
             self.current_file_id = sd.file_id;
@@ -1678,6 +2000,9 @@ pub const Sema = struct {
         var cycle_state: std.StringHashMapUnmanaged(u8) = .empty;
         for (self.struct_infos.items) |info| {
             try self.visitStructCycle(info, &cycle_state);
+        }
+        for (self.union_infos.items) |info| {
+            try self.visitUnionCycle(info, &cycle_state);
         }
 
         // Pass 2.5: register interfaces and resolve method signatures.
@@ -1789,18 +2114,24 @@ pub const Sema = struct {
                     if (!self.typeVisible(owner_name)) {
                         return self.fail(func.loc, "type '{s}' is private to its file", .{owner_name});
                     }
-                    if (t != .struct_t) {
-                        return self.fail(func.loc, "static method owner '{s}' is not a struct", .{owner_name});
+                    switch (t) {
+                        .struct_t, .enum_t, .union_t => {},
+                        else => return self.fail(func.loc, "static method owner '{s}' is not a struct", .{owner_name}),
                     }
                     break :blk t;
                 } else null;
                 if (owner_ty == null and !is_generic_owner) {
                     return self.fail(func.loc, "unknown type '{s}' for static method '{s}'", .{ owner_name, func.name });
                 }
-                const key = if (owner_ty) |ot|
-                    try std.fmt.allocPrint(self.allocator, "{s}.{s}", .{ ot.struct_t.name, func.name })
-                else
-                    try std.fmt.allocPrint(self.allocator, "{s}.{s}", .{ owner_name, func.name });
+                const key = if (owner_ty) |ot| blk: {
+                    const oname = switch (ot) {
+                        .struct_t => |s| s.name,
+                        .enum_t => |e| e.name,
+                        .union_t => |u| u.name,
+                        else => unreachable,
+                    };
+                    break :blk try std.fmt.allocPrint(self.allocator, "{s}.{s}", .{ oname, func.name });
+                } else try std.fmt.allocPrint(self.allocator, "{s}.{s}", .{ owner_name, func.name });
                 if (func.is_comptime) {
                     if (self.comptime_funcs.contains(key)) {
                         return self.fail(func.loc, "duplicate static method '{s}'", .{func.name});
@@ -1846,8 +2177,14 @@ pub const Sema = struct {
                 const ot = owner_ty orelse {
                     return self.fail(func.loc, "static method '{s}' on generic struct '{s}' requires comptime parameters", .{ func.name, owner_name });
                 };
+                const owner_disp = switch (ot) {
+                    .struct_t => |s| s.display_name orelse s.name,
+                    .enum_t => |e| enumDisplayName(e),
+                    .union_t => |u| unionDisplayName(u),
+                    else => owner_name,
+                };
                 if (self.static_methods.contains(key)) {
-                    return self.fail(func.loc, "duplicate static method '{s}' on struct '{s}'", .{ func.name, ot.struct_t.display_name orelse ot.struct_t.name });
+                    return self.fail(func.loc, "duplicate static method '{s}' on struct '{s}'", .{ func.name, owner_disp });
                 }
                 const ret = try self.resolveType(func.return_type);
                 var param_types = try self.allocator.alloc(Type, func.params.len);
@@ -2022,6 +2359,8 @@ pub const Sema = struct {
         self.checked.funcs = self.funcs.items;
         self.checked.func_asts = self.func_asts.items;
         self.checked.structs = self.struct_infos.items;
+        self.checked.enums = self.enum_infos.items;
+        self.checked.unions = self.union_infos.items;
         self.checked.interfaces = self.iface_infos.items;
         self.checked.iface_vtables = try self.iface_vtables.toOwnedSlice(self.allocator);
     }
@@ -2633,12 +2972,6 @@ pub const Sema = struct {
         }
     }
 
-    fn makeSynthExpr(self: *Sema, loc: ast.Loc, kind: ast.Expr.Kind) error{OutOfMemory}!*ast.Expr {
-        const e = try self.allocator.create(ast.Expr);
-        e.* = .{ .loc = loc, .kind = kind };
-        return e;
-    }
-
     fn checkForStmt(self: *Sema, stmt: *const ast.Stmt, f: anytype) error{ Semantic, OutOfMemory }!bool {
         if (f.item_ty == null) {
             return self.fail(stmt.loc, "for item binding '{s}' requires an explicit type", .{f.item_name});
@@ -2647,8 +2980,6 @@ pub const Sema = struct {
             return self.fail(stmt.loc, "for index binding '{s}' requires an explicit type", .{f.index_name.?});
         }
         var item_type: Type = undefined;
-        var custom_iter_call: ?*const ast.Expr = null;
-        var custom_next_call: ?*const ast.Expr = null;
         if (f.iterable.kind == .range) {
             const r = f.iterable.kind.range;
             const start = r.start orelse return self.fail(f.iterable.loc, "for range requires a start value", .{});
@@ -2667,66 +2998,13 @@ pub const Sema = struct {
             item_type = rt;
         } else {
             const it = try self.checkExpr(f.iterable, null);
-            var base = it;
-            if (base == .pointer) base = base.pointer.elem.*;
-            switch (base) {
+            switch (it) {
                 .array => |a| item_type = a.elem.*,
                 .slice => |s| item_type = s.elem.*,
                 .str => item_type = .{ .int = .{ .signed = false, .bits = 8 } },
                 else => {
                     const src_desc = try self.typeDesc(it);
-                    const iter_call = try self.makeSynthExpr(f.iterable.loc, .{ .method_call = .{
-                        .receiver = f.iterable,
-                        .name = "iterate",
-                        .args = &.{},
-                    } });
-                    const iter_ty = self.checkMethodCall(iter_call, f.iterable, "iterate", &.{}) catch |err| switch (err) {
-                        error.OutOfMemory => return error.OutOfMemory,
-                        error.Semantic => {
-                            const d = self.diagnostic.?;
-                            if (std.mem.indexOf(u8, d.message, "undefined function 'iterate'") != null or
-                                std.mem.indexOf(u8, d.message, "has no receiver parameter") != null or
-                                std.mem.indexOf(u8, d.message, "has no method 'iterate'") != null)
-                            {
-                                return self.fail(f.iterable.loc, "type '{s}' is not iterable: missing method 'iterate'", .{src_desc});
-                            }
-                            return err;
-                        },
-                    };
-                    try self.checked.expr_types.put(self.allocator, iter_call, iter_ty);
-                    try self.pushScope();
-                    try self.defineVar(f.iterable.loc, "__klang_iter", .{ .ty = iter_ty, .mutable = true });
-                    const iter_ident = try self.makeSynthExpr(f.iterable.loc, .{ .ident = "__klang_iter" });
-                    const next_call = try self.makeSynthExpr(f.iterable.loc, .{ .method_call = .{
-                        .receiver = iter_ident,
-                        .name = "next",
-                        .args = &.{},
-                    } });
-                    const next_ty = self.checkMethodCall(next_call, iter_ident, "next", &.{}) catch |err| switch (err) {
-                        error.OutOfMemory => return error.OutOfMemory,
-                        error.Semantic => {
-                            self.popScope();
-                            const d = self.diagnostic.?;
-                            if (std.mem.indexOf(u8, d.message, "undefined function 'next'") != null or
-                                std.mem.indexOf(u8, d.message, "has no receiver parameter") != null or
-                                std.mem.indexOf(u8, d.message, "has no method 'next'") != null)
-                            {
-                                const iter_desc = try self.typeDesc(iter_ty);
-                                return self.fail(f.iterable.loc, "iterator type '{s}' is missing method 'next'", .{iter_desc});
-                            }
-                            return err;
-                        },
-                    };
-                    try self.checked.expr_types.put(self.allocator, next_call, next_ty);
-                    if (next_ty != .optional_t) {
-                        self.popScope();
-                        const iter_desc = try self.typeDesc(iter_ty);
-                        const ret_desc = try self.typeDesc(next_ty);
-                        return self.fail(f.iterable.loc, "iterator method 'next' must return Optional(T), found '{s}' on type '{s}'", .{ ret_desc, iter_desc });
-                    }
-                    item_type = next_ty.optional_t.payload.*;
-                    custom_iter_call = iter_call;
-                    custom_next_call = next_call;
+                    return self.fail(f.iterable.loc, "type '{s}' is not a builtin iterable", .{src_desc});
                 },
             }
         }
@@ -2734,7 +3012,6 @@ pub const Sema = struct {
         if (f.item_ty) |te| {
             bound_item = try self.resolveType(te);
             if (!bound_item.eql(item_type)) {
-                if (custom_iter_call != null) self.popScope();
                 const d1 = try self.typeDesc(bound_item);
                 const d2 = try self.typeDesc(item_type);
                 return self.fail(stmt.loc, "for binding type '{s}' does not match element type '{s}'", .{ d1, d2 });
@@ -2744,17 +3021,12 @@ pub const Sema = struct {
             const ity = try self.resolveType(te);
             const usize_ty = Type{ .int = .{ .signed = false, .bits = 64 } };
             if (!ity.eql(usize_ty)) {
-                if (custom_iter_call != null) self.popScope();
                 const d = try self.typeDesc(ity);
                 return self.fail(stmt.loc, "for index must have type 'usize', found '{s}'", .{d});
             }
         }
         try self.checked.for_item_types.put(self.allocator, stmt, bound_item);
-        if (custom_iter_call == null) try self.pushScope();
-        if (custom_iter_call) |iter_call| {
-            try self.checked.for_iter_calls.put(self.allocator, stmt, iter_call);
-            try self.checked.for_next_calls.put(self.allocator, stmt, custom_next_call.?);
-        }
+        try self.pushScope();
         try self.defineVar(stmt.loc, f.item_name, .{ .ty = bound_item, .mutable = false });
         if (f.index_name) |idx_name| {
             try self.defineVar(stmt.loc, idx_name, .{ .ty = .{ .int = .{ .signed = false, .bits = 64 } }, .mutable = false });
@@ -2882,6 +3154,19 @@ pub const Sema = struct {
             },
             .field => |f| {
                 const base_ty = self.checked.exprType(f.base);
+                var base_union: ?*const UnionInfo = null;
+                if (base_ty == .union_t) base_union = base_ty.union_t else if (base_ty == .pointer and base_ty.pointer.elem.* == .union_t) base_union = base_ty.pointer.elem.union_t;
+                if (base_union) |ui| {
+                    const idx = unionFieldIndex(ui, f.name) orelse return self.fail(expr.loc, "expression is not assignable", .{});
+                    const fi = ui.fields[idx];
+                    if (!fi.is_pub and fi.file_id != self.current_file_id) {
+                        return self.fail(expr.loc, "field '{s}' of union '{s}' is private to its file", .{ f.name, unionDisplayName(ui) });
+                    }
+                    if (fi.ty == null) return self.fail(expr.loc, "cannot assign to unit variant '{s}'", .{f.name});
+                    if (base_ty == .pointer) return .{ .ty = self.checked.exprType(expr), .mutable = !base_ty.pointer.is_const };
+                    const base_lv = try self.lvalueInfo(f.base);
+                    return .{ .ty = self.checked.exprType(expr), .mutable = base_lv.mutable, .captured_const = base_lv.captured_const };
+                }
                 if (autoStructInfo(base_ty)) |si| {
                     const fidx = fieldIndexByName(si.fields, f.name) orelse {
                         return self.fail(expr.loc, "expression is not assignable", .{});
@@ -3082,13 +3367,30 @@ pub const Sema = struct {
                 return self.fail(expr.loc, "type expression is only allowed as return value of a function returning 'type'", .{});
             },
             .enum_lit => |tag| blk: {
-                const exp = expected orelse return self.fail(expr.loc, "cannot infer error set for '.{s}'", .{tag});
-                if (exp != .error_set) {
-                    const d = try self.typeDesc(exp);
-                    return self.fail(expr.loc, "'.{s}' requires an error set type, found '{s}'", .{ tag, d });
-                }
-                if (!errorSetHas(exp.error_set, tag)) {
-                    return self.fail(expr.loc, "error set has no tag '{s}'", .{tag});
+                const exp = expected orelse return self.fail(expr.loc, "expected enum or error set type for '.{s}' literal", .{tag});
+                switch (exp) {
+                    .error_set => |es| {
+                        if (!errorSetHas(es, tag)) {
+                            return self.fail(expr.loc, "error set has no tag '{s}'", .{tag});
+                        }
+                    },
+                    .enum_t => |e| {
+                        if (enumFieldIndex(e, tag) == null) {
+                            return self.fail(expr.loc, "enum '{s}' has no field '{s}'", .{ enumDisplayName(e), tag });
+                        }
+                    },
+                    .union_t => |ui| {
+                        if (!ui.is_tagged) {
+                            return self.fail(expr.loc, "expected enum or error set type for '.{s}' literal", .{tag});
+                        }
+                        const idx = unionFieldIndex(ui, tag) orelse {
+                            return self.fail(expr.loc, "tagged union literal has no variant '{s}'", .{tag});
+                        };
+                        if (ui.fields[idx].ty != null) {
+                            return self.fail(expr.loc, "payload variant '{s}' requires a value", .{tag});
+                        }
+                    },
+                    else => return self.fail(expr.loc, "expected enum or error set type for '.{s}' literal", .{tag}),
                 }
                 break :blk exp;
             },
@@ -3121,17 +3423,6 @@ pub const Sema = struct {
             .index => |ix| try self.checkIndex(expr, ix.base, ix.index),
             .range => return self.fail(expr.loc, "range expression is only allowed in slicing or for loops", .{}),
             .switch_expr => |sw| try self.checkSwitch(expr, sw.scrutinee, sw.prongs, expected),
-            .if_expr => |ie| blk: {
-                _ = try self.checkExprWith(ie.cond, .bool_t);
-                const then_ty = try self.checkExprWith(ie.then_expr, expected);
-                const else_ty = try self.checkExprWith(ie.else_expr, if (expected) |e| e else then_ty);
-                if (!then_ty.eql(else_ty)) {
-                    const d1 = try self.typeDesc(then_ty);
-                    const d2 = try self.typeDesc(else_ty);
-                    return self.fail(expr.loc, "if expression branches have different types: '{s}' and '{s}'", .{ d1, d2 });
-                }
-                break :blk then_ty;
-            },
             .func_lit => |fl| blk: {
                 if (self.checked.expr_types.get(expr)) |existing| break :blk existing;
                 var param_types = try self.allocator.alloc(Type, fl.params.len);
@@ -3234,6 +3525,17 @@ pub const Sema = struct {
                 return .allocator;
             }
         }
+        if (base.kind == .ident and (try self.lookupVar(base.kind.ident)) == null) {
+            if (self.types.get(base.kind.ident)) |bt| {
+                if (bt == .enum_t) {
+                    const e = bt.enum_t;
+                    if (enumFieldIndex(e, name) == null) {
+                        return self.fail(expr.loc, "enum '{s}' has no field '{s}'", .{ enumDisplayName(e), name });
+                    }
+                    return bt;
+                }
+            }
+        }
         const bt = try self.checkExpr(base, null);
         var cur = bt;
         if (cur == .pointer) cur = cur.pointer.elem.*;
@@ -3253,6 +3555,19 @@ pub const Sema = struct {
                 return self.fail(expr.loc, "field '{s}' of struct '{s}' is private to its file", .{ name, sname });
             }
             return si.fields[idx].ty.*;
+        }
+        if (cur == .union_t) {
+            const ui = cur.union_t;
+            const idx = unionFieldIndex(ui, name) orelse {
+                const d = try self.typeDesc(cur);
+                return self.fail(expr.loc, "type '{s}' has no field '{s}'", .{ d, name });
+            };
+            const fi = ui.fields[idx];
+            if (!fi.is_pub and fi.file_id != self.current_file_id) {
+                return self.fail(expr.loc, "field '{s}' of union '{s}' is private to its file", .{ name, unionDisplayName(ui) });
+            }
+            if (fi.ty) |fty| return fty.*;
+            return .void;
         }
         if (std.mem.eql(u8, name, "len")) {
             switch (cur) {
@@ -3352,6 +3667,36 @@ pub const Sema = struct {
         }
     }
 
+    fn checkUnionLiteral(self: *Sema, loc: ast.Loc, ui: *const UnionInfo, entries: []const ast.CompositeEntry) error{ Semantic, OutOfMemory }!void {
+        if (!ui.is_tagged) {
+            if (entries.len != 1) return self.fail(loc, "union literal must initialize exactly one field", .{});
+            const entry = entries[0];
+            const nm = entry.name orelse return self.fail(entry.loc, "union literal must initialize exactly one field", .{});
+            const idx = unionFieldIndex(ui, nm) orelse return self.fail(entry.loc, "union literal has no field '{s}'", .{nm});
+            const fi = ui.fields[idx];
+            if (!fi.is_pub and fi.file_id != self.current_file_id) {
+                return self.fail(entry.loc, "field '{s}' of union '{s}' is private to its file", .{ nm, unionDisplayName(ui) });
+            }
+            const v = entry.value orelse return self.fail(entry.loc, "union literal must initialize exactly one field", .{});
+            _ = try self.checkExprWith(v, fi.ty.?.*);
+            return;
+        }
+        if (entries.len != 1) return self.fail(loc, "tagged union literal must initialize exactly one variant", .{});
+        const entry = entries[0];
+        const nm = entry.name orelse return self.fail(entry.loc, "tagged union literal must initialize exactly one variant", .{});
+        const idx = unionFieldIndex(ui, nm) orelse return self.fail(entry.loc, "tagged union literal has no variant '{s}'", .{nm});
+        const fi = ui.fields[idx];
+        if (!fi.is_pub and fi.file_id != self.current_file_id) {
+            return self.fail(entry.loc, "variant '{s}' of union '{s}' is private to its file", .{ nm, unionDisplayName(ui) });
+        }
+        if (fi.ty) |fty| {
+            const v = entry.value orelse return self.fail(entry.loc, "payload variant '{s}' requires a value", .{nm});
+            _ = try self.checkExprWith(v, fty.*);
+        } else if (entry.value != null) {
+            return self.fail(entry.loc, "unit variant '{s}' does not accept a payload value", .{nm});
+        }
+    }
+
     fn checkComposite(self: *Sema, expr: *const ast.Expr, expected: ?Type) error{ Semantic, OutOfMemory }!Type {
         const comp = expr.kind.composite;
         if (comp.type_name) |tn| {
@@ -3388,6 +3733,10 @@ pub const Sema = struct {
                 return named;
             }
             const named = self.types.get(tn) orelse return self.fail(expr.loc, "unknown type '{s}'", .{tn});
+            if (named == .union_t) {
+                try self.checkUnionLiteral(expr.loc, named.union_t, comp.entries);
+                return named;
+            }
             if (named != .struct_t) {
                 const d = try self.typeDesc(named);
                 return self.fail(expr.loc, "composite literal type '{s}' is not a struct", .{d});
@@ -3401,11 +3750,15 @@ pub const Sema = struct {
         };
         if (comp.entries.len == 0) {
             switch (exp) {
-                .struct_t, .result_t, .optional_t, .array, .error_set => {},
+                .struct_t, .result_t, .optional_t, .union_t, .array, .error_set => {},
                 else => return if (exp == .void) exp else .void,
             }
         }
         switch (exp) {
+            .union_t => |ui| {
+                try self.checkUnionLiteral(expr.loc, ui, comp.entries);
+                return exp;
+            },
             .struct_t => |si| {
                 if (std.mem.startsWith(u8, si.name, "__klang.tuple.")) {
                     if (comp.entries.len != si.fields.len) {
@@ -3493,7 +3846,10 @@ pub const Sema = struct {
     fn checkSwitch(self: *Sema, expr: *const ast.Expr, scrutinee: *const ast.Expr, prongs: []const ast.Prong, expected: ?Type) error{ Semantic, OutOfMemory }!Type {
         const st = try self.checkExpr(scrutinee, null);
         switch (st) {
-            .int, .error_set, .result_t, .optional_t => {},
+            .int, .error_set, .result_t, .optional_t, .enum_t => {},
+            .union_t => |ui| {
+                if (!ui.is_tagged) return self.fail(scrutinee.loc, "cannot switch on untagged union", .{});
+            },
             else => {
                 const d = try self.typeDesc(st);
                 return self.fail(scrutinee.loc, "switch is not supported on type '{s}'", .{d});
@@ -3590,6 +3946,39 @@ pub const Sema = struct {
                         else => return self.fail(prong.loc, "Optional switch requires tag patterns", .{}),
                     }
                 },
+                .enum_t => |e| {
+                    switch (prong.pattern) {
+                        .tag => |tag| {
+                            if (enumFieldIndex(e, tag) == null) {
+                                return self.fail(prong.loc, "enum '{s}' has no field '{s}'", .{ enumDisplayName(e), tag });
+                            }
+                            if (containsString(covered_tags.items, tag)) return self.fail(prong.loc, "duplicate switch case '.{s}'", .{tag});
+                            try covered_tags.append(self.allocator, tag);
+                            if (prong.capture != null) return self.fail(prong.loc, "enum switch pattern cannot capture a value", .{});
+                        },
+                        else => return self.fail(prong.loc, "enum switch requires tag patterns", .{}),
+                    }
+                },
+                .union_t => |ui| {
+                    switch (prong.pattern) {
+                        .tag => |tag| {
+                            const idx = unionFieldIndex(ui, tag) orelse {
+                                return self.fail(prong.loc, "union(enum) '{s}' has no variant '{s}'", .{ unionDisplayName(ui), tag });
+                            };
+                            if (containsString(covered_tags.items, tag)) return self.fail(prong.loc, "duplicate switch case '.{s}'", .{tag});
+                            try covered_tags.append(self.allocator, tag);
+                            const fi = ui.fields[idx];
+                            if (!fi.is_pub and fi.file_id != self.current_file_id) {
+                                return self.fail(prong.loc, "variant '{s}' of union '{s}' is private to its file", .{ tag, unionDisplayName(ui) });
+                            }
+                            if (prong.capture != null) {
+                                if (fi.ty == null) return self.fail(prong.loc, "cannot capture payload of unit variant", .{});
+                                capture_ty = fi.ty.?.*;
+                            }
+                        },
+                        else => return self.fail(prong.loc, "union(enum) switch requires tag patterns", .{}),
+                    }
+                },
                 else => unreachable,
             }
 
@@ -3677,6 +4066,24 @@ pub const Sema = struct {
                 if (!has_else) {
                     if (!containsString(covered_tags.items, "some") or !containsString(covered_tags.items, "none")) {
                         return self.fail(expr.loc, "non-exhaustive switch: Optional requires both '.some' and '.none'", .{});
+                    }
+                }
+            },
+            .enum_t => |e| {
+                if (!has_else) {
+                    for (e.fields) |f| {
+                        if (!containsString(covered_tags.items, f.name)) {
+                            return self.fail(expr.loc, "non-exhaustive switch: missing '.{s}'", .{f.name});
+                        }
+                    }
+                }
+            },
+            .union_t => |ui| {
+                if (!has_else) {
+                    for (ui.fields) |f| {
+                        if (!containsString(covered_tags.items, f.name)) {
+                            return self.fail(expr.loc, "non-exhaustive switch: missing '.{s}'", .{f.name});
+                        }
                     }
                 }
             },
@@ -3783,6 +4190,7 @@ pub const Sema = struct {
             const compatible = (lhs_is_int_lit and rt == .int) or (lhs_is_float_lit and rt == .float);
             if (!compatible) {
                 _ = try self.checkExprWith(lhs, null);
+                if (rt == .enum_t or rt == .union_t) return rt;
                 const lt = try self.checkExpr(lhs, null);
                 const d1 = try self.typeDesc(lt);
                 const d2 = try self.typeDesc(rt);
@@ -3796,6 +4204,7 @@ pub const Sema = struct {
             const compatible = (rhs_is_int_lit and lt == .int) or (rhs_is_float_lit and lt == .float);
             if (!compatible) {
                 _ = try self.checkExprWith(rhs, null);
+                if (lt == .enum_t or lt == .union_t) return lt;
                 const rt = try self.checkExpr(rhs, null);
                 const d1 = try self.typeDesc(lt);
                 const d2 = try self.typeDesc(rt);
@@ -3822,9 +4231,51 @@ pub const Sema = struct {
                 return .bool_t;
             },
             .eq, .ne, .lt, .le, .gt, .ge => {
-                const t = try self.checkNumPair(lhs, rhs, null);
-                if (t != .int and t != .float) {
-                    const d = try self.typeDesc(t);
+                var lt: Type = undefined;
+                var rt: Type = undefined;
+                if (lhs.kind == .enum_lit and rhs.kind != .enum_lit) {
+                    rt = try self.checkExpr(rhs, null);
+                    lt = try self.checkExprWith(lhs, rt);
+                } else if (rhs.kind == .enum_lit and lhs.kind != .enum_lit) {
+                    lt = try self.checkExpr(lhs, null);
+                    rt = try self.checkExprWith(rhs, lt);
+                } else if (lhs.kind == .enum_lit and rhs.kind == .enum_lit) {
+                    _ = try self.checkExpr(lhs, null);
+                    return .bool_t;
+                } else {
+                    _ = try self.checkNumPair(lhs, rhs, null);
+                    lt = self.checked.exprType(lhs);
+                    rt = self.checked.exprType(rhs);
+                }
+                if (lt == .enum_t and rt == .enum_t) {
+                    if (!lt.eql(rt)) {
+                        const d1 = try self.typeDesc(lt);
+                        const d2 = try self.typeDesc(rt);
+                        return self.fail(loc, "cannot compare enum '{s}' with '{s}'", .{ d1, d2 });
+                    }
+                    if (op != .eq and op != .ne) {
+                        return self.fail(loc, "enum values do not support ordered comparison", .{});
+                    }
+                    return .bool_t;
+                }
+                if (lt == .enum_t or rt == .enum_t) {
+                    const et = if (lt == .enum_t) lt else rt;
+                    const ot = if (lt == .enum_t) rt else lt;
+                    const d1 = try self.typeDesc(et);
+                    const d2 = try self.typeDesc(ot);
+                    return self.fail(loc, "cannot compare enum '{s}' with '{s}'", .{ d1, d2 });
+                }
+                if (lt == .union_t or rt == .union_t) {
+                    if ((op == .eq or op == .ne) and lt == .union_t and rt == .union_t and lt.eql(rt)) {
+                        if (lt.union_t.is_tagged) return self.fail(loc, "cannot compare tagged unions", .{});
+                        return self.fail(loc, "cannot compare untagged unions", .{});
+                    }
+                    const ut = if (lt == .union_t) lt else rt;
+                    const d = try self.typeDesc(ut);
+                    return self.fail(loc, "comparison requires integer or float operands, found '{s}'", .{d});
+                }
+                if (lt != .int and lt != .float) {
+                    const d = try self.typeDesc(lt);
                     return self.fail(loc, "comparison requires integer or float operands, found '{s}'", .{d});
                 }
                 return .bool_t;
@@ -4530,14 +4981,6 @@ pub const Sema = struct {
                 const lv = try self.evalComptimeExpr(ctx, b.lhs);
                 const rv = try self.evalComptimeExpr(ctx, b.rhs);
                 return self.applyComptimeBinary(lv, rv, b.op, expr.loc);
-            },
-            .if_expr => |ie| {
-                const c = try self.evalComptimeExpr(ctx, ie.cond);
-                const cb = switch (c) {
-                    .bool_t => |x| x,
-                    else => return self.fail(ie.cond.loc, "comptime if condition must be bool", .{}),
-                };
-                return self.evalComptimeExpr(ctx, if (cb) ie.then_expr else ie.else_expr);
             },
             .composite => |comp| {
                 var vals: std.ArrayList(ConstVal) = .empty;
@@ -5473,7 +5916,7 @@ pub const Sema = struct {
                     }
                     const t = try self.checkExpr(args[0], null);
                     switch (t) {
-                        .str, .bool_t, .int, .error_set, .float, .pointer, .interface_t, .func_t, .allocator => {},
+                        .str, .bool_t, .int, .error_set, .float, .pointer, .interface_t, .func_t, .allocator, .enum_t => {},
                         .slice, .array, .optional_t, .result_t, .struct_t => {
                             if (!isPrintableValue(t)) {
                                 const d = try self.typeDesc(t);
@@ -5529,6 +5972,59 @@ pub const Sema = struct {
                     const sname = structDisplayName(rt.struct_t);
                     return self.fail(expr.loc, "struct '{s}' has no static method '{s}'", .{ sname, name });
                 }
+                if (rt == .enum_t) {
+                    if (!self.typeVisible(rname)) {
+                        return self.fail(receiver.loc, "type '{s}' is private to its file", .{rname});
+                    }
+                    const e = rt.enum_t;
+                    if (std.mem.eql(u8, name, "toInt")) {
+                        if (args.len != 1) return self.fail(expr.loc, "'enum.toInt' expects 1 argument, found {d}", .{args.len});
+                        _ = try self.checkExprWith(args[0], rt);
+                        try self.checked.call_targets.put(self.allocator, expr, .{ .enum_to_int = e });
+                        return .{ .int = e.backing };
+                    }
+                    if (std.mem.eql(u8, name, "fromInt")) {
+                        if (args.len != 1) return self.fail(expr.loc, "'enum.fromInt' expects 1 argument, found {d}", .{args.len});
+                        const at = try self.checkExpr(args[0], null);
+                        if (at != .int) {
+                            const d = try self.typeDesc(at);
+                            return self.fail(args[0].loc, "'enum.fromInt' requires an integer argument, found '{s}'", .{d});
+                        }
+                        const cast_err = self.types.get("CastError").?;
+                        const ri = try self.allocator.create(ResultInfo);
+                        ri.* = .{ .ok = try self.allocType(rt), .err = try self.allocType(cast_err) };
+                        try self.checked.call_targets.put(self.allocator, expr, .{ .enum_from_int = e });
+                        return .{ .result_t = ri };
+                    }
+                    const key = try std.fmt.allocPrint(self.allocator, "{s}.{s}", .{ e.name, name });
+                    if (self.static_methods.get(key)) |fidx| {
+                        const sf = self.funcs.items[fidx];
+                        if (!self.isVisible(sf.file_id, sf.is_pub)) {
+                            return self.fail(expr.loc, "method '{s}' is private to its file", .{name});
+                        }
+                        try self.checkArgs(expr.loc, &sf, args);
+                        try self.checked.call_targets.put(self.allocator, expr, .{ .static_method = sf.symbol });
+                        return sf.ret;
+                    }
+                    return self.fail(expr.loc, "enum '{s}' has no static method '{s}'", .{ enumDisplayName(e), name });
+                }
+                if (rt == .union_t) {
+                    if (!self.typeVisible(rname)) {
+                        return self.fail(receiver.loc, "type '{s}' is private to its file", .{rname});
+                    }
+                    const ui = rt.union_t;
+                    const key = try std.fmt.allocPrint(self.allocator, "{s}.{s}", .{ ui.name, name });
+                    if (self.static_methods.get(key)) |fidx| {
+                        const sf = self.funcs.items[fidx];
+                        if (!self.isVisible(sf.file_id, sf.is_pub)) {
+                            return self.fail(expr.loc, "method '{s}' is private to its file", .{name});
+                        }
+                        try self.checkArgs(expr.loc, &sf, args);
+                        try self.checked.call_targets.put(self.allocator, expr, .{ .static_method = sf.symbol });
+                        return sf.ret;
+                    }
+                    return self.fail(expr.loc, "union '{s}' has no static method '{s}'", .{ unionDisplayName(ui), name });
+                }
             }
             if (parseBuiltinIntTypeName(rname)) |it| {
                 if (std.mem.eql(u8, name, "from") or std.mem.eql(u8, name, "truncate") or
@@ -5549,6 +6045,11 @@ pub const Sema = struct {
         }
 
         const recv_ty = try self.checkExpr(receiver, null);
+        if (recv_ty == .enum_t and std.mem.eql(u8, name, "toInt")) {
+            if (args.len != 0) return self.fail(expr.loc, "'enum.toInt' expects 0 arguments, found {d}", .{args.len});
+            try self.checked.call_targets.put(self.allocator, expr, .{ .enum_to_int = recv_ty.enum_t });
+            return .{ .int = recv_ty.enum_t.backing };
+        }
         const mutex_recv = (recv_ty == .struct_t and std.mem.eql(u8, recv_ty.struct_t.name, "__klang.mutex")) or
             (recv_ty == .pointer and recv_ty.pointer.elem.* == .struct_t and std.mem.eql(u8, recv_ty.pointer.elem.struct_t.name, "__klang.mutex"));
         const condvar_recv = (recv_ty == .struct_t and std.mem.eql(u8, recv_ty.struct_t.name, "__klang.condvar")) or
@@ -7584,6 +8085,13 @@ pub const Sema = struct {
     }
 };
 
+pub fn unionFieldPos(ui: *const UnionInfo, name: []const u8) ?usize {
+    for (ui.fields, 0..) |f, i| {
+        if (std.mem.eql(u8, f.name, name)) return i;
+    }
+    return null;
+}
+
 fn parseBuiltinFloatTypeName(name: []const u8) ?FloatType {
     if (std.mem.eql(u8, name, "f16")) return .{ .bits = 16 };
     if (std.mem.eql(u8, name, "f32")) return .{ .bits = 32 };
@@ -8377,7 +8885,7 @@ test "sema accepts standard library type functions and union(enum)" {
     );
     defer ts.deinit();
     try std.testing.expect(ts.sema.diagnostic == null);
-    try expectSemaError(
+    var ts_generic = try TestSema.run(std.testing.allocator,
         \\fn Bad(comptime T: type) type {
         \\    return union(enum) {
         \\        a: T,
@@ -8386,10 +8894,17 @@ test "sema accepts standard library type functions and union(enum)" {
         \\}
         \\fn main() Result(struct {}, ProcessError) {
         \\    const x: Bad(i32) = .{ .a = 1 }
+        \\    std.io.println(x.a)
+        \\    switch (x) {
+        \\        .a as v => std.io.println(v),
+        \\        .b as v => std.io.println(v),
+        \\    }
         \\    return .{ .ok = .{} }
         \\}
         \\
-    , "union(enum) type must match the standard library 'Result(ok/err)' or 'Optional(some/none)' layout");
+    );
+    defer ts_generic.deinit();
+    try std.testing.expect(ts_generic.sema.diagnostic == null);
 }
 
 test "sema rejects shadowing outer variables while allowing reassignment" {
@@ -8868,7 +9383,7 @@ test "sema rejects interface not satisfied" {
     , "type 'NotAReader' does not satisfy interface 'Reader': missing or mismatched method 'read'");
 }
 
-test "sema accepts generic functions static dispatch and if expressions" {
+test "sema accepts generic functions static dispatch and if statements" {
     var ts = try TestSema.run(std.testing.allocator,
         \\interface Ordered {
         \\    fn gt(self: Self, other: Self) bool
@@ -8877,7 +9392,10 @@ test "sema accepts generic functions static dispatch and if expressions" {
         \\    return self > other
         \\}
         \\fn max(comptime T: type where T: Ordered, a: T, b: T) T {
-        \\    return if (a.gt(b)) a else b
+        \\    if (a.gt(b)) {
+        \\        return a
+        \\    }
+        \\    return b
         \\}
         \\fn main() Result(struct {}, ProcessError) {
         \\    const x: i32 = max(i32, 3, 7)
@@ -8898,7 +9416,10 @@ test "sema rejects generic constraint not satisfied" {
         \\    x: i32,
         \\}
         \\fn max(comptime T: type where T: Ordered, a: T, b: T) T {
-        \\    return if (a.gt(b)) a else b
+        \\    if (a.gt(b)) {
+        \\        return a
+        \\    }
+        \\    return b
         \\}
         \\fn main() Result(struct {}, ProcessError) {
         \\    const a: Plain = .{ .x = 1 }
@@ -8922,14 +9443,36 @@ test "sema rejects unknown generic type argument" {
     , "unknown type 'Missing'");
 }
 
-test "sema rejects if expression branch type mismatch" {
+test "sema rejects non-bool if condition" {
     try expectSemaError(
         \\fn main() Result(struct {}, ProcessError) {
-        \\    const x: i32 = if (true) 1 else "no"
+        \\    var n: i32 = 1
+        \\    if (n) {
+        \\        std.io.println("bad")
+        \\    }
         \\    return .{ .ok = .{} }
         \\}
         \\
-    , "expected type 'i32', found '[]const u8'");
+    , "expected type 'bool', found 'i32'");
+}
+
+test "sema rejects for over non-builtin iterable" {
+    try expectSemaError(
+        \\const X = struct {
+        \\    a: i32,
+        \\}
+        \\fn (self: *X) iterate() i32 {
+        \\    return 0
+        \\}
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    var x: X = .{ .a = 1 }
+        \\    for x as item: i32 {
+        \\        std.io.println(item)
+        \\    }
+        \\    return .{ .ok = .{} }
+        \\}
+        \\
+    , "type 'X' is not a builtin iterable");
 }
 
 test "sema accepts dynamic construction of Self-parameter interface" {
@@ -9106,17 +9649,27 @@ test "sema accepts tuple types and std.iter combinators" {
         \\fn main() Result(struct {}, ProcessError) {
         \\    const a: [2]i32 = .{ 1, 2 }
         \\    const b: [2]i32 = .{ 3, 4 }
-        \\    const z : std.iter.iterator = std.iter.zip(a, b)
-        \\    for z as p: (i32, i32) {
-        \\        std.io.println(p.0 + p.1)
+        \\    var z : std.iter.iterator = std.iter.zip(a, b)
+        \\    while (true) {
+        \\        switch (z.next()) {
+        \\            .some as p => std.io.println(p.0 + p.1),
+        \\            .none => { break },
+        \\        }
         \\    }
         \\    const s: []const u8 = "hi"
-        \\    for std.iter.enumerate(s) as p: (usize, u8) {
-        \\        std.io.println(p.0)
+        \\    var en : std.iter.iterator = std.iter.enumerate(s)
+        \\    while (true) {
+        \\        switch (en.next()) {
+        \\            .some as p => std.io.println(p.0),
+        \\            .none => { break },
+        \\        }
         \\    }
-        \\    const f : std.iter.iterator = std.iter.filter(a, fn(x: i32) bool { return x > 1 })
-        \\    for f as v: i32 {
-        \\        std.io.println(v)
+        \\    var f : std.iter.iterator = std.iter.filter(a, fn(x: i32) bool { return x > 1 })
+        \\    while (true) {
+        \\        switch (f.next()) {
+        \\            .some as v => std.io.println(v),
+        \\            .none => { break },
+        \\        }
         \\    }
         \\    return .{ .ok = .{} }
         \\}
@@ -9176,8 +9729,12 @@ test "sema rejects out-of-range tuple field" {
         \\fn main() Result(struct {}, ProcessError) {
         \\    const a: [2]i32 = .{ 1, 2 }
         \\    const b: [2]i32 = .{ 3, 4 }
-        \\    for std.iter.zip(a, b) as p: (i32, i32) {
-        \\        std.io.println(p.2)
+        \\    var z : std.iter.iterator = std.iter.zip(a, b)
+        \\    while (true) {
+        \\        switch (z.next()) {
+        \\            .some as p => std.io.println(p.2),
+        \\            .none => { break },
+        \\        }
         \\    }
         \\    return .{ .ok = .{} }
         \\}
