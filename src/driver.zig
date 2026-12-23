@@ -93,13 +93,15 @@ fn resolveTarget(arena: std.mem.Allocator, stderr: *Io.Writer, target: []const u
         try stderr.print("error: unsupported target '{s}'\n", .{target});
         return null;
     };
+    const arm_musl = std.mem.eql(u8, arch, "arm") and std.mem.eql(u8, os_name, "linux") and abi != null and std.mem.eql(u8, abi.?, "musl");
     const llvm_triple = if (std.mem.eql(u8, os_name, "linux")) blk: {
         const env = abi orelse "gnu";
         if (!std.mem.eql(u8, env, "gnu") and !std.mem.eql(u8, env, "musl") and !std.mem.eql(u8, env, "none")) {
             try stderr.print("error: unsupported target '{s}'\n", .{target});
             return null;
         }
-        break :blk try std.fmt.allocPrint(arena, "{s}-unknown-linux-{s}", .{ llvm_arch, if (std.mem.eql(u8, env, "none")) "gnu" else env });
+        const llvm_env = if (arm_musl) "musleabihf" else if (std.mem.eql(u8, env, "none")) "gnu" else env;
+        break :blk try std.fmt.allocPrint(arena, "{s}-unknown-linux-{s}", .{ llvm_arch, llvm_env });
     } else if (std.mem.eql(u8, os_name, "windows")) blk: {
         const env = abi orelse "gnu";
         if (!std.mem.eql(u8, env, "gnu") and !std.mem.eql(u8, env, "msvc")) {
@@ -115,7 +117,7 @@ fn resolveTarget(arena: std.mem.Allocator, stderr: *Io.Writer, target: []const u
         try stderr.print("error: unsupported target '{s}'\n", .{target});
         return null;
     };
-    return .{ .zig_target = target, .llvm_triple = llvm_triple };
+    return .{ .zig_target = if (arm_musl) "arm-linux-musleabihf" else target, .llvm_triple = llvm_triple };
 }
 
 const Artifacts = struct {
@@ -195,6 +197,7 @@ fn targetCoroAsm(resolved: ?ResolvedTarget) u8 {
         if (std.mem.startsWith(u8, rt.llvm_triple, "aarch64-")) return 2;
         if (std.mem.startsWith(u8, rt.llvm_triple, "riscv64-")) return 3;
         if (std.mem.startsWith(u8, rt.llvm_triple, "i386-")) return 4;
+        if (std.mem.startsWith(u8, rt.llvm_triple, "arm-")) return 5;
         return 0;
     }
     if (builtin.abi == .musl) {
@@ -202,6 +205,7 @@ fn targetCoroAsm(resolved: ?ResolvedTarget) u8 {
         if (builtin.cpu.arch == .aarch64) return 2;
         if (builtin.cpu.arch == .riscv64) return 3;
         if (builtin.cpu.arch == .x86) return 4;
+        if (builtin.cpu.arch == .arm) return 5;
     }
     return 0;
 }
