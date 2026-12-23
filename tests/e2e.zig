@@ -9570,6 +9570,41 @@ test "e2e: comptime immutable capture evaluation" {
     , "not a compile-time constant");
 }
 
+test "e2e: comptime std string functions" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\fn main() void {
+        \\    const a = comptime std.string.eql("abc", "abc")
+        \\    const b = comptime std.string.startsWith("hello", "he")
+        \\    const c = comptime std.string.endsWith("hello", "lo")
+        \\    const d = comptime std.string.contains("hello", "ell")
+        \\    const t = comptime std.string.trim("  hi \t")
+        \\    const e = comptime std.string.eql(t, "hi")
+        \\    const arr: [t.len]i32 = .{ 1, 2 }
+        \\    std.io.println(a)
+        \\    std.io.println(b)
+        \\    std.io.println(c)
+        \\    std.io.println(d)
+        \\    std.io.println(e)
+        \\    std.io.println(arr.len)
+        \\}
+        \\
+    ;
+    try expectRunOutput(arena, &tmp, src, "true\ntrue\ntrue\ntrue\ntrue\n2\n");
+
+    try expectBuildError(arena, &tmp,
+        \\fn main() void {
+        \\    const x = comptime std.string.eql("a", 1)
+        \\}
+        \\
+    , "string arguments");
+}
+
 test "e2e: comptime address-taken assignment propagation" {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();

@@ -4321,6 +4321,41 @@ pub const Sema = struct {
                         return self.evalComptimeCall(ctx, key, mc.args, expr.loc);
                     }
                 }
+                if (mc.receiver.kind == .field) {
+                    const rf = mc.receiver.kind.field;
+                    if (rf.base.kind == .ident and std.mem.eql(u8, rf.base.kind.ident, "std") and std.mem.eql(u8, rf.name, "string")) {
+                        if (std.mem.eql(u8, mc.name, "trim")) {
+                            if (mc.args.len != 1) return self.fail(expr.loc, "'std.string.trim' expects 1 argument, found {d}", .{mc.args.len});
+                            const v = try self.evalComptimeExpr(ctx, mc.args[0]);
+                            const s = switch (v) {
+                                .str => |x| x,
+                                else => return self.fail(mc.args[0].loc, "'std.string.trim' expects string arguments in comptime expression", .{}),
+                            };
+                            var start: usize = 0;
+                            var end: usize = s.len;
+                            while (start < end and (s[start] == ' ' or s[start] == '\t' or s[start] == '\n' or s[start] == '\r')) start += 1;
+                            while (end > start and (s[end - 1] == ' ' or s[end - 1] == '\t' or s[end - 1] == '\n' or s[end - 1] == '\r')) end -= 1;
+                            return .{ .str = s[start..end] };
+                        }
+                        if (std.mem.eql(u8, mc.name, "eql") or std.mem.eql(u8, mc.name, "startsWith") or std.mem.eql(u8, mc.name, "endsWith") or std.mem.eql(u8, mc.name, "contains")) {
+                            if (mc.args.len != 2) return self.fail(expr.loc, "'std.string.{s}' expects 2 arguments, found {d}", .{ mc.name, mc.args.len });
+                            const av = try self.evalComptimeExpr(ctx, mc.args[0]);
+                            const bv = try self.evalComptimeExpr(ctx, mc.args[1]);
+                            const a = switch (av) {
+                                .str => |x| x,
+                                else => return self.fail(mc.args[0].loc, "'std.string.{s}' expects string arguments in comptime expression", .{mc.name}),
+                            };
+                            const b = switch (bv) {
+                                .str => |x| x,
+                                else => return self.fail(mc.args[1].loc, "'std.string.{s}' expects string arguments in comptime expression", .{mc.name}),
+                            };
+                            if (std.mem.eql(u8, mc.name, "eql")) return .{ .bool_t = std.mem.eql(u8, a, b) };
+                            if (std.mem.eql(u8, mc.name, "startsWith")) return .{ .bool_t = std.mem.startsWith(u8, a, b) };
+                            if (std.mem.eql(u8, mc.name, "endsWith")) return .{ .bool_t = std.mem.endsWith(u8, a, b) };
+                            return .{ .bool_t = std.mem.indexOf(u8, a, b) != null };
+                        }
+                    }
+                }
                 return self.fail(expr.loc, "unsupported method call in comptime expression", .{});
             },
             .switch_expr => |sw| {

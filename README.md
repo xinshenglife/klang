@@ -119,6 +119,7 @@ klang 是一门底层系统语言：显式优先，隐式付费。完整语言�
 | 98 | comptime 取址后变量只读常量传播 | 取可变地址时保留当前常量值供只读 comptime 求值；通过指针赋值、变量赋值或运行时调用后 escaped 变量常量失效并报 `not a compile-time constant` | `e2e: comptime address-taken read propagation` | 已完成 |
 | 99 | comptime 取址后赋值传播 | 变量取可变地址后，对变量自身的编译期可求值简单/复合赋值仍更新常量值；指针写入或运行时调用后常量失效并报 `not a compile-time constant` | `e2e: comptime address-taken assignment propagation` | 已完成 |
 | 100 | POSIX 协程后端 | 非 Windows 目标使用 `getcontext`/`makecontext`/`swapcontext` 实现用户态栈切换协程，支持多协程与嵌套恢复；已通过 `x86_64-linux-gnu` 交叉构建与 WSL 运行验证 | `e2e: posix coroutine backend cross build` | 已完成 |
+| 101 | comptime 字符串标准库求值 | comptime 解释器支持 `std.string.eql`/`startsWith`/`endsWith`/`contains`/`trim`，字符串常量可用于 comptime 表达式与数组长度；非法参数报错 | `e2e: comptime std string functions` | 已完成 |
 
 ## 怎么跑
 
