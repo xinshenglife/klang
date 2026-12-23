@@ -120,7 +120,7 @@ pub const Stmt = struct {
     kind: Kind,
 
     pub const Kind = union(enum) {
-        var_decl: struct { is_const: bool, name: []const u8, ty: ?TypeExpr, init: *Expr },
+        var_decl: struct { is_const: bool, name: []const u8, ty: ?TypeExpr, init: *Expr, synthetic: bool = false },
         return_stmt: ?*Expr,
         if_stmt: struct { cond: *Expr, then_block: *Block, else_branch: ?ElseBranch },
         while_stmt: struct { cond: *Expr, body: *Block },
@@ -430,6 +430,7 @@ pub fn cloneBlock(a: std.mem.Allocator, block: *const Block, subst: *const TypeS
                 .name = d.name,
                 .ty = if (d.ty) |te| try cloneTypeExpr(a, te, subst) else null,
                 .init = try cloneExpr(a, d.init, subst),
+                .synthetic = d.synthetic,
             } },
             .return_stmt => |maybe| .{ .return_stmt = if (maybe) |e| try cloneExpr(a, e, subst) else null },
             .if_stmt => |is| .{ .if_stmt = .{

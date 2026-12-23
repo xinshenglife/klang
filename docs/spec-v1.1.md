@@ -163,7 +163,7 @@ fn parse(src: []const u8) Result(i32, ParseError) {
 const ProcessError = struct {
     tag: error{Usage, NotFound, Io, Failed},  // 统一分类
     code: u8,                                 // 进程退出码，1..255
-    message: str,                             // stderr 消息
+    message: []const u8,                      // stderr 消息
 }
 ```
 
@@ -574,7 +574,7 @@ switch (value) {
     else => ...,
 }
 
-const desc: str = switch (code) {
+const desc: []const u8 = switch (code) {
     200 => "ok",
     404 => "not found",
     else => "unknown",

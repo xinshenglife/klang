@@ -5,7 +5,7 @@ fn worker(x: i32) Result(i32, WorkerError) {
 }
 
 fn main() void {
-    const task = std.task.spawn(worker, .{ 21 })
+    const task: Result(std.task.Task, TaskError) = std.task.spawn(worker, .{ 21 })
     switch (task) {
         .ok => |h| {
             switch (h.join()) {
@@ -15,12 +15,12 @@ fn main() void {
         },
         .err => std.io.println("spawn failed"),
     }
-    const fut = std.async.start(worker, .{ 5 })
+    const fut: std.async.Future(i32) = std.async.start(worker, .{ 5 })
     switch (std.async.run(fut)) {
         .ok => |v| std.io.println(v),
         .err => std.io.println("async failed"),
     }
-    const m = std.sync.Mutex.init()
+    const m: std.sync.Mutex = std.sync.Mutex.init()
     m.lock()
     m.unlock()
     m.deinit()

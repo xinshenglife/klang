@@ -812,6 +812,7 @@ pub const Parser = struct {
                     .name = name,
                     .ty = null,
                     .init = base,
+                    .synthetic = true,
                 } });
                 try self.pending_stmts.append(self.allocator, stmt);
             },
@@ -848,6 +849,7 @@ pub const Parser = struct {
                     .name = name,
                     .ty = null,
                     .init = base,
+                    .synthetic = true,
                 } });
                 try out.append(self.allocator, stmt.*);
             },
@@ -956,6 +958,9 @@ pub const Parser = struct {
                     if (self.peek().kind == .colon) {
                         _ = self.nextToken();
                         ty = try self.parseType();
+                    }
+                    if (ty == null) {
+                        return self.fail(loc, "tuple destructuring requires an explicit type annotation");
                     }
                     _ = try self.expect(.eq, "expected '=' in declaration");
                     const init_expr = try self.parseExpr();
@@ -1855,7 +1860,7 @@ test "parse struct error set switch for and pointers" {
         \\        }
         \\        break
         \\    }
-        \\    const w = switch (x) {
+        \\    const w: i32 = switch (x) {
         \\        0...3 => 1,
         \\        else => 2,
         \\    }
@@ -1889,7 +1894,7 @@ test "parse function type and function literal" {
         \\    return f(x)
         \\}
         \\fn main() void {
-        \\    const g = fn(v: i32) i32 { return v + 1 }
+        \\    const g : fn(i32) i32 = fn(v: i32) i32 { return v + 1 }
         \\}
         \\
     ;
@@ -1940,8 +1945,8 @@ test "parse chained numeric tuple field and tuple destructuring" {
     const src =
         \\fn main() void {
         \\    const t: ((i32, i32), i32) = ((1, 2), 3)
-        \\    const v = t.0.1
-        \\    const (a, (b, c)) = t
+        \\    const v: i32 = t.0.1
+        \\    const (a, (b, c)): ((i32, i32), i32) = t
         \\}
         \\
     ;
@@ -1969,7 +1974,7 @@ test "parse tuple literal" {
 
     const src =
         \\fn main() void {
-        \\    const p = (1, "a")
+        \\    const p : (i64, []const u8) = (1, "a")
         \\}
         \\
     ;
@@ -1988,7 +1993,7 @@ test "parse positional composite entries" {
 
     const src =
         \\fn main() void {
-        \\    const p = .{ 1, "a" }
+        \\    const p: (i64, []const u8) = .{ 1, "a" }
         \\}
         \\
     ;

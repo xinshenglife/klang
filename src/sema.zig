@@ -939,6 +939,9 @@ pub const Sema = struct {
                 if (std.mem.eql(u8, name, "usize")) return .{ .int = .{ .signed = false, .bits = 64 } };
                 if (std.mem.eql(u8, name, "isize")) return .{ .int = .{ .signed = true, .bits = 64 } };
                 if (std.mem.eql(u8, name, "std.mem.Allocator")) return .allocator;
+                if (std.mem.eql(u8, name, "Thread") or std.mem.eql(u8, name, "std.thread.Thread")) return self.getThreadType();
+                if (std.mem.eql(u8, name, "Task") or std.mem.eql(u8, name, "std.task.Task")) return self.getTaskType();
+                if (std.mem.eql(u8, name, "Coroutine") or std.mem.eql(u8, name, "std.coroutine.Coroutine")) return self.getCoroutineType();
                 if (std.mem.eql(u8, name, "std.sync.Mutex")) return self.getMutexType();
                 if (std.mem.eql(u8, name, "std.sync.RwLock")) return self.getRwLockType();
                 if (std.mem.eql(u8, name, "std.sync.Condvar")) return self.getCondvarType();
@@ -2272,17 +2275,51 @@ pub const Sema = struct {
                 }
                 var ty: Type = undefined;
                 if (d.ty) |te| {
-                    ty = try self.resolveType(te);
-                    if (ty == .void) return self.fail(stmt.loc, "variable cannot have type 'void'", .{});
-                    const actual = try self.checkExprWith(d.init, ty);
-                    if (ty == .interface_t and actual == .interface_t) {
-                        if (actual.interface_t.base_iface) |base| {
-                            if (base == ty.interface_t) ty = actual;
+                    var abstract_iterator = false;
+                    var abstract_task = false;
+                    var abstract_task_result = false;
+                    if (te == .named and std.mem.eql(u8, te.named.name, "std.iter.iterator")) {
+                        abstract_iterator = true;
+                    } else if (te == .named and (std.mem.eql(u8, te.named.name, "Task") or std.mem.eql(u8, te.named.name, "std.task.Task"))) {
+                        abstract_task = true;
+                    } else if (te == .generic and std.mem.eql(u8, te.generic.name, "Result") and te.generic.args.len == 2) {
+                        const ok_arg = te.generic.args[0].*;
+                        if (ok_arg == .named and (std.mem.eql(u8, ok_arg.named.name, "Task") or std.mem.eql(u8, ok_arg.named.name, "std.task.Task"))) {
+                            abstract_task_result = true;
+                        }
+                    }
+                    if (abstract_iterator) {
+                        ty = try self.checkExpr(d.init, null);
+                        if (ty != .struct_t or !std.mem.startsWith(u8, ty.struct_t.name, "__klang.iter.")) {
+                            return self.fail(stmt.loc, "expected type 'std.iter.iterator'", .{});
+                        }
+                    } else if (abstract_task) {
+                        ty = try self.checkExpr(d.init, null);
+                        if (ty != .struct_t or !std.mem.startsWith(u8, ty.struct_t.name, "__klang.task")) {
+                            return self.fail(stmt.loc, "expected type 'Task'", .{});
+                        }
+                    } else if (abstract_task_result) {
+                        ty = try self.checkExpr(d.init, null);
+                        if (ty != .result_t or ty.result_t.ok.* != .struct_t or !std.mem.startsWith(u8, ty.result_t.ok.struct_t.name, "__klang.task")) {
+                            return self.fail(stmt.loc, "expected type 'Result(Task, TaskError)'", .{});
+                        }
+                    } else {
+                        ty = try self.resolveType(te);
+                        if (ty == .void) return self.fail(stmt.loc, "variable cannot have type 'void'", .{});
+                        const actual = try self.checkExprWith(d.init, ty);
+                        if (ty == .interface_t and actual == .interface_t) {
+                            if (actual.interface_t.base_iface) |base| {
+                                if (base == ty.interface_t) ty = actual;
+                            }
                         }
                     }
                 } else {
-                    ty = try self.checkExpr(d.init, null);
-                    if (ty == .void) return self.fail(stmt.loc, "variable initializer cannot be void", .{});
+                    if (d.synthetic) {
+                        ty = try self.checkExpr(d.init, null);
+                        if (ty == .void) return self.fail(stmt.loc, "variable initializer cannot be void", .{});
+                    } else {
+                        return self.fail(stmt.loc, "variable declaration '{s}' requires an explicit type annotation", .{d.name});
+                    }
                 }
                 var const_val: ?ConstVal = null;
                 if (!is_func_lit) {
@@ -2418,6 +2455,12 @@ pub const Sema = struct {
     }
 
     fn checkForStmt(self: *Sema, stmt: *const ast.Stmt, f: anytype) error{ Semantic, OutOfMemory }!bool {
+        if (f.item_ty == null) {
+            return self.fail(stmt.loc, "for item binding '{s}' requires an explicit type", .{f.item_name});
+        }
+        if (f.index_name != null and f.index_ty == null) {
+            return self.fail(stmt.loc, "for index binding '{s}' requires an explicit type", .{f.index_name.?});
+        }
         var item_type: Type = undefined;
         var custom_iter_call: ?*const ast.Expr = null;
         var custom_next_call: ?*const ast.Expr = null;
@@ -7676,7 +7719,7 @@ test "sema rejects type mismatch" {
 test "sema rejects undefined identifier" {
     try expectSemaError(
         \\fn main() void {
-        \\    const x = y
+        \\    const x: i32 = y
         \\}
         \\
     , "undefined identifier 'y'");
@@ -7727,7 +7770,7 @@ test "sema supports float types" {
         \\fn main() void {
         \\    const x: f64 = 1.5
         \\    const y: f32 = -2.25
-        \\    const z = x + 0.5
+        \\    const z : f64 = x + 0.5
         \\    std.io.println(z)
         \\}
         \\
@@ -7750,7 +7793,7 @@ test "sema rejects mixed float and integer operands" {
         \\fn main() void {
         \\    const x: i64 = 1
         \\    const y: f64 = 1.0
-        \\    const z = x + y
+        \\    const z: f64 = x + y
         \\}
         \\
     , "mismatched operand types 'i64' and 'f64'");
@@ -7780,15 +7823,15 @@ test "sema accepts println for f128" {
 test "sema accepts allocator alloc and free" {
     var ts = try TestSema.run(std.testing.allocator,
         \\fn fill(allocator: std.mem.Allocator) void {
-        \\    const r = allocator.alloc(u8, 4)
+        \\    const r : Result([]u8, AllocError) = allocator.alloc(u8, 4)
         \\    switch (r) {
         \\        .ok => |buf| {
-        \\            const d = allocator.dupe(u8, buf)
+        \\            const d : Result([]u8, AllocError) = allocator.dupe(u8, buf)
         \\            switch (d) {
         \\                .ok => |c| allocator.free(c),
         \\                .err => |e| std.io.println(e),
         \\            }
-        \\            const rr = allocator.realloc(buf, 8)
+        \\            const rr : Result([]u8, AllocError) = allocator.realloc(buf, 8)
         \\            switch (rr) {
         \\                .ok => |nb| allocator.free(nb),
         \\                .err => |e| allocator.free(buf),
@@ -7798,7 +7841,7 @@ test "sema accepts allocator alloc and free" {
         \\    }
         \\}
         \\fn main() void {
-        \\    const a = std.heap.page_allocator
+        \\    const a : std.mem.Allocator = std.heap.page_allocator
         \\    fill(a)
         \\}
         \\
@@ -7810,27 +7853,27 @@ test "sema accepts allocator alloc and free" {
 test "sema accepts ArrayList methods and rejects invalid usage" {
     var ts = try TestSema.run(std.testing.allocator,
         \\fn main() void {
-        \\    const a = std.heap.page_allocator
-        \\    var list = std.ArrayList(u8).init(a)
+        \\    const a : std.mem.Allocator = std.heap.page_allocator
+        \\    var list : std.ArrayList(u8) = std.ArrayList(u8).init(a)
         \\    defer list.deinit()
         \\    list.append(65)
         \\    list.appendSlice("BC")
         \\    list.insert(1, 90)
-        \\    const removed = list.orderedRemove(1)
+        \\    const removed : u8 = list.orderedRemove(1)
         \\    list.ensureTotalCapacity(8)
-        \\    const swapped = list.swapRemove(0)
+        \\    const swapped : u8 = list.swapRemove(0)
         \\    std.io.println(swapped)
         \\    list.resize(4, 66)
         \\    list.ensureUnusedCapacity(4)
         \\    list.shrinkRetainingCapacity(2)
-        \\    const last = list.pop()
+        \\    const last : Optional(u8) = list.pop()
         \\    switch (last) {
         \\        .some => |v| std.io.println(v),
         \\        .none => std.io.println("empty"),
         \\    }
         \\    std.io.println(removed)
         \\    std.io.println(list.items)
-        \\    const owned = list.toOwnedSlice()
+        \\    const owned : Result([]u8, AllocError) = list.toOwnedSlice()
         \\    switch (owned) {
         \\        .ok => |s| std.io.println(s),
         \\        .err => |e| std.io.println(e),
@@ -7842,8 +7885,8 @@ test "sema accepts ArrayList methods and rejects invalid usage" {
     try std.testing.expect(ts.sema.diagnostic == null);
     try expectSemaError(
         \\fn main() void {
-        \\    const a = std.heap.page_allocator
-        \\    var list = std.ArrayList(u8).init(a)
+        \\    const a : std.mem.Allocator = std.heap.page_allocator
+        \\    var list : std.ArrayList(u8) = std.ArrayList(u8).init(a)
         \\    list.append(1.5)
         \\}
         \\
@@ -7900,28 +7943,28 @@ test "sema accepts undefined with expected type and rejects inference" {
         \\    const x = undefined
         \\}
         \\
-    , "cannot infer type of 'undefined'");
+    , "variable declaration 'x' requires an explicit type annotation");
 }
 
 test "sema rejects invalid allocator calls" {
     try expectSemaError(
         \\fn main() void {
-        \\    const a = std.heap.page_allocator
-        \\    const r = a.alloc(Nope, 1)
+        \\    const a : std.mem.Allocator = std.heap.page_allocator
+        \\    const r: Result([]u8, AllocError) = a.alloc(Nope, 1)
         \\}
         \\
     , "unknown type 'Nope'");
     try expectSemaError(
         \\fn main() void {
-        \\    const a = std.heap.page_allocator
+        \\    const a : std.mem.Allocator = std.heap.page_allocator
         \\    a.free(1)
         \\}
         \\
     , "'Allocator.free' expects a slice or pointer, found 'i64'");
     try expectSemaError(
         \\fn main() void {
-        \\    const a = std.heap.page_allocator
-        \\    const r = a.alloc(u8)
+        \\    const a : std.mem.Allocator = std.heap.page_allocator
+        \\    const r: Result([]u8, AllocError) = a.alloc(u8)
         \\}
         \\
     , "'Allocator.alloc' expects 2 arguments, found 1");
@@ -8137,7 +8180,7 @@ test "sema accepts structs arrays slices pointers switch result optional for" {
         \\    for 0..3 as i: usize {
         \\        total += 1
         \\    }
-        \\    for "ab" as c: _ {
+        \\    for "ab" as c: u8 {
         \\        total += 1
         \\    }
         \\    std.io.println(total)
@@ -8413,18 +8456,18 @@ test "sema accepts function values and Optional Result combinators" {
         \\    return fn(x: i32) i32 { return x + 1 }
         \\}
         \\fn main() void {
-        \\    const f = fn(x: i32) i32 { return x * 2 }
+        \\    const f : fn(i32) i32 = fn(x: i32) i32 { return x * 2 }
         \\    std.io.println(f(21))
         \\    std.io.println(apply(5, fn(v: i32) i32 { return v + 1 }))
-        \\    const h = makeAdder()
+        \\    const h : fn(i32) i32 = makeAdder()
         \\    std.io.println(h(4))
         \\    const o: Optional(i32) = .{ .some = 5 }
         \\    std.io.println(Optional.unwrapOr(o, 9))
-        \\    const m = Optional.map(o, fn(v: i32) i32 { return v + 1 })
+        \\    const m : Optional(i32) = Optional.map(o, fn(v: i32) i32 { return v + 1 })
         \\    const r: Result(i32, MyError) = .{ .ok = 10 }
-        \\    const rm = Result.map(r, fn(v: i32) i32 { return v * 3 })
+        \\    const rm : Result(i32, MyError) = Result.map(r, fn(v: i32) i32 { return v * 3 })
         \\    const re: Result(i32, MyError) = .{ .err = .Bad }
-        \\    const re2 = Result.map_err(re, fn(e: MyError) OtherError { return .Plain })
+        \\    const re2 : Result(i32, OtherError) = Result.map_err(re, fn(e: MyError) OtherError { return .Plain })
         \\}
         \\
     );
@@ -8436,7 +8479,7 @@ test "sema accepts function literal capturing outer local" {
     var ts = try TestSema.run(std.testing.allocator,
         \\fn main() void {
         \\    const delta: i32 = 1
-        \\    const f = fn(x: i32) i32 { return x + delta }
+        \\    const f : fn(i32) i32 = fn(x: i32) i32 { return x + delta }
         \\    std.io.println(f(1))
         \\}
         \\
@@ -8448,7 +8491,7 @@ test "sema accepts function literal capturing outer local" {
 test "sema rejects function literal with undefined identifier" {
     try expectSemaError(
         \\fn main() void {
-        \\    const f = fn(x: i32) i32 { return x + missing }
+        \\    const f: fn(i32) i32 = fn(x: i32) i32 { return x + missing }
         \\    std.io.println(f(1))
         \\}
         \\
@@ -8459,7 +8502,7 @@ test "sema rejects assigning to captured outer local" {
     try expectSemaError(
         \\fn main() void {
         \\    const delta: i32 = 1
-        \\    const f = fn(x: i32) i32 {
+        \\    const f: fn(i32) i32 = fn(x: i32) i32 {
         \\        delta = x
         \\        return delta
         \\    }
@@ -8473,7 +8516,7 @@ test "sema rejects Optional.map function with wrong parameter type" {
     try expectSemaError(
         \\fn main() void {
         \\    const o: Optional(i32) = .{ .some = 1 }
-        \\    const m = Optional.map(o, fn(v: i64) i64 { return v })
+        \\    const m: Optional(i64) = Optional.map(o, fn(v: i64) i64 { return v })
         \\}
         \\
     , "'Optional.map' function must take exactly one argument of type 'i32'");
@@ -8483,7 +8526,7 @@ test "sema rejects Optional.map function returning void" {
     try expectSemaError(
         \\fn main() void {
         \\    const o: Optional(i32) = .{ .some = 1 }
-        \\    const m = Optional.map(o, fn(v: i32) void { return })
+        \\    const m: Optional(i32) = Optional.map(o, fn(v: i32) void { return })
         \\}
         \\
     , "'Optional.map' function cannot return 'void'");
@@ -8492,8 +8535,8 @@ test "sema rejects Optional.map function returning void" {
 test "sema rejects calling function value with wrong arity" {
     try expectSemaError(
         \\fn main() void {
-        \\    const f = fn(x: i32) i32 { return x }
-        \\    const y = f(1, 2)
+        \\    const f : fn(i32) i32 = fn(x: i32) i32 { return x }
+        \\    const y: i32 = f(1, 2)
         \\}
         \\
     , "function value 'f' expects 1 argument(s), found 2");
@@ -8504,7 +8547,7 @@ test "sema accepts tuple types and std.iter combinators" {
         \\fn main() void {
         \\    const a: [2]i32 = .{ 1, 2 }
         \\    const b: [2]i32 = .{ 3, 4 }
-        \\    const z = std.iter.zip(a, b)
+        \\    const z : std.iter.iterator = std.iter.zip(a, b)
         \\    for z as p: (i32, i32) {
         \\        std.io.println(p.0 + p.1)
         \\    }
@@ -8512,7 +8555,7 @@ test "sema accepts tuple types and std.iter combinators" {
         \\    for std.iter.enumerate(s) as p: (usize, u8) {
         \\        std.io.println(p.0)
         \\    }
-        \\    const f = std.iter.filter(a, fn(x: i32) bool { return x > 1 })
+        \\    const f : std.iter.iterator = std.iter.filter(a, fn(x: i32) bool { return x > 1 })
         \\    for f as v: i32 {
         \\        std.io.println(v)
         \\    }
@@ -8527,7 +8570,7 @@ test "sema rejects std.iter.zip with non-iterable source" {
     try expectSemaError(
         \\fn main() void {
         \\    const n: i32 = 1
-        \\    const z = std.iter.zip(n, n)
+        \\    const z: i32 = std.iter.zip(n, n)
         \\}
         \\
     , "'std.iter.zip' expects array, slice, or string arguments, found 'i32'");
@@ -8537,7 +8580,7 @@ test "sema rejects std.iter.filter predicate with wrong return type" {
     try expectSemaError(
         \\fn main() void {
         \\    const a: [2]i32 = .{ 1, 2 }
-        \\    const f = std.iter.filter(a, fn(x: i32) i32 { return x })
+        \\    const f: bool = std.iter.filter(a, fn(x: i32) i32 { return x })
         \\}
         \\
     , "'std.iter.filter' function must return 'bool'");
@@ -8547,7 +8590,7 @@ test "sema rejects std.iter.filter predicate with wrong parameter type" {
     try expectSemaError(
         \\fn main() void {
         \\    const a: [2]i32 = .{ 1, 2 }
-        \\    const f = std.iter.filter(a, fn(x: i64) bool { return x > 0 })
+        \\    const f: bool = std.iter.filter(a, fn(x: i64) bool { return x > 0 })
         \\}
         \\
     , "'std.iter.filter' function must take exactly one argument of type 'i32'");
@@ -8557,7 +8600,7 @@ test "sema rejects unknown method on iterator type" {
     try expectSemaError(
         \\fn main() void {
         \\    const a: [2]i32 = .{ 1, 2 }
-        \\    const z = std.iter.enumerate(a)
+        \\    const z : std.iter.iterator = std.iter.enumerate(a)
         \\    z.count()
         \\}
         \\
@@ -8586,14 +8629,14 @@ test "sema accepts tuple literals with expected tuple type" {
         \\    return p.0 + p.1
         \\}
         \\fn main() void {
-        \\    const p = makePair(3, 4)
+        \\    const p : (i32, i32) = makePair(3, 4)
         \\    std.io.println(sum(p))
         \\    const q: (i32, []const u8) = (7, "ok")
         \\    std.io.println(q.1)
-        \\    const t = (1, 2)
+        \\    const t : (i64, i64) = (1, 2)
         \\    std.io.println(t.0 + t.1)
-        \\    const nested = ((1, 2), 3)
-        \\    const inner = nested.0
+        \\    const nested : ((i64, i64), i64) = ((1, 2), 3)
+        \\    const inner : (i64, i64) = nested.0
         \\    std.io.println(inner.1 + nested.1)
         \\}
         \\
@@ -8623,10 +8666,10 @@ test "sema rejects tuple literal with wrong element type" {
 test "sema rejects tuple literal with void element" {
     try expectSemaError(
         \\fn main() void {
-        \\    const p = (void, 1)
+        \\    const p: (i32, i32) = (void, 1)
         \\}
         \\
-    , "tuple element cannot have type 'void'");
+    , "expected type 'i32', found 'void'");
 }
 
 test "sema accepts std.thread spawn and join" {
@@ -8638,12 +8681,12 @@ test "sema accepts std.thread spawn and join" {
         \\    return .{ .ok = void }
         \\}
         \\fn main() void {
-        \\    const t = std.thread.spawn(worker, .{ 7, 42 })
-        \\    const handle = switch (t) {
+        \\    const t : Result(std.thread.Thread, ThreadError) = std.thread.spawn(worker, .{ 7, 42 })
+        \\    const handle : std.thread.Thread = switch (t) {
         \\        .ok => |h| h,
         \\        .err => |e| return,
         \\    }
-        \\    const r = handle.join()
+        \\    const r : Result(void, ThreadError) = handle.join()
         \\    switch (r) {
         \\        .ok => std.io.println("joined"),
         \\        .err => |e| switch (e) {
@@ -8660,7 +8703,7 @@ test "sema accepts std.thread spawn and join" {
 test "sema rejects std.thread.spawn with non-function worker" {
     try expectSemaError(
         \\fn main() void {
-        \\    const t = std.thread.spawn(1, .{ 1 })
+        \\    const t: Result(std.thread.Thread, ThreadError) = std.thread.spawn(1, .{ 1 })
         \\}
         \\
     , "'std.thread.spawn' requires a function value as first argument, found 'i64'");
@@ -8673,7 +8716,7 @@ test "sema rejects std.thread.spawn with wrong argument count" {
         \\    return .{ .ok = void }
         \\}
         \\fn main() void {
-        \\    const t = std.thread.spawn(worker, .{ 1 })
+        \\    const t: Result(std.thread.Thread, ThreadError) = std.thread.spawn(worker, .{ 1 })
         \\}
         \\
     , "expected tuple type with 2 elements, found 1");
@@ -8686,7 +8729,7 @@ test "sema rejects std.thread.spawn with wrong argument type" {
         \\    return .{ .ok = void }
         \\}
         \\fn main() void {
-        \\    const t = std.thread.spawn(worker, .{ "x" })
+        \\    const t: Result(std.thread.Thread, ThreadError) = std.thread.spawn(worker, .{ "x" })
         \\}
         \\
     , "expected type 'i32', found '[]const u8'");
@@ -8698,7 +8741,7 @@ test "sema rejects std.thread.spawn worker with invalid return type" {
         \\    return a
         \\}
         \\fn main() void {
-        \\    const t = std.thread.spawn(worker, .{ 1 })
+        \\    const t: Result(std.thread.Thread, ThreadError) = std.thread.spawn(worker, .{ 1 })
         \\}
         \\
     , "'std.thread.spawn' worker must return 'Result(void, E)', found 'i32'");
@@ -8711,8 +8754,8 @@ test "sema rejects unknown method on Thread" {
         \\    return .{ .ok = void }
         \\}
         \\fn main() void {
-        \\    const t = std.thread.spawn(worker, .{ 1 })
-        \\    const handle = switch (t) {
+        \\    const t : Result(std.thread.Thread, ThreadError) = std.thread.spawn(worker, .{ 1 })
+        \\    const handle : std.thread.Thread = switch (t) {
         \\        .ok => |h| h,
         \\        .err => |e| return,
         \\    }
@@ -8730,12 +8773,12 @@ test "sema accepts std.task spawn and join" {
         \\    return .{ .ok = void }
         \\}
         \\fn main() void {
-        \\    const t = std.task.spawn(worker, .{ 5, 9 })
-        \\    const handle = switch (t) {
+        \\    const t : Result(std.task.Task, TaskError) = std.task.spawn(worker, .{ 5, 9 })
+        \\    const handle : std.task.Task = switch (t) {
         \\        .ok => |h| h,
         \\        .err => |e| return,
         \\    }
-        \\    const r = handle.join()
+        \\    const r : Result(void, TaskError) = handle.join()
         \\    switch (r) {
         \\        .ok => std.io.println("done"),
         \\        .err => |e| switch (e) {
@@ -8752,7 +8795,7 @@ test "sema accepts std.task spawn and join" {
 test "sema rejects std.task.spawn with non-function worker" {
     try expectSemaError(
         \\fn main() void {
-        \\    const t = std.task.spawn(1, .{ 1 })
+        \\    const t: Result(std.task.Task, TaskError) = std.task.spawn(1, .{ 1 })
         \\}
         \\
     , "'std.task.spawn' requires a function value as first argument, found 'i64'");
@@ -8765,7 +8808,7 @@ test "sema rejects std.task.spawn with wrong argument type" {
         \\    return .{ .ok = void }
         \\}
         \\fn main() void {
-        \\    const t = std.task.spawn(worker, .{ "x" })
+        \\    const t: Result(std.task.Task, TaskError) = std.task.spawn(worker, .{ "x" })
         \\}
         \\
     , "expected type 'i32', found '[]const u8'");
@@ -8777,7 +8820,7 @@ test "sema rejects std.task.spawn worker with invalid return type" {
         \\    return a
         \\}
         \\fn main() void {
-        \\    const t = std.task.spawn(worker, .{ 1 })
+        \\    const t: Result(std.task.Task, TaskError) = std.task.spawn(worker, .{ 1 })
         \\}
         \\
     , "'std.task.spawn' worker must return 'Result(T, E)', found 'i32'");
@@ -8790,8 +8833,8 @@ test "sema rejects unknown method on Task" {
         \\    return .{ .ok = void }
         \\}
         \\fn main() void {
-        \\    const t = std.task.spawn(worker, .{ 1 })
-        \\    const handle = switch (t) {
+        \\    const t : Result(std.task.Task, TaskError) = std.task.spawn(worker, .{ 1 })
+        \\    const handle : std.task.Task = switch (t) {
         \\        .ok => |h| h,
         \\        .err => |e| return,
         \\    }
@@ -8815,7 +8858,7 @@ test "sema accepts std.sync.Mutex with pointer and value receivers" {
         \\    var m: std.sync.Mutex = std.sync.Mutex.init()
         \\    m.lock()
         \\    m.unlock()
-        \\    const t = std.thread.spawn(worker, .{ &m, &counter })
+        \\    const t : Result(std.thread.Thread, ThreadError) = std.thread.spawn(worker, .{ &m, &counter })
         \\    m.deinit()
         \\}
         \\
@@ -8827,7 +8870,7 @@ test "sema accepts std.sync.Mutex with pointer and value receivers" {
 test "sema rejects unknown method on Mutex" {
     try expectSemaError(
         \\fn main() void {
-        \\    var m = std.sync.Mutex.init()
+        \\    var m : std.sync.Mutex = std.sync.Mutex.init()
         \\    m.destroy()
         \\}
         \\
@@ -8837,7 +8880,7 @@ test "sema rejects unknown method on Mutex" {
 test "sema rejects std.sync.Mutex.init with arguments" {
     try expectSemaError(
         \\fn main() void {
-        \\    var m = std.sync.Mutex.init(1)
+        \\    var m: std.sync.Mutex = std.sync.Mutex.init(1)
         \\}
         \\
     , "'std.sync.Mutex.init' expects 0 arguments, found 1");
@@ -8850,7 +8893,7 @@ test "sema accepts Mutex tryLock with pointer and value receivers" {
         \\    m.unlock()
         \\}
         \\fn main() void {
-        \\    var m = std.sync.Mutex.init()
+        \\    var m : std.sync.Mutex = std.sync.Mutex.init()
         \\    std.io.println(m.tryLock())
         \\    m.unlock()
         \\    probe(&m)
@@ -8865,8 +8908,8 @@ test "sema accepts Mutex tryLock with pointer and value receivers" {
 test "sema rejects Mutex.tryLock with arguments" {
     try expectSemaError(
         \\fn main() void {
-        \\    var m = std.sync.Mutex.init()
-        \\    const ok = m.tryLock(1)
+        \\    var m : std.sync.Mutex = std.sync.Mutex.init()
+        \\    const ok: bool = m.tryLock(1)
         \\}
         \\
     , "'tryLock' expects 0 arguments, found 1");
@@ -8888,7 +8931,7 @@ test "sema accepts std.sync.RwLock with pointer and value receivers" {
         \\    lock.unlockRead()
         \\    lock.lockWrite()
         \\    lock.unlockWrite()
-        \\    const t = std.thread.spawn(writer, .{ &lock, &data })
+        \\    const t : Result(std.thread.Thread, ThreadError) = std.thread.spawn(writer, .{ &lock, &data })
         \\    lock.deinit()
         \\}
         \\
@@ -8900,7 +8943,7 @@ test "sema accepts std.sync.RwLock with pointer and value receivers" {
 test "sema rejects unknown method on RwLock" {
     try expectSemaError(
         \\fn main() void {
-        \\    var lock = std.sync.RwLock.init()
+        \\    var lock : std.sync.RwLock = std.sync.RwLock.init()
         \\    lock.tryLock()
         \\}
         \\
@@ -8910,7 +8953,7 @@ test "sema rejects unknown method on RwLock" {
 test "sema rejects std.sync.RwLock.init with arguments" {
     try expectSemaError(
         \\fn main() void {
-        \\    var lock = std.sync.RwLock.init(1)
+        \\    var lock: std.sync.RwLock = std.sync.RwLock.init(1)
         \\}
         \\
     , "'std.sync.RwLock.init' expects 0 arguments, found 1");
@@ -8927,10 +8970,10 @@ test "sema accepts std.sync.Atomic with pointer and value receivers" {
         \\    var a: std.sync.Atomic(i32) = std.sync.Atomic(i32).init(10)
         \\    a.fetchAdd(1)
         \\    a.fetchSub(1)
-        \\    const old = a.swap(20)
+        \\    const old : i32 = a.swap(20)
         \\    a.store(old)
         \\    std.io.println(a.load())
-        \\    const t = std.thread.spawn(worker, .{ &a })
+        \\    const t : Result(std.thread.Thread, ThreadError) = std.thread.spawn(worker, .{ &a })
         \\}
         \\
     );
@@ -8941,7 +8984,7 @@ test "sema accepts std.sync.Atomic with pointer and value receivers" {
 test "sema rejects unknown method on Atomic" {
     try expectSemaError(
         \\fn main() void {
-        \\    var a = std.sync.Atomic(i32).init(0)
+        \\    var a : std.sync.Atomic(i32) = std.sync.Atomic(i32).init(0)
         \\    a.compareAndSwap(1, 2)
         \\}
         \\
@@ -8951,7 +8994,7 @@ test "sema rejects unknown method on Atomic" {
 test "sema rejects unsupported Atomic element type" {
     try expectSemaError(
         \\fn main() void {
-        \\    var a = std.sync.Atomic(f128).init(1.0)
+        \\    var a: std.sync.Atomic(f128) = std.sync.Atomic(f128).init(1.0)
         \\}
         \\
     , "'std.sync.Atomic' requires an integer type up to 128 bits or a floating-point type up to 64 bits, found 'f128'");
@@ -8960,7 +9003,7 @@ test "sema rejects unsupported Atomic element type" {
 test "sema rejects Atomic.init with wrong argument type" {
     try expectSemaError(
         \\fn main() void {
-        \\    var a = std.sync.Atomic(i32).init("x")
+        \\    var a: std.sync.Atomic(i32) = std.sync.Atomic(i32).init("x")
         \\}
         \\
     , "expected type 'i32', found '[]const u8'");
@@ -8974,8 +9017,8 @@ test "sema accepts std.async start map run" {
         \\}
         \\fn main() void {
         \\    const fut: std.async.Future(i32) = std.async.start(compute, .{ 21 })
-        \\    const doubled = std.async.map(fut, fn(v: i32) i32 { return v + 1 })
-        \\    const result = std.async.run(doubled)
+        \\    const doubled : std.async.Future(i32) = std.async.map(fut, fn(v: i32) i32 { return v + 1 })
+        \\    const result : Result(i32, AsyncError) = std.async.run(doubled)
         \\    switch (result) {
         \\        .ok => |val| std.io.println(val),
         \\        .err => |e| switch (e) {
@@ -8992,7 +9035,7 @@ test "sema accepts std.async start map run" {
 test "sema rejects std.async.start with non-function worker" {
     try expectSemaError(
         \\fn main() void {
-        \\    const fut = std.async.start(1, .{ 1 })
+        \\    const fut: std.async.Future(i32) = std.async.start(1, .{ 1 })
         \\}
         \\
     , "'std.async.start' requires a function value as first argument, found 'i64'");
@@ -9004,7 +9047,7 @@ test "sema rejects std.async.start worker returning non-Result" {
         \\    return x
         \\}
         \\fn main() void {
-        \\    const fut = std.async.start(worker, .{ 1 })
+        \\    const fut: std.async.Future(i32) = std.async.start(worker, .{ 1 })
         \\}
         \\
     , "'std.async.start' worker must return 'Result(T, E)', found 'i32'");
@@ -9017,8 +9060,8 @@ test "sema rejects std.async.map function with wrong parameter type" {
         \\    return .{ .ok = x }
         \\}
         \\fn main() void {
-        \\    const fut = std.async.start(compute, .{ 1 })
-        \\    const m = std.async.map(fut, fn(v: i64) i32 { return 1 })
+        \\    const fut : std.async.Future(i32) = std.async.start(compute, .{ 1 })
+        \\    const m: std.async.Future(i32) = std.async.map(fut, fn(v: i64) i32 { return 1 })
         \\}
         \\
     , "'std.async.map' function parameter type mismatch: expected 'i32', found 'i64'");
@@ -9031,8 +9074,8 @@ test "sema rejects std.async.map function returning void" {
         \\    return .{ .ok = x }
         \\}
         \\fn main() void {
-        \\    const fut = std.async.start(compute, .{ 1 })
-        \\    const m = std.async.map(fut, fn(v: i32) void { return })
+        \\    const fut : std.async.Future(i32) = std.async.start(compute, .{ 1 })
+        \\    const m: std.async.Future(i32) = std.async.map(fut, fn(v: i32) void { return })
         \\}
         \\
     , "'std.async.map' function must return a non-void type");
@@ -9041,7 +9084,7 @@ test "sema rejects std.async.map function returning void" {
 test "sema rejects std.async.run with non-Future argument" {
     try expectSemaError(
         \\fn main() void {
-        \\    const r = std.async.run(1)
+        \\    const r: Result(i32, AsyncError) = std.async.run(1)
         \\}
         \\
     , "'std.async.run' expects a Future as first argument, found 'i64'");
@@ -9054,8 +9097,8 @@ test "sema rejects unknown std.async method" {
         \\    return .{ .ok = x }
         \\}
         \\fn main() void {
-        \\    const fut = std.async.start(compute, .{ 1 })
-        \\    const j = std.async.cancel(fut)
+        \\    const fut : std.async.Future(i32) = std.async.start(compute, .{ 1 })
+        \\    const j: bool = std.async.cancel(fut)
         \\}
         \\
     , "std.async has no method 'cancel' (supported: start, map, andThen, join, race, run)");
@@ -9080,13 +9123,13 @@ test "sema accepts std.sync.Channel with pointer and value receivers" {
         \\fn main() void {
         \\    var ch: std.sync.Channel(i32) = std.sync.Channel(i32).init()
         \\    ch.send(5)
-        \\    const r = ch.receive()
+        \\    const r : Optional(i32) = ch.receive()
         \\    switch (r) {
         \\        .some => |v| std.io.println(v),
         \\        .none => std.io.println(0),
         \\    }
         \\    ch.close()
-        \\    const t = std.thread.spawn(producer, .{ &ch })
+        \\    const t : Result(std.thread.Thread, ThreadError) = std.thread.spawn(producer, .{ &ch })
         \\}
         \\
     );
@@ -9097,7 +9140,7 @@ test "sema accepts std.sync.Channel with pointer and value receivers" {
 test "sema rejects unknown method on Channel" {
     try expectSemaError(
         \\fn main() void {
-        \\    var ch = std.sync.Channel(i32).init()
+        \\    var ch : std.sync.Channel(i32) = std.sync.Channel(i32).init()
         \\    ch.tryPop(1)
         \\}
         \\
@@ -9116,7 +9159,7 @@ test "sema rejects Channel with void element type" {
 test "sema rejects Channel.send with wrong argument type" {
     try expectSemaError(
         \\fn main() void {
-        \\    var ch = std.sync.Channel(i32).init()
+        \\    var ch : std.sync.Channel(i32) = std.sync.Channel(i32).init()
         \\    ch.send("x")
         \\}
         \\
@@ -9139,7 +9182,7 @@ test "sema accepts std.sync.Channel.init with capacity" {
 test "sema rejects std.sync.Channel.init with wrong argument type" {
     try expectSemaError(
         \\fn main() void {
-        \\    var ch = std.sync.Channel(i32).init("x")
+        \\    var ch: std.sync.Channel(i32) = std.sync.Channel(i32).init("x")
         \\}
         \\
     , "expected type 'u64', found '[]const u8'");
@@ -9148,7 +9191,7 @@ test "sema rejects std.sync.Channel.init with wrong argument type" {
 test "sema rejects std.sync.Channel.init with too many arguments" {
     try expectSemaError(
         \\fn main() void {
-        \\    var ch = std.sync.Channel(i32).init(4, 5)
+        \\    var ch: std.sync.Channel(i32) = std.sync.Channel(i32).init(4, 5)
         \\}
         \\
     , "'std.sync.Channel.init' expects 0 or 1 arguments, found 2");
@@ -9157,16 +9200,16 @@ test "sema rejects std.sync.Channel.init with too many arguments" {
 test "sema accepts Channel trySend and tryReceive" {
     var ts = try TestSema.run(std.testing.allocator,
         \\fn probe(ch: *std.sync.Channel(i32)) void {
-        \\    const ok = ch.trySend(1)
+        \\    const ok : bool = ch.trySend(1)
         \\    std.io.println(ok)
-        \\    const r = ch.tryReceive()
+        \\    const r : Optional(i32) = ch.tryReceive()
         \\    switch (r) {
         \\        .some => |v| std.io.println(v),
         \\        .none => std.io.println(0),
         \\    }
         \\}
         \\fn main() void {
-        \\    var ch = std.sync.Channel(i32).init(1)
+        \\    var ch : std.sync.Channel(i32) = std.sync.Channel(i32).init(1)
         \\    probe(&ch)
         \\}
         \\
@@ -9178,8 +9221,8 @@ test "sema accepts Channel trySend and tryReceive" {
 test "sema rejects Channel.trySend with wrong argument type" {
     try expectSemaError(
         \\fn main() void {
-        \\    var ch = std.sync.Channel(i32).init()
-        \\    const ok = ch.trySend("x")
+        \\    var ch : std.sync.Channel(i32) = std.sync.Channel(i32).init()
+        \\    const ok: bool = ch.trySend("x")
         \\}
         \\
     , "expected type 'i32', found '[]const u8'");
@@ -9188,8 +9231,8 @@ test "sema rejects Channel.trySend with wrong argument type" {
 test "sema rejects Channel.tryReceive with arguments" {
     try expectSemaError(
         \\fn main() void {
-        \\    var ch = std.sync.Channel(i32).init()
-        \\    const r = ch.tryReceive(1)
+        \\    var ch : std.sync.Channel(i32) = std.sync.Channel(i32).init()
+        \\    const r: Optional(i32) = ch.tryReceive(1)
         \\}
         \\
     , "'Channel.tryReceive' expects 0 arguments, found 1");
@@ -9203,7 +9246,7 @@ test "sema accepts Channel introspection methods" {
         \\    std.io.println(ch.isClosed())
         \\}
         \\fn main() void {
-        \\    var ch = std.sync.Channel(i32).init()
+        \\    var ch : std.sync.Channel(i32) = std.sync.Channel(i32).init()
         \\    std.io.println(ch.len())
         \\    std.io.println(ch.isEmpty())
         \\    std.io.println(ch.isClosed())
@@ -9218,8 +9261,8 @@ test "sema accepts Channel introspection methods" {
 test "sema rejects Channel.len with arguments" {
     try expectSemaError(
         \\fn main() void {
-        \\    var ch = std.sync.Channel(i32).init()
-        \\    const n = ch.len(1)
+        \\    var ch : std.sync.Channel(i32) = std.sync.Channel(i32).init()
+        \\    const n: u64 = ch.len(1)
         \\}
         \\
     , "'Channel.len' expects 0 arguments, found 1");
@@ -9235,12 +9278,12 @@ test "sema accepts std.async andThen join race" {
         \\    return std.async.start(compute, .{ v + 1 })
         \\}
         \\fn main() void {
-        \\    const a = std.async.start(compute, .{ 3 })
-        \\    const b = std.async.start(compute, .{ 4 })
-        \\    const chained = std.async.andThen(a, step)
-        \\    const r1 = std.async.run(chained)
-        \\    const joined = std.async.join(a, b)
-        \\    const r2 = std.async.run(joined)
+        \\    const a : std.async.Future(i32) = std.async.start(compute, .{ 3 })
+        \\    const b : std.async.Future(i32) = std.async.start(compute, .{ 4 })
+        \\    const chained : std.async.Future(i32) = std.async.andThen(a, step)
+        \\    const r1 : Result(i32, AsyncError) = std.async.run(chained)
+        \\    const joined : std.async.Future((i32, i32)) = std.async.join(a, b)
+        \\    const r2 : Result((i32, i32), AsyncError) = std.async.run(joined)
         \\    switch (r2) {
         \\        .ok => |pair| {
         \\            std.io.println(pair.0)
@@ -9250,8 +9293,8 @@ test "sema accepts std.async andThen join race" {
         \\            .AsyncFailed => std.io.println("failed"),
         \\        },
         \\    }
-        \\    const raced = std.async.race(a, b)
-        \\    const r3 = std.async.run(raced)
+        \\    const raced : std.async.Future(i32) = std.async.race(a, b)
+        \\    const r3 : Result(i32, AsyncError) = std.async.run(raced)
         \\}
         \\
     );
@@ -9266,8 +9309,8 @@ test "sema rejects std.async.andThen function returning non-Future" {
         \\    return .{ .ok = x }
         \\}
         \\fn main() void {
-        \\    const fut = std.async.start(compute, .{ 1 })
-        \\    const chained = std.async.andThen(fut, fn(v: i32) i32 { return v })
+        \\    const fut : std.async.Future(i32) = std.async.start(compute, .{ 1 })
+        \\    const chained: std.async.Future(i32) = std.async.andThen(fut, fn(v: i32) i32 { return v })
         \\}
         \\
     , "'std.async.andThen' function must return a Future, found 'i32'");
@@ -9283,8 +9326,8 @@ test "sema rejects std.async.andThen function with wrong parameter type" {
         \\    return std.async.start(compute, .{ 1 })
         \\}
         \\fn main() void {
-        \\    const fut = std.async.start(compute, .{ 1 })
-        \\    const chained = std.async.andThen(fut, step)
+        \\    const fut : std.async.Future(i32) = std.async.start(compute, .{ 1 })
+        \\    const chained: std.async.Future(i32) = std.async.andThen(fut, step)
         \\}
         \\
     , "'std.async.andThen' function parameter type mismatch: expected 'i32', found 'i64'");
@@ -9297,8 +9340,8 @@ test "sema rejects std.async.join with non-Future argument" {
         \\    return .{ .ok = x }
         \\}
         \\fn main() void {
-        \\    const fut = std.async.start(compute, .{ 1 })
-        \\    const j = std.async.join(fut, 1)
+        \\    const fut : std.async.Future(i32) = std.async.start(compute, .{ 1 })
+        \\    const j: std.async.Future((i32, i32)) = std.async.join(fut, 1)
         \\}
         \\
     , "'std.async.join' expects a Future as second argument, found 'i64'");
@@ -9314,9 +9357,9 @@ test "sema rejects std.async.race with mismatched element types" {
         \\    return .{ .ok = x }
         \\}
         \\fn main() void {
-        \\    const a = std.async.start(compute32, .{ 1 })
-        \\    const b = std.async.start(compute64, .{ 2 })
-        \\    const r = std.async.race(a, b)
+        \\    const a : std.async.Future(i32) = std.async.start(compute32, .{ 1 })
+        \\    const b : std.async.Future(i64) = std.async.start(compute64, .{ 2 })
+        \\    const r: std.async.Future(i32) = std.async.race(a, b)
         \\}
         \\
     , "'std.async.race' requires Futures with the same element type, found 'i32' and 'i64'");
@@ -9333,8 +9376,8 @@ test "sema accepts Result or_else and context" {
         \\    return .{ .ok = 7 }
         \\}
         \\fn main() void {
-        \\    const a = makeOk()
-        \\    const r1 = Result.or_else(a, recover)
+        \\    const a : Result(i32, MyError) = makeOk()
+        \\    const r1 : Result(i32, OtherError) = Result.or_else(a, recover)
         \\    switch (r1) {
         \\        .ok => |v| std.io.println(v),
         \\        .err => |e| switch (e) {
@@ -9343,7 +9386,7 @@ test "sema accepts Result or_else and context" {
         \\        },
         \\    }
         \\    const ctx: OtherError = .ContextFailed
-        \\    const r2 = Result.context(a, ctx)
+        \\    const r2 : Result(i32, OtherError) = Result.context(a, ctx)
         \\    switch (r2) {
         \\        .ok => |v| std.io.println(v),
         \\        .err => |e| switch (e) {
@@ -9365,7 +9408,7 @@ test "sema rejects Result.or_else with non-function argument" {
         \\    return .{ .ok = 7 }
         \\}
         \\fn main() void {
-        \\    const r = Result.or_else(makeOk(), 1)
+        \\    const r: Result(i32, MyError) = Result.or_else(makeOk(), 1)
         \\}
         \\
     , "'Result.or_else' requires a function value, found 'i64'");
@@ -9381,7 +9424,7 @@ test "sema rejects Result.or_else function returning non-Result" {
         \\    return .{ .ok = 7 }
         \\}
         \\fn main() void {
-        \\    const r = Result.or_else(makeOk(), recover)
+        \\    const r: Result(i32, MyError) = Result.or_else(makeOk(), recover)
         \\}
         \\
     , "'Result.or_else' function must return 'Result(i32, F)', found 'i32'");
@@ -9398,7 +9441,7 @@ test "sema rejects Result.or_else function with wrong parameter type" {
         \\    return .{ .ok = 7 }
         \\}
         \\fn main() void {
-        \\    const r = Result.or_else(makeOk(), recover)
+        \\    const r: Result(i32, MyError) = Result.or_else(makeOk(), recover)
         \\}
         \\
     , "'Result.or_else' function must take exactly one argument of type 'MyError'");
@@ -9415,7 +9458,7 @@ test "sema rejects Result.or_else with void ok type" {
         \\    return .{ .ok = void }
         \\}
         \\fn main() void {
-        \\    const r = Result.or_else(makeVoid(), recover)
+        \\    const r: Result(i32, MyError) = Result.or_else(makeVoid(), recover)
         \\}
         \\
     , "'Result.or_else' requires a non-void ok type");
@@ -9428,7 +9471,7 @@ test "sema rejects Result.context with non-error argument" {
         \\    return .{ .ok = 7 }
         \\}
         \\fn main() void {
-        \\    const r = Result.context(makeOk(), 1)
+        \\    const r: Result(i32, MyError) = Result.context(makeOk(), 1)
         \\}
         \\
     , "'Result.context' requires an error value, found 'i64'");
@@ -9437,13 +9480,13 @@ test "sema rejects Result.context with non-error argument" {
 test "sema accepts Atomic.cmpxchg with pointer and value receivers" {
     var ts = try TestSema.run(std.testing.allocator,
         \\fn bump(a: *std.sync.Atomic(i32)) void {
-        \\    const r = a.cmpxchg(1, 2)
+        \\    const r : (bool, i32) = a.cmpxchg(1, 2)
         \\    std.io.println(r.0)
         \\    std.io.println(r.1)
         \\}
         \\fn main() void {
-        \\    var a = std.sync.Atomic(i32).init(1)
-        \\    const r = a.cmpxchg(1, 2)
+        \\    var a : std.sync.Atomic(i32) = std.sync.Atomic(i32).init(1)
+        \\    const r : (bool, i32) = a.cmpxchg(1, 2)
         \\    std.io.println(r.0)
         \\    std.io.println(r.1)
         \\    bump(&a)
@@ -9457,8 +9500,8 @@ test "sema accepts Atomic.cmpxchg with pointer and value receivers" {
 test "sema rejects Atomic.cmpxchg with wrong argument count" {
     try expectSemaError(
         \\fn main() void {
-        \\    var a = std.sync.Atomic(i32).init(1)
-        \\    const r = a.cmpxchg(1)
+        \\    var a : std.sync.Atomic(i32) = std.sync.Atomic(i32).init(1)
+        \\    const r: (bool, i32) = a.cmpxchg(1)
         \\}
         \\
     , "'Atomic.cmpxchg' expects 2 arguments, found 1");
@@ -9467,8 +9510,8 @@ test "sema rejects Atomic.cmpxchg with wrong argument count" {
 test "sema rejects Atomic.cmpxchg with wrong argument type" {
     try expectSemaError(
         \\fn main() void {
-        \\    var a = std.sync.Atomic(i32).init(1)
-        \\    const r = a.cmpxchg(1, "x")
+        \\    var a : std.sync.Atomic(i32) = std.sync.Atomic(i32).init(1)
+        \\    const r: (bool, i32) = a.cmpxchg(1, "x")
         \\}
         \\
     , "expected type 'i32', found '[]const u8'");
@@ -9482,7 +9525,7 @@ test "sema accepts Atomic bitwise fetch operations" {
         \\    std.io.println(a.fetchXor(3))
         \\}
         \\fn main() void {
-        \\    var a = std.sync.Atomic(i32).init(12)
+        \\    var a : std.sync.Atomic(i32) = std.sync.Atomic(i32).init(12)
         \\    std.io.println(a.fetchAnd(7))
         \\    std.io.println(a.fetchOr(8))
         \\    std.io.println(a.fetchXor(3))
@@ -9497,8 +9540,8 @@ test "sema accepts Atomic bitwise fetch operations" {
 test "sema rejects Atomic.fetchAnd with wrong argument type" {
     try expectSemaError(
         \\fn main() void {
-        \\    var a = std.sync.Atomic(i32).init(12)
-        \\    const r = a.fetchAnd("x")
+        \\    var a : std.sync.Atomic(i32) = std.sync.Atomic(i32).init(12)
+        \\    const r: i32 = a.fetchAnd("x")
         \\}
         \\
     , "expected type 'i32', found '[]const u8'");
@@ -9559,8 +9602,8 @@ test "sema accepts println for Optional of non-u8 slice" {
 test "sema accepts Condvar methods" {
     var ts = try TestSema.run(std.testing.allocator,
         \\fn main() void {
-        \\    var m = std.sync.Mutex.init()
-        \\    var cv = std.sync.Condvar.init()
+        \\    var m : std.sync.Mutex = std.sync.Mutex.init()
+        \\    var cv : std.sync.Condvar = std.sync.Condvar.init()
         \\    m.lock()
         \\    cv.wait(m)
         \\    cv.wait(&m)
@@ -9579,7 +9622,7 @@ test "sema accepts Condvar methods" {
 test "sema rejects Condvar.wait with non-Mutex argument" {
     try expectSemaError(
         \\fn main() void {
-        \\    var cv = std.sync.Condvar.init()
+        \\    var cv : std.sync.Condvar = std.sync.Condvar.init()
         \\    cv.wait(1)
         \\}
         \\
@@ -9589,7 +9632,7 @@ test "sema rejects Condvar.wait with non-Mutex argument" {
 test "sema rejects unknown method on Condvar" {
     try expectSemaError(
         \\fn main() void {
-        \\    var cv = std.sync.Condvar.init()
+        \\    var cv : std.sync.Condvar = std.sync.Condvar.init()
         \\    cv.destroy()
         \\}
         \\
