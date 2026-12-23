@@ -2997,6 +2997,27 @@ const Gen = struct {
     }
 
     fn genProngCond(self: *Gen, st: Type, scrut_repr: []const u8, scrut_ptr: ?[]const u8, scrut_ty_str: []const u8, pattern: ast.Pattern) anyerror![]const u8 {
+        if (sema.taggedView(st)) |view| {
+            const tag = switch (pattern) {
+                .tag => |t| t,
+                else => unreachable,
+            };
+            const idx = view.find(tag).?;
+            const field = view.fieldAt(self.checked, idx);
+            const tag_lt = try self.llvmTypeAlloc(.{ .int = view.backing() });
+            var tag_repr: []const u8 = undefined;
+            if (view.kind == .error_set) {
+                tag_repr = scrut_repr;
+            } else {
+                const tag_ptr = try self.newTemp();
+                try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i32 0\n", .{ tag_ptr, scrut_ty_str, scrut_ptr.? });
+                tag_repr = try self.newTemp();
+                try self.emit("  {s} = load {s}, ptr {s}\n", .{ tag_repr, tag_lt, tag_ptr });
+            }
+            const t = try self.newTemp();
+            try self.emit("  {s} = icmp eq {s} {s}, {d}\n", .{ t, tag_lt, tag_repr, field.tag_value });
+            return t;
+        }
         switch (st) {
             .int => {
                 const lt = try self.llvmTypeAlloc(st);
@@ -3020,17 +3041,6 @@ const Gen = struct {
                         const t3 = try self.newTemp();
                         try self.emit("  {s} = and i1 {s}, {s}\n", .{ t3, t1, t2 });
                         return t3;
-                    },
-                    else => unreachable,
-                }
-            },
-            .error_set => {
-                switch (pattern) {
-                    .tag => |tag| {
-                        const id = self.checked.errorTagId(tag).?;
-                        const t = try self.newTemp();
-                        try self.emit("  {s} = icmp eq i32 {s}, {d}\n", .{ t, scrut_repr, id });
-                        return t;
                     },
                     else => unreachable,
                 }
@@ -3062,17 +3072,7 @@ const Gen = struct {
                 try self.emit("  {s} = icmp eq {s} {s}, {d}\n", .{ t, lt, scrut_repr, value });
                 return t;
             },
-            .union_t => |ui| {
-                const tag_ptr = try self.newTemp();
-                try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i32 0\n", .{ tag_ptr, scrut_ty_str, scrut_ptr.? });
-                const tag_lt = try self.llvmTypeAlloc(.{ .int = ui.backing });
-                const tag = try self.newTemp();
-                try self.emit("  {s} = load {s}, ptr {s}\n", .{ tag, tag_lt, tag_ptr });
-                const idx = sema.unionFieldPos(ui, pattern.tag).?;
-                const t = try self.newTemp();
-                try self.emit("  {s} = icmp eq {s} {s}, {d}\n", .{ t, tag_lt, tag, idx });
-                return t;
-            },
+            .error_set, .union_t => unreachable,
             else => unreachable,
         }
     }
@@ -3101,14 +3101,15 @@ const Gen = struct {
         var scrut_ptr: ?[]const u8 = null;
         var scrut_ty_str: []const u8 = "";
 
-        const st_is_tagged_union = st == .union_t and st.union_t.is_tagged;
+        const tagged = sema.taggedView(st);
+        const st_is_tagged_union = if (tagged) |tv| tv.kind == .union_enum else false;
         if (st == .result_t or st == .optional_t or st_is_tagged_union) {
             const sv = try self.genExpr(sw.scrutinee);
             scrut_ty_str = try self.llvmTypeAlloc(st);
             const p = try self.newAlloca(scrut_ty_str);
             try self.emit("  store {s} {s}, ptr {s}\n", .{ scrut_ty_str, sv.repr, p });
             scrut_ptr = p;
-        } else if (st == .error_set or st == .int or st == .enum_t) {
+        } else if (tagged != null or st == .int or st == .enum_t) {
             const sv = try self.genExpr(sw.scrutinee);
             scrut_repr = sv.repr;
             scrut_ty_str = try self.llvmTypeAlloc(st);
@@ -8622,14 +8623,20 @@ const Gen = struct {
                 try self.emit("  call i32 (ptr, ...) @printf(ptr {s}, i32 {s}, ptr {s})\n", .{ fmt_name, len32_t, ptr_t });
             },
             .error_set => |es| {
+                const view = sema.taggedView(ty).?;
                 var ptr_name: []const u8 = undefined;
                 if (es.tags.len == 0) {
                     ptr_name = try self.ensureErrorTagGlobal("error", -1);
                 } else {
-                    ptr_name = try self.ensureErrorTagGlobal(es.tags[es.tags.len - 1], self.checked.errorTagId(es.tags[es.tags.len - 1]).?);
-                    for (es.tags[0 .. es.tags.len - 1]) |tag| {
-                        const id = self.checked.errorTagId(tag).?;
-                        const tag_ptr = try self.ensureErrorTagGlobal(tag, id);
+                    const last_idx = view.fieldCount() - 1;
+                    const last = view.fieldAt(self.checked, last_idx);
+                    ptr_name = try self.ensureErrorTagGlobal(last.name, @intCast(last.tag_value));
+                    var i = last_idx;
+                    while (i > 0) {
+                        i -= 1;
+                        const f = view.fieldAt(self.checked, i);
+                        const id: i32 = @intCast(f.tag_value);
+                        const tag_ptr = try self.ensureErrorTagGlobal(f.name, id);
                         const cmp = try self.newTemp();
                         const sel = try self.newTemp();
                         try self.emit("  {s} = icmp eq i32 {s}, {d}\n", .{ cmp, val.repr, id });

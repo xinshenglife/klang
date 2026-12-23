@@ -290,7 +290,7 @@ fn main() Result(struct {}, ProcessError) {
 
 ## 架构
 
-- 前端：`src/lexer.zig` → `src/parser.zig`（AST 见 `src/ast.zig`，支持 `union(enum)` 与 `type` 函数返回）→ `src/packages.zig`（多模块子包与 `import` 解析、循环检测、限定名解析与改写）→ `src/sema.zig`（内嵌 `src/std/prelude.klang` 提供 `Result`/`Optional` 标准库定义并 lowering 为内建泛型；结构体/错误集/接口类型、跨文件 `pub` 可见性、穷尽性检查、泛型约束与单态化、`undefined` 路径敏感初始化检查）。
+- 前端：`src/lexer.zig` → `src/parser.zig`（AST 见 `src/ast.zig`，支持 `union(enum)` 与 `type` 函数返回）→ `src/packages.zig`（多模块子包与 `import` 解析、循环检测、限定名解析与改写）→ `src/sema.zig`（内嵌 `src/std/prelude.klang` 提供 `Result`/`Optional` 标准库定义并 lowering 为内建泛型；结构体/错误集/接口类型（错误集保持独立语言规则与 i32 布局，内部经 `TaggedView` 与 `union(enum)` 共享变体视图、switch 标签检查与标签比较）、跨文件 `pub` 可见性、穷尽性检查、泛型约束与单态化、`undefined` 路径敏感初始化检查）。
 - 后端：`src/codegen.zig` 生成 LLVM IR 文本（结构体命名类型、切片 `{ptr, i64}`、`Result`/`Optional` 标签结构、接口值/vtable/thunk、泛型特化函数、`switch` 表达式与 `for`/`if` 语句控制流、内建 `for` 索引循环、整数转换、协程后端）；`src/llvm_c.zig` 经 LLVM-C API 解析、验证、运行 `mem2reg,instcombine<no-verify-fixpoint>,simplifycfg` 并输出目标文件（riscv64 目标机配置 `generic-rv64` 与 `+m,+a,+f,+d,+c` 匹配 zig cc lp64d ABI；arm 目标机配置 `generic` 与 `+vfp3,+d16,+thumb2,+neon`，`arm-linux-musl` 映射为 `arm-linux-musleabihf`；`calloc` 参数与声明按指针位宽生成 `i32`/`i64`）；`src/driver.zig` 合并解析同模块多文件、子包与外部依赖并调用 `zig cc` 链接。
 - 工具链：`src/main.zig`（CLI、`KLANG_PATH`）、`src/driver.zig`（build/run/test/get/fmt、依赖加载与锁文件校验、按文件诊断）、`src/mod.zig`（klang.mod 解析与校验）、`src/lock.zig`（klang.lock 与哈希）、`src/fmt.zig`（格式化与 diff）。
 - 测试：各模块内单元测试 + `tests/e2e.zig`（黑盒调用已安装的 `klang` 可执行文件）。

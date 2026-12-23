@@ -590,6 +590,113 @@ pub const Checked = struct {
     }
 };
 
+pub const TaggedKind = enum { error_set, union_enum };
+
+pub const TaggedField = struct {
+    name: []const u8,
+    tag_value: i128,
+    payload: ?*const Type,
+    is_pub: bool,
+    file_id: u32,
+};
+
+/// 错误集与 union(enum) 共享的带标签变体视图：语言层仍由 ErrorSetInfo 与
+/// UnionInfo 分别承载，语义检查与代码生成只通过此视图读取变体与标签值。
+pub const TaggedView = struct {
+    kind: TaggedKind,
+    error_set_info: ?*const ErrorSetInfo = null,
+    union_info: ?*const UnionInfo = null,
+
+    pub fn backing(self: TaggedView) IntType {
+        return switch (self.kind) {
+            .error_set => .{ .signed = false, .bits = 32 },
+            .union_enum => self.union_info.?.backing,
+        };
+    }
+
+    pub fn fieldCount(self: TaggedView) usize {
+        return switch (self.kind) {
+            .error_set => self.error_set_info.?.tags.len,
+            .union_enum => self.union_info.?.fields.len,
+        };
+    }
+
+    pub fn fieldName(self: TaggedView, idx: usize) []const u8 {
+        return switch (self.kind) {
+            .error_set => self.error_set_info.?.tags[idx],
+            .union_enum => self.union_info.?.fields[idx].name,
+        };
+    }
+
+    pub fn fieldPayload(self: TaggedView, idx: usize) ?*const Type {
+        return switch (self.kind) {
+            .error_set => null,
+            .union_enum => self.union_info.?.fields[idx].ty,
+        };
+    }
+
+    pub fn fieldIsPub(self: TaggedView, idx: usize) bool {
+        return switch (self.kind) {
+            .error_set => true,
+            .union_enum => self.union_info.?.fields[idx].is_pub,
+        };
+    }
+
+    pub fn fieldFileId(self: TaggedView, idx: usize) u32 {
+        return switch (self.kind) {
+            .error_set => self.error_set_info.?.file_id,
+            .union_enum => self.union_info.?.fields[idx].file_id,
+        };
+    }
+
+    pub fn find(self: TaggedView, name: []const u8) ?usize {
+        var i: usize = 0;
+        while (i < self.fieldCount()) : (i += 1) {
+            if (std.mem.eql(u8, self.fieldName(i), name)) return i;
+        }
+        return null;
+    }
+
+    pub fn displayName(self: TaggedView) []const u8 {
+        return switch (self.kind) {
+            .error_set => self.error_set_info.?.name orelse "error set",
+            .union_enum => blk: {
+                if (self.union_info.?.display_name) |d| break :blk d;
+                const name = self.union_info.?.name;
+                if (std.mem.lastIndexOfScalar(u8, name, '$')) |i| break :blk name[i + 1 ..];
+                break :blk name;
+            },
+        };
+    }
+
+    pub fn fieldAt(self: TaggedView, checked: *const Checked, idx: usize) TaggedField {
+        return switch (self.kind) {
+            .error_set => .{
+                .name = self.fieldName(idx),
+                .tag_value = @intCast(checked.errorTagId(self.fieldName(idx)).?),
+                .payload = null,
+                .is_pub = true,
+                .file_id = self.fieldFileId(idx),
+            },
+            .union_enum => .{
+                .name = self.fieldName(idx),
+                .tag_value = @intCast(idx),
+                .payload = self.fieldPayload(idx),
+                .is_pub = self.fieldIsPub(idx),
+                .file_id = self.fieldFileId(idx),
+            },
+        };
+    }
+};
+
+pub fn taggedView(t: Type) ?TaggedView {
+    return switch (t) {
+        .error_set => |es| .{ .kind = .error_set, .error_set_info = es },
+        .union_t => |ui| if (ui.is_tagged) .{ .kind = .union_enum, .union_info = ui } else null,
+        else => null,
+    };
+}
+
 pub const Diagnostic = struct {
     line: u32,
     col: u32,
@@ -3864,6 +3971,7 @@ pub const Sema = struct {
                 return self.fail(scrutinee.loc, "switch is not supported on type '{s}'", .{d});
             },
         }
+        const tagged = taggedView(st);
         if (prongs.len == 0) return self.fail(expr.loc, "switch must have at least one case", .{});
         var has_else = false;
         var covered_tags: std.ArrayList([]const u8) = .empty;
@@ -3881,6 +3989,32 @@ pub const Sema = struct {
                 if (has_else) return self.fail(prong.loc, "duplicate 'else' in switch", .{});
                 has_else = true;
                 if (prong.capture != null) return self.fail(prong.loc, "'else' pattern cannot capture a value", .{});
+            } else if (tagged) |view| {
+                const tag = switch (prong.pattern) {
+                    .tag => |t| t,
+                    else => switch (view.kind) {
+                        .error_set => return self.fail(prong.loc, "error set switch requires tag patterns", .{}),
+                        .union_enum => return self.fail(prong.loc, "union(enum) switch requires tag patterns", .{}),
+                    },
+                };
+                const idx = view.find(tag) orelse switch (view.kind) {
+                    .error_set => return self.fail(prong.loc, "error set has no tag '{s}'", .{tag}),
+                    .union_enum => return self.fail(prong.loc, "union(enum) '{s}' has no variant '{s}'", .{ view.displayName(), tag }),
+                };
+                if (containsString(covered_tags.items, tag)) return self.fail(prong.loc, "duplicate switch case '.{s}'", .{tag});
+                try covered_tags.append(self.allocator, tag);
+                if (view.kind == .union_enum and !view.fieldIsPub(idx) and view.fieldFileId(idx) != self.current_file_id) {
+                    return self.fail(prong.loc, "variant '{s}' of union '{s}' is private to its file", .{ tag, view.displayName() });
+                }
+                if (prong.capture != null) {
+                    switch (view.kind) {
+                        .error_set => return self.fail(prong.loc, "error tag pattern cannot capture a value", .{}),
+                        .union_enum => {
+                            const payload = view.fieldPayload(idx) orelse return self.fail(prong.loc, "cannot capture payload of unit variant", .{});
+                            capture_ty = payload.*;
+                        },
+                    }
+                }
             } else switch (st) {
                 .int => {
                     switch (prong.pattern) {
@@ -3910,17 +4044,6 @@ pub const Sema = struct {
                         else => return self.fail(prong.loc, "integer switch requires integer or range patterns", .{}),
                     }
                     if (prong.capture != null) return self.fail(prong.loc, "integer switch pattern cannot capture a value", .{});
-                },
-                .error_set => |es| {
-                    switch (prong.pattern) {
-                        .tag => |tag| {
-                            if (!errorSetHas(es, tag)) return self.fail(prong.loc, "error set has no tag '{s}'", .{tag});
-                            if (containsString(covered_tags.items, tag)) return self.fail(prong.loc, "duplicate switch case '.{s}'", .{tag});
-                            try covered_tags.append(self.allocator, tag);
-                            if (prong.capture != null) return self.fail(prong.loc, "error tag pattern cannot capture a value", .{});
-                        },
-                        else => return self.fail(prong.loc, "error set switch requires tag patterns", .{}),
-                    }
                 },
                 .result_t => |ri| {
                     switch (prong.pattern) {
@@ -3968,26 +4091,7 @@ pub const Sema = struct {
                         else => return self.fail(prong.loc, "enum switch requires tag patterns", .{}),
                     }
                 },
-                .union_t => |ui| {
-                    switch (prong.pattern) {
-                        .tag => |tag| {
-                            const idx = unionFieldIndex(ui, tag) orelse {
-                                return self.fail(prong.loc, "union(enum) '{s}' has no variant '{s}'", .{ unionDisplayName(ui), tag });
-                            };
-                            if (containsString(covered_tags.items, tag)) return self.fail(prong.loc, "duplicate switch case '.{s}'", .{tag});
-                            try covered_tags.append(self.allocator, tag);
-                            const fi = ui.fields[idx];
-                            if (!fi.is_pub and fi.file_id != self.current_file_id) {
-                                return self.fail(prong.loc, "variant '{s}' of union '{s}' is private to its file", .{ tag, unionDisplayName(ui) });
-                            }
-                            if (prong.capture != null) {
-                                if (fi.ty == null) return self.fail(prong.loc, "cannot capture payload of unit variant", .{});
-                                capture_ty = fi.ty.?.*;
-                            }
-                        },
-                        else => return self.fail(prong.loc, "union(enum) switch requires tag patterns", .{}),
-                    }
-                },
+                .error_set, .union_t => unreachable,
                 else => unreachable,
             }
 
@@ -4051,18 +4155,19 @@ pub const Sema = struct {
             }
         }
 
-        switch (st) {
-            .int => {
-                if (!has_else) return self.fail(expr.loc, "switch on integer requires an 'else' branch", .{});
-            },
-            .error_set => |es| {
-                if (!has_else) {
-                    for (es.tags) |tag| {
-                        if (!containsString(covered_tags.items, tag)) {
-                            return self.fail(expr.loc, "non-exhaustive switch: missing '.{s}'", .{tag});
-                        }
+        if (tagged) |view| {
+            if (!has_else) {
+                var vi: usize = 0;
+                while (vi < view.fieldCount()) : (vi += 1) {
+                    const name = view.fieldName(vi);
+                    if (!containsString(covered_tags.items, name)) {
+                        return self.fail(expr.loc, "non-exhaustive switch: missing '.{s}'", .{name});
                     }
                 }
+            }
+        } else switch (st) {
+            .int => {
+                if (!has_else) return self.fail(expr.loc, "switch on integer requires an 'else' branch", .{});
             },
             .result_t => {
                 if (!has_else) {
@@ -4087,15 +4192,7 @@ pub const Sema = struct {
                     }
                 }
             },
-            .union_t => |ui| {
-                if (!has_else) {
-                    for (ui.fields) |f| {
-                        if (!containsString(covered_tags.items, f.name)) {
-                            return self.fail(expr.loc, "non-exhaustive switch: missing '.{s}'", .{f.name});
-                        }
-                    }
-                }
-            },
+            .error_set, .union_t => unreachable,
             else => unreachable,
         }
 

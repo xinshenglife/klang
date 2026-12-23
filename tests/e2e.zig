@@ -4041,6 +4041,53 @@ test "e2e: run error set println" {
     );
 }
 
+test "e2e: error set and union(enum) share tagged switch mechanics" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\const Warn = error{A, B}
+        \\const OnlyA = error{A}
+        \\const U = union(enum) {
+        \\    none,
+        \\    some: i32,
+        \\}
+        \\fn fail_a() Result(i32, Warn) {
+        \\    return .{ .err = .A }
+        \\}
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    switch (fail_a()) {
+        \\        .ok as v => std.io.println(v),
+        \\        .err as e => {
+        \\            switch (e) {
+        \\                .A => std.io.println("err-A"),
+        \\                .B => std.io.println("err-B"),
+        \\            }
+        \\        },
+        \\    }
+        \\    const a: OnlyA = .A
+        \\    const w: Warn = a
+        \\    std.io.println(w)
+        \\    const u1: U = U{ .none }
+        \\    const u2: U = U{ .some = 7 }
+        \\    switch (u1) {
+        \\        .none => std.io.println("u-none"),
+        \\        .some as v => std.io.println(v),
+        \\    }
+        \\    switch (u2) {
+        \\        .none => std.io.println("u-none"),
+        \\        .some as v => std.io.println(v),
+        \\    }
+        \\    return .{ .ok = .{} }
+        \\}
+        \\
+    ;
+    try expectRunOutput(arena, &tmp, src, "err-A\nA\nu-none\n7\n");
+}
+
 test "e2e: runtime array and slice bounds checks" {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();

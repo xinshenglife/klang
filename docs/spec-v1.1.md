@@ -766,7 +766,7 @@
 - **验收**：
   - 正向：`e2e: run error set union and switch exhaustiveness`（待新增）。
   - 负向：`sema rejects unknown error tag`（待新增）。
-- **实现**：`src/sema.zig`、`src/codegen.zig`（当前标签 ID 为顺序分配，需改为哈希 ID）
+- **实现**：`src/sema.zig`、`src/codegen.zig`（内部经 `TaggedView` 与 `union(enum)` 共享变体视图、`switch` 标签检查与标签比较；当前标签 ID 为顺序分配，需改为哈希 ID）
 - **状态**：实现中
 
 ### R-ERR-002 带载荷错误结构
