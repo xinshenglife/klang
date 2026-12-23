@@ -115,6 +115,7 @@ klang 是一门底层系统语言：显式优先，隐式付费。完整语言�
 | 94 | comptime 不可变捕获常量求值 | 闭包捕获外层不可变局部 `const` 时保留 comptime 常量值，闭包内 `comptime` 表达式与数组长度可求值；捕获可变变量仍使常量失效并报 `not a compile-time constant` | `e2e: comptime immutable capture evaluation` | 已完成 |
 | 95 | 用户态栈切换协程 | `std.coroutine.start(worker, args)` 返回 `Result(Coroutine, CoroutineError)`，`Coroutine.resume()`/`isDone()` 与 `std.coroutine.yield()` 基于 Windows Fiber 实现栈切换；非法 worker 参数报错 | `e2e: user-space stackful coroutine` | 已完成 |
 | 96 | comptime 捕获可变变量只读常量传播 | 闭包捕获外层可变局部变量时保留当前常量值用于只读 comptime 求值；外层或闭包内赋值后常量失效并报 `not a compile-time constant` | `e2e: comptime captured mutable read propagation` | 已完成 |
+| 97 | 协程多实例交替调度与嵌套恢复 | 多个独立协程可交错 `resume`/`yield` 且 `isDone` 状态互不干扰；协程内启动并恢复嵌套协程后能正确回到外层调度 | `e2e: coroutine multi-instance and nested resume` | 已完成 |
 
 ## 怎么跑
 

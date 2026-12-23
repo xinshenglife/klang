@@ -9396,6 +9396,69 @@ test "e2e: comptime local const evaluation" {
     , "not a compile-time constant");
 }
 
+test "e2e: coroutine multi-instance and nested resume" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\const WorkerError = error{Boom}
+        \\fn a() Result(void, WorkerError) {
+        \\    std.io.println(1)
+        \\    std.coroutine.yield()
+        \\    std.io.println(2)
+        \\    return .{ .ok = void }
+        \\}
+        \\fn b() Result(void, WorkerError) {
+        \\    std.io.println(3)
+        \\    std.coroutine.yield()
+        \\    std.io.println(4)
+        \\    return .{ .ok = void }
+        \\}
+        \\fn inner() Result(void, WorkerError) {
+        \\    std.io.println(20)
+        \\    std.coroutine.yield()
+        \\    std.io.println(21)
+        \\    return .{ .ok = void }
+        \\}
+        \\fn outer() Result(void, WorkerError) {
+        \\    std.io.println(10)
+        \\    const r = std.coroutine.start(inner, .{})
+        \\    const c = switch (r) {
+        \\        .ok => |h| h,
+        \\        .err => |e| return .{ .ok = void },
+        \\    }
+        \\    c.resume()
+        \\    std.io.println(11)
+        \\    std.coroutine.yield()
+        \\    c.resume()
+        \\    std.io.println(12)
+        \\    return .{ .ok = void }
+        \\}
+        \\fn main() void {
+        \\    const ra = std.coroutine.start(a, .{})
+        \\    const ca = switch (ra) { .ok => |h| h, .err => |e| return }
+        \\    const rb = std.coroutine.start(b, .{})
+        \\    const cb = switch (rb) { .ok => |h| h, .err => |e| return }
+        \\    ca.resume()
+        \\    cb.resume()
+        \\    ca.resume()
+        \\    cb.resume()
+        \\    std.io.println(ca.isDone())
+        \\    std.io.println(cb.isDone())
+        \\    const ro = std.coroutine.start(outer, .{})
+        \\    const co = switch (ro) { .ok => |h| h, .err => |e| return }
+        \\    co.resume()
+        \\    co.resume()
+        \\    std.io.println(co.isDone())
+        \\}
+        \\
+    ;
+    try expectRunOutput(arena, &tmp, src, "1\n3\n2\n4\ntrue\ntrue\n10\n20\n11\n21\n12\ntrue\n");
+}
+
 test "e2e: user-space stackful coroutine" {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
