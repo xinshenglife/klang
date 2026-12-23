@@ -10297,12 +10297,12 @@ test "e2e: main Result ok exits zero" {
         \\    }
         \\    return .{ .err = .Boom }
         \\}
-        \\fn main() Result(void, WorkerError) {
+        \\fn main() Result(void, ProcessError) {
         \\    std.io.println("go")
         \\    const r = helper(true)
         \\    switch (r) {
         \\        .ok => {},
-        \\        .err => |e| return .{ .err = e },
+        \\        .err => return .{ .err = .{ .tag = .Failed, .code = 1, .message = "boom" } },
         \\    }
         \\    return .{ .ok = void }
         \\}
@@ -10317,70 +10317,110 @@ test "e2e: main Result ok exits zero" {
     try std.testing.expectEqualStrings("", res.stderr);
 }
 
-test "e2e: main Result err prints stderr and exits one" {
+test "e2e: main ProcessError prints stderr and maps exit code" {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const src =
-        \\const WorkerError = error{Boom}
-        \\fn main() Result(void, WorkerError) {
+    const io_src =
+        \\fn main() Result(void, ProcessError) {
         \\    std.io.println("start")
         \\    defer std.io.println("cleanup")
-        \\    return .{ .err = .Boom }
+        \\    return .{ .err = .{ .tag = .Io, .code = 3, .message = "disk full" } }
         \\}
         \\
     ;
-    try writeProject(&tmp, src);
-    const err_res = try runKlang(arena, tmp.dir, &.{"run"});
-    defer gpa.free(err_res.stdout);
-    defer gpa.free(err_res.stderr);
-    try expectExit(err_res, 1);
-    try std.testing.expectEqualStrings("start\ncleanup\n", try normalizeNewlines(arena, err_res.stdout));
-    try std.testing.expectEqualStrings("error: Boom\n", try normalizeNewlines(arena, err_res.stderr));
+    try writeProject(&tmp, io_src);
+    const io_res = try runKlang(arena, tmp.dir, &.{"run"});
+    defer gpa.free(io_res.stdout);
+    defer gpa.free(io_res.stderr);
+    try expectExit(io_res, 3);
+    try std.testing.expectEqualStrings("start\ncleanup\n", try normalizeNewlines(arena, io_res.stdout));
+    try std.testing.expectEqualStrings("error: Io: disk full\n", try normalizeNewlines(arena, io_res.stderr));
 
-    const payload_src =
-        \\const FailError = struct {
-        \\    tag: error{Bad, Worse},
-        \\    code: i32,
-        \\}
-        \\fn main() Result(void, FailError) {
-        \\    return .{ .err = .{ .tag = .Worse, .code = 7 } }
+    const usage_src =
+        \\fn main() Result(void, ProcessError) {
+        \\    return .{ .err = .{ .tag = .Usage, .code = 0, .message = "" } }
         \\}
         \\
     ;
-    try writeProject(&tmp, payload_src);
-    const payload_res = try runKlang(arena, tmp.dir, &.{"run"});
-    defer gpa.free(payload_res.stdout);
-    defer gpa.free(payload_res.stderr);
-    try expectExit(payload_res, 1);
-    try std.testing.expectEqualStrings("", payload_res.stdout);
-    try std.testing.expectEqualStrings("error: FailError{ .tag = Worse, .code = 7 }\n", try normalizeNewlines(arena, payload_res.stderr));
+    try writeProject(&tmp, usage_src);
+    const usage_res = try runKlang(arena, tmp.dir, &.{"run"});
+    defer gpa.free(usage_res.stdout);
+    defer gpa.free(usage_res.stderr);
+    try expectExit(usage_res, 1);
+    try std.testing.expectEqualStrings("", usage_res.stdout);
+    try std.testing.expectEqualStrings("error: Usage\n", try normalizeNewlines(arena, usage_res.stderr));
+
+    const notfound_src =
+        \\fn main() Result(void, ProcessError) {
+        \\    return .{ .err = .{ .tag = .NotFound, .code = 255, .message = "missing" } }
+        \\}
+        \\
+    ;
+    try writeProject(&tmp, notfound_src);
+    const notfound_res = try runKlang(arena, tmp.dir, &.{"run"});
+    defer gpa.free(notfound_res.stdout);
+    defer gpa.free(notfound_res.stderr);
+    try expectExit(notfound_res, 255);
+    try std.testing.expectEqualStrings("", notfound_res.stdout);
+    try std.testing.expectEqualStrings("error: NotFound: missing\n", try normalizeNewlines(arena, notfound_res.stderr));
+
+    const failed_src =
+        \\const PosixError = struct {
+        \\    tag: error{Boom},
+        \\    pos: usize,
+        \\}
+        \\fn run() Result(void, PosixError) {
+        \\    return .{ .err = .{ .tag = .Boom, .pos = 9 } }
+        \\}
+        \\fn main() Result(void, ProcessError) {
+        \\    const r = run()
+        \\    switch (r) {
+        \\        .ok => {},
+        \\        .err => |e| return .{ .err = .{ .tag = .Failed, .code = 2, .message = "domain failed" } },
+        \\    }
+        \\    return .{ .ok = void }
+        \\}
+        \\
+    ;
+    try writeProject(&tmp, failed_src);
+    const failed_res = try runKlang(arena, tmp.dir, &.{"run"});
+    defer gpa.free(failed_res.stdout);
+    defer gpa.free(failed_res.stderr);
+    try expectExit(failed_res, 2);
+    try std.testing.expectEqualStrings("", failed_res.stdout);
+    try std.testing.expectEqualStrings("error: Failed: domain failed\n", try normalizeNewlines(arena, failed_res.stderr));
 
     try expectBuildError(arena, &tmp,
         \\fn main() i32 {
         \\    return 0
         \\}
         \\
-    , "main must return void or 'Result(void, E)'");
+    , "main must return void or 'Result(void, ProcessError)'");
     try expectBuildError(arena, &tmp,
-        \\const WorkerError = error{Boom}
-        \\fn main() Result(i32, WorkerError) {
+        \\fn main() Result(i32, ProcessError) {
         \\    return .{ .ok = 1 }
         \\}
         \\
     , "main 'Result' ok type must be 'void'");
     try expectBuildError(arena, &tmp,
+        \\const WorkerError = error{Boom}
+        \\fn main() Result(void, WorkerError) {
+        \\    return .{ .ok = void }
+        \\}
+        \\
+    , "main 'Result' error type must be 'ProcessError'");
+    try expectBuildError(arena, &tmp,
         \\fn main() Result(void, i32) {
         \\    return .{ .ok = void }
         \\}
         \\
-    , "main 'Result' error type must be an error set or payload error struct");
+    , "main 'Result' error type must be 'ProcessError'");
     try expectBuildError(arena, &tmp,
-        \\const WorkerError = error{Boom}
-        \\fn main() Result(void, WorkerError) {
+        \\fn main() Result(void, ProcessError) {
         \\    std.io.println("missing")
         \\}
         \\

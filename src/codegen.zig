@@ -994,13 +994,40 @@ const Gen = struct {
         } else {
             try self.emit("  call i32 @dup2(i32 2, i32 1)\n", .{});
         }
-        try self.emitPrintLiteral("error: ");
-        const err_payload = try self.newTemp();
-        try self.emit("  {s} = extractvalue {s} {s}, 2\n", .{ err_payload, lt, val.repr });
         const err_ty = rt.result_t.err.*;
-        try self.emitPrintln(.{ .repr = err_payload, .ty = err_ty }, err_ty);
+        const err_lt = try self.llvmTypeAlloc(err_ty);
+        const payload = try self.newTemp();
+        try self.emit("  {s} = extractvalue {s} {s}, 2\n", .{ payload, lt, val.repr });
+        const tag_val = try self.newTemp();
+        try self.emit("  {s} = extractvalue {s} {s}, 0\n", .{ tag_val, err_lt, payload });
+        const code_val = try self.newTemp();
+        try self.emit("  {s} = extractvalue {s} {s}, 1\n", .{ code_val, err_lt, payload });
+        const msg_val = try self.newTemp();
+        try self.emit("  {s} = extractvalue {s} {s}, 2\n", .{ msg_val, err_lt, payload });
+        try self.emitPrintLiteral("error: ");
+        const tag_ty = err_ty.struct_t.fields[0].ty.*;
+        try self.emitPrintScalar(.{ .repr = tag_val, .ty = tag_ty }, tag_ty, false);
+        const msg_len = try self.newTemp();
+        try self.emit("  {s} = extractvalue %klang.str {s}, 1\n", .{ msg_len, msg_val });
+        const has_msg = try self.newTemp();
+        try self.emit("  {s} = icmp ne i64 {s}, 0\n", .{ has_msg, msg_len });
+        const msg_lbl = try self.newLabel();
+        const after_lbl = try self.newLabel();
+        try self.emit("  br i1 {s}, label %{s}, label %{s}\n", .{ has_msg, msg_lbl, after_lbl });
+        self.startBlock(msg_lbl);
+        try self.emitPrintLiteral(": ");
+        try self.emitPrintScalar(.{ .repr = msg_val, .ty = .str }, .str, false);
+        try self.emit("  br label %{s}\n", .{after_lbl});
+        self.startBlock(after_lbl);
+        try self.emit("  call i32 @putchar(i32 10)\n", .{});
+        const code32 = try self.newTemp();
+        try self.emit("  {s} = zext i8 {s} to i32\n", .{ code32, code_val });
+        const is_zero = try self.newTemp();
+        try self.emit("  {s} = icmp eq i32 {s}, 0\n", .{ is_zero, code32 });
+        const exit_code = try self.newTemp();
+        try self.emit("  {s} = select i1 {s}, i32 1, i32 {s}\n", .{ exit_code, is_zero, code32 });
         try self.emit("  call i32 @fflush(ptr null)\n", .{});
-        try self.emit("  ret i32 1\n", .{});
+        try self.emit("  ret i32 {s}\n", .{exit_code});
     }
 
     fn genTupleAssignFrom(self: *Gen, target: *const ast.Expr, base_ptr: []const u8, base_ty: Type) anyerror!void {

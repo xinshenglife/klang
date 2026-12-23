@@ -153,9 +153,21 @@ fn parse(src: []const u8) Result(i32, ParseError) {
 可执行项目的入口只允许两种签名（无参数，不可为泛型或 comptime 函数）：
 
 - `fn main() void`：正常返回时进程退出码为 0；
-- `fn main() Result(void, E)`：`E` 为任意错误集或带 payload 的错误结构；返回 `.ok` 时进程退出码为 0，返回 `.err` 时运行时将错误标签（及 payload）输出到 stderr 并以退出码 1 结束。
+- `fn main() Result(void, ProcessError)`：返回 `.ok` 时进程退出码为 0；返回 `.err` 时运行时按下述规则输出到 stderr 并按 `code` 退出。
 
-其他返回类型由编译器报错；不设专用的 `ProcessError` 入口错误类型，调用方按所在领域声明具体错误集。
+`ProcessError` 是标准库内建的进程边界错误结构：
+
+```klang
+const ProcessError = struct {
+    tag: error{Usage, NotFound, Io, Failed},  // 统一分类
+    code: u8,                                 // 进程退出码，1..255
+    message: str,                             // stderr 消息
+}
+```
+
+- `.err` 时运行时在函数内 `defer` 执行完成后刷新 stdout，并向 stderr 输出 `error: <Tag>: <message>`（`message` 为空时输出 `error: <Tag>`），随后以 `code` 作为退出码结束；`code` 为 0（越界）时归一为 1。
+- 领域错误（如 `ReadError`、`ThreadError`、`http.Error`）必须在 `main` 内显式映射为 `ProcessError`，不做隐式转换。
+- 其他返回类型（包括 `Result(void, E)` 中 `E` 不是 `ProcessError`、`ok` 类型不是 `void`）由编译器报错；不设 `Result(void, E)` 泛型入口。
 
 ---
 
@@ -351,7 +363,7 @@ fn readAll(r: Reader, allocator: std.mem.Allocator) Result([]u8, ReadError) {
 ```
 
 ```klang
-fn main() Result(void, ReadError) {
+fn main() Result(void, ProcessError) {
     var file = File{ .fd = 3, .closed = false }
     const r1 = Reader.from(File, &file)
     const data1 = readAll(r1, allocator)
@@ -607,16 +619,16 @@ fn worker(allocator: std.mem.Allocator, id: usize) Result(void, WorkerError) {
     return .{ .ok = void }
 }
 
-fn main() Result(void, ThreadError) {
+fn main() Result(void, ProcessError) {
     const t = std.thread.spawn(worker, .{allocator, 1})
     const handle = switch (t) {
         .ok => |h| h,
-        .err => |e| return .{ .err = e },
+        .err => |e| return .{ .err = .{ .tag = .Failed, .code = 1, .message = "thread start failed" } },
     }
     const r = handle.join()
     return switch (r) {
         .ok => .{ .ok = void },
-        .err => |e| .{ .err = e },
+        .err => |e| .{ .err = .{ .tag = .Failed, .code = 1, .message = "thread join failed" } },
     }
 }
 ```
@@ -640,16 +652,16 @@ fn worker(id: usize) Result(void, TaskError) {
     return .{ .ok = void }
 }
 
-fn main() Result(void, TaskError) {
+fn main() Result(void, ProcessError) {
     const t = std.task.spawn(worker, .{1})
     const handle = switch (t) {
         .ok => |h| h,
-        .err => |e| return .{ .err = e },
+        .err => |e| return .{ .err = .{ .tag = .Failed, .code = 1, .message = "task start failed" } },
     }
     const r = handle.join()
     return switch (r) {
         .ok => .{ .ok = void },
-        .err => |e| .{ .err = e },
+        .err => |e| .{ .err = .{ .tag = .Failed, .code = 1, .message = "task join failed" } },
     }
 }
 ```
@@ -666,7 +678,7 @@ fn compute(x: i32) Result(i32, ComputeError) {
     return .{ .ok = x * 2 }
 }
 
-fn main() Result(void, AsyncError) {
+fn main() Result(void, ProcessError) {
     const fut: std.async.Future(i32) = std.async.start(compute, .{21})
 
     const doubled = std.async.map(fut, fn(v: i32) i32 { return v + 1 })
@@ -674,7 +686,7 @@ fn main() Result(void, AsyncError) {
 
     const v = switch (result) {
         .ok => |val| val,
-        .err => |e| return .{ .err = e },
+        .err => |e| return .{ .err = .{ .tag = .Failed, .code = 1, .message = "async failed" } },
     }
     std.io.println("done")
     return .{ .ok = void }
@@ -888,7 +900,7 @@ import github.com/user1/http@v2/client   // 错误：不用 @ 语法
 import github.com/user1/http
 import http2
 
-fn main() Result(void, http.Error) {
+fn main() Result(void, ProcessError) {
     const c1 = http.Client.init()       // v1
     const c2 = http2.Client.init()      // v2
     // c1 和 c2 不能互相赋值，类型不同

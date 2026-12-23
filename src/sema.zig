@@ -314,16 +314,6 @@ fn isU8(t: Type) bool {
     };
 }
 
-fn isMainErrorType(t: Type) bool {
-    return switch (t) {
-        .error_set => true,
-        .struct_t => |si| si.fields.len > 0 and
-            std.mem.eql(u8, si.fields[0].name, "tag") and
-            si.fields[0].ty.* == .error_set,
-        else => false,
-    };
-}
-
 fn isPrintableValue(t: Type) bool {
     return switch (t) {
         .void, .bool_t, .str, .int, .float, .error_set, .pointer, .interface_t, .func_t, .allocator => true,
@@ -1537,6 +1527,15 @@ pub const Sema = struct {
         const async_err = try self.makeErrorSet("AsyncError", &.{"AsyncFailed"}, .{ .line = 1, .col = 1 });
         try self.types.put(self.allocator, "AsyncError", async_err);
         try self.type_vis.put(self.allocator, "AsyncError", .{ .file_id = 0, .is_pub = true });
+        const proc_err_set = try self.makeErrorSet(null, &.{ "Usage", "NotFound", "Io", "Failed" }, .{ .line = 1, .col = 1 });
+        const proc_fields = try self.allocator.alloc(StructField, 3);
+        proc_fields[0] = .{ .name = "tag", .ty = try self.allocType(proc_err_set), .is_pub = true, .file_id = 0 };
+        proc_fields[1] = .{ .name = "code", .ty = try self.allocType(.{ .int = .{ .signed = false, .bits = 8 } }), .is_pub = true, .file_id = 0 };
+        proc_fields[2] = .{ .name = "message", .ty = try self.allocType(.str), .is_pub = true, .file_id = 0 };
+        const proc_info = try self.allocator.create(StructInfo);
+        proc_info.* = .{ .name = "ProcessError", .fields = proc_fields, .loc = .{ .line = 1, .col = 1 }, .file_id = 0, .is_pub = true };
+        try self.types.put(self.allocator, "ProcessError", .{ .struct_t = proc_info });
+        try self.type_vis.put(self.allocator, "ProcessError", .{ .file_id = 0, .is_pub = true });
 
         // Pass 1: register named error sets.
         for (program.error_sets) |*es| {
@@ -1590,6 +1589,7 @@ pub const Sema = struct {
             _ = self.resolving_types.remove(sd.name);
             info.fields = try fields.toOwnedSlice(self.allocator);
         }
+        try self.struct_infos.append(self.allocator, proc_info);
         self.checked.structs = self.struct_infos.items;
         var cycle_state: std.StringHashMapUnmanaged(u8) = .empty;
         for (self.struct_infos.items) |info| {
@@ -1907,11 +1907,12 @@ pub const Sema = struct {
                 if (main_ret.result_t.ok.* != .void) {
                     return self.fail(main.loc, "main 'Result' ok type must be 'void'", .{});
                 }
-                if (!isMainErrorType(main_ret.result_t.err.*)) {
-                    return self.fail(main.loc, "main 'Result' error type must be an error set or payload error struct", .{});
+                const err_ty = main_ret.result_t.err.*;
+                if (err_ty != .struct_t or !std.mem.eql(u8, err_ty.struct_t.name, "ProcessError")) {
+                    return self.fail(main.loc, "main 'Result' error type must be 'ProcessError'", .{});
                 }
             } else if (main_ret != .void) {
-                return self.fail(main.loc, "main must return void or 'Result(void, E)'", .{});
+                return self.fail(main.loc, "main must return void or 'Result(void, ProcessError)'", .{});
             }
         } else if (self.require_main) {
             return self.fail(.{ .line = 1, .col = 1 }, "missing main function", .{});
@@ -8046,9 +8047,8 @@ test "sema rejects main with params" {
 
 test "sema validates main Result return type" {
     var ts = try TestSema.run(std.testing.allocator,
-        \\const ErrorSet = error{Boom}
-        \\fn main() Result(void, ErrorSet) {
-        \\    return .{ .ok = void }
+        \\fn main() Result(void, ProcessError) {
+        \\    return .{ .err = .{ .tag = .Io, .code = 3, .message = "disk full" } }
         \\}
         \\
     );
@@ -8058,20 +8058,26 @@ test "sema validates main Result return type" {
         \\    return 0
         \\}
         \\
-    , "main must return void or 'Result(void, E)'");
+    , "main must return void or 'Result(void, ProcessError)'");
     try expectSemaError(
-        \\const ErrorSet = error{Boom}
-        \\fn main() Result(i32, ErrorSet) {
+        \\fn main() Result(i32, ProcessError) {
         \\    return .{ .ok = 1 }
         \\}
         \\
     , "main 'Result' ok type must be 'void'");
     try expectSemaError(
+        \\const ErrorSet = error{Boom}
+        \\fn main() Result(void, ErrorSet) {
+        \\    return .{ .ok = void }
+        \\}
+        \\
+    , "main 'Result' error type must be 'ProcessError'");
+    try expectSemaError(
         \\fn main() Result(void, i32) {
         \\    return .{ .ok = void }
         \\}
         \\
-    , "main 'Result' error type must be an error set or payload error struct");
+    , "main 'Result' error type must be 'ProcessError'");
 }
 
 test "sema accepts structs arrays slices pointers switch result optional for" {
