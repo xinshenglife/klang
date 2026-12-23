@@ -6403,6 +6403,16 @@ const Gen = struct {
             .time_sleep => {
                 const ms = try self.genExpr(args[0]);
                 const ms64 = try self.toI64(ms);
+                const negative = try self.newTemp();
+                try self.emit("  {s} = icmp slt i64 {s}, 0\n", .{ negative, ms64 });
+                const fail_l = try self.newLabel();
+                const ok_l = try self.newLabel();
+                try self.emit("  br i1 {s}, label %{s}, label %{s}\n", .{ negative, fail_l, ok_l });
+                self.startBlock(fail_l);
+                const sleep_msg = try self.emitStrVal("std.time.sleep duration must be non-negative");
+                try self.emitPanicValue(sleep_msg, .str);
+                try self.emit("  unreachable\n", .{});
+                self.startBlock(ok_l);
                 if (self.windows) {
                     const ms32 = try self.newTemp();
                     try self.emit("  {s} = trunc i64 {s} to i32\n  call void @Sleep(i32 {s})\n", .{ ms32, ms64, ms32 });

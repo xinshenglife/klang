@@ -6,7 +6,7 @@ klang 是一门底层系统语言：显式优先，隐式付费。完整语言�
 
 ## 里程碑表
 
-里程碑 1-128 已完成（含 54a/54b/55a/55b/56a/56b/56c/57a/57b/57c/57d 等子里程碑）；后续计划按顺序执行，状态随完成更新。
+里程碑 1-129 已完成（含 54a/54b/55a/55b/56a/56b/56c/57a/57b/57c/57d 等子里程碑）；后续计划按顺序执行，状态随完成更新。
 
 「自动化测试」列给出各已完成里程碑对应的测试名（单元测试或端到端测试）；`zig build test` 一次运行全部测试，测试名可在 `tests/e2e.zig` 与 `src/*.zig` 中按 `test "<名称>"` 检索。
 
@@ -147,6 +147,7 @@ klang 是一门底层系统语言：显式优先，隐式付费。完整语言�
 | 126 | `std.Build` 完整宿主 API、格式化 100 列折行、`std.iter.toSlice` 与规范状态对齐 | `build.klang` 实现 `std.Build` 宿主模型（`standardTargetOptions`/`addExecutable`/`installArtifact`/`linkLib`、target triple 经 argv 传入、生成宿主构建脚本、内部 `@klang-build` 注册协议、未知方法与重复/未安装产物等诊断、静态库链接迁移）；`klang fmt` 实现 100 列确定性折行（顶层逗号/二元运算符后优先、续行缩进 +4、豁免 from-import 与不可切分 token、幂等）；新增 `std.iter.toSlice(allocator, it)` 消费迭代器并返回 `Result([]T, AllocError)`（动态扩容、耗尽语义、分配失败清理）；补齐 `enum`/`union`/`union(enum)` 打印；修正规范中 `R-CLI-001`（`mod download` 联网）、`R-BUILD-002`、`R-FMT-001`、`R-STD-002` 状态与 §15.1 差距表 | `e2e: build.klang uses std.Build api`、`e2e: reject invalid build.klang signature`、`e2e: reject duplicate and uninstalled build artifacts`、`e2e: std.iter.toSlice collects values and exhausts iterator`、`e2e: reject invalid std.iter.toSlice arguments`、`e2e: println prints enum and union`、`e2e: fmt wraps long lines to 100 columns idempotently`、`format wraps lines to 100 columns idempotently` | 已完成 |
 | 127 | `std.iter.Iterator(T)` 类型标注与按元素类型初始化校验 | 变量声明支持 `var it: std.iter.Iterator(i32) = ...`：按元素类型 `T` 校验初始化值的具体迭代器类型并绑定为具体迭代器结构体，继续兼容旧迭代器类型别名；补齐泛型实参数量错误、元素类型不匹配（`abstract type 'std.iter.Iterator(i32)' cannot be initialized with 'std.iter.Iterator(i64)'`）、非迭代器初始化、`undefined` 禁止（`undefined is not allowed for abstract type 'std.iter.Iterator(i32)'`）与 `for` 拒绝诊断；更新 spec R-STD-006/R-STD-007 状态为冻结并清空 §15.1 实现中列表 | `e2e: std.iter.Iterator annotation and toSlice materialization`、`e2e: reject mismatched abstract type initializer` | 已完成 |
 | 128 | 规范验收标注对齐与拒绝路径补测试 | 清理 `docs/spec-v1.1.md` 中全部 70 处历史「（待新增）」验收标注，并校正 37 处与真实测试名不一致的既有引用；新增 `e2e: reject unsupported language constructs` 覆盖块注释、`errdefer`、接口方法体与非法 `where` 约束目标；全量自动化测试 467/467 通过 | `e2e: reject unsupported language constructs`、`spec rule format is machine checkable` 与既有全部 e2e/单元测试 | 已完成 |
+| 129 | 按原待新增清单补齐缺失拒绝行为与测试 | 新增 `e2e: reject negative sleep duration`（负字面量编译期报错 `std.time.sleep duration must be non-negative`，运行期负值 panic）；新增 `e2e: reject invalid error payload struct`（`Result` 错误载荷结构体必须含 error set 类型的 `tag` 字段）；新增 `e2e: reject interface construction from temporary address`（`Interface.from(T, &临时值)` 报 `cannot construct interface from temporary value by pointer`）；同步 spec 验收引用并保持全量测试通过 470/470 | `e2e: reject negative sleep duration`、`e2e: reject invalid error payload struct`、`e2e: reject interface construction from temporary address` | 已完成 |
 
 ## 怎么跑
 

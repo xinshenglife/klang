@@ -10015,6 +10015,92 @@ test "e2e: reject unsupported language constructs" {
     , "expected constrained parameter name after 'where'");
 }
 
+test "e2e: reject negative sleep duration" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try expectBuildError(arena, &tmp,
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    std.time.sleep(-5)
+        \\    return .{ .ok = .{} }
+        \\}
+        \\
+    , "std.time.sleep duration must be non-negative");
+
+    const src =
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    var ms: i64 = -5
+        \\    std.time.sleep(ms)
+        \\    return .{ .ok = .{} }
+        \\}
+        \\
+    ;
+    try writeProject(&tmp, src);
+    const res = try runKlang(arena, tmp.dir, &.{"run"});
+    defer gpa.free(res.stdout);
+    defer gpa.free(res.stderr);
+    try expectRuntimePanic(res, arena, "std.time.sleep duration must be non-negative");
+}
+
+test "e2e: reject interface construction from temporary address" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try expectBuildError(arena, &tmp,
+        \\interface I {
+        \\    fn f(self: *Self) i32
+        \\}
+        \\const A = struct { x: i32 }
+        \\fn (a: *A) f() i32 { return a.x }
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    const v: I = I.from(A, &A{ .x = 1 })
+        \\    std.io.println(v.f())
+        \\    return .{ .ok = .{} }
+        \\}
+        \\
+    , "cannot construct interface from temporary value by pointer");
+}
+
+test "e2e: reject invalid error payload struct" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try expectBuildError(arena, &tmp,
+        \\const E = struct { msg: i32 }
+        \\fn f() Result(i32, E) {
+        \\    return .{ .err = E{ .msg = 7 } }
+        \\}
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    switch (f()) {
+        \\        .ok as v => std.io.println(v),
+        \\        .err as e => std.io.println(e),
+        \\    }
+        \\    return .{ .ok = .{} }
+        \\}
+        \\
+    , "error payload struct requires field 'tag' of error set type");
+
+    try expectBuildError(arena, &tmp,
+        \\const E = struct { tag: i32, msg: i32 }
+        \\fn f() Result(i32, E) {
+        \\    return .{ .err = E{ .tag = 1, .msg = 7 } }
+        \\}
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    return .{ .ok = .{} }
+        \\}
+        \\
+    , "error payload struct requires field 'tag' of error set type");
+}
+
 test "e2e: println prints enum and union" {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();

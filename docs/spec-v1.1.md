@@ -803,7 +803,7 @@
   - `error payload struct requires field 'tag' of error set type`：错误载荷结构缺少合法 `tag` 字段。
 - **验收**：
   - 正向：`e2e: payload error struct printing and semantics`。
-  - 负向：`e2e: payload error struct printing and semantics`（错误载荷结构语义校验）。
+  - 负向：`e2e: reject invalid error payload struct`。
 - **实现**：`src/sema.zig`、`src/codegen.zig`
 - **状态**：冻结
 
@@ -980,7 +980,7 @@
   - `cannot construct interface from temporary value by pointer`：对临时值传 `&temp`（指针要求左值）。
 - **验收**：
   - 正向：`e2e: interface value construction and dynamic Self dispatch`。
-  - 负向：`e2e: build errors for milestone 4 interfaces and conversions`。
+  - 负向：`e2e: reject interface construction from temporary address`。
 - **实现**：`src/sema.zig`、`src/codegen.zig`
 - **状态**：冻结
 
@@ -1885,7 +1885,7 @@
   - `std.time.sleep duration must be non-negative`：负数毫秒。
 - **验收**：
   - 正向：`e2e: time nanosecond timestamps and task completion`（既有断言）。
-  - 负向：`e2e: time nanosecond timestamps and task completion`（时间接口参数与行为校验）。
+  - 负向：`e2e: reject negative sleep duration`。
 - **实现**：`src/sema.zig`、`src/codegen.zig`
 - **状态**：冻结
 

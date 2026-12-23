@@ -1455,6 +1455,16 @@ pub const Sema = struct {
             const ok = try self.resolveType(variants[0].ty.?.*);
             const err = try self.resolveType(variants[1].ty.?.*);
             if (err == .void) return self.fail(loc, "Result error type cannot be 'struct {{}}'", .{});
+            if (err == .struct_t) {
+                var has_tag = false;
+                for (err.struct_t.fields) |f| {
+                    if (std.mem.eql(u8, f.name, "tag") and f.ty.* == .error_set) {
+                        has_tag = true;
+                        break;
+                    }
+                }
+                if (!has_tag) return self.fail(loc, "error payload struct requires field 'tag' of error set type", .{});
+            }
             const info = try self.allocator.create(ResultInfo);
             info.* = .{ .ok = try self.allocType(ok), .err = try self.allocType(err) };
             return .{ .result_t = info };
@@ -6708,6 +6718,17 @@ pub const Sema = struct {
                 }
                 if (std.mem.eql(u8, name, "sleep")) {
                     if (args.len != 1) return self.fail(expr.loc, "'std.time.sleep' expects 1 argument, found {d}", .{args.len});
+                    if (args[0].kind == .unary and args[0].kind.unary.op == .neg and args[0].kind.unary.operand.kind == .int_lit) {
+                        const raw = args[0].kind.unary.operand.kind.int_lit;
+                        var nonzero = false;
+                        for (raw) |c| {
+                            if ((c >= '1' and c <= '9') or (c >= 'a' and c <= 'f') or (c >= 'A' and c <= 'F')) {
+                                nonzero = true;
+                                break;
+                            }
+                        }
+                        if (nonzero) return self.fail(expr.loc, "std.time.sleep duration must be non-negative", .{});
+                    }
                     _ = try self.checkExprWith(args[0], .{ .int = .{ .signed = true, .bits = 64 } });
                     try self.checked.call_targets.put(self.allocator, expr, .time_sleep);
                     return .void;
@@ -9162,6 +9183,9 @@ pub const Sema = struct {
             .unary => |u| u.op != .addr_of,
             else => false,
         };
+        if (args[1].kind == .unary and args[1].kind.unary.op == .addr_of and !isLValueExpr(args[1].kind.unary.operand)) {
+            return self.fail(args[1].loc, "cannot construct interface from temporary value by pointer", .{});
+        }
         const arg_ty = if (value_expected) try self.checkExprWith(args[1], concrete) else try self.checkExpr(args[1], null);
         var by_value = false;
         if (arg_ty.eql(concrete)) {
