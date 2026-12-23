@@ -60,7 +60,7 @@
 ```klang
 // hello.klang
 fn main() void {
-    std.io.println("Hello, klang!");
+    std.io.println("Hello, klang!")
 }
 ```
 
@@ -73,10 +73,12 @@ klang build -Dtarget=aarch64-linux
 ### 变量
 
 ```klang
-const x: i32 = 42;        // 常量
-var y: i32 = 0;           // 可变
-var z = 10;               // 推断为 comptime_int，赋值后固定
+const x: i32 = 42        // 常量
+var y: i32 = 0           // 可变
+var z = 10               // 推断为 comptime_int，赋值后固定
 ```
+
+语句无分号，使用换行分隔；`;` 是语法错误。
 
 无隐式类型转换、无隐式分配、无隐式控制流。
 
@@ -103,9 +105,9 @@ void
 ```
 
 ```klang
-const arr: [4]i32 = .{1, 2, 3, 4};
-const s: []i32 = arr[0..];
-const p: *[4]i32 = &arr;
+const arr: [4]i32 = .{1, 2, 3, 4}
+const s: []i32 = arr[0..]
+const p: *[4]i32 = &arr
 ```
 
 `[N]T` 读作“长度 N 的 T 数组”，长度在前。没有 `[T; N]` 风格。
@@ -113,7 +115,7 @@ const p: *[4]i32 = &arr;
 ### 错误集
 
 ```klang
-const ParseError = error{Empty, InvalidChar, TooLong};
+const ParseError = error{Empty, InvalidChar, TooLong}
 ```
 
 错误集是类型层面的联合，显式声明，不靠函数体推断。
@@ -133,18 +135,27 @@ Result(T, E)    // 标准库泛型
 
 ```klang
 fn add(a: i32, b: i32) i32 {
-    return a + b;
+    return a + b
 }
 
 fn log(msg: []const u8) void {
-    std.io.println(msg);
+    std.io.println(msg)
 }
 
 fn parse(src: []const u8) Result(i32, ParseError) {
-    if (src.len == 0) return .{ .err = .Empty };
-    return .{ .ok = 42 };
+    if (src.len == 0) return .{ .err = .Empty }
+    return .{ .ok = 42 }
 }
 ```
+
+### 入口函数 `main`
+
+可执行项目的入口只允许两种签名（无参数，不可为泛型或 comptime 函数）：
+
+- `fn main() void`：正常返回时进程退出码为 0；
+- `fn main() Result(void, E)`：`E` 为任意错误集或带 payload 的错误结构；返回 `.ok` 时进程退出码为 0，返回 `.err` 时运行时将错误标签（及 payload）输出到 stderr 并以退出码 1 结束。
+
+其他返回类型由编译器报错；不设专用的 `ProcessError` 入口错误类型，调用方按所在领域声明具体错误集。
 
 ---
 
@@ -157,18 +168,18 @@ pub fn Result(comptime T: type, comptime E: type) type {
     return union(enum) {
         ok: T,
         err: E,
-    };
+    }
 }
 ```
 
 ### 错误集显式写在签名里
 
 ```klang
-const ParseError = error{Empty, InvalidChar, TooLong};
+const ParseError = error{Empty, InvalidChar, TooLong}
 
 fn parse(src: []const u8) Result(i32, ParseError) {
-    if (src.len == 0) return .{ .err = .Empty };
-    return .{ .ok = 42 };
+    if (src.len == 0) return .{ .err = .Empty }
+    return .{ .ok = 42 }
 }
 ```
 
@@ -178,12 +189,12 @@ fn parse(src: []const u8) Result(i32, ParseError) {
 
 ```klang
 fn process(src: []const u8) Result(i32, ParseError | IoError) {
-    const r = parse(src);
+    const r = parse(src)
     const v = switch (r) {
         .ok => |val| val,
         .err => |e| return .{ .err = e },
-    };
-    return .{ .ok = v + 1 };
+    }
+    return .{ .ok = v + 1 }
 }
 ```
 
@@ -206,7 +217,7 @@ switch (parse(src)) {
 const ParseError = struct {
     tag: error{Empty, InvalidChar},
     pos: usize,
-};
+}
 
 fn parse(src: []const u8) Result(i32, ParseError) { ... }
 ```
@@ -224,30 +235,30 @@ pub fn Optional(comptime T: type) type {
     return union(enum) {
         some: T,
         none: void,
-    };
+    }
 }
 ```
 
 ```klang
 fn find(items: []const i32, target: i32) Optional(usize) {
     for items as v: i32, i: usize {
-        if (v == target) return .{ .some = i };
+        if (v == target) return .{ .some = i }
     }
-    return .{ .none };
+    return .{ .none }
 }
 
-const idx = find(items, 42);
+const idx = find(items, 42)
 const value = switch (idx) {
     .some => |i| i,
     .none => return,
-};
+}
 ```
 
 组合子：
 
 ```klang
-const v = Optional.unwrapOr(idx, 0);
-const mapped = Optional.map(idx, fn(i: usize) usize { return i * 2; });
+const v = Optional.unwrapOr(idx, 0)
+const mapped = Optional.map(idx, fn(i: usize) usize { return i * 2 })
 ```
 
 `Optional(T)` 和 `Result(T, E)` 语义分离：可选是“有/无”，错误是“成功/失败”。
@@ -260,10 +271,10 @@ const mapped = Optional.map(idx, fn(i: usize) usize { return i * 2; });
 
 ```klang
 // 两种写法完全等价
-fn len(self: []const u8) usize { return self.len; }
-fn (self: []const u8) len() usize { return self.len; }
+fn len(self: []const u8) usize { return self.len }
+fn (self: []const u8) len() usize { return self.len }
 
-const n = "hello".len();   // 展开为 len("hello")
+const n = "hello".len()   // 展开为 len("hello")
 ```
 
 ### 规则
@@ -283,8 +294,8 @@ const n = "hello".len();   // 展开为 len("hello")
 
 ```klang
 interface Reader {
-    fn read(self: *Self, buf: []u8) Result(usize, ReadError);
-    fn close(self: *Self) void;
+    fn read(self: *Self, buf: []u8) Result(usize, ReadError)
+    fn close(self: *Self) void
 }
 ```
 
@@ -293,7 +304,7 @@ interface Reader {
 ### 8.2 满足关系显式构造
 
 ```klang
-const r: Reader = Reader.from(File, &file);
+const r: Reader = Reader.from(File, &file)
 ```
 
 `Reader.from(T, value)` 是标准库构造器。编译器在**构造点**检查：
@@ -315,33 +326,41 @@ note: interface construction at main.klang:5
 
 ```klang
 fn readAll(r: Reader, allocator: std.mem.Allocator) Result([]u8, ReadError) {
-    var list = std.ArrayList(u8).init(allocator);
-    defer list.deinit();
+    var list = std.ArrayList(u8).init(allocator)
+    defer list.deinit()
 
-    var buf: [4096]u8 = undefined;
+    var buf: [4096]u8 = undefined
     while (true) {
         const n = switch (r.read(buf[0..])) {
             .ok => |v| v,
             .err => |e| return .{ .err = e },
-        };
-        if (n == 0) break;
-        list.appendSlice(buf[0..n]) catch return .{ .err = .IoFailed };
+        }
+        if (n == 0) break
+        const appended = list.appendSlice(buf[0..n])
+        switch (appended) {
+            .ok => {},
+            .err => return .{ .err = .IoFailed },
+        }
     }
-    return .{ .ok = list.toOwnedSlice() catch return .{ .err = .IoFailed } };
+    const owned = list.toOwnedSlice()
+    return switch (owned) {
+        .ok => |slice| .{ .ok = slice },
+        .err => .{ .err = .IoFailed },
+    }
 }
 ```
 
 ```klang
 fn main() Result(void, ReadError) {
-    var file = File{ .fd = 3, .closed = false };
-    const r1 = Reader.from(File, &file);
-    const data1 = readAll(r1, allocator);
+    var file = File{ .fd = 3, .closed = false }
+    const r1 = Reader.from(File, &file)
+    const data1 = readAll(r1, allocator)
 
-    var mem = MemoryReader{ .data = "hello", .pos = 0 };
-    const r2 = Reader.from(MemoryReader, &mem);
-    const data2 = readAll(r2, allocator);
+    var mem = MemoryReader{ .data = "hello", .pos = 0 }
+    const r2 = Reader.from(MemoryReader, &mem)
+    const data2 = readAll(r2, allocator)
 
-    return .{ .ok = void };
+    return .{ .ok = void }
 }
 ```
 
@@ -351,27 +370,35 @@ fn main() Result(void, ReadError) {
 
 ```klang
 fn readAllStatic(comptime R: type where R: Reader, r: *R, allocator: std.mem.Allocator) Result([]u8, ReadError) {
-    var list = std.ArrayList(u8).init(allocator);
-    defer list.deinit();
+    var list = std.ArrayList(u8).init(allocator)
+    defer list.deinit()
 
-    var buf: [4096]u8 = undefined;
+    var buf: [4096]u8 = undefined
     while (true) {
         const n = switch (r.read(buf[0..])) {
             .ok => |v| v,
             .err => |e| return .{ .err = e },
-        };
-        if (n == 0) break;
-        list.appendSlice(buf[0..n]) catch return .{ .err = .IoFailed };
+        }
+        if (n == 0) break
+        const appended = list.appendSlice(buf[0..n])
+        switch (appended) {
+            .ok => {},
+            .err => return .{ .err = .IoFailed },
+        }
     }
-    return .{ .ok = list.toOwnedSlice() catch return .{ .err = .IoFailed } };
+    const owned = list.toOwnedSlice()
+    return switch (owned) {
+        .ok => |slice| .{ .ok = slice },
+        .err => .{ .err = .IoFailed },
+    }
 }
 ```
 
 ```klang
-var file = File{ .fd = 3, .closed = false };
-const data1 = readAllStatic(File, &file, allocator);        // 编译期展开，直接调 File.read
-var mem = MemoryReader{ .data = "hello", .pos = 0 };
-const data2 = readAllStatic(MemoryReader, &mem, allocator); // 编译期展开
+var file = File{ .fd = 3, .closed = false }
+const data1 = readAllStatic(File, &file, allocator)        // 编译期展开，直接调 File.read
+var mem = MemoryReader{ .data = "hello", .pos = 0 }
+const data2 = readAllStatic(MemoryReader, &mem, allocator) // 编译期展开
 ```
 
 ### 8.5 规则
@@ -399,11 +426,11 @@ const data2 = readAllStatic(MemoryReader, &mem, allocator); // 编译期展开
 
 ```klang
 interface Ordered {
-    fn gt(self: Self, other: Self) bool;
+    fn gt(self: Self, other: Self) bool
 }
 
 fn max(comptime T: type where T: Ordered, a: T, b: T) T {
-    return if (a.gt(b)) a else b;
+    return if (a.gt(b)) a else b
 }
 ```
 
@@ -421,24 +448,24 @@ fn max(comptime T: type where T: Ordered, a: T, b: T) T {
 
 ```klang
 fn buildList(allocator: std.mem.Allocator) Result(List, AllocError) {
-    const r = List.init(allocator);
+    const r = List.init(allocator)
     const list = switch (r) {
         .ok => |l| l,
         .err => |e| return .{ .err = e },
-    };
-    defer list.deinit();
+    }
+    defer list.deinit()
 
-    const buf = allocator.alloc(u8, 1024);
+    const buf = allocator.alloc(u8, 1024)
     const b = switch (buf) {
         .ok => |v| v,
         .err => |e| {
-            list.deinit();
-            return .{ .err = e };
+            list.deinit()
+            return .{ .err = e }
         },
-    };
-    defer allocator.free(b);
+    }
+    defer allocator.free(b)
 
-    return .{ .ok = list };
+    return .{ .ok = list }
 }
 ```
 
@@ -460,10 +487,10 @@ fn buildList(allocator: std.mem.Allocator) Result(List, AllocError) {
 ```klang
 if (cond) { ... } else { ... }
 
-var i: usize = 0;
+var i: usize = 0
 while (i < n) {
     // 循环体
-    i += 1;        // 递增显式写在循环体，无 `while (cond) : (inc)` 糖
+    i += 1        // 递增显式写在循环体，无 `while (cond) : (inc)` 糖
 }
 ```
 
@@ -491,10 +518,10 @@ for items as item: _ {
 }
 
 // 并行迭代用标准库组合
-const zipped = std.iter.zip(a, b);
+const zipped = std.iter.zip(a, b)
 for zipped as pair: (i32, []const u8) {
-    const x = pair.0;
-    const s = pair.1;
+    const x = pair.0
+    const s = pair.1
     ...
 }
 ```
@@ -513,12 +540,12 @@ for zipped as pair: (i32, []const u8) {
 
 ```klang
 interface Iterable {
-    type Item;
-    fn iterate(self: *Self) Iterator(Item);
+    type Item
+    fn iterate(self: *Self) Iterator(Item)
 }
 
 interface Iterator(Item: type) {
-    fn next(self: *Self) Optional(Item);
+    fn next(self: *Self) Optional(Item)
 }
 ```
 
@@ -541,7 +568,7 @@ const desc = switch (code) {
     200 => "ok",
     404 => "not found",
     else => "unknown",
-};
+}
 ```
 
 无异常、无隐式跳转。
@@ -553,10 +580,10 @@ const desc = switch (code) {
 没有 `@intCast`、`@truncate` 这类编译器特殊形式。全部标准库函数。
 
 ```klang
-const a: i64 = i64.from(x);        // 检查溢出，返回 Result(i64, CastError)
-const b: u32 = u32.truncate(z);    // 明确有损，高位丢弃
-const c: u32 = u32.bitCast(f);     // 位模式重解释，同尺寸
-const d: u8 = u8.wrap(y);          // 模运算截断，不检查
+const a: i64 = i64.from(x)        // 检查溢出，返回 Result(i64, CastError)
+const b: u32 = u32.truncate(z)    // 明确有损，高位丢弃
+const c: u32 = u32.bitCast(f)     // 位模式重解释，同尺寸
+const d: u8 = u8.wrap(y)          // 模运算截断，不检查
 ```
 
 | 函数 | 语义 | 溢出/精度行为 |
@@ -576,21 +603,21 @@ const d: u8 = u8.wrap(y);          // 模运算截断，不检查
 
 ```klang
 fn worker(allocator: std.mem.Allocator, id: usize) Result(void, WorkerError) {
-    std.io.println("worker started");
-    return .{ .ok = void };
+    std.io.println("worker started")
+    return .{ .ok = void }
 }
 
 fn main() Result(void, ThreadError) {
-    const t = std.thread.spawn(worker, .{allocator, 1});
+    const t = std.thread.spawn(worker, .{allocator, 1})
     const handle = switch (t) {
         .ok => |h| h,
         .err => |e| return .{ .err = e },
-    };
-    const r = handle.join();
+    }
+    const r = handle.join()
     return switch (r) {
         .ok => .{ .ok = void },
         .err => |e| .{ .err = e },
-    };
+    }
 }
 ```
 
@@ -609,21 +636,21 @@ fn main() Result(void, ThreadError) {
 
 ```klang
 fn worker(id: usize) Result(void, TaskError) {
-    std.io.println("task running");
-    return .{ .ok = void };
+    std.io.println("task running")
+    return .{ .ok = void }
 }
 
 fn main() Result(void, TaskError) {
-    const t = std.task.spawn(worker, .{1});
+    const t = std.task.spawn(worker, .{1})
     const handle = switch (t) {
         .ok => |h| h,
         .err => |e| return .{ .err = e },
-    };
-    const r = handle.join();
+    }
+    const r = handle.join()
     return switch (r) {
         .ok => .{ .ok = void },
         .err => |e| .{ .err = e },
-    };
+    }
 }
 ```
 
@@ -636,21 +663,21 @@ fn main() Result(void, TaskError) {
 
 ```klang
 fn compute(x: i32) Result(i32, ComputeError) {
-    return .{ .ok = x * 2 };
+    return .{ .ok = x * 2 }
 }
 
 fn main() Result(void, AsyncError) {
-    const fut: std.async.Future(i32) = std.async.start(compute, .{21});
+    const fut: std.async.Future(i32) = std.async.start(compute, .{21})
 
-    const doubled = std.async.map(fut, fn(v: i32) i32 { return v + 1; });
-    const result = std.async.run(doubled);
+    const doubled = std.async.map(fut, fn(v: i32) i32 { return v + 1 })
+    const result = std.async.run(doubled)
 
     const v = switch (result) {
         .ok => |val| val,
         .err => |e| return .{ .err = e },
-    };
-    std.io.println("done");
-    return .{ .ok = void };
+    }
+    std.io.println("done")
+    return .{ .ok = void }
 }
 ```
 
@@ -701,19 +728,19 @@ myapp/
 ```klang
 // util.klang
 pub fn helper(x: i32) i32 {
-    return x * 2;
+    return x * 2
 }
 
 fn privateHelper(x: i32) i32 {   // 仅 util.klang 内可见
-    return x + 1;
+    return x + 1
 }
 ```
 
 ```klang
 // main.klang
 fn main() void {
-    const v = helper(21);        // 直接用，不需要 import
-    std.io.println("done");
+    const v = helper(21)        // 直接用，不需要 import
+    std.io.println("done")
 }
 ```
 
@@ -724,7 +751,7 @@ fn main() void {
 import github.com/user1/myapp/net
 
 fn main() void {
-    const c = net.http.Client.init();
+    const c = net.http.Client.init()
     ...
 }
 ```
@@ -862,8 +889,8 @@ import github.com/user1/http
 import http2
 
 fn main() Result(void, http.Error) {
-    const c1 = http.Client.init();       // v1
-    const c2 = http2.Client.init();      // v2
+    const c1 = http.Client.init()       // v1
+    const c2 = http2.Client.init()      // v2
     // c1 和 c2 不能互相赋值，类型不同
     ...
 }
@@ -907,15 +934,15 @@ klang build -Doptimize=ReleaseFast
 ```klang
 // build.klang（可选）
 pub fn build(b: *std.Build) void {
-    const target = b.standardTargetOptions(.{});
+    const target = b.standardTargetOptions(.{})
 
     const exe = b.addExecutable(.{
         .name = "myapp",
         .root_source_file = "main.klang",
         .target = target,
-    });
+    })
 
-    b.installArtifact(exe);
+    b.installArtifact(exe)
 }
 ```
 
@@ -980,7 +1007,7 @@ klang list           # 列出依赖树，显示别名映射
 
 ```klang
 fn add(a: i32, b: i32) i32 {
-    return a + b;
+    return a + b
 }
 ```
 
