@@ -1282,6 +1282,11 @@ pub const Parser = struct {
                 try self.checkNoSemicolon();
                 return self.makeStmt(loc, .continue_stmt);
             },
+            .keyword_unreachable => {
+                _ = self.nextToken();
+                try self.checkNoSemicolon();
+                return self.makeStmt(loc, .unreachable_stmt);
+            },
             .keyword_defer => {
                 _ = self.nextToken();
                 const expr = try self.parseExpr();
@@ -1638,6 +1643,9 @@ pub const Parser = struct {
                     value = try self.parseExpr();
                 }
                 body = .{ .return_stmt = value };
+            } else if (self.peek().kind == .keyword_unreachable) {
+                _ = self.nextToken();
+                body = .unreachable_prong;
             } else if (self.peek().kind == .l_brace) {
                 body = .{ .block = try self.parseBlock() };
             } else {

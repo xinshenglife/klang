@@ -27,6 +27,7 @@ pub const TokenKind = enum {
     keyword_enum,
     keyword_union,
     keyword_thread_local,
+    keyword_unreachable,
     identifier,
     int_literal,
     float_literal,
@@ -125,6 +126,7 @@ fn keywordKind(lexeme: []const u8) ?TokenKind {
         .{ "enum", TokenKind.keyword_enum },
         .{ "union", TokenKind.keyword_union },
         .{ "thread_local", TokenKind.keyword_thread_local },
+        .{ "unreachable", TokenKind.keyword_unreachable },
     };
     inline for (table) |entry| {
         if (std.mem.eql(u8, lexeme, entry[0])) return entry[1];

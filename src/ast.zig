@@ -114,6 +114,7 @@ pub const ProngBody = union(enum) {
     expr: *Expr,
     block: *Block,
     return_stmt: ?*Expr,
+    unreachable_prong,
 };
 
 pub const Prong = struct {
@@ -187,6 +188,7 @@ pub const Stmt = struct {
         expr_stmt: *Expr,
         break_stmt,
         continue_stmt,
+        unreachable_stmt,
     };
 };
 
@@ -473,6 +475,7 @@ pub fn cloneExpr(a: std.mem.Allocator, expr: *const Expr, subst: *const TypeSubs
                         .expr => |e| .{ .expr = try cloneExpr(a, e, subst) },
                         .block => |b| .{ .block = try cloneBlock(a, b, subst) },
                         .return_stmt => |r| .{ .return_stmt = if (r) |e| try cloneExpr(a, e, subst) else null },
+                        .unreachable_prong => .unreachable_prong,
                     },
                 };
             }
@@ -548,6 +551,7 @@ pub fn cloneBlock(a: std.mem.Allocator, block: *const Block, subst: *const TypeS
             .expr_stmt => |e| .{ .expr_stmt = try cloneExpr(a, e, subst) },
             .break_stmt => .break_stmt,
             .continue_stmt => .continue_stmt,
+            .unreachable_stmt => .unreachable_stmt,
         };
     }
     out.* = .{ .stmts = stmts, .loc = block.loc };

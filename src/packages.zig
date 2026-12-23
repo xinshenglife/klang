@@ -811,7 +811,7 @@ const Rewriter = struct {
                 try self.rewriteExpr(@constCast(as.value));
             },
             .expr_stmt => try self.rewriteExpr(@constCast(st.kind.expr_stmt)),
-            .break_stmt, .continue_stmt => {},
+            .break_stmt, .continue_stmt, .unreachable_stmt => {},
         }
     }
 
@@ -822,6 +822,7 @@ const Rewriter = struct {
             .return_stmt => |maybe| {
                 if (maybe) |e| try self.rewriteExpr(@constCast(e));
             },
+            .unreachable_prong => {},
         }
     }
 

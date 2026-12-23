@@ -68,7 +68,7 @@
               | "defer" | "true" | "false" | "struct" | "error" | "switch"
               | "for" | "as" | "break" | "continue" | "interface"
               | "comptime" | "where" | "pub" | "import" | "extern" | "thread_local"
-              | "enum" | "union" ;
+              | "enum" | "union" | "unreachable" ;
   ```
 - **静态语义**：源文件编码为 UTF-8；标识符仅允许 ASCII 字母、数字、下划线且不得以数字开头；保留字不得作为标识符；`usize`、`isize`、`bool`、`i8`、`u8` 等基础类型名与 `str` 不是保留字，而是预声明名称。
 - **动态语义**：无
@@ -161,7 +161,8 @@
   block       = "{" { newline } { stmt { newline } } "}" ;
   stmt        = decl_stmt | assign_stmt | expr_stmt | if_stmt | while_stmt
               | for_stmt | switch_stmt | return_stmt | break_stmt | continue_stmt
-              | defer_stmt | block ;
+              | defer_stmt | block | unreachable_stmt ;
+  unreachable_stmt = "unreachable" ;
   decl_stmt   = ( "const" | "var" ) ( IDENT | tuple_pattern ) [ ":" type_expr ] "=" expr ;
   ```
 - **静态语义**：语句之间以换行分隔；`;` 在任何位置都是语法错误；表达式内二元或后缀运算符必须与左侧操作数位于同一行（括号、方括号、复合字面量内部除外）；`return` 可带表达式或裸 `return`，裸 `return` 仅在返回类型为 `struct {}` 的函数中合法。
@@ -234,18 +235,18 @@
               | "&=" | "|=" | "^=" | "<<=" | ">>=" ;
   ```
 - **静态语义**：运算符优先级与结合性按上面文法从左到右；词法按最长匹配识别 `<<=`、`>>=`、`<<`、`>>`、`&=`、`|=`、`^=`、`~` 等多字符运算符；`&&`、`||` 短路求值且两侧必须为 `bool`；比较运算符返回 `bool`；算术运算符两侧必须为同一数值类型（或字面量可被期望类型吸收），结果类型为操作数类型；位运算 `&`、`|`、`^` 与一元 `~` 仅适用于整数类型，二元运算两侧必须为同一整数类型（或整数字面量被期望类型吸收），结果类型与操作数类型相同；移位 `<<`、`>>` 左操作数必须为整数类型 `T`，右操作数必须为整数类型或整数字面量（字面量按左操作数类型吸收并检查范围），结果类型为 `T`；移位量按无符号值解释并在运行时检查 `0 <= n < bit_width(T)`，不满足时触发运行时失败；位运算符与移位运算符不适用于浮点、布尔或指针类型；一元 `&` 为取地址，二元 `&` 为按位与，按出现位置区分；`|` 在表达式中为按位或，在类型上下文中用于错误集并集，`switch` 载荷捕获写作 `pattern as name =>` 且不再使用 `|`；浮点与整数之间不做隐式算术转换；复合赋值 `&= |= ^= <<= >>=` 的类型与左值要求与 `= += -= *= /= %=` 相同，等价于 `lhs = lhs <op> rhs`（先读后写）。
-- **动态语义**：整数除法向零截断，整数取余符号与被除数一致；整数除零与有符号最小整数除以 `-1` 行为未定义；无符号整数加减乘按模 `2^N` 回绕，有符号整数溢出行为未定义；`&`、`|`、`^`、`~` 按二进制补码位模式逐位运算，结果按 `T` 位宽截断；`<<` 左移丢弃高位并在低位补 0，结果按 `T` 位宽取模（不检查溢出）；`>>` 对有符号 `T` 执行算术右移（复制符号位），对无符号 `T` 执行逻辑右移（高位补 0）；移位量越界或为负时运行时输出 `error: shift amount out of range` 并以退出码 1 结束；浮点运算遵循 IEEE 754（`f16`/`f32`/`f64`/`f128` 对应二进制 16/32/64/128 位）。
-- **ABI/降级**：整数/浮点算术直接映射 LLVM `add/sub/mul/sdiv/udiv/srem/urem/fadd/fsub/fmul/fdiv/frem/fcmp/icmp`；位运算降级为 LLVM `and`/`or`/`xor`，`~` 降级为与 `-1` 的 `xor`；`<<` 降级为 `shl`，`>>` 按符号降级为 `ashr`（有符号）或 `lshr`（无符号）；移位前插入移位量范围比较（`n < bit_width`）与失败路径调用（输出 `error: shift amount out of range` 并 `exit(1)`）；复合赋值降级为加载、位运算/移位与存储；短路逻辑以基本块控制流降级。
+- **动态语义**：整数除法向零截断，整数取余符号与被除数一致；整数加减乘、一元取负、除法与取余在执行时检查溢出与零除数（无符号结果超出 `[0, 2^N-1]` 或有符号结果超出表示范围均触发 panic；除零或取余零触发 panic；有符号最小整数除以或取余 `-1` 触发 panic），失败统一走 R-ERR-004 的 panic 路径并输出 `panic: integer overflow` 或 `panic: division by zero` 后 abort；`&`、`|`、`^`、`~` 按二进制补码位模式逐位运算，结果按 `T` 位宽截断；`<<` 左移丢弃高位并在低位补 0，结果按 `T` 位宽取模（不检查溢出）；`>>` 对有符号 `T` 执行算术右移（复制符号位），对无符号 `T` 执行逻辑右移（高位补 0）；移位量越界或为负时走 panic 路径输出 `panic: shift amount out of range` 并 abort；浮点运算遵循 IEEE 754（`f16`/`f32`/`f64`/`f128` 对应二进制 16/32/64/128 位）。
+- **ABI/降级**：浮点算术直接映射 LLVM `fadd/fsub/fmul/fdiv/frem/fcmp/icmp`；整数加减乘降级为 `@llvm.sadd.with.overflow`/`@llvm.uadd.with.overflow`/`@llvm.ssub.with.overflow`/`@llvm.usub.with.overflow`/`@llvm.smul.with.overflow`/`@llvm.umul.with.overflow` 并检查溢出标志，一元整数取负检查有符号最小值或无符号非零，除法/取余前检查除数为零与有符号 `minInt / -1`，失败调用 `@klang.overflow_fail` 或 `@klang.div_zero_fail`；位运算降级为 LLVM `and`/`or`/`xor`，`~` 降级为与 `-1` 的 `xor`；`<<` 降级为 `shl`，`>>` 按符号降级为 `ashr`（有符号）或 `lshr`（无符号）；移位前插入移位量范围比较（`n < bit_width`）与失败路径调用（`@klang.shift_fail` 输出 `panic: shift amount out of range` 并 abort）；复合赋值降级为加载、位运算/移位与存储；短路逻辑以基本块控制流降级。
 - **诊断**：
   - `operator '<op>' requires numeric operands`：算术操作数类型非数值。
   - `comparison requires operands of the same type`：比较两侧类型不一致。
   - `operator '<op>' requires integer operands`：位运算/移位操作数非整数（浮点/布尔/指针）。
   - `bitwise operands must have the same integer type`：`& | ^` 两侧整数类型不一致。
-  - `shift amount out of range`：编译期移位量为负或 ≥ 位宽；运行时输出 `error: shift amount out of range`。
+  - `shift amount out of range`：编译期移位量为负或 ≥ 位宽；运行时输出 `panic: shift amount out of range` 并 abort。
   - `cannot assign to immutable variable '<name>'`：复合赋值左值不可变。
 - **验收**：
-  - 正向：`e2e: run bitwise and shift operators with compound assignments`（待新增）。
-  - 负向：`e2e: reject bitwise shift on float bool and out of range shift`（待新增）。
+  - 正向：`e2e: run bitwise and shift operators with compound assignments`、`e2e: runtime panic on overflow division and bounds`。
+  - 负向：`e2e: reject bitwise shift on float bool and out of range shift`。
 - **实现**：`src/lexer.zig`、`src/parser.zig`、`src/sema.zig`、`src/codegen.zig`
 - **状态**：冻结
 
@@ -321,7 +322,7 @@
   slice_expr   = expr "[" [ expr ] ".." [ expr ] "]" ;
   ```
 - **静态语义**：`[N]T` 为长度 `N` 的固定数组，`N` 必须是编译期非负整数；`[]T` 为可变切片，`[]const T` 为只读切片；数组支持 `.len`、索引、切片；切片支持 `.len`、索引、切片；数组初始化用 `.{ ... }` 且元素数必须等于 `N`；切片索引与切片边界在运行时检查，越界或逆序失败；`[N]T` 可退化为 `[]T`/`[]const T`，`[]T` 可退化为 `[]const T`；`[N]u8`、`[]const u8` 与字符串字面量在需要 `[]const u8` 的上下文中互通。
-- **动态语义**：数组按元素连续存储；切片值是 `{ptr, len}` 视图，不拥有元素内存；索引 `a[i]` 读取或写入第 `i` 个元素；切片 `a[s..e]` 生成 `[s, e)` 视图；越界或逆序调用运行时失败路径，向 stderr 输出 `error: index out of bounds` 并以退出码 1 结束。
+- **动态语义**：数组按元素连续存储；切片值是 `{ptr, len}` 视图，不拥有元素内存；索引 `a[i]` 读取或写入第 `i` 个元素；切片 `a[s..e]` 生成 `[s, e)` 视图；越界或逆序走 panic 路径，向 stderr 输出 `panic: index out of bounds` 并 abort。
 - **ABI/降级**：`[N]T` 降级为 `[N x T]`；切片降级为 `{ptr, i64}`；越界检查以无符号比较与 `@klang.bounds_fail` 调用降级。
 - **诊断**：
   - `array length must be comptime`：数组长度不是编译期常量。
@@ -329,7 +330,7 @@
   - `cannot assign to immutable slice element`：写入 `[]const T` 元素。
 - **验收**：
   - 正向：`e2e: run array slice indexing and bounds check`（待新增）。
-  - 负向：`e2e: index out of bounds prints error`（既有断言 `error: index out of bounds`）。
+  - 负向：`e2e: runtime array and slice bounds checks`（断言 `panic: index out of bounds`）。
 - **实现**：`src/sema.zig`、`src/codegen.zig`
 - **状态**：冻结
 
@@ -568,6 +569,27 @@
 - **实现**：`src/parser.zig`、`src/sema.zig`、`src/codegen.zig`
 - **状态**：冻结
 
+### R-CTRL-005 `unreachable` 不可达断言
+
+- **级别**：必须
+- **语法**：
+  ```ebnf
+  unreachable_stmt = "unreachable" ;
+  unreachable_prong = "unreachable" ;
+  ```
+- **静态语义**：`unreachable` 是语言内建关键字，只能写作独立语句（`unreachable` 单独一行）或 `switch` 分支体（`pattern => unreachable`）；不得作为变量名、类型名或表达式参与赋值、运算与函数实参；`unreachable` 是发散语句，所在块在它之后视为已终止（满足非 `struct {}` 函数的返回路径检查），后续语句不再要求可达；`switch` 分支体为 `unreachable` 时该分支不参与结果类型合并；`unreachable` 不进入 comptime 求值，在 comptime 上下文使用报错。
+- **动态语义**：执行到 `unreachable` 时立即走 panic 路径，向 stderr 输出 `panic: reached unreachable` 并调用 `abort()` 以非零状态终止进程；终止前不执行 `defer`、不返回调用方、不执行后续语句。
+- **ABI/降级**：降级为调用 `@klang.panic(ptr @.unreachable.msg, i64 19)` 后紧跟 LLVM `unreachable` 终结指令；`@.unreachable.msg` 为私有常量字节串 `"reached unreachable"`。
+- **诊断**：
+  - 运行期：`panic: reached unreachable` 输出到 stderr 并 abort。
+  - `expected variable name`：把保留字 `unreachable` 用作标识符。
+  - `unreachable is not allowed in comptime context`：在 comptime 表达式或 comptime 函数中使用 `unreachable`。
+- **验收**：
+  - 正向：`e2e: unreachable panics at runtime`、`e2e: fmt formats unreachable and assert calls`。
+  - 负向：`e2e: reject invalid assert calls`（`unreachable` 作标识符被拒）。
+- **实现**：`src/lexer.zig`、`src/ast.zig`、`src/parser.zig`、`src/sema.zig`、`src/codegen.zig`
+- **状态**：冻结
+
 ### R-CTRL-001 `while`、`break` 与 `continue`
 
 - **级别**：必须
@@ -638,7 +660,7 @@
   ```ebnf
   switch_expr = "switch" "(" expr ")" "{" prong { "," prong } ","? "}" ;
   prong       = ( INT [ "..." INT ] | "." IDENT | "else" )
-                [ "as" IDENT ] "=>" ( expr | block | "return" [ expr ] ) ;
+                [ "as" IDENT ] "=>" ( expr | block | "return" [ expr ] | "unreachable" ) ;
   ```
 - **静态语义**：整数 `switch` 支持字面量分支与闭区间 `a...b`，必须有 `else`；错误集/`Result`/`Optional`/`enum`/`union(enum)` 的标签分支必须穷尽或写 `else`；`switch` 只允许用于整数、错误集、`Result`、`Optional`、`enum` 与 `union(enum)`，对普通结构体、`struct {}`、无标签 `union` 使用报错；重复或重叠分支报错；`pattern as name => body` 捕获 payload 并绑定为该标签载荷类型（`as _` 表示忽略载荷且不绑定名字），只能用于带载荷的 `Result`/`Optional`/`union(enum)` 分支，无载荷标签捕获报 `cannot capture payload of unit variant`；已移除 `=> |name|` 捕获写法，出现时解析报 `switch payload capture uses 'as name =>' syntax, not '|name|'`；`enum` 分支标签可写 `.field` 或 `EnumName.field`，`union(enum)` 分支标签可写 `.field` 或 `UnionName.field`；分支体可为表达式、块或 `return`；`switch` 可作表达式与语句，作表达式时所有非 `return` 分支类型一致；`switch` 标签分支匹配错误标签值、`enum` 标签值、`Result` 的 `ok`/`err`、`Optional` 的 `some`/`none`、`union(enum)` 的变体标签。
 - **动态语义**：按书写顺序求值分支条件并匹配第一个命中分支；整数范围匹配包含两端；`Result`/`Optional` 标签匹配读取第一个 `i8` tag 字段（`Result` tag `0=ok, 1=err`；`Optional` tag `0=none, 1=some`）；`enum` 匹配比较其底层整数标签；`union(enum)` 匹配比较偏移 0 的标签字段并仅在命中带载荷变体时读取载荷区；无匹配且无 `else` 为未定义，但穷尽检查禁止其通过编译。
@@ -721,8 +743,8 @@
   tagged_field      = [ "pub" ] IDENT [ ":" type_expr ] ;
   tagged_literal    = IDENT "{" "." IDENT [ "=" expr ] "}" | ".{" "." IDENT [ "=" expr ] "}" ;
   ```
-- **静态语义**：`union(enum)` 声明带自动枚举标签的联合，至少有一个变体且变体名唯一；每个变体是一个标签，`name: type_expr` 为带载荷变体（载荷类型不能是 `struct {}`），只写 `name` 为无载荷变体（单元变体，不占载荷空间）；自动标签的字段顺序等于变体声明顺序、标签值从 0 依次递增；可选标签底层整数类型写作 `union(enum(u8))`，缺省为 `u32`；变体名不能在联合声明中写显式标签值（`= n` 报错）；字面量必须且只能初始化一个变体：带载荷变体写 `U{ .field = expr }`，单元变体写 `U{ .field }`（不允许给单元变体写 `= expr`，也不允许给带载荷变体省略 `= expr`）；`switch` 必须穷尽所有变体或写 `else`，载荷变体可用 `pattern as v =>` 捕获载荷（`as _` 忽略载荷），单元变体不允许捕获（报 `cannot capture payload of unit variant`）；读取 `u.field` 时检查当前活动标签是否等于 `field`，不等时运行时失败并输出 `error: invalid union field access`、退出码 1，相等时返回载荷（单元变体返回 `struct {}`）；对带载荷字段赋值 `u.field = expr` 会写入载荷并把标签切换为该字段，对单元变体字段赋值报错；不支持 `==`/`!=`（`cannot compare tagged unions`）；不能直接递归包含自身，须经指针/切片间接；可定义方法；`Result(T, E)` 与 `Optional(T)` 定义使用 `union(enum)` 语法表示，但作为 prelude 内建泛型保持 R-ERR-003/R-OPT-001 的专用布局（`i8` 标签与固定载荷偏移），其它用户声明的 `union(enum)` 使用本规则通用布局。
-- **动态语义**：每个值包含一个活动标签与最多一个变体载荷；构造只写入选中变体并设置标签；`switch` 读取标签并仅在命中带载荷变体时读取载荷；字段读取校验标签，失败路径输出 `error: invalid union field access` 并 `exit(1)`；字段赋值切换标签并写入载荷；值复制复制标签与完整载荷存储。
+- **静态语义**：`union(enum)` 声明带自动枚举标签的联合，至少有一个变体且变体名唯一；每个变体是一个标签，`name: type_expr` 为带载荷变体（载荷类型不能是 `struct {}`），只写 `name` 为无载荷变体（单元变体，不占载荷空间）；自动标签的字段顺序等于变体声明顺序、标签值从 0 依次递增；可选标签底层整数类型写作 `union(enum(u8))`，缺省为 `u32`；变体名不能在联合声明中写显式标签值（`= n` 报错）；字面量必须且只能初始化一个变体：带载荷变体写 `U{ .field = expr }`，单元变体写 `U{ .field }`（不允许给单元变体写 `= expr`，也不允许给带载荷变体省略 `= expr`）；`switch` 必须穷尽所有变体或写 `else`，载荷变体可用 `pattern as v =>` 捕获载荷（`as _` 忽略载荷），单元变体不允许捕获（报 `cannot capture payload of unit variant`）；读取 `u.field` 时检查当前活动标签是否等于 `field`，不等时走 panic 路径输出 `panic: invalid union field access` 并 abort，相等时返回载荷（单元变体返回 `struct {}`）；对带载荷字段赋值 `u.field = expr` 会写入载荷并把标签切换为该字段，对单元变体字段赋值报错；不支持 `==`/`!=`（`cannot compare tagged unions`）；不能直接递归包含自身，须经指针/切片间接；可定义方法；`Result(T, E)` 与 `Optional(T)` 定义使用 `union(enum)` 语法表示，但作为 prelude 内建泛型保持 R-ERR-003/R-OPT-001 的专用布局（`i8` 标签与固定载荷偏移），其它用户声明的 `union(enum)` 使用本规则通用布局。
+- **动态语义**：每个值包含一个活动标签与最多一个变体载荷；构造只写入选中变体并设置标签；`switch` 读取标签并仅在命中带载荷变体时读取载荷；字段读取校验标签，失败路径输出 `panic: invalid union field access` 并 abort；字段赋值切换标签并写入载荷；值复制复制标签与完整载荷存储。
 - **ABI/降级**：布局为 `{ tag: BackingInt, payload: union 存储区 }`：标签固定在偏移 0，大小/对齐等于底层整数类型（默认 `u32` 为 4 字节/对齐 4）；载荷区偏移为 `alignUp(tag_size, max_payload_align)`，载荷区大小按 R-TYPE-010 的联合布局计算最大字段大小并对齐；若所有变体均为单元变体则省略载荷区，联合整体大小/对齐等于标签；整体对齐 = `max(tag_align, payload_align)`；降级为聚合结构体 `{ iN, [payload_size x i8] }`（或对应最大载荷类型）；字段访问先读取标签比较，再按载荷偏移加载/存储；`switch` 降级为标签比较与载荷提取；`Result`/`Optional` 按 R-ABI-003 单独降级。
 - **诊断**：
   - `union(enum) must have at least one variant`：空带标签联合。
@@ -737,7 +759,7 @@
   - `cannot capture payload of unit variant`：单元变体使用 `as name` 捕获。
   - `non-exhaustive switch`：`switch` 未覆盖所有变体且无 `else`。
   - `cannot compare tagged unions`：对带标签联合使用 `==`/`!=`。
-  - 运行期：`error: invalid union field access`（字段读取时标签不匹配，退出码 1）。
+  - 运行期：`panic: invalid union field access`（字段读取时标签不匹配，stderr 后 abort）。
   - `recursive union '<U>' must be indirected through pointer or slice`：非法递归联合。
 - **验收**：
   - 正向：`e2e: run tagged union construction switch field access and layout`。
@@ -801,6 +823,26 @@
   - 正向：`e2e: optional and result combinators`（既有断言）。
   - 负向：`sema rejects non-exhaustive Result switch`（待新增）。
 - **实现**：`src/std/prelude.klang`、`src/sema.zig`、`src/codegen.zig`（内部经 `TaggedView` 与 `union(enum)` 共享变体视图、`switch` 标签模式校验与标签比较；保留 prelude 定义与 i8 标签专用布局）
+- **状态**：冻结
+
+### R-ERR-004 `panic` 与三层错误模型
+
+- **级别**：必须
+- **语法**：
+  ```ebnf
+  panic_call = "panic" "(" expr ")" ;
+  ```
+- **静态语义**：klang 的三层错误模型固定为：编译错误由编译器在构建阶段拒绝并输出诊断；运行时致命错误（panic）由运行时直接终止进程且不可恢复，覆盖数组/切片越界与逆序、移位量越界、整数算术溢出、除零/取余零、非法接口值、非法联合字段访问与显式 `panic`；可恢复错误只使用 `Result(T, E)`，由调用方显式 `switch` 解包并传播，`panic` 不转换为 `Result`，也不能被捕获或恢复；`panic` 是语言内建调用，接受 1 个字符串或字节切片参数（字符串字面量、`[]const u8`/`[]u8` 或 `[N]u8`），返回类型 `struct {}` 供语句位置使用，参数数量或类型不符报编译诊断；`panic` 仅用于运行期，不进入 comptime 求值白名单。
+- **动态语义**：调用 `panic` 或任一运行时检查失败时，先刷新 stdout，将 stdout 重定向到 stderr（文件描述符 1 指向 2），向 stderr 输出 `panic: ` 前缀、参数字节原样内容与换行，再刷新 stderr 并调用 C `abort()` 以非零异常终止进程；终止前不执行任何 `defer`、不返回调用方、不执行后续语句，错误不可由 `Result` 或 `switch` 恢复。
+- **ABI/降级**：`panic` 降级为调用运行时辅助函数 `@klang.panic(ptr %msg, i64 %len)`；运行时检查分别调用 `@klang.bounds_fail`、`@klang.iface_fail`、`@klang.union_fail`、`@klang.shift_fail`、`@klang.overflow_fail`、`@klang.div_zero_fail`，这些辅助函数统一转调 `@klang.panic` 传入对应的静态消息与长度；`@klang.panic` 在 Windows 调用 `_dup2(2, 1)`、其他目标调用 `dup2(2, 1)`，并以 `@fflush`/`@printf`/`@putchar` 输出后调用 `@abort`；整数溢出与除零检查的降级见 R-EXPR-002。
+- **诊断**：
+  - `'panic' expects 1 argument, found <n>`：参数数量不为 1。
+  - `'panic' expects a string argument, found '<T>'`：参数类型不是字符串或字节切片。
+  - 运行期：`panic: <message>` 输出到 stderr 并 abort；内建消息包括 `panic: index out of bounds`、`panic: shift amount out of range`、`panic: integer overflow`、`panic: division by zero`、`panic: invalid interface value`、`panic: invalid union field access`、`panic: reached unreachable`。
+- **验收**：
+  - 正向：`e2e: explicit panic prints stderr and aborts`、`e2e: runtime panic on overflow division and bounds`。
+  - 负向：`e2e: reject invalid panic calls`。
+- **实现**：`src/sema.zig`、`src/codegen.zig`
 - **状态**：冻结
 
 ### R-OPT-001 `Optional(T)`
@@ -997,11 +1039,11 @@
 
 - **级别**：必须
 - **语法**：无
-- **静态语义**：动态接口方法调用前必须校验接口值 `data` 非空且 `vtable` 属于该接口或其绑定接口的已知 vtable 集合；校验仅针对可能由未初始化或非法构造得到的接口值，所有合法 `from` 构造的接口值必然通过；校验失败输出 `error: invalid interface value` 并以退出码 1 结束。
+- **静态语义**：动态接口方法调用前必须校验接口值 `data` 非空且 `vtable` 属于该接口或其绑定接口的已知 vtable 集合；校验仅针对可能由未初始化或非法构造得到的接口值，所有合法 `from` 构造的接口值必然通过；校验失败走 panic 路径输出 `panic: invalid interface value` 并 abort。
 - **动态语义**：调用点检查 `data != null` 且 `vtable` 等于该接口任一已注册 vtable 指针；通过后执行 R-IFACE-004 的间接调用；失败调用运行时失败路径终止进程。
-- **ABI/降级**：校验降级为空指针比较与 vtable 指针相等比较链；失败调用运行时辅助函数输出消息并 `exit(1)`。
+- **ABI/降级**：校验降级为空指针比较与 vtable 指针相等比较链；失败调用 `@klang.iface_fail` 经 `@klang.panic` 输出消息并 abort。
 - **诊断**：
-  - 运行期：`error: invalid interface value`（stderr，退出码 1）。
+  - 运行期：`panic: invalid interface value`（stderr + abort）。
 - **验收**：
   - 正向：`e2e: valid dynamic interface call succeeds`（待新增）。
   - 负向：`e2e: invalid interface value reports error and exits`（待新增）。
@@ -1741,7 +1783,7 @@
 
 - **级别**：必须
 - **语法**：无
-- **静态语义**：`src/std/prelude.klang` 提供 `Result` 与 `Optional` 的类型函数定义（见 R-ERR-003/R-OPT-001）；内建错误类型固定为：`ProcessError = struct { tag: error{Usage, NotFound, Io, Failed}, code: u8, message: []const u8 }`、`CastError = error{Overflow}`、`AllocError = error{OutOfMemory}`、`ThreadError = error{SpawnFailed}`、`TaskError = error{SpawnFailed}`、`CoroutineError = error{CreateFailed}`、`AsyncError = error{AsyncFailed}`；`Result` 组合子：`Result.isOk(r)`/`Result.isErr(r)` 返回 `bool`；`Result.unwrapOr(r, default)` 要求 ok 类型非 `struct {}`，成功返回载荷否则返回 `default`；`Result.toOptional(r)` 要求 ok 类型非 `struct {}`，ok 转 `.some`、err 转 `.none`；`Result.map(r, f)` 对 ok 调用 `f` 并包装结果、err 透传；`Result.map_err(r, f)` 对 err 调用 `f` 并返回新错误、ok 透传；`Result.or_else(r, f)` 在 ok 时转换错误类型并保持成功、err 时调用 `f: fn(E) Result(T, F)`；`Result.context(r, ctx)` 在 err 时以 `ctx`（错误集值、字符串或带 payload 错误结构）替换错误并返回 `Result(T, CtxType)`；`Optional` 组合子见 R-OPT-001；对要求非 `struct {}` 的函数返回 `struct {}` 报错。
+- **静态语义**：`src/std/prelude.klang` 提供 `Result` 与 `Optional` 的类型函数定义（见 R-ERR-003/R-OPT-001）；内建错误类型固定为：`ProcessError = struct { tag: error{Usage, NotFound, Io, Failed}, code: u8, message: []const u8 }`、`CastError = error{Overflow}`、`AllocError = error{OutOfMemory}`、`ThreadError = error{SpawnFailed}`、`TaskError = error{SpawnFailed}`、`CoroutineError = error{CreateFailed}`、`AsyncError = error{AsyncFailed}`、`TestError = error{ExpectFailed}`；`Result` 组合子：`Result.isOk(r)`/`Result.isErr(r)` 返回 `bool`；`Result.unwrapOr(r, default)` 要求 ok 类型非 `struct {}`，成功返回载荷否则返回 `default`；`Result.toOptional(r)` 要求 ok 类型非 `struct {}`，ok 转 `.some`、err 转 `.none`；`Result.map(r, f)` 对 ok 调用 `f` 并包装结果、err 透传；`Result.map_err(r, f)` 对 err 调用 `f` 并返回新错误、ok 透传；`Result.or_else(r, f)` 在 ok 时转换错误类型并保持成功、err 时调用 `f: fn(E) Result(T, F)`；`Result.context(r, ctx)` 在 err 时以 `ctx`（错误集值、字符串或带 payload 错误结构）替换错误并返回 `Result(T, CtxType)`；`Optional` 组合子见 R-OPT-001；对要求非 `struct {}` 的函数返回 `struct {}` 报错。
 - **动态语义**：组合子仅在对应标签下调用用户函数，避免访问无效载荷；`map_err`/`or_else`/`context` 的返回错误类型由函数返回或上下文类型确定。
 - **ABI/降级**：组合子为静态单态化的普通函数，内联或直接调用；Result/Optional 布局遵循 R-ERR-003/R-OPT-001；错误集扩展遵循 R-ERR-001。
 - **诊断**：
@@ -1849,6 +1891,42 @@
   - 正向：`e2e: declarations and for bindings require explicit types`（既有断言覆盖内置类型标注）。
   - 负向：`e2e: reject mismatched abstract type initializer`（待新增）。
 - **实现**：`src/sema.zig`
+- **状态**：冻结
+
+### R-STD-008 `std.assert(cond, msg)` 运行时断言
+
+- **级别**：必须
+- **语法**：无（方法调用 `std.assert(cond, msg)`）
+- **静态语义**：`std.assert(cond, msg)` 是标准库运行时断言，固定接受 2 个参数：`cond` 必须为 `bool`，`msg` 必须为字符串或字节切片（`[]const u8`/`[]u8`、字符串字面量或 `[N]u8` 数组）；返回类型为 `struct {}`，仅用于语句位置；参数数量或类型不符报编译诊断；`std.assert` 属于运行时断言层，失败行为与 `panic` 相同，不可恢复、不可由 `Result` 捕获；不要与语言内建 `unreachable`（控制流不可达断言）或 `std.testing.expectEq`（测试断言，返回 `Result` 不 panic）混用。
+- **动态语义**：先从左到右求值 `cond` 与 `msg`；`cond` 为 `true` 时不触发 panic，继续执行后续语句；`cond` 为 `false` 时立即走 panic 路径，向 stderr 输出 `panic: ` 前缀与 `msg` 字节原样内容及换行，再调用 `abort()` 以非零异常终止进程；终止前不执行 `defer`、不返回调用方、不执行后续语句。
+- **ABI/降级**：条件为真直接跳转到继续执行的基本块；条件为假进入失败块，调用 `@klang.panic(ptr %msg_ptr, i64 %msg_len)` 后紧跟 LLVM `unreachable`；消息字符串/切片按 `{ptr, i64}` 提取指针与长度；不产生堆分配。
+- **诊断**：
+  - `'std.assert' expects 2 arguments, found <n>`：参数数量不为 2。
+  - `'std.assert' condition must be bool, found '<T>'`：条件类型不是 `bool`。
+  - `'std.assert' message must be a string, found '<T>'`：消息类型不是字符串或字节切片。
+  - 运行期：`panic: <msg>` 输出到 stderr 并 abort。
+- **验收**：
+  - 正向：`e2e: std.assert panics on false condition`。
+  - 负向：`e2e: reject invalid assert calls`。
+- **实现**：`src/sema.zig`、`src/codegen.zig`
+- **状态**：冻结
+
+### R-STD-009 `std.testing.expectEq(a, b)` 测试断言
+
+- **级别**：必须
+- **语法**：无（方法调用 `std.testing.expectEq(a, b)`）
+- **静态语义**：`std.testing.expectEq(a, b)` 是测试框架标准库断言，固定接受 2 个参数并返回 `Result(struct {}, TestError)`，其中 `TestError = error{ExpectFailed}`；支持的比较类型为整数、浮点、`bool`、`enum`、字符串 `str` 与 `u8` 字节切片（`[]const u8`/`[]u8`）；两参数类型必须一致，但字符串与 `u8` 字节切片之间允许混合，且第二个参数为字面量时按第一个参数的类型推断；其他类型报不支持诊断；测试断言失败只返回 `.err = .ExpectFailed` 记录失败，不 panic、不输出 stderr、不终止进程，调用方在测试流程中通过 `switch` 或 `Result` 组合子检查并汇总失败；测试断言层与语言内建 `unreachable`、运行时断言 `std.assert` 的失败行为严格分离。
+- **动态语义**：求值两个参数并按各自类型比较（互不修改）：整数与 `enum` 按其底层整数位相等比较，`bool` 比较真假，浮点按 `oeq` 比较（NaN 与自身不相等），字符串与字节切片先比较长度再逐字节 `memcmp`；相等时返回 `.ok = .{}`，不相等时返回 `.err = .ExpectFailed`；函数正常返回，不中断调用方控制流。
+- **ABI/降级**：返回 `Result(struct {}, TestError)` 布局 `{ i8 tag, i8 ok_payload, i32 err_payload }`；相等时 tag 为 `0` 且 err 载荷置 `0`，不相等时 tag 为 `1` 且 err 载荷为 `fnv1a32("ExpectFailed")`；字符串比较通过长度比较与 `memcmp` 实现；不引用 `@klang.panic` 或 `abort`。
+- **诊断**：
+  - `'std.testing.expectEq' expects 2 arguments, found <n>`：参数数量不为 2。
+  - `'std.testing.expectEq' does not support type '<T>'`：首参数类型不在支持集合。
+  - `'std.testing.expectEq' arguments must have the same type, found '<A>' and '<B>'`：两参数类型不一致且不是字符串/字节切片组合。
+  - `std.testing has no method '<name>' (supported: expectEq)`：调用未支持的方法。
+- **验收**：
+  - 正向：`e2e: std.testing.expectEq reports mismatch without panic`。
+  - 负向：`e2e: reject invalid assert calls`。
+- **实现**：`src/sema.zig`、`src/codegen.zig`
 - **状态**：冻结
 
 ## 15. 附录：实现差距与规则索引

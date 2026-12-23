@@ -360,6 +360,22 @@ fn isU8(t: Type) bool {
     };
 }
 
+fn expectEqSupported(t: Type) bool {
+    return switch (t) {
+        .int, .float, .bool_t, .enum_t, .str => true,
+        .slice => |sl| isU8(sl.elem.*),
+        else => false,
+    };
+}
+
+fn isStrLike(t: Type) bool {
+    return switch (t) {
+        .str => true,
+        .slice => |sl| isU8(sl.elem.*),
+        else => false,
+    };
+}
+
 fn isPrintableValue(t: Type) bool {
     return switch (t) {
         .void, .bool_t, .str, .int, .float, .error_set, .pointer, .interface_t, .func_t, .allocator => true,
@@ -390,6 +406,9 @@ pub const CallTarget = union(enum) {
     },
     builtin_println,
     builtin_print,
+    builtin_panic,
+    std_assert,
+    testing_expect_eq,
     interface_from: struct { vti: usize, by_value: bool },
     interface_method: struct { iface: *const InterfaceInfo, method_index: usize },
     int_conv: struct { op: IntConvOp, target: Type, source: Type },
@@ -460,6 +479,10 @@ pub const CallTarget = union(enum) {
     iter_position: struct { iter_ty: Type },
     iter_last: struct { iter_ty: Type },
     iter_nth: struct { iter_ty: Type },
+    build_standard_target,
+    build_add_executable,
+    build_install_artifact,
+    build_link_lib,
     time_timestamp,
     time_sleep,
     time_nano_timestamp,
@@ -569,6 +592,7 @@ pub const Checked = struct {
     funcs: []const FuncInfo = &.{},
     func_asts: []const *const ast.Func = &.{},
     thread_locals: []const ThreadLocalInfo = &.{},
+    build_script: bool = false,
     structs: []const *StructInfo = &.{},
     enums: []const *EnumInfo = &.{},
     unions: []const *UnionInfo = &.{},
@@ -926,6 +950,7 @@ pub const Sema = struct {
     next_mono_id: usize = 0,
     allow_self_type: bool = false,
     require_main: bool = true,
+    build_script: bool = false,
     resolving_types: std.StringHashMapUnmanaged(void) = .empty,
     loop_depth: usize = 0,
     array_list_cache: std.StringHashMapUnmanaged(Type) = .empty,
@@ -943,6 +968,10 @@ pub const Sema = struct {
     mutex_type: ?Type = null,
     rwlock_type: ?Type = null,
     condvar_type: ?Type = null,
+    build_type: ?Type = null,
+    build_target_type: ?Type = null,
+    build_artifact_type: ?Type = null,
+    build_options_type: ?Type = null,
     atomic_cache: std.StringHashMapUnmanaged(Type) = .empty,
     future_cache: std.StringHashMapUnmanaged(Type) = .empty,
     task_cache: std.StringHashMapUnmanaged(Type) = .empty,
@@ -1043,6 +1072,15 @@ pub const Sema = struct {
                 }
                 if (std.mem.eql(u8, s.name, "__klang.condvar")) {
                     break :blk "std.sync.Condvar";
+                }
+                if (std.mem.eql(u8, s.name, "__klang.build")) {
+                    break :blk "std.Build";
+                }
+                if (std.mem.eql(u8, s.name, "__klang.build.target")) {
+                    break :blk "std.Build.Target";
+                }
+                if (std.mem.eql(u8, s.name, "__klang.build.artifact")) {
+                    break :blk "std.Build.Artifact";
                 }
                 if (std.mem.startsWith(u8, s.name, "__klang.atomic.")) {
                     const ed = try self.typeDesc(s.fields[0].ty.*);
@@ -1475,6 +1513,9 @@ pub const Sema = struct {
                 if (std.mem.eql(u8, name, "Thread") or std.mem.eql(u8, name, "std.thread.Thread")) return self.getThreadType();
                 if (std.mem.eql(u8, name, "Task") or std.mem.eql(u8, name, "std.task.Task")) return self.getTaskType();
                 if (std.mem.eql(u8, name, "Coroutine") or std.mem.eql(u8, name, "std.coroutine.Coroutine")) return self.getCoroutineType();
+                if (std.mem.eql(u8, name, "std.Build")) return self.getBuildType();
+                if (std.mem.eql(u8, name, "std.Build.Target")) return self.getBuildTargetType();
+                if (std.mem.eql(u8, name, "std.Build.Artifact")) return self.getBuildArtifactType();
                 if (std.mem.eql(u8, name, "std.sync.Mutex")) return self.getMutexType();
                 if (std.mem.eql(u8, name, "std.sync.RwLock")) return self.getRwLockType();
                 if (std.mem.eql(u8, name, "std.sync.Condvar")) return self.getCondvarType();
@@ -2076,6 +2117,9 @@ pub const Sema = struct {
         const async_err = try self.makeErrorSet("AsyncError", &.{"AsyncFailed"}, .{ .line = 1, .col = 1 });
         try self.types.put(self.allocator, "AsyncError", async_err);
         try self.type_vis.put(self.allocator, "AsyncError", .{ .file_id = 0, .is_pub = true });
+        const test_err = try self.makeErrorSet("TestError", &.{"ExpectFailed"}, .{ .line = 1, .col = 1 });
+        try self.types.put(self.allocator, "TestError", test_err);
+        try self.type_vis.put(self.allocator, "TestError", .{ .file_id = 0, .is_pub = true });
         const proc_err_set = try self.makeErrorSet(null, &.{ "Usage", "NotFound", "Io", "Failed" }, .{ .line = 1, .col = 1 });
         const proc_fields = try self.allocator.alloc(StructField, 3);
         proc_fields[0] = .{ .name = "tag", .ty = try self.allocType(proc_err_set), .is_pub = true, .file_id = 0 };
@@ -2560,29 +2604,52 @@ pub const Sema = struct {
             _ = try self.checkExprWith(tl.init, tl.ty);
         }
 
-        // Pass 4: validate main.
-        var main_func: ?*const ast.Func = null;
-        for (program.funcs) |*func| {
-            if (std.mem.eql(u8, func.name, "main")) main_func = func;
-        }
-        if (main_func) |main| {
-            if (main.params.len != 0) {
-                return self.fail(main.loc, "main must take no parameters", .{});
+        // Pass 4: validate main (or build entry for build.klang host scripts).
+        self.checked.build_script = self.build_script;
+        if (self.build_script) {
+            var build_func: ?*const ast.Func = null;
+            for (program.funcs) |*func| {
+                if (std.mem.eql(u8, func.name, "build")) build_func = func;
             }
-            self.current_file_id = main.file_id;
-            const main_ret = try self.resolveType(main.return_type);
-            if (main_ret != .result_t) {
-                return self.fail(main.loc, "main must return 'Result(struct {{}}, ProcessError)'", .{});
+            var valid = false;
+            if (build_func) |bf| {
+                if (bf.is_pub and bf.params.len == 1) {
+                    self.current_file_id = bf.file_id;
+                    const first_ty = try self.resolveType(bf.params[0].ty);
+                    const ret_ty = try self.resolveType(bf.return_type);
+                    const is_build_ptr = first_ty == .pointer and first_ty.pointer.elem.* == .struct_t and
+                        std.mem.eql(u8, first_ty.pointer.elem.struct_t.name, "__klang.build");
+                    valid = is_build_ptr and ret_ty == .void;
+                }
             }
-            if (main_ret.result_t.ok.* != .void) {
-                return self.fail(main.loc, "main 'Result' ok type must be 'struct {{}}'", .{});
+            if (!valid) {
+                const loc = if (build_func) |bf| bf.loc else ast.Loc{ .line = 1, .col = 1 };
+                return self.fail(loc, "build.klang requires 'pub fn build(b: *std.Build) struct {{}}'", .{});
             }
-            const err_ty = main_ret.result_t.err.*;
-            if (err_ty != .struct_t or !std.mem.eql(u8, err_ty.struct_t.name, "ProcessError")) {
-                return self.fail(main.loc, "main 'Result' error type must be 'ProcessError'", .{});
+        } else {
+            var main_func: ?*const ast.Func = null;
+            for (program.funcs) |*func| {
+                if (std.mem.eql(u8, func.name, "main")) main_func = func;
             }
-        } else if (self.require_main) {
-            return self.fail(.{ .line = 1, .col = 1 }, "missing main function", .{});
+            if (main_func) |main| {
+                if (main.params.len != 0) {
+                    return self.fail(main.loc, "main must take no parameters", .{});
+                }
+                self.current_file_id = main.file_id;
+                const main_ret = try self.resolveType(main.return_type);
+                if (main_ret != .result_t) {
+                    return self.fail(main.loc, "main must return 'Result(struct {{}}, ProcessError)'", .{});
+                }
+                if (main_ret.result_t.ok.* != .void) {
+                    return self.fail(main.loc, "main 'Result' ok type must be 'struct {{}}'", .{});
+                }
+                const err_ty = main_ret.result_t.err.*;
+                if (err_ty != .struct_t or !std.mem.eql(u8, err_ty.struct_t.name, "ProcessError")) {
+                    return self.fail(main.loc, "main 'Result' error type must be 'ProcessError'", .{});
+                }
+            } else if (self.require_main) {
+                return self.fail(.{ .line = 1, .col = 1 }, "missing main function", .{});
+            }
         }
 
         // Pass 5: check function bodies and monomorphized specializations.
@@ -3010,6 +3077,45 @@ pub const Sema = struct {
         return terminates;
     }
 
+    fn checkStdAssert(self: *Sema, expr: *const ast.Expr, args: []const *ast.Expr) error{ Semantic, OutOfMemory }!Type {
+        if (args.len != 2) return self.fail(expr.loc, "'std.assert' expects 2 arguments, found {d}", .{args.len});
+        const cond_ty = try self.checkExpr(args[0], null);
+        if (cond_ty != .bool_t) {
+            const d = try self.typeDesc(cond_ty);
+            return self.fail(args[0].loc, "'std.assert' condition must be bool, found '{s}'", .{d});
+        }
+        const msg_ty = try self.checkExpr(args[1], null);
+        const is_msg = isStrLike(msg_ty) or switch (msg_ty) {
+            .array => |a| isU8(a.elem.*),
+            else => false,
+        };
+        if (!is_msg) {
+            const d = try self.typeDesc(msg_ty);
+            return self.fail(args[1].loc, "'std.assert' message must be a string, found '{s}'", .{d});
+        }
+        try self.checked.call_targets.put(self.allocator, expr, .std_assert);
+        return .void;
+    }
+
+    fn checkTestingExpectEq(self: *Sema, expr: *const ast.Expr, args: []const *ast.Expr) error{ Semantic, OutOfMemory }!Type {
+        if (args.len != 2) return self.fail(expr.loc, "'std.testing.expectEq' expects 2 arguments, found {d}", .{args.len});
+        const ta = try self.checkExpr(args[0], null);
+        if (!expectEqSupported(ta)) {
+            const d = try self.typeDesc(ta);
+            return self.fail(args[0].loc, "'std.testing.expectEq' does not support type '{s}'", .{d});
+        }
+        const tb = try self.checkExpr(args[1], ta);
+        if (!ta.eql(tb) and !(isStrLike(ta) and isStrLike(tb))) {
+            const d1 = try self.typeDesc(ta);
+            const d2 = try self.typeDesc(tb);
+            return self.fail(args[1].loc, "'std.testing.expectEq' arguments must have the same type, found '{s}' and '{s}'", .{ d1, d2 });
+        }
+        try self.checked.call_targets.put(self.allocator, expr, .testing_expect_eq);
+        const info = try self.allocator.create(ResultInfo);
+        info.* = .{ .ok = try self.allocType(.void), .err = try self.allocType(self.types.get("TestError").?) };
+        return .{ .result_t = info };
+    }
+
     fn checkStmt(self: *Sema, stmt: *const ast.Stmt) error{ Semantic, OutOfMemory }!bool {
         switch (stmt.kind) {
             .var_decl => |d| {
@@ -3243,6 +3349,14 @@ pub const Sema = struct {
                         return self.fail(expr.loc, "switch statement must produce no value, found '{s}'", .{d});
                     }
                 }
+                if (expr.kind == .call) {
+                    if (self.checked.call_targets.get(expr)) |ct| {
+                        switch (ct) {
+                            .builtin_panic => return true,
+                            else => {},
+                        }
+                    }
+                }
                 return false;
             },
             .break_stmt => {
@@ -3253,6 +3367,7 @@ pub const Sema = struct {
                 if (self.loop_depth == 0) return self.fail(stmt.loc, "continue outside loop", .{});
                 return false;
             },
+            .unreachable_stmt => return true,
         }
     }
 
@@ -4296,6 +4411,9 @@ pub const Sema = struct {
                     body_ty = if (body_expected) |be| try self.checkExprWith(e, be) else try self.checkExpr(e, null);
                     body_diverges = e.kind == .switch_expr and (self.checked.switch_diverges.get(e) orelse false);
                 },
+                .unreachable_prong => {
+                    body_diverges = true;
+                },
             }
             if (pushed) self.popScope();
 
@@ -4791,6 +4909,24 @@ pub const Sema = struct {
         }
         if (std.mem.eql(u8, callee, "asm")) {
             return self.checkAsmCall(expr, args);
+        }
+        if (std.mem.eql(u8, callee, "panic")) {
+            if (args.len != 1) {
+                return self.fail(expr.loc, "'panic' expects 1 argument, found {d}", .{args.len});
+            }
+            const at = try self.checkExpr(args[0], null);
+            const is_str = switch (at) {
+                .str => true,
+                .slice => |sl| isU8(sl.elem.*),
+                .array => |a| isU8(a.elem.*),
+                else => false,
+            };
+            if (!is_str) {
+                const d = try self.typeDesc(at);
+                return self.fail(args[0].loc, "'panic' expects a string argument, found '{s}'", .{d});
+            }
+            try self.checked.call_targets.put(self.allocator, expr, .builtin_panic);
+            return .void;
         }
         if (self.comptime_funcs.get(callee)) |cf| {
             if (!self.isVisible(cf.file_id, cf.is_pub)) {
@@ -5602,6 +5738,7 @@ pub const Sema = struct {
                             };
                         },
                         .return_stmt => return self.fail(p.loc, "comptime switch return prongs are not supported", .{}),
+                        .unreachable_prong => return self.fail(p.loc, "unreachable is not allowed in comptime context", .{}),
                     };
                 }
                 return self.fail(sw.scrutinee.loc, "comptime switch has no matching branch", .{});
@@ -5889,6 +6026,7 @@ pub const Sema = struct {
             },
             .break_stmt => return .brk,
             .continue_stmt => return .cont,
+            .unreachable_stmt => return self.fail(stmt.loc, "unreachable is not allowed in comptime context", .{}),
             .for_stmt => |fs| {
                 if (fs.iterable.kind == .range) {
                     const r = fs.iterable.kind.range;
@@ -6077,6 +6215,9 @@ pub const Sema = struct {
     }
 
     fn checkMethodCall(self: *Sema, expr: *const ast.Expr, receiver: *const ast.Expr, name: []const u8, args: []const *ast.Expr) error{ Semantic, OutOfMemory }!Type {
+        if (receiver.kind == .ident and std.mem.eql(u8, receiver.kind.ident, "std") and std.mem.eql(u8, name, "assert")) {
+            return self.checkStdAssert(expr, args);
+        }
         if (receiver.kind == .generic_type_value) {
             const g = receiver.kind.generic_type_value;
             if (self.generic_interfaces.get(g.name)) |decl| {
@@ -6216,6 +6357,10 @@ pub const Sema = struct {
                 if (std.mem.eql(u8, name, "last")) return self.checkIterLast(expr, args);
                 if (std.mem.eql(u8, name, "nth")) return self.checkIterNth(expr, args);
                 return self.fail(expr.loc, "std.iter has no method '{s}' (supported: zip, enumerate, filter, map, take, skip, fold, any, all, count, find, position, last, nth)", .{name});
+            }
+            if (rf.base.kind == .ident and std.mem.eql(u8, rf.base.kind.ident, "std") and std.mem.eql(u8, rf.name, "testing")) {
+                if (std.mem.eql(u8, name, "expectEq")) return self.checkTestingExpectEq(expr, args);
+                return self.fail(expr.loc, "std.testing has no method '{s}' (supported: expectEq)", .{name});
             }
             if (rf.base.kind == .ident and std.mem.eql(u8, rf.base.kind.ident, "std") and std.mem.eql(u8, rf.name, "time")) {
                 if (std.mem.eql(u8, name, "timestamp")) {
@@ -7763,6 +7908,57 @@ pub const Sema = struct {
         self.checked.structs = self.struct_infos.items;
         const t = Type{ .struct_t = info };
         try self.atomic_cache.put(self.allocator, key, t);
+        return t;
+    }
+
+    fn getBuildType(self: *Sema) error{OutOfMemory}!Type {
+        if (self.build_type) |t| return t;
+        const info = try self.allocator.create(StructInfo);
+        info.* = .{ .name = "__klang.build", .fields = &.{}, .loc = .{ .line = 1, .col = 1 }, .file_id = 0, .is_pub = true };
+        try self.struct_infos.append(self.allocator, info);
+        self.checked.structs = self.struct_infos.items;
+        const t = Type{ .struct_t = info };
+        self.build_type = t;
+        return t;
+    }
+
+    fn getBuildTargetType(self: *Sema) error{OutOfMemory}!Type {
+        if (self.build_target_type) |t| return t;
+        const fields = try self.allocator.alloc(StructField, 1);
+        fields[0] = .{ .name = "triple", .ty = try self.allocType(.str), .is_pub = true, .file_id = 0 };
+        const info = try self.allocator.create(StructInfo);
+        info.* = .{ .name = "__klang.build.target", .fields = fields, .loc = .{ .line = 1, .col = 1 }, .file_id = 0, .is_pub = true };
+        try self.struct_infos.append(self.allocator, info);
+        self.checked.structs = self.struct_infos.items;
+        const t = Type{ .struct_t = info };
+        self.build_target_type = t;
+        return t;
+    }
+
+    fn getBuildArtifactType(self: *Sema) error{OutOfMemory}!Type {
+        if (self.build_artifact_type) |t| return t;
+        const target_ty = try self.getBuildTargetType();
+        const fields = try self.allocator.alloc(StructField, 3);
+        fields[0] = .{ .name = "name", .ty = try self.allocType(.str), .is_pub = true, .file_id = 0 };
+        fields[1] = .{ .name = "root_source_file", .ty = try self.allocType(.str), .is_pub = true, .file_id = 0 };
+        fields[2] = .{ .name = "target", .ty = try self.allocType(target_ty), .is_pub = true, .file_id = 0 };
+        const info = try self.allocator.create(StructInfo);
+        info.* = .{ .name = "__klang.build.artifact", .fields = fields, .loc = .{ .line = 1, .col = 1 }, .file_id = 0, .is_pub = true };
+        try self.struct_infos.append(self.allocator, info);
+        self.checked.structs = self.struct_infos.items;
+        const t = Type{ .struct_t = info };
+        self.build_artifact_type = t;
+        return t;
+    }
+
+    fn getBuildOptionsType(self: *Sema) error{OutOfMemory}!Type {
+        if (self.build_options_type) |t| return t;
+        const info = try self.allocator.create(StructInfo);
+        info.* = .{ .name = "__klang.build.options", .fields = &.{}, .loc = .{ .line = 1, .col = 1 }, .file_id = 0, .is_pub = true };
+        try self.struct_infos.append(self.allocator, info);
+        self.checked.structs = self.struct_infos.items;
+        const t = Type{ .struct_t = info };
+        self.build_options_type = t;
         return t;
     }
 

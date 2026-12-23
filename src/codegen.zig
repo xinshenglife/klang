@@ -12,6 +12,10 @@ fn isU8Type(t: Type) bool {
     };
 }
 
+fn isStrLikeType(t: Type) bool {
+    return t == .str or (t == .slice and isU8Type(t.slice.elem.*));
+}
+
 fn appendIrBytes(allocator: std.mem.Allocator, buf: *std.ArrayList(u8), bytes: []const u8) !void {
     const hex = "0123456789ABCDEF";
     for (bytes) |b| {
@@ -96,6 +100,11 @@ const Gen = struct {
     uses_iface_check: bool = false,
     uses_union_check: bool = false,
     uses_shift_check: bool = false,
+    uses_panic: bool = false,
+    uses_overflow_check: bool = false,
+    uses_div_zero_check: bool = false,
+    extra_decls: std.ArrayList(u8) = .empty,
+    declared_intrinsics: std.StringHashMapUnmanaged(void) = .empty,
     uses_allocator_init: bool = false,
     emitted_err_tags: std.AutoHashMapUnmanaged(i32, void) = .empty,
     last_switch_diverged: bool = false,
@@ -1038,6 +1047,126 @@ const Gen = struct {
         self.startBlock(ok_lbl);
     }
 
+    fn emitBranchToFail(self: *Gen, cond: []const u8, fail_fn: []const u8) !void {
+        const fail_lbl = try self.newLabel();
+        const ok_lbl = try self.newLabel();
+        try self.emit("  br i1 {s}, label %{s}, label %{s}\n", .{ cond, fail_lbl, ok_lbl });
+        self.startBlock(fail_lbl);
+        try self.emit("  call void {s}()\n  unreachable\n", .{fail_fn});
+        self.startBlock(ok_lbl);
+    }
+
+    fn ensureOverflowIntrinsic(self: *Gen, kind: []const u8, bits: u16) ![]const u8 {
+        const name = try std.fmt.allocPrint(self.allocator, "@llvm.{s}.with.overflow.i{d}", .{ kind, bits });
+        if (!self.declared_intrinsics.contains(name)) {
+            try self.declared_intrinsics.put(self.allocator, name, {});
+            try self.extra_decls.print(self.allocator, "declare {{ i{d}, i1 }} {s}(i{d}, i{d})\n", .{ bits, name, bits, bits });
+        }
+        return name;
+    }
+
+    fn emitIntArithmetic(self: *Gen, op: ast.BinaryOp, ty: Type, lhs: []const u8, rhs: []const u8) ![]const u8 {
+        const lt = try self.llvmTypeAlloc(ty);
+        const it = ty.int;
+        const bits = it.bits;
+        const signed = it.signed;
+        switch (op) {
+            .add, .sub, .mul => {
+                const kind: []const u8 = if (op == .add)
+                    (if (signed) "sadd" else "uadd")
+                else if (op == .sub)
+                    (if (signed) "ssub" else "usub")
+                else
+                    (if (signed) "smul" else "umul");
+                const intr = try self.ensureOverflowIntrinsic(kind, bits);
+                self.uses_overflow_check = true;
+                const pair_ty = try std.fmt.allocPrint(self.allocator, "{{ {s}, i1 }}", .{lt});
+                const pair = try self.newTemp();
+                const res = try self.newTemp();
+                const ov = try self.newTemp();
+                try self.emit("  {s} = call {s} {s}({s} {s}, {s} {s})\n", .{ pair, pair_ty, intr, lt, lhs, lt, rhs });
+                try self.emit("  {s} = extractvalue {s} {s}, 0\n", .{ res, pair_ty, pair });
+                try self.emit("  {s} = extractvalue {s} {s}, 1\n", .{ ov, pair_ty, pair });
+                try self.emitBranchToFail(ov, "@klang.overflow_fail");
+                return res;
+            },
+            .div, .mod => {
+                self.uses_div_zero_check = true;
+                const zero_cmp = try self.newTemp();
+                try self.emit("  {s} = icmp eq {s} {s}, 0\n", .{ zero_cmp, lt, rhs });
+                try self.emitBranchToFail(zero_cmp, "@klang.div_zero_fail");
+                if (signed) {
+                    self.uses_overflow_check = true;
+                    const min_val: i128 = if (bits == 128) std.math.minInt(i128) else -(@as(i128, 1) << @intCast(bits - 1));
+                    const min_cmp = try self.newTemp();
+                    try self.emit("  {s} = icmp eq {s} {s}, {d}\n", .{ min_cmp, lt, lhs, min_val });
+                    const neg1_cmp = try self.newTemp();
+                    try self.emit("  {s} = icmp eq {s} {s}, -1\n", .{ neg1_cmp, lt, rhs });
+                    const both = try self.newTemp();
+                    try self.emit("  {s} = and i1 {s}, {s}\n", .{ both, min_cmp, neg1_cmp });
+                    try self.emitBranchToFail(both, "@klang.overflow_fail");
+                }
+                const opcode: []const u8 = if (op == .div)
+                    (if (signed) "sdiv" else "udiv")
+                else
+                    (if (signed) "srem" else "urem");
+                const res = try self.newTemp();
+                try self.emit("  {s} = {s} {s} {s}, {s}\n", .{ res, opcode, lt, lhs, rhs });
+                return res;
+            },
+            else => unreachable,
+        }
+    }
+
+    fn emitPanicValue(self: *Gen, val: Val, ty: Type) !void {
+        self.uses_panic = true;
+        const lt = if (ty == .str) "%klang.str" else "%klang.slice";
+        const ptr_val = try self.newTemp();
+        const len_val = try self.newTemp();
+        try self.emit("  {s} = extractvalue {s} {s}, 0\n", .{ ptr_val, lt, val.repr });
+        try self.emit("  {s} = extractvalue {s} {s}, 1\n", .{ len_val, lt, val.repr });
+        try self.emit("  call void @klang.panic(ptr {s}, i64 {s})\n", .{ ptr_val, len_val });
+    }
+
+    fn emitUnreachablePanic(self: *Gen) !void {
+        self.uses_panic = true;
+        try self.emit("  call void @klang.panic(ptr @.unreachable.msg, i64 19)\n  unreachable\n", .{});
+    }
+
+    fn emitStrEqual(self: *Gen, a: Val, ta: Type, b: Val, tb: Type) ![]const u8 {
+        const lta = try self.llvmTypeAlloc(ta);
+        const ltb = try self.llvmTypeAlloc(tb);
+        const p0 = try self.newTemp();
+        const l0 = try self.newTemp();
+        const p1 = try self.newTemp();
+        const l1 = try self.newTemp();
+        try self.emit("  {s} = extractvalue {s} {s}, 0\n  {s} = extractvalue {s} {s}, 1\n", .{ p0, lta, a.repr, l0, lta, a.repr });
+        try self.emit("  {s} = extractvalue {s} {s}, 0\n  {s} = extractvalue {s} {s}, 1\n", .{ p1, ltb, b.repr, l1, ltb, b.repr });
+        const res_ptr = try self.newAlloca("i1");
+        try self.emit("  store i1 0, ptr {s}\n", .{res_ptr});
+        const len_eq = try self.newTemp();
+        try self.emit("  {s} = icmp eq i64 {s}, {s}\n", .{ len_eq, l0, l1 });
+        const check_l = try self.newLabel();
+        const exit_l = try self.newLabel();
+        try self.emit("  br i1 {s}, label %{s}, label %{s}\n", .{ len_eq, check_l, exit_l });
+        self.startBlock(check_l);
+        const is_empty = try self.newTemp();
+        const true_l = try self.newLabel();
+        const cmp_l = try self.newLabel();
+        try self.emit("  {s} = icmp eq i64 {s}, 0\n  br i1 {s}, label %{s}, label %{s}\n", .{ is_empty, l0, is_empty, true_l, cmp_l });
+        self.startBlock(cmp_l);
+        const c = try self.newTemp();
+        try self.emit("  {s} = call i32 @memcmp(ptr {s}, ptr {s}, i64 {s})\n", .{ c, p0, p1, l0 });
+        const eq = try self.newTemp();
+        try self.emit("  {s} = icmp eq i32 {s}, 0\n  br i1 {s}, label %{s}, label %{s}\n", .{ eq, c, eq, true_l, exit_l });
+        self.startBlock(true_l);
+        try self.emit("  store i1 1, ptr {s}\n  br label %{s}\n", .{ res_ptr, exit_l });
+        self.startBlock(exit_l);
+        const out = try self.newTemp();
+        try self.emit("  {s} = load i1, ptr {s}\n", .{ out, res_ptr });
+        return out;
+    }
+
     fn emitInterfaceValueCheck(self: *Gen, iface: *const sema.InterfaceInfo, data: []const u8, vt: []const u8) !void {
         self.uses_iface_check = true;
         const data_ok = try self.newTemp();
@@ -1498,6 +1627,14 @@ const Gen = struct {
                 self.last_switch_diverged = false;
                 _ = try self.genExpr(expr);
                 if (is_switch and self.last_switch_diverged) return true;
+                if (expr.kind == .call) {
+                    if (self.checked.call_targets.get(expr)) |ct| {
+                        switch (ct) {
+                            .builtin_panic => return true,
+                            else => {},
+                        }
+                    }
+                }
                 return false;
             },
             .break_stmt => {
@@ -1510,6 +1647,10 @@ const Gen = struct {
                 const ctx = self.loops.items[self.loops.items.len - 1];
                 try self.emitDefersFrom(ctx.scope_depth);
                 try self.emit("  br label %{s}\n", .{ctx.continue_label});
+                return true;
+            },
+            .unreachable_stmt => {
+                try self.emitUnreachablePanic();
                 return true;
             },
         }
@@ -3688,6 +3829,10 @@ const Gen = struct {
                         try self.emit("  br label %{s}\n", .{merge_lbl});
                     }
                 },
+                .unreachable_prong => {
+                    try self.emitUnreachablePanic();
+                    body_diverged = true;
+                },
                 .block => |b| {
                     body_diverged = try self.genBlock(b);
                     if (!body_diverged) {
@@ -3737,6 +3882,18 @@ const Gen = struct {
                 }
                 const val = try self.genExpr(operand);
                 const lt = try self.llvmTypeAlloc(ty);
+                if (ty == .int) {
+                    self.uses_overflow_check = true;
+                    const it = ty.int;
+                    const ov = try self.newTemp();
+                    if (it.signed) {
+                        const min_val: i128 = if (it.bits == 128) std.math.minInt(i128) else -(@as(i128, 1) << @intCast(it.bits - 1));
+                        try self.emit("  {s} = icmp eq {s} {s}, {d}\n", .{ ov, lt, val.repr, min_val });
+                    } else {
+                        try self.emit("  {s} = icmp ne {s} {s}, 0\n", .{ ov, lt, val.repr });
+                    }
+                    try self.emitBranchToFail(ov, "@klang.overflow_fail");
+                }
                 const t = try self.newTemp();
                 try self.emit("  {s} = sub {s} 0, {s}\n", .{ t, lt, val.repr });
                 return .{ .repr = t, .ty = ty };
@@ -3789,6 +3946,18 @@ const Gen = struct {
         const res = try self.newTemp();
         switch (op) {
             .add, .sub, .mul, .div, .mod => {
+                if (ty == .int) {
+                    const bop: ast.BinaryOp = switch (op) {
+                        .add => .add,
+                        .sub => .sub,
+                        .mul => .mul,
+                        .div => .div,
+                        .mod => .mod,
+                        else => unreachable,
+                    };
+                    const checked = try self.emitIntArithmetic(bop, ty, old, rhs.repr);
+                    return .{ .repr = checked, .ty = ty };
+                }
                 const opcode: []const u8 = switch (op) {
                     .add => "add",
                     .sub => "sub",
@@ -3846,6 +4015,10 @@ const Gen = struct {
                 const ty = self.checked.exprType(expr);
                 const l = try self.genExpr(lhs);
                 const r = try self.genExpr(rhs);
+                if (ty == .int) {
+                    const res = try self.emitIntArithmetic(op, ty, l.repr, r.repr);
+                    return .{ .repr = res, .ty = ty };
+                }
                 const lt = try self.llvmTypeAlloc(ty);
                 const opcode: []const u8 = if (ty == .float) switch (op) {
                     .add => "fadd",
@@ -4201,6 +4374,16 @@ const Gen = struct {
                 try self.emit("  {s} = insertvalue %klang.fn {s}, ptr null, 1\n", .{ t1, t0 });
                 return .{ .repr = t1, .ty = result_ty };
             },
+            .builtin_panic => {
+                const arg = args[0];
+                const arg_ty = self.checked.exprType(arg);
+                const is_u8_array = arg_ty == .array and isU8Type(arg_ty.array.elem.*);
+                const val = if (is_u8_array) try self.genArrayDecay(arg, .str) else try self.genExpr(arg);
+                const ty = if (is_u8_array) Type.str else arg_ty;
+                try self.emitPanicValue(val, ty);
+                try self.emit("  unreachable\n", .{});
+                return .{ .repr = "", .ty = .void };
+            },
             .inline_asm => |ia| {
                 const operand_exprs = if (args.len >= 2) args[2..] else args[0..0];
                 var call_args: std.ArrayList(u8) = .empty;
@@ -4427,6 +4610,7 @@ const Gen = struct {
                 return .{ .repr = out, .ty = result_ty };
             },
             .inline_asm => return self.genCall(expr, "", args),
+            .build_standard_target, .build_add_executable, .build_install_artifact, .build_link_lib => unreachable,
             .array_list_unmanaged_init, .array_list_unmanaged_append, .array_list_unmanaged_append_slice, .array_list_unmanaged_deinit, .array_list_unmanaged_to_owned, .array_list_unmanaged_insert, .array_list_unmanaged_ordered_remove, .array_list_unmanaged_swap_remove, .array_list_unmanaged_ensure_total, .array_list_unmanaged_ensure_unused, .array_list_unmanaged_resize, .array_list_unmanaged_shrink => unreachable,
             .optional_is_some, .optional_is_none => {
                 const opt_val = try self.genExpr(args[0]);
@@ -7531,6 +7715,72 @@ const Gen = struct {
             },
             .func_value => unreachable,
             .func_ref => unreachable,
+            .std_assert => {
+                const cond = try self.genExpr(args[0]);
+                const mt = self.checked.exprType(args[1]);
+                const is_u8_array = mt == .array and isU8Type(mt.array.elem.*);
+                const mval = if (is_u8_array) try self.genArrayDecay(args[1], .str) else try self.genExpr(args[1]);
+                const mty = if (is_u8_array) Type.str else mt;
+                const ok_lbl = try self.newLabel();
+                const fail_lbl = try self.newLabel();
+                try self.emit("  br i1 {s}, label %{s}, label %{s}\n", .{ cond.repr, ok_lbl, fail_lbl });
+                self.startBlock(fail_lbl);
+                try self.emitPanicValue(mval, mty);
+                try self.emit("  unreachable\n", .{});
+                self.startBlock(ok_lbl);
+                return .{ .repr = "", .ty = .void };
+            },
+            .testing_expect_eq => {
+                const arg0 = args[0];
+                const arg1 = args[1];
+                const t0 = self.checked.exprType(arg0);
+                const t1 = self.checked.exprType(arg1);
+                const v0 = if (t0 == .array) try self.genArrayDecay(arg0, .str) else try self.genExpr(arg0);
+                const v1 = if (t1 == .array) try self.genArrayDecay(arg1, .str) else try self.genExpr(arg1);
+                const c0: Type = if (t0 == .array) .str else t0;
+                const c1: Type = if (t1 == .array) .str else t1;
+                var eq: []const u8 = undefined;
+                if (isStrLikeType(c0) and isStrLikeType(c1)) {
+                    eq = try self.emitStrEqual(v0, c0, v1, c1);
+                } else switch (c0) {
+                    .bool_t => {
+                        eq = try self.newTemp();
+                        try self.emit("  {s} = icmp eq i1 {s}, {s}\n", .{ eq, v0.repr, v1.repr });
+                    },
+                    .float => {
+                        const lt = try self.llvmTypeAlloc(c0);
+                        eq = try self.newTemp();
+                        try self.emit("  {s} = fcmp oeq {s} {s}, {s}\n", .{ eq, lt, v0.repr, v1.repr });
+                    },
+                    .int, .enum_t => {
+                        const lt = try self.llvmTypeAlloc(c0);
+                        eq = try self.newTemp();
+                        try self.emit("  {s} = icmp eq {s} {s}, {s}\n", .{ eq, lt, v0.repr, v1.repr });
+                    },
+                    else => unreachable,
+                }
+                const result_ty = self.checked.exprType(expr);
+                const rlt = try self.llvmTypeAlloc(result_ty);
+                const err_id = self.checked.errorTagId("ExpectFailed") orelse 0;
+                const tag = try self.newTemp();
+                try self.emit("  {s} = select i1 {s}, i8 0, i8 1\n", .{ tag, eq });
+                const errv = try self.newTemp();
+                try self.emit("  {s} = select i1 {s}, i32 0, i32 {d}\n", .{ errv, eq, err_id });
+                const r0 = try self.newTemp();
+                try self.emit("  {s} = insertvalue {s} zeroinitializer, i8 {s}, 0\n", .{ r0, rlt, tag });
+                const r1 = try self.newTemp();
+                try self.emit("  {s} = insertvalue {s} {s}, i32 {s}, 2\n", .{ r1, rlt, r0, errv });
+                return .{ .repr = r1, .ty = result_ty };
+            },
+            .builtin_panic => {
+                const arg = args[0];
+                const arg_ty = self.checked.exprType(arg);
+                const is_u8_array = arg_ty == .array and isU8Type(arg_ty.array.elem.*);
+                const val = if (is_u8_array) try self.genArrayDecay(arg, .str) else try self.genExpr(arg);
+                const ty = if (is_u8_array) Type.str else arg_ty;
+                try self.emitPanicValue(val, ty);
+                return .{ .repr = "", .ty = .void };
+            },
             .builtin_println, .builtin_print => {
                 const arg = args[0];
                 const arg_ty = self.checked.exprType(arg);
@@ -9697,60 +9947,33 @@ pub fn emit(allocator: std.mem.Allocator, checked: *const sema.Checked, program:
         );
     }
 
-    if (gen.uses_bounds_check) {
-        try gen.globals.appendSlice(allocator, "@.bounds.msg = private unnamed_addr constant [27 x i8] c\"error: index out of bounds\\00\", align 1\n");
-        try gen.funcs.appendSlice(allocator,
-            \\define void @klang.bounds_fail() {
-            \\entry:
-            \\  %r = call i32 @puts(ptr @.bounds.msg)
-            \\  call void @exit(i32 1)
-            \\  unreachable
-            \\}
-            \\
-            \\
-        );
+    const panic_failures = [_]struct {
+        gname: []const u8,
+        fname: []const u8,
+        enabled: bool,
+        msg: []const u8,
+    }{
+        .{ .gname = "@.bounds.msg", .fname = "klang.bounds_fail", .enabled = gen.uses_bounds_check, .msg = "index out of bounds" },
+        .{ .gname = "@.iface.msg", .fname = "klang.iface_fail", .enabled = gen.uses_iface_check, .msg = "invalid interface value" },
+        .{ .gname = "@.union.msg", .fname = "klang.union_fail", .enabled = gen.uses_union_check, .msg = "invalid union field access" },
+        .{ .gname = "@.shift.msg", .fname = "klang.shift_fail", .enabled = gen.uses_shift_check, .msg = "shift amount out of range" },
+        .{ .gname = "@.overflow.msg", .fname = "klang.overflow_fail", .enabled = gen.uses_overflow_check, .msg = "integer overflow" },
+        .{ .gname = "@.divzero.msg", .fname = "klang.div_zero_fail", .enabled = gen.uses_div_zero_check, .msg = "division by zero" },
+    };
+    var needs_panic_runtime = gen.uses_panic;
+    for (panic_failures) |pf| {
+        if (!pf.enabled) continue;
+        needs_panic_runtime = true;
+        try gen.globals.print(allocator, "{s} = private unnamed_addr constant [{d} x i8] c\"{s}\\00\", align 1\n", .{ pf.gname, pf.msg.len + 1, pf.msg });
+        try gen.funcs.print(allocator, "define void @{s}() {{\nentry:\n  %p = getelementptr [{d} x i8], ptr {s}, i64 0, i64 0\n  call void @klang.panic(ptr %p, i64 {d})\n  unreachable\n}}\n\n", .{ pf.fname, pf.msg.len + 1, pf.gname, pf.msg.len });
     }
-
-    if (gen.uses_iface_check) {
-        try gen.globals.appendSlice(allocator, "@.iface.msg = private unnamed_addr constant [31 x i8] c\"error: invalid interface value\\00\", align 1\n");
-        try gen.funcs.appendSlice(allocator,
-            \\define void @klang.iface_fail() {
-            \\entry:
-            \\  %r = call i32 @puts(ptr @.iface.msg)
-            \\  call void @exit(i32 1)
-            \\  unreachable
-            \\}
-            \\
-            \\
-        );
-    }
-
-    if (gen.uses_union_check) {
-        try gen.globals.appendSlice(allocator, "@.union.msg = private unnamed_addr constant [34 x i8] c\"error: invalid union field access\\00\", align 1\n");
-        try gen.funcs.appendSlice(allocator,
-            \\define void @klang.union_fail() {
-            \\entry:
-            \\  %r = call i32 @puts(ptr @.union.msg)
-            \\  call void @exit(i32 1)
-            \\  unreachable
-            \\}
-            \\
-            \\
-        );
-    }
-
-    if (gen.uses_shift_check) {
-        try gen.globals.appendSlice(allocator, "@.shift.msg = private unnamed_addr constant [33 x i8] c\"error: shift amount out of range\\00\", align 1\n");
-        try gen.funcs.appendSlice(allocator,
-            \\define void @klang.shift_fail() {
-            \\entry:
-            \\  %r = call i32 @puts(ptr @.shift.msg)
-            \\  call void @exit(i32 1)
-            \\  unreachable
-            \\}
-            \\
-            \\
-        );
+    if (needs_panic_runtime) {
+        try gen.globals.appendSlice(allocator, "@.panic.prefix = private unnamed_addr constant [8 x i8] c\"panic: \\00\", align 1\n");
+        try gen.globals.appendSlice(allocator, "@.panic.fmt = private unnamed_addr constant [6 x i8] c\"%.*s\\0A\\00\", align 1\n");
+        try gen.globals.appendSlice(allocator, "@.unreachable.msg = private unnamed_addr constant [20 x i8] c\"reached unreachable\\00\", align 1\n");
+        try gen.funcs.appendSlice(allocator, "define void @klang.panic(ptr %msg, i64 %len) {\nentry:\n  call i32 @fflush(ptr null)\n  call i32 @");
+        try gen.funcs.appendSlice(allocator, if (gen.windows) "_dup2" else "dup2");
+        try gen.funcs.appendSlice(allocator, "(i32 2, i32 1)\n  %r0 = call i32 (ptr, ...) @printf(ptr @.panic.prefix)\n  %len32 = trunc i64 %len to i32\n  %r1 = call i32 (ptr, ...) @printf(ptr @.panic.fmt, i32 %len32, ptr %msg)\n  call i32 @putchar(i32 10)\n  call i32 @fflush(ptr null)\n  call void @abort()\n  unreachable\n}\n\n");
     }
 
     if (gen.uses_allocator_init) {
@@ -9848,7 +10071,8 @@ pub fn emit(allocator: std.mem.Allocator, checked: *const sema.Checked, program:
     try out.print(allocator, "; Generated by klang 0.1.0-dev\nsource_filename = \"{s}\"\n\n", .{source_name});
     try out.appendSlice(allocator, "%klang.str = type { ptr, i64 }\n%klang.slice = type { ptr, i64 }\n\n");
     try out.appendSlice(allocator, gen.globals.items);
-    try out.appendSlice(allocator, "\ndeclare i32 @printf(ptr, ...)\ndeclare i32 @puts(ptr)\ndeclare i32 @putchar(i32)\ndeclare void @exit(i32)\ndeclare ptr @malloc(i64)\ndeclare ptr @realloc(ptr, i64)\ndeclare void @free(ptr)\ndeclare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)\ndeclare void @llvm.memmove.p0.p0.i64(ptr, ptr, i64, i1)\ndeclare void @llvm.dbg.declare(metadata, metadata, metadata)\ndeclare i64 @time(ptr)\ndeclare i32 @timespec_get(ptr, i32)\ndeclare i32 @memcmp(ptr, ptr, i64)\ndeclare i32 @fflush(ptr)\n");
+    try out.appendSlice(allocator, "\ndeclare i32 @printf(ptr, ...)\ndeclare i32 @puts(ptr)\ndeclare i32 @putchar(i32)\ndeclare void @exit(i32)\ndeclare ptr @malloc(i64)\ndeclare ptr @realloc(ptr, i64)\ndeclare void @free(ptr)\ndeclare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)\ndeclare void @llvm.memmove.p0.p0.i64(ptr, ptr, i64, i1)\ndeclare void @llvm.dbg.declare(metadata, metadata, metadata)\ndeclare i64 @time(ptr)\ndeclare i32 @timespec_get(ptr, i32)\ndeclare i32 @memcmp(ptr, ptr, i64)\ndeclare i32 @fflush(ptr)\ndeclare void @abort()\n");
+    try out.appendSlice(allocator, gen.extra_decls.items);
     if (gen.windows) {
         try out.appendSlice(allocator, "declare void @Sleep(i32)\ndeclare i32 @_dup2(i32, i32)\n");
     } else {

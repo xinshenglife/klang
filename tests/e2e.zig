@@ -65,6 +65,15 @@ fn expectExit(res: std.process.RunResult, code: u8) !void {
     }
 }
 
+fn expectRuntimePanic(res: std.process.RunResult, arena: std.mem.Allocator, needle: []const u8) !void {
+    const failed = switch (res.term) {
+        .exited => |code| code != 0,
+        .signal, .stopped, .unknown => true,
+    };
+    try std.testing.expect(failed);
+    try expectContains(try normalizeNewlines(arena, res.stderr), needle);
+}
+
 fn expectContains(haystack: []const u8, needle: []const u8) !void {
     if (std.mem.indexOf(u8, haystack, needle) == null) {
         std.debug.print("expected to find:\n{s}\nin:\n{s}\n", .{ needle, haystack });
@@ -921,8 +930,8 @@ test "e2e: reject bitwise shift on float bool and out of range shift" {
         const res = try runKlang(arena, tmp.dir, &.{"run"});
         defer gpa.free(res.stdout);
         defer gpa.free(res.stderr);
-        try expectExit(res, 1);
-        try expectContains(try normalizeNewlines(arena, res.stdout), "error: shift amount out of range");
+        try expectRuntimePanic(res, arena, "panic: shift amount out of range");
+        try std.testing.expectEqualStrings("", try normalizeNewlines(arena, res.stdout));
     }
 }
 
@@ -4475,8 +4484,8 @@ test "e2e: runtime array and slice bounds checks" {
         const res = try runKlang(arena, tmp.dir, &.{"run"});
         defer gpa.free(res.stdout);
         defer gpa.free(res.stderr);
-        try expectExit(res, 1);
-        try expectContains(try normalizeNewlines(arena, res.stdout), "error: index out of bounds");
+        try expectRuntimePanic(res, arena, "panic: index out of bounds");
+        try std.testing.expectEqualStrings("", try normalizeNewlines(arena, res.stdout));
     }
 }
 
@@ -12084,6 +12093,241 @@ fn validateSpecText(allocator: std.mem.Allocator, text: []const u8) !usize {
     return count;
 }
 
+test "e2e: explicit panic prints stderr and aborts" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try writeProject(&tmp,
+            \\fn inner() struct {} {
+            \\    panic("boom")
+            \\}
+            \\fn main() Result(struct {}, ProcessError) {
+            \\    std.io.println("before")
+            \\    defer std.io.println("defer")
+            \\    inner()
+            \\    std.io.println("after")
+            \\    return .{ .ok = .{} }
+            \\}
+            \\
+        );
+        const res = try runKlang(arena, tmp.dir, &.{"run"});
+        defer gpa.free(res.stdout);
+        defer gpa.free(res.stderr);
+        try expectRuntimePanic(res, arena, "panic: boom");
+        try std.testing.expectEqualStrings("before\n", try normalizeNewlines(arena, res.stdout));
+    }
+
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try writeProject(&tmp,
+            \\fn fail(msg: []const u8) struct {} {
+            \\    panic(msg)
+            \\}
+            \\fn main() Result(struct {}, ProcessError) {
+            \\    fail("dynamic message")
+            \\    return .{ .ok = .{} }
+            \\}
+            \\
+        );
+        const res = try runKlang(arena, tmp.dir, &.{"run"});
+        defer gpa.free(res.stdout);
+        defer gpa.free(res.stderr);
+        try expectRuntimePanic(res, arena, "panic: dynamic message");
+        try std.testing.expectEqualStrings("", try normalizeNewlines(arena, res.stdout));
+    }
+}
+
+test "e2e: runtime panic on overflow division and bounds" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const cases = [_]struct { src: []const u8, needle: []const u8 }{
+        .{
+            .src =
+            \\fn main() Result(struct {}, ProcessError) {
+            \\    const a: u8 = 255
+            \\    const b: u8 = 1
+            \\    std.io.println(a + b)
+            \\    return .{ .ok = .{} }
+            \\}
+            \\
+            ,
+            .needle = "panic: integer overflow",
+        },
+        .{
+            .src =
+            \\fn main() Result(struct {}, ProcessError) {
+            \\    const a: i8 = -128
+            \\    const b: i8 = 1
+            \\    std.io.println(a - b)
+            \\    return .{ .ok = .{} }
+            \\}
+            \\
+            ,
+            .needle = "panic: integer overflow",
+        },
+        .{
+            .src =
+            \\fn main() Result(struct {}, ProcessError) {
+            \\    const a: i32 = 2147483647
+            \\    const b: i32 = 2
+            \\    std.io.println(a * b)
+            \\    return .{ .ok = .{} }
+            \\}
+            \\
+            ,
+            .needle = "panic: integer overflow",
+        },
+        .{
+            .src =
+            \\fn main() Result(struct {}, ProcessError) {
+            \\    const a: i8 = -128
+            \\    const b: i8 = -1
+            \\    std.io.println(a / b)
+            \\    return .{ .ok = .{} }
+            \\}
+            \\
+            ,
+            .needle = "panic: integer overflow",
+        },
+        .{
+            .src =
+            \\fn main() Result(struct {}, ProcessError) {
+            \\    const a: i32 = 10
+            \\    const b: i32 = 0
+            \\    std.io.println(a / b)
+            \\    return .{ .ok = .{} }
+            \\}
+            \\
+            ,
+            .needle = "panic: division by zero",
+        },
+        .{
+            .src =
+            \\fn main() Result(struct {}, ProcessError) {
+            \\    const a: i32 = 10
+            \\    const b: i32 = 0
+            \\    std.io.println(a % b)
+            \\    return .{ .ok = .{} }
+            \\}
+            \\
+            ,
+            .needle = "panic: division by zero",
+        },
+        .{
+            .src =
+            \\fn main() Result(struct {}, ProcessError) {
+            \\    var x: i32 = 2147483647
+            \\    x += 1
+            \\    std.io.println(x)
+            \\    return .{ .ok = .{} }
+            \\}
+            \\
+            ,
+            .needle = "panic: integer overflow",
+        },
+        .{
+            .src =
+            \\fn main() Result(struct {}, ProcessError) {
+            \\    const a: [2]i32 = .{ 1, 2 }
+            \\    const i: usize = 2
+            \\    std.io.println(a[i])
+            \\    return .{ .ok = .{} }
+            \\}
+            \\
+            ,
+            .needle = "panic: index out of bounds",
+        },
+        .{
+            .src =
+            \\fn main() Result(struct {}, ProcessError) {
+            \\    const a: i32 = 1
+            \\    const n: i32 = 32
+            \\    std.io.println(a << n)
+            \\    return .{ .ok = .{} }
+            \\}
+            \\
+            ,
+            .needle = "panic: shift amount out of range",
+        },
+    };
+    for (cases) |case| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try writeProject(&tmp, case.src);
+        const res = try runKlang(arena, tmp.dir, &.{"run"});
+        defer gpa.free(res.stdout);
+        defer gpa.free(res.stderr);
+        try expectRuntimePanic(res, arena, case.needle);
+        try std.testing.expectEqualStrings("", try normalizeNewlines(arena, res.stdout));
+    }
+}
+
+test "e2e: reject invalid panic calls" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const cases = [_]struct { src: []const u8, needle: []const u8 }{
+        .{
+            .src =
+            \\fn main() Result(struct {}, ProcessError) {
+            \\    panic()
+            \\    return .{ .ok = .{} }
+            \\}
+            \\
+            ,
+            .needle = "'panic' expects 1 argument, found 0",
+        },
+        .{
+            .src =
+            \\fn main() Result(struct {}, ProcessError) {
+            \\    panic("a", "b")
+            \\    return .{ .ok = .{} }
+            \\}
+            \\
+            ,
+            .needle = "'panic' expects 1 argument, found 2",
+        },
+        .{
+            .src =
+            \\fn main() Result(struct {}, ProcessError) {
+            \\    panic(42)
+            \\    return .{ .ok = .{} }
+            \\}
+            \\
+            ,
+            .needle = "'panic' expects a string argument, found 'i64'",
+        },
+        .{
+            .src =
+            \\fn main() Result(struct {}, ProcessError) {
+            \\    panic(true)
+            \\    return .{ .ok = .{} }
+            \\}
+            \\
+            ,
+            .needle = "'panic' expects a string argument, found 'bool'",
+        },
+    };
+    for (cases) |case| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try writeProject(&tmp, case.src);
+        const res = try runKlang(arena, tmp.dir, &.{"build"});
+        defer gpa.free(res.stdout);
+        defer gpa.free(res.stderr);
+        try expectExit(res, 1);
+        try expectContains(res.stderr, case.needle);
+    }
+}
+
 test "spec rule format is machine checkable" {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
@@ -12107,11 +12351,20 @@ test "spec rule format is machine checkable" {
     try std.testing.expect(std.mem.indexOf(u8, spec, "bitwise operators are not supported") == null);
     try std.testing.expect(std.mem.indexOf(u8, spec, "### R-CTRL-004 `if` 只能作语句") != null);
     try std.testing.expect(std.mem.indexOf(u8, spec, "if is a statement and cannot be used as an expression") != null);
+    try std.testing.expect(std.mem.indexOf(u8, spec, "### R-CTRL-005 `unreachable` 不可达断言") != null);
+    try std.testing.expect(std.mem.indexOf(u8, spec, "panic: reached unreachable") != null);
+    try std.testing.expect(std.mem.indexOf(u8, spec, "### R-STD-008 `std.assert(cond, msg)` 运行时断言") != null);
+    try std.testing.expect(std.mem.indexOf(u8, spec, "### R-STD-009 `std.testing.expectEq(a, b)` 测试断言") != null);
+    try std.testing.expect(std.mem.indexOf(u8, spec, "TestError = error{ExpectFailed}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, spec, "| \"enum\" | \"union\" | \"unreachable\" ;") != null);
     try std.testing.expect(std.mem.indexOf(u8, spec, "### R-TYPE-009 `enum` 枚举") != null);
     try std.testing.expect(std.mem.indexOf(u8, spec, "### R-TYPE-010 `union` 无标签联合") != null);
     try std.testing.expect(std.mem.indexOf(u8, spec, "### R-TYPE-011 `union(enum)` 带标签联合") != null);
     try std.testing.expect(std.mem.indexOf(u8, spec, "union(enum(u8))") != null);
     try std.testing.expect(std.mem.indexOf(u8, spec, "EnumName.fromInt(x)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, spec, "### R-ERR-004 `panic` 与三层错误模型") != null);
+    try std.testing.expect(std.mem.indexOf(u8, spec, "panic: invalid union field access") != null);
+    try std.testing.expect(std.mem.indexOf(u8, spec, "panic: integer overflow") != null);
     try std.testing.expect(std.mem.indexOf(u8, spec, "parse generic function where constraint and if expression") == null);
     try std.testing.expect(std.mem.indexOf(u8, spec, "`if`/`while`/`switch` 表达式按控制流合并生成值") == null);
 
@@ -12149,6 +12402,8 @@ test "tutorial document covers runoob-style klang chapters" {
     const tutorial = try Io.Dir.cwd().readFileAlloc(io, "docs/klang-tutorial.md", arena, .limited(1 << 20));
     try std.testing.expect(std.mem.startsWith(u8, tutorial, "# klang 教程"));
     try std.testing.expect(tutorial.len > 20000);
+    try std.testing.expect(std.mem.indexOf(u8, tutorial, "### panic 与不可恢复错误") != null);
+    try std.testing.expect(std.mem.indexOf(u8, tutorial, "panic: integer overflow") != null);
     try std.testing.expect(std.mem.indexOf(u8, tutorial, "<!-- APPEND -->") == null);
 
     const headings = [_][]const u8{
@@ -12248,6 +12503,8 @@ test "tutorial document covers runoob-style klang chapters" {
         "as _",
         "std.iter.filter",
         "std.coroutine.start",
+        "std.testing.expectEq",
+        "panic: reached unreachable",
         "（实现中）",
     };
     for (snippets) |snippet| {
@@ -12986,8 +13243,8 @@ test "e2e: reject invalid tagged union literals captures and field access" {
         const res = try runKlang(arena, tmp.dir, &.{"run"});
         defer gpa.free(res.stdout);
         defer gpa.free(res.stderr);
-        try expectExit(res, 1);
-        try expectContains(try normalizeNewlines(arena, res.stdout), "error: invalid union field access");
+        try expectRuntimePanic(res, arena, "panic: invalid union field access");
+        try std.testing.expectEqualStrings("", try normalizeNewlines(arena, res.stdout));
     }
 }
 
@@ -13280,4 +13537,364 @@ test "e2e: reject invalid async combinator signatures" {
         defer tmp.cleanup();
         try expectBuildError(arena, &tmp, case.src, case.needle);
     }
+}
+
+test "e2e: unreachable panics at runtime" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try writeProject(&tmp,
+            \\fn pick(n: i32) i32 {
+            \\    if (n == 0) {
+            \\        return 1
+            \\    }
+            \\    unreachable
+            \\}
+            \\fn main() Result(struct {}, ProcessError) {
+            \\    std.io.println(pick(0))
+            \\    std.io.println("before")
+            \\    unreachable
+            \\    std.io.println("after")
+            \\    return .{ .ok = .{} }
+            \\}
+            \\
+        );
+        const res = try runKlang(arena, tmp.dir, &.{"run"});
+        defer gpa.free(res.stdout);
+        defer gpa.free(res.stderr);
+        try expectRuntimePanic(res, arena, "panic: reached unreachable");
+        try std.testing.expectEqualStrings("1\nbefore\n", try normalizeNewlines(arena, res.stdout));
+    }
+
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try writeProject(&tmp,
+            \\fn main() Result(struct {}, ProcessError) {
+            \\    const n: i32 = 9
+            \\    const v: i32 = switch (n) {
+            \\        0 => 10,
+            \\        else => unreachable,
+            \\    }
+            \\    std.io.println(v)
+            \\    return .{ .ok = .{} }
+            \\}
+            \\
+        );
+        const res = try runKlang(arena, tmp.dir, &.{"run"});
+        defer gpa.free(res.stdout);
+        defer gpa.free(res.stderr);
+        try expectRuntimePanic(res, arena, "panic: reached unreachable");
+        try std.testing.expectEqualStrings("", try normalizeNewlines(arena, res.stdout));
+    }
+}
+
+test "e2e: std.assert panics on false condition" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try writeProject(&tmp,
+            \\fn main() Result(struct {}, ProcessError) {
+            \\    std.assert(true, "should not fire")
+            \\    const s: []const u8 = "runtime message"
+            \\    std.assert(s.len == 15, s)
+            \\    std.io.println("ok")
+            \\    return .{ .ok = .{} }
+            \\}
+            \\
+        );
+        const res = try runKlang(arena, tmp.dir, &.{"run"});
+        defer gpa.free(res.stdout);
+        defer gpa.free(res.stderr);
+        try expectExit(res, 0);
+        try std.testing.expectEqualStrings("", res.stderr);
+        try std.testing.expectEqualStrings("ok\n", try normalizeNewlines(arena, res.stdout));
+    }
+
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try writeProject(&tmp,
+            \\fn check(msg: []const u8) struct {} {
+            \\    std.assert(false, msg)
+            \\}
+            \\fn main() Result(struct {}, ProcessError) {
+            \\    std.io.println("before")
+            \\    check("dynamic assert message")
+            \\    std.io.println("after")
+            \\    return .{ .ok = .{} }
+            \\}
+            \\
+        );
+        const res = try runKlang(arena, tmp.dir, &.{"run"});
+        defer gpa.free(res.stdout);
+        defer gpa.free(res.stderr);
+        try expectRuntimePanic(res, arena, "panic: dynamic assert message");
+        try std.testing.expectEqualStrings("before\n", try normalizeNewlines(arena, res.stdout));
+    }
+
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try writeProject(&tmp,
+            \\fn main() Result(struct {}, ProcessError) {
+            \\    std.assert(false, "static assert message")
+            \\    return .{ .ok = .{} }
+            \\}
+            \\
+        );
+        const res = try runKlang(arena, tmp.dir, &.{"run"});
+        defer gpa.free(res.stdout);
+        defer gpa.free(res.stderr);
+        try expectRuntimePanic(res, arena, "panic: static assert message");
+        try std.testing.expectEqualStrings("", try normalizeNewlines(arena, res.stdout));
+    }
+}
+
+test "e2e: std.testing.expectEq reports mismatch without panic" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeProject(&tmp,
+        \\const Color = enum { red, green }
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    const r1: Result(struct {}, TestError) = std.testing.expectEq(7, 7)
+        \\    switch (r1) {
+        \\        .ok => std.io.println("int-eq"),
+        \\        .err as e => std.io.println(e),
+        \\    }
+        \\    const r2: Result(struct {}, TestError) = std.testing.expectEq(1, 2)
+        \\    switch (r2) {
+        \\        .ok => std.io.println("unexpected"),
+        \\        .err as e => std.io.println(e),
+        \\    }
+        \\    const s1: []const u8 = "kl"
+        \\    const s2: []const u8 = "klang"
+        \\    const r3: Result(struct {}, TestError) = std.testing.expectEq(s1, s2)
+        \\    switch (r3) {
+        \\        .ok => std.io.println("unexpected"),
+        \\        .err as e => std.io.println(e),
+        \\    }
+        \\    const r4: Result(struct {}, TestError) = std.testing.expectEq(s1, "kl")
+        \\    switch (r4) {
+        \\        .ok => std.io.println("mixed-ok"),
+        \\        .err as e => std.io.println(e),
+        \\    }
+        \\    const r5: Result(struct {}, TestError) = std.testing.expectEq(true, false)
+        \\    switch (r5) {
+        \\        .ok => std.io.println("unexpected"),
+        \\        .err as e => std.io.println(e),
+        \\    }
+        \\    const r6: Result(struct {}, TestError) = std.testing.expectEq(1.5, 1.5)
+        \\    switch (r6) {
+        \\        .ok => std.io.println("float-eq"),
+        \\        .err as e => std.io.println(e),
+        \\    }
+        \\    const r7: Result(struct {}, TestError) = std.testing.expectEq(1.5, 2.5)
+        \\    switch (r7) {
+        \\        .ok => std.io.println("unexpected"),
+        \\        .err as e => std.io.println(e),
+        \\    }
+        \\    const c: Color = .red
+        \\    const r8: Result(struct {}, TestError) = std.testing.expectEq(c, .green)
+        \\    switch (r8) {
+        \\        .ok => std.io.println("unexpected"),
+        \\        .err as e => std.io.println(e),
+        \\    }
+        \\    const r9: Result(struct {}, TestError) = std.testing.expectEq(c, .red)
+        \\    switch (r9) {
+        \\        .ok => std.io.println("enum-eq"),
+        \\        .err as e => std.io.println(e),
+        \\    }
+        \\    const n: i32 = 42
+        \\    const r10: Result(struct {}, TestError) = std.testing.expectEq(n, 42)
+        \\    switch (r10) {
+        \\        .ok => std.io.println("typed-int-eq"),
+        \\        .err as e => std.io.println(e),
+        \\    }
+        \\    std.io.println("done")
+        \\    return .{ .ok = .{} }
+        \\}
+        \\
+    );
+    const res = try runKlang(arena, tmp.dir, &.{"run"});
+    defer gpa.free(res.stdout);
+    defer gpa.free(res.stderr);
+    try expectExit(res, 0);
+    try std.testing.expectEqualStrings("", res.stderr);
+    try std.testing.expectEqualStrings(
+        "int-eq\nExpectFailed\nExpectFailed\nmixed-ok\nExpectFailed\nfloat-eq\nExpectFailed\nExpectFailed\nenum-eq\ntyped-int-eq\ndone\n",
+        try normalizeNewlines(arena, res.stdout),
+    );
+}
+
+test "e2e: reject invalid assert calls" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const cases = [_]struct { src: []const u8, needle: []const u8 }{
+        .{
+            .src =
+            \\fn main() Result(struct {}, ProcessError) {
+            \\    std.assert(1, "x")
+            \\    return .{ .ok = .{} }
+            \\}
+            \\
+            ,
+            .needle = "'std.assert' condition must be bool, found 'i64'",
+        },
+        .{
+            .src =
+            \\fn main() Result(struct {}, ProcessError) {
+            \\    std.assert(true, 1)
+            \\    return .{ .ok = .{} }
+            \\}
+            \\
+            ,
+            .needle = "'std.assert' message must be a string, found 'i64'",
+        },
+        .{
+            .src =
+            \\fn main() Result(struct {}, ProcessError) {
+            \\    std.assert(true)
+            \\    return .{ .ok = .{} }
+            \\}
+            \\
+            ,
+            .needle = "'std.assert' expects 2 arguments, found 1",
+        },
+        .{
+            .src =
+            \\fn main() Result(struct {}, ProcessError) {
+            \\    const r: Result(struct {}, TestError) = std.testing.expectEq(1)
+            \\    return .{ .ok = .{} }
+            \\}
+            \\
+            ,
+            .needle = "'std.testing.expectEq' expects 2 arguments, found 1",
+        },
+        .{
+            .src =
+            \\fn main() Result(struct {}, ProcessError) {
+            \\    const r: Result(struct {}, TestError) = std.testing.expectEq(1, "a")
+            \\    return .{ .ok = .{} }
+            \\}
+            \\
+            ,
+            .needle = "'std.testing.expectEq' arguments must have the same type, found 'i64' and '[]const u8'",
+        },
+        .{
+            .src =
+            \\const P = struct { x: i32 }
+            \\fn main() Result(struct {}, ProcessError) {
+            \\    const a: P = .{ .x = 1 }
+            \\    const r: Result(struct {}, TestError) = std.testing.expectEq(a, a)
+            \\    return .{ .ok = .{} }
+            \\}
+            \\
+            ,
+            .needle = "'std.testing.expectEq' does not support type 'P'",
+        },
+        .{
+            .src =
+            \\fn main() Result(struct {}, ProcessError) {
+            \\    std.testing.nope()
+            \\    return .{ .ok = .{} }
+            \\}
+            \\
+            ,
+            .needle = "std.testing has no method 'nope' (supported: expectEq)",
+        },
+        .{
+            .src =
+            \\fn main() Result(struct {}, ProcessError) {
+            \\    const unreachable: i32 = 1
+            \\    return .{ .ok = .{} }
+            \\}
+            \\
+            ,
+            .needle = "expected variable name",
+        },
+        .{
+            .src =
+            \\fn main() Result(struct {}, ProcessError) {
+            \\    const x: i32 = unreachable
+            \\    return .{ .ok = .{} }
+            \\}
+            \\
+            ,
+            .needle = "expected expression",
+        },
+    };
+    for (cases) |case| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try expectBuildError(arena, &tmp, case.src, case.needle);
+    }
+}
+
+test "e2e: fmt formats unreachable and assert calls" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "main.klang",
+        .data =
+        \\fn pick(n: i32) i32 {
+        \\const v: i32 = switch (n) {
+        \\0 => 10,
+        \\else => unreachable,
+        \\}
+        \\if (n<0) { unreachable }
+        \\return v
+        \\}
+        \\fn main() Result(struct {}, ProcessError) {
+        \\std.assert(true,"ok")
+        \\const r: Result(struct {}, TestError) = std.testing.expectEq(1,2)
+        \\return .{ .ok = .{} }
+        \\}
+        \\
+        ,
+    });
+    const res = try runKlang(arena, tmp.dir, &.{ "fmt", "main.klang" });
+    defer gpa.free(res.stdout);
+    defer gpa.free(res.stderr);
+    try expectExit(res, 0);
+    try std.testing.expectEqualStrings("", res.stderr);
+    try std.testing.expectEqualStrings(
+        "fn pick(n: i32) i32 {\n" ++
+            "    const v: i32 = switch (n) {\n" ++
+            "        0 => 10,\n" ++
+            "        else => unreachable,\n" ++
+            "    }\n" ++
+            "    if (n < 0) {\n" ++
+            "        unreachable\n" ++
+            "    }\n" ++
+            "    return v\n" ++
+            "}\n" ++
+            "fn main() Result(struct {}, ProcessError) {\n" ++
+            "    std.assert(true, \"ok\")\n" ++
+            "    const r: Result(struct {}, TestError) = std.testing.expectEq(1, 2)\n" ++
+            "    return .{\n" ++
+            "        .ok = .{\n" ++
+            "        }\n" ++
+            "    }\n" ++
+            "}\n",
+        try normalizeNewlines(arena, res.stdout),
+    );
 }

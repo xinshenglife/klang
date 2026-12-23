@@ -391,7 +391,7 @@ fn main() Result(struct {}, ProcessError) {
 要点：
 - `enum` 默认底层类型是 `u32`，可写 `enum(u8)` 指定；支持 `==`/`!=`、`switch` 穷尽匹配、`v.toInt()` 与 `EnumName.fromInt(x)`。
 - 无标签 `union` 的字段共享同一块存储，字面量一次只初始化一个字段，不能 `switch` 或比较。
-- `union(enum)` 自带标签，**必须**用 `switch`（或 `else`）穷尽匹配；读取 `u.field` 会检查当前标签，不匹配时运行期输出 `error: invalid union field access` 并退出；载荷变体可用 `as v` 捕获（`as _` 忽略）。
+- `union(enum)` 自带标签，**必须**用 `switch`（或 `else`）穷尽匹配；读取 `u.field` 会检查当前标签，不匹配时运行期输出 `panic: invalid union field access` 并 abort；载荷变体可用 `as v` 捕获（`as _` 忽略）。
 
 ---
 
@@ -407,7 +407,7 @@ fn main() Result(struct {}, ProcessError) {
 
 ### 位运算与移位
 
-支持按位与 `&`、按位或 `|`、按位异或 `^`、按位取反 `~`、左移 `<<`、右移 `>>` 及复合赋值 `&=` `|=` `^=` `<<=` `>>=`，只适用于整数类型；移位量必须在 `[0, 位宽)` 内，越界运行时输出 `error: shift amount out of range` 并以退出码 1 结束。
+支持按位与 `&`、按位或 `|`、按位异或 `^`、按位取反 `~`、左移 `<<`、右移 `>>` 及复合赋值 `&=` `|=` `^=` `<<=` `>>=`，只适用于整数类型；移位量必须在 `[0, 位宽)` 内，越界运行时输出 `panic: shift amount out of range` 并 abort。
 
 ```klang
 const a: u32 = 0b1010
@@ -1224,7 +1224,7 @@ error: field 'password_hash' of struct 'User' is private to its file
 - `[N]T` 是固定长度数组，`N` 必须是编译期常量。
 - 初始化用 `.{ e1, e2, ... }`。
 - `.len` 返回长度。
-- `a[i]` 访问元素；越界会在运行时输出 `error: index out of bounds` 并以退出码 1 结束。
+- `a[i]` 访问元素；越界会在运行时输出 `panic: index out of bounds` 并 abort。
 
 ### 切片
 
@@ -1328,7 +1328,7 @@ fn main() Result(struct {}, ProcessError) {
 
 ## 13. klang 错误处理
 
-klang 的错误处理由三部分组成：**错误集**、**`Result(T, E)`**、**`Optional(T)`**。错误不会被自动推断，也不会隐式传播。
+klang 的错误模型分为三层：**编译错误**由编译器在构建阶段拒绝并输出诊断；**运行时致命错误（panic）**由运行时直接终止进程、不可恢复；**可恢复错误**使用错误集、`Result(T, E)` 与 `Optional(T)`，必须显式拆包，不会被自动推断，也不会隐式传播。可恢复错误用 `Result`，程序逻辑无法继续的致命错误用 `panic`，两者不混用。
 
 ### 错误集
 
@@ -1375,6 +1375,89 @@ const empty: Optional(i32) = .{ .none }
 ```
 
 同样必须用 `switch` 显式拆包。数字 0 不会自动变成 `.none`。组合子有 `Optional.unwrapOr`、`Optional.map`、`Optional.mapOr`、`Optional.isSome`、`Optional.isNone`。
+
+### panic 与不可恢复错误
+
+`panic(message)` 是语言内建调用，参数为字符串或字节切片，用于表达“程序逻辑已无法继续”的致命错误：
+
+```klang
+fn loadOrDie(config: []const u8) []const u8 {
+    if (config.len == 0) {
+        panic("config path is empty")
+    }
+    return config
+}
+```
+
+- 显式 `panic("...")` 会向 stderr 输出 `panic: <message>`，随后调用 `abort()` 异常终止进程，退出状态非成功。
+- 运行时致命检查也会走同一条 panic 路径：数组/切片越界或逆序（`panic: index out of bounds`）、移位量越界（`panic: shift amount out of range`）、整数加减乘与取负溢出（`panic: integer overflow`）、除零/取余零（`panic: division by zero`）、有符号最小整数除以或取余 `-1`（`panic: integer overflow`）、非法接口值（`panic: invalid interface value`）与非法联合字段访问（`panic: invalid union field access`）。
+- panic 不可恢复、不可捕获，也不会执行 `defer`；不要在可恢复场景（例如文件打不开、用户输入解析失败）使用 panic，这类错误应返回 `Result(T, E)` 并由调用方 `switch` 传播。
+
+整数运算示例：
+
+```klang
+fn main() Result(struct {}, ProcessError) {
+    const a: u8 = 250
+    const b: u8 = 10
+    std.io.println(a + b) // 运行期 panic: integer overflow
+    return .{ .ok = .{} }
+}
+```
+
+### 三层断言：unreachable、std.assert 与 std.testing.expectEq
+
+klang 把“这里必须成立”的断言分成三层，归属和失败行为都不同，不要混成一个 `assert`：
+
+| 层 | 归属 | 写法 | 失败行为 | 使用场景 |
+|---|---|---|---|---|
+| 1. 不可达断言 | 语言内建 | `unreachable` | 触发 panic 并终止 | 编译器或人可证明走不到的控制流 |
+| 2. 运行时断言 | 标准库 | `std.assert(cond, msg)` | 触发 panic 并终止 | 不变量检查、参数前置条件 |
+| 3. 测试断言 | 测试框架标准库 | `std.testing.expectEq(a, b)` | 返回 `Result(struct {}, TestError)`，不 panic | 测试流程中记录失败并汇总 |
+
+`unreachable` 是独立语句，也可作为 `switch` 分支体：
+
+```klang
+fn pick(n: i32) i32 {
+    const v: i32 = switch (n) {
+        0 => 10,
+        else => unreachable,
+    }
+    if (n < 0) {
+        unreachable
+    }
+    return v
+}
+```
+
+执行到 `unreachable` 会向 stderr 输出 `panic: reached unreachable` 并 abort，不执行 `defer`。
+
+`std.assert(cond, msg)` 在 `cond` 为 `false` 时 panic，消息支持字符串字面量或 `[]const u8` 切片：
+
+```klang
+fn divide(a: i32, b: i32) i32 {
+    std.assert(b != 0, "divisor must not be zero")
+    return a / b
+}
+```
+
+`std.testing.expectEq(a, b)` 返回 `Result(struct {}, TestError)`，失败只返回 `.err = .ExpectFailed`，不终止进程，适合在测试代码里显式检查并汇总：
+
+```klang
+fn main() Result(struct {}, ProcessError) {
+    const r: Result(struct {}, TestError) = std.testing.expectEq(2 + 2, 4)
+    switch (r) {
+        .ok => std.io.println("passed"),
+        .err as e => std.io.println(e),
+    }
+    return .{ .ok = .{} }
+}
+```
+
+输出结果为：
+
+```text
+passed
+```
 
 ### 实例：Result 与 Optional
 
@@ -1476,7 +1559,7 @@ interface Greeter {
 
 - 传 `*T` / `*const T` 时，接口共享原来的具体值。
 - 传具体值 `T` 时，运行时会堆拷贝一份并由接口值持有。
-- 动态调用走 vtable；接口值非法时运行时报 `error: invalid interface value`。
+- 动态调用走 vtable；接口值非法时运行期走 panic 路径，输出 `panic: invalid interface value` 并 abort。
 
 #### 实例：接口与动态分发
 
@@ -2084,7 +2167,8 @@ klang build -Dlto                           # 启用 LTO
 - 文件级错误格式：`<path>:<line>:<col>: error: <message>`。
 - 命令行级错误格式：`error: <message>`。
 - 编译失败时错误在 stderr，退出码为 1。
-- 运行时失败路径（越界、非法接口值、移位越界、`main` 返回 `.err`）会输出对应 `error: ...` 并以约定退出码结束。
+- 运行时致命错误（数组/切片越界或逆序、移位越界、整数溢出、除零/取余零、非法接口值、非法联合字段访问、显式 `panic`）统一向 stderr 输出 `panic: ...` 并调用 `abort()` 异常终止，不可恢复。
+- `main` 返回 `.err` 属于可恢复错误出口，仍将 stdout 刷新并重定向到 stderr，输出 `error: <Tag>: <message>` 并以 `code` 退出（`code` 为 0 时按 1 处理）。
 
 ---
 
@@ -2108,8 +2192,13 @@ klang build -Dlto                           # 启用 LTO
 | `struct '...' expects N field(s), found M` | 结构体字面量缺少字段 | 写全所有字段，或先用 `undefined` 再逐字段赋值 |
 | `field '...' of struct '...' is private to its file` | 跨文件访问了非 `pub` 字段 | 给字段加 `pub`，或提供同文件静态构造函数 |
 | `type '...' does not satisfy interface '...'` | 接口 `from` 时方法签名不完全匹配 | 对齐接收者形式、参数、返回类型与 `Self` |
-| `error: index out of bounds` | 数组/切片索引越界或切片逆序 | 检查下标与长度；保证 `start <= end` |
-| `error: invalid interface value` | 接口值为空 data 或未知 vtable | 只用合法 `Interface.from` 构造接口值 |
+| `panic: index out of bounds` | 数组/切片索引越界或切片逆序 | 检查下标与长度；保证 `start <= end` |
+| `panic: integer overflow` | 整数加减乘、取负或 `minInt / -1` 溢出 | 运算前检查范围，改用更宽整数类型 |
+| `panic: division by zero` | 整数除以或取余 0 | 先判断除数非零并通过 `Result` 报错 |
+| `panic: shift amount out of range` | 移位量为负或达到位宽 | 把移位量限制在 `[0, 位宽)` |
+| `panic: invalid interface value` | 接口值为空 data 或未知 vtable | 只用合法 `Interface.from` 构造接口值 |
+| `panic: invalid union field access` | 读取的联合字段与当前活动标签不匹配 | 先用 `switch` 匹配标签再读取 |
+| `panic: <message>` | 代码显式调用 `panic(...)` | 仅用于程序逻辑无法继续的情况；可恢复错误改用 `Result` |
 | `not a compile-time constant` | `comptime` 引用了运行时才确定的值 | 改成运行期代码 |
 | `std.iter.map function must not return struct {}` | `map` 回调返回空结构体 | 让回调返回有载荷的类型 |
 | `not supported on wasm32/freestanding targets` | 目标平台不支持线程/协程/同步原语 | 换目标平台或去掉相关代码 |
