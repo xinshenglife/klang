@@ -1,1247 +1,1749 @@
-# klang 语言语义、构建系统与 LLVM 后端规范（最终版 v1.1）
+# klang 语言规范 v1.1（AI 可执行规范）
 
-> **定位**：底层系统语言。显式优先，隐式付费。  
-> **路线**：语义冻结（错误、可选、接口、内存、线程/协程、模块、控制流）> 标准库和构建系统 > 后端替代和编译优化。  
-> **目标**：Zig 的显式哲学 + Rust 的错误/可选契约 + Go 的接收者可读性和模块工具链 + 统一 interface 收口 + 全库层并发模型 + 约定优先构建。  
-> **本版新增**：LLVM 后端需要补充的语义降级规范。
-
----
-
-## 目录
-
-1. 设计原则
-2. 基础语法与变量
-3. 类型系统
-4. 函数
-5. 错误处理：`Result(T, E)`
-6. 可选值：`Optional(T)`
-7. 方法：外置 + 接收者语法糖
-8. 接口：`interface` + 显式构造
-9. 组合：comptime + 显式约束
-10. 内存模型：显式 Allocator + `defer`
-11. 控制流
-12. 类型转换
-13. 多线程：`std.thread`
-14. 协程：`std.task` 与 `std.async`
-15. 项目结构与模块系统
-16. `klang.mod` / `klang.lock` / `klang_path`
-17. import 规则
-18. 构建系统
-19. 工具链命令
-20. 格式化：`klang fmt`
-21. LLVM 后端语义降级规范
-22. 语义冻结清单
-23. 路线图
-24. 与 Zig / Rust / Go 对比
+> **规范地位**：本文件是 klang 语言、标准库、工具链与后端降级的唯一规范来源。实现、测试与文档与本文件冲突时，以本文件为准；实现差异必须在规则“实现”字段与状态中如实标注。
+>
+> **执行方式**：每条语义规则使用唯一编号 `### R-<类别>-<序号>`，并固定包含九个字段：级别、语法、静态语义、动态语义、ABI/降级、诊断、验收、实现、状态。AI 实现规则时必须同时补齐“验收”字段描述的正向与负向自动化用例；缺少任一字段的规则块视为无效规范。
 
 ---
 
-## 1. 设计原则
+## 0. 规范元信息
 
-1. **显式是默认，隐式必须付费。**
-2. **错误是类型，签名即契约。**
-3. **传播是控制流，不是语法糖。**
-4. **可选是类型，不是语法记号。**
-5. **方法不是语言实体，接收者语法是糖。**
-6. **接口显式构造，满足关系写出来。**
-7. **vtable 是布局细节，不暴露为语法。**
-8. **comptime 检查，约束写在签名里。**
-9. **分配显式，清理显式，只有 `defer`。**
-10. **线程和协程是标准库，不是语言关键字。**
-11. **转换是普通函数，没有 `@` 内建。**
-12. **绑定显式声明，不用管道符捕获。**
-13. **可发现性靠工具链，不靠语言绑定。**
-14. **语义冻结 > 标准库/构建 > 后端优化。**
+### 0.1 规则字段定义
 
----
-
-## 2. 基础语法与变量
-
-```klang
-// hello.klang
-fn main() Result(struct {}, ProcessError) {
-    std.io.println("Hello, klang!")
-    return .{ .ok = .{} }
-}
-```
-
-```bash
-klang build
-klang run
-klang build -Dtarget=aarch64-linux
-```
-
-### 变量
-
-```klang
-const x: i32 = 42        // 常量
-var y: i32 = 0           // 可变
-var z: i32 = 10          // 必须显式写类型
-```
-
-- 值绑定（`var` / `const`）必须显式写类型 `: T`，不做类型推断、不猜测类型；省略类型由编译器报错。
-- 类型声明（`const Name = struct/error/interface/...`）不是值绑定，不使用 `: type` 标注。
-- 函数参数与返回值、结构体字段、`for` 绑定同样必须显式写类型；数字/字符串等字面量必须出现在有明确期望类型的位置，无期望类型的字面量表达式报错。
-- 语句无分号，使用换行分隔；`;` 是语法错误。
-
-### 变量作用域与重复声明
-
-禁止在内部作用域声明与任何外部作用域同名的变量：块、`if`/`else`、`while`、`for` 循环体、`switch` 捕获分支与闭包体都属于内部作用域；函数参数、`for` 元素/索引绑定、`switch` 捕获变量与闭包参数同样视为该作用域内的变量声明。同一作用域内重复声明也非法。
-
-```klang
-var x: i32 = 1
-{
-    x = 2                   // 合法：对已声明变量的重新赋值
-}
-{
-    const x: i32 = 3        // 非法：内部作用域重新声明同名变量
-    std.io.println(x)
-}
-```
-
-- `var` 变量的重新赋值（包括在内部作用域对可访问的外层变量赋值）合法。
-- 内部作用域重新声明同名变量（无论 `var` 还是 `const`，包括参数/`for` 绑定/`switch` 捕获/闭包参数与外部变量同名）报 `redeclaration of '<name>' in inner scope is not allowed`。
-- 同一作用域内重复声明同名变量报 `redefinition of '<name>'`；并列的兄弟作用域可各自声明同名变量。
-
-### 未初始化占位 `undefined`
-
-```klang
-var buf: [4096]u8 = undefined   // 仅允许：var 声明 + 显式类型注解
-var x: i32 = undefined
-x = 7
-```
-
-- `undefined` 只用于 `var name: T = undefined` 的变量未初始化占位；读取前必须完成初始化，否则报 `use of uninitialized variable '<name>'`。
-- 初始化判定采用路径敏感检查：整体赋值 `x = ...`、对字段/索引赋值（如 `buf[0] = 65`、`s.field = ...`）或对可变量取地址 `&x` 后视为已初始化；复合赋值 `+=` 等先读后写，未初始化时同属非法读取。
-- `if`/`else` 分支必须所有继续执行的路径都完成初始化，之后才视为已初始化；`switch` 各继续分支同样按合并规则处理；循环体中的赋值在循环后保留初始化状态。
-- 其他任何位置禁止使用 `undefined`：`const` 绑定、赋值右值、函数参数/返回值、结构体/数组/元组字段、嵌套在其他表达式中，均由编译器报错。
-- 抽象类型注解（`Task`、`Result(Task, ...)`、迭代器）不允许用 `undefined` 占位。
-
-无隐式类型转换、无隐式分配、无隐式控制流。
-
----
-
-## 3. 类型系统
-
-### 基本类型
-
-```klang
-i8 i16 i32 i64 i128
-u8 u16 u32 u64 u128
-f16 f32 f64 f128
-bool
-```
-
-### 空结构体 `struct {}`
-
-语言没有 `void` 特权类型。无返回值、空载荷统一用空结构体类型 `struct {}` 表达，其唯一值写作 `.{}`：
-
-```klang
-const v: struct {} = .{}
-var w: struct {} = .{}
-w = v
-```
-
-- `void` 既不是类型名也不是值标识符，使用 `void` 报未定义错误。
-- 空结构体只能作为变量值、函数返回值、`Result` 的 `ok` 载荷（如 `Result(struct {}, ProcessError)`）等空的占位类型；不能作为结构体字段、函数参数、数组/切片/指针/元组元素、`Optional` 载荷或容器元素类型。
-- 空结构体字面量 `.{}` 不允许携带字段。
-
-### 切片与数组
-
-```klang
-[]T              // 切片：指针 + 运行时长度的视图
-[N]T             // 固定长度数组：N 是 comptime 常量
-*T  *const T     // 指针
-```
-
-```klang
-const arr: [4]i32 = .{1, 2, 3, 4}
-const s: []i32 = arr[0..]
-const p: *[4]i32 = &arr
-```
-
-`[N]T` 读作“长度 N 的 T 数组”，长度在前。没有 `[T; N]` 风格。
-
-### 错误集
-
-```klang
-const ParseError = error{Empty, InvalidChar, TooLong}
-```
-
-错误集是类型层面的联合，显式声明，不靠函数体推断。
-
-### 可选值与错误结果
-
-```klang
-Optional(T)     // 标准库泛型
-Result(T, E)    // 标准库泛型
-```
-
-没有 `?T` 语法，没有 `!T` 语法。
-
----
-
-## 4. 函数
-
-```klang
-fn add(a: i32, b: i32) i32 {
-    return a + b
-}
-
-fn log(msg: []const u8) struct {} {
-    std.io.println(msg)
-    return .{}
-}
-
-fn parse(src: []const u8) Result(i32, ParseError) {
-    if (src.len == 0) return .{ .err = .Empty }
-    return .{ .ok = 42 }
-}
-```
-
-### 入口函数 `main`
-
-可执行项目的入口只允许一种签名（无参数，不可为泛型或 comptime 函数）：
-
-- `fn main() Result(struct {}, ProcessError)`：必须显式返回；返回 `.ok` 时进程退出码为 0；返回 `.err` 时运行时按下述规则输出到 stderr 并按 `code` 退出。
-- `fn main() struct {}` 及其他返回类型均由编译器报错。
-
-`ProcessError` 是标准库内建的进程边界错误结构：
-
-```klang
-const ProcessError = struct {
-    tag: error{Usage, NotFound, Io, Failed},  // 统一分类
-    code: u8,                                 // 进程退出码，1..255
-    message: []const u8,                      // stderr 消息
-}
-```
-
-- `Result(struct {}, ProcessError)` 入口必须保证每条路径显式返回：成功必须写 `return .{ .ok = .{} }`（进程退出码 0），失败必须写 `return .{ .err = .{ .tag = ..., .code = ..., .message = ... } }`；执行到函数体末尾未返回、或使用不带值的裸 `return` 均由编译器报错。
-- `.err` 时运行时在函数内 `defer` 执行完成后刷新 stdout，并向 stderr 输出 `error: <Tag>: <message>`（`message` 为空时输出 `error: <Tag>`），随后以 `code` 作为退出码结束；`code` 为 0（越界）时归一为 1。
-- 领域错误（如 `ReadError`、`ThreadError`、`http.Error`）必须在 `main` 内显式映射为 `ProcessError`，不做隐式转换。
-- 常见 `fn main() struct {}`、`fn main()` 无返回值声明、`fn main() i32` 等其他返回类型由编译器报错；
-
----
-
-## 5. 错误处理：`Result(T, E)`
-
-`Result` 由标准库 prelude（[src/std/prelude.klang](../src/std/prelude.klang)）用语言级 comptime 类型函数定义，编译器将其 `union(enum)` 布局 lowering 为内建泛型表示：
-
-```klang
-pub fn Result(comptime T: type, comptime E: type) type {
-    return union(enum) {
-        ok: T,
-        err: E,
-    }
-}
-```
-
-- `union(enum)` 是类型表达式，`type` 可作为 comptime 函数的返回类型；`Result`/`Optional` 的定义来自 prelude 源码，而不是在 `resolveType` 中按名称硬编码。
-- 编译器的内建泛型 lowering 识别 `ok`/`err` 与 `some`/`none` 两种 union 布局，并保留 `Result(T, E)`/`Optional(T)` 的类型显示与组合子语义。
-
-### 错误集显式写在签名里
-
-```klang
-const ParseError = error{Empty, InvalidChar, TooLong}
-
-fn parse(src: []const u8) Result(i32, ParseError) {
-    if (src.len == 0) return .{ .err = .Empty }
-    return .{ .ok = 42 }
-}
-```
-
-### 传播：显式 `switch` + `return`
-
-没有 `try`、没有 `?`、没有 `catch`。
-
-```klang
-fn process(src: []const u8) Result(i32, ParseError | IoError) {
-    const r: Result(i32, ParseError) = parse(src)
-    const v: i32 = switch (r) {
-        .ok => |val| val,
-        .err => |e| return .{ .err = e },
-    }
-    return .{ .ok = v + 1 }
-}
-```
-
-### 穷尽匹配
-
-```klang
-switch (parse(src)) {
-    .ok => |v| std.io.println("ok"),
-    .err => |e| switch (e) {
-        .Empty => std.io.println("empty"),
-        .InvalidChar => std.io.println("bad char"),
-        .TooLong => std.io.println("too long"),
-    },
-}
-```
-
-### 错误可带 payload
-
-```klang
-const ParseError = struct {
-    tag: error{Empty, InvalidChar},
-    pos: usize,
-}
-
-fn parse(src: []const u8) Result(i32, ParseError) { ... }
-```
-
-组合子（`Result.map`、`map_err`、`or_else`、`context`）在标准库，不在语法里。
-
----
-
-## 6. 可选值：`Optional(T)`
-
-和 `Result` 同一模式：定义在标准库 prelude 中，由语言级 `comptime` 类型函数与 `union(enum)` 表达，编译器 lowering 为内建泛型表示；无 `?T` 语法，无 `orelse` 糖。
-
-```klang
-pub fn Optional(comptime T: type) type {
-    return union(enum) {
-        some: T,    // 有 payload 变体，payload 类型 T
-        none,       // 无 payload 变体，不写类型
-    }
-}
-```
-
-```klang
-fn find(items: []const i32, target: i32) Optional(usize) {
-    for items as v: i32, i: usize {
-        if (v == target) return .{ .some = i }
-    }
-    return .{ .none }
-}
-
-const idx: Optional(usize) = find(items, 42)
-const value: usize = switch (idx) {
-    .some => |i| i,
-    .none => return,
-}
-```
-
-组合子：
-
-```klang
-const v: usize = Optional.unwrapOr(idx, 0)
-const mapped: Optional(usize) = Optional.map(idx, fn(i: usize) usize { return i * 2 })
-const has_value: bool = Optional.isSome(idx)
-const is_empty: bool = Optional.isNone(idx)
-const n: usize = Optional.mapOr(idx, 0, fn(i: usize) usize { return i + 1 })
-```
-
-`Optional(T)` 和 `Result(T, E)` 语义分离：可选是“有/无”，错误是“成功/失败”。
-
----
-
-## 7. 方法：外置 + 接收者语法糖
-
-方法不是语言实体，是普通顶层函数。
-
-```klang
-// 两种写法完全等价
-fn len(self: []const u8) usize { return self.len }
-fn (self: []const u8) len() usize { return self.len }
-
-const n: usize = "hello".len()   // 展开为 len("hello")
-```
-
-### 规则
-
-- 无 `impl` 块、无孤儿规则、无同包约束；
-- 任何模块都能给任何类型写函数；
-- `x.f()` 解析顺序：当前模块 → 导入模块 → 显式限定 `mod.f(x)`；
-- 歧义即编译错误，要求显式模块路径；
-- 接收者语法是纯糖，展开为普通函数调用，不改控制流；
-- 可发现性靠工具链：文档和 IDE 补全按接收者类型聚合。
-
----
-
-## 8. 接口：`interface` + 显式构造
-
-### 8.1 声明
-
-```klang
-interface Reader {
-    fn read(self: *Self, buf: []u8) Result(usize, ReadError)
-    fn close(self: *Self) struct {}
-}
-```
-
-`Self` 是占位类型，表示“实现者自己”。interface 不携带数据、不参与继承、不要求 `implements` 声明。
-
-### 8.2 满足关系显式构造
-
-```klang
-const r: Reader = Reader.from(File, &file)
-```
-
-`Reader.from(T, value)` 是标准库构造器。编译器在**构造点**检查：
-
-- `T` 是否有 `read(self: *T, buf: []u8) Result(usize, ReadError)`；
-- `T` 是否有 `close(self: *T) struct {}`；
-- 接收者、参数、返回类型是否匹配。
-
-检查通过 → 生成 vtable，返回 `Reader` 值。失败 → 编译错误，指向 `Reader.from` 这一行。
-
-```text
-error: type 'NotAReader' does not satisfy interface 'Reader'
-  missing method: read(self: *NotAReader, buf: []u8) Result(usize, ReadError)
-  missing method: close(self: *NotAReader) struct {}
-note: interface construction at main.klang:5
-```
-
-### 8.3 动态分发
-
-```klang
-fn readAll(r: Reader, allocator: std.mem.Allocator) Result([]u8, ReadError) {
-    var list: std.ArrayList(u8) = std.ArrayList(u8).init(allocator)
-    defer list.deinit()
-
-    var buf: [4096]u8 = undefined
-    while (true) {
-        const n: usize = switch (r.read(buf[0..])) {
-            .ok => |v| v,
-            .err => |e| return .{ .err = e },
-        }
-        if (n == 0) break
-        const appended: Result(struct {}, AllocError) = list.appendSlice(buf[0..n])
-        switch (appended) {
-            .ok => {},
-            .err => return .{ .err = .IoFailed },
-        }
-    }
-    const owned: Result([]u8, AllocError) = list.toOwnedSlice()
-    return switch (owned) {
-        .ok => |slice| .{ .ok = slice },
-        .err => .{ .err = .IoFailed },
-    }
-}
-```
-
-```klang
-fn main() Result(struct {}, ProcessError) {
-    var file: File = File{ .fd = 3, .closed = false }
-    const r1: Reader = Reader.from(File, &file)
-    const data1: Result([]u8, ReadError) = readAll(r1, allocator)
-
-    var mem: MemoryReader = MemoryReader{ .data = "hello", .pos = 0 }
-    const r2: Reader = Reader.from(MemoryReader, &mem)
-    const data2: Result([]u8, ReadError) = readAll(r2, allocator)
-
-    return .{ .ok = .{} }
-}
-```
-
-`readAll` 只依赖 `Reader` 抽象；`File` 和 `MemoryReader` 没有继承、没有 `implements`；两个构造点显式写出满足关系；`r.read(...)` 走 vtable。
-
-### 8.4 静态分发
-
-```klang
-fn readAllStatic(comptime R: type where R: Reader, r: *R, allocator: std.mem.Allocator) Result([]u8, ReadError) {
-    var list: std.ArrayList(u8) = std.ArrayList(u8).init(allocator)
-    defer list.deinit()
-
-    var buf: [4096]u8 = undefined
-    while (true) {
-        const n: usize = switch (r.read(buf[0..])) {
-            .ok => |v| v,
-            .err => |e| return .{ .err = e },
-        }
-        if (n == 0) break
-        const appended: Result(struct {}, AllocError) = list.appendSlice(buf[0..n])
-        switch (appended) {
-            .ok => {},
-            .err => return .{ .err = .IoFailed },
-        }
-    }
-    const owned: Result([]u8, AllocError) = list.toOwnedSlice()
-    return switch (owned) {
-        .ok => |slice| .{ .ok = slice },
-        .err => .{ .err = .IoFailed },
-    }
-}
-```
-
-```klang
-var file: File = File{ .fd = 3, .closed = false }
-const data1: Result([]u8, ReadError) = readAllStatic(File, &file, allocator)        // 编译期展开，直接调 File.read
-var mem: MemoryReader = MemoryReader{ .data = "hello", .pos = 0 }
-const data2: Result([]u8, ReadError) = readAllStatic(MemoryReader, &mem, allocator) // 编译期展开
-```
-
-### 8.5 规则
-
-- vtable 不暴露为语法，由 interface 声明统一生成；
-- 布局跨模块 ABI 稳定；
-- 动态接口值必须通过 `Interface.from(T, value)` 显式构造，不能隐式转换为接口值；构造点检查 `T` 的方法集，错误在构造点暴露；
-- 静态 `where T: Interface` 约束按方法集结构化匹配，不要求 `implements` 声明；匹配失败在泛型实例化点报错；
-- 动态分发用接口值（vtable），静态分发用 `where` 约束的单态化调用；
-- 编译器检查方法集，工具链聚合“类型实现了哪些 interface”。
-
-### 8.6 为什么显式构造
-
-| | Go 隐式接口 | klang 显式构造 |
+| 字段 | 含义 | 可接受值/要求 |
 |---|---|---|
-| 动态接口值 | 编译器结构化匹配，代码不写 | 必须写 `Reader.from(T, value)` 显式构造 |
-| 满足点 | 不可见，改签名可能悄悄破坏 | 动态构造点显式，改签名在构造点报错 |
-| 工具链聚合 | 难 | 扫描 `Interface.from(T, ...)` 即可 |
-| 多版本接口 | 无版本概念 | 构造点可追踪来源版本 |
-| 误用风险 | 同名方法可能意外满足 | 必须显式构造，不会意外满足 |
+| 级别 | 条目约束类型 | `必须`、`禁止`、`未定义`、`诊断` |
+| 语法 | 产生式或语法形式 | EBNF 片段；无语法形态写 `无` |
+| 静态语义 | 编译期检查、类型规则、约束 | 必须可判定；写清检查时机与条件 |
+| 动态语义 | 运行期行为、求值顺序、结果 | 必须可观测；无运行期行为写 `无` |
+| ABI/降级 | 布局、调用约定、LLVM 降级要求 | 写数值/顺序/符号规则；无关写 `无` |
+| 诊断 | 编译期或运行期错误消息模式 | 写消息原文或模式与触发条件 |
+| 验收 | 自动化用例名或断言命令与期望 | 至少一条正向或负向断言 |
+| 实现 | 应当承载该规则的源码位置 | 文件或模块路径 |
+| 状态 | 规范与实现对齐状态 | `冻结`、`实现中`、`非目标` |
 
----
+**状态定义**：
 
-## 9. 组合：comptime + 显式约束
+- `冻结`：语义已定稿，当前实现可通过验收断言；后续变更需要单独修订规范。
+- `实现中`：语义已定稿，但当前实现与规范存在已知差异，必须按本规则补齐实现与测试。
+- `非目标`：本版本明确不做，编译器不得以其他方式隐式支持。
 
-```klang
-interface Ordered {
-    fn gt(self: Self, other: Self) bool
-}
+### 0.2 裁决记录（2026-12-23 规范重写）
 
-fn max(comptime T: type where T: Ordered, a: T, b: T) T {
-    return if (a.gt(b)) a else b
-}
-```
-
-### 规则
-
-- 约束写在签名里，不藏在函数体；
-- 静态结构化契约：`where T: Interface` 不要求 `implements`，按方法集（方法名、接收者形式、参数与返回类型，含 `Self`/关联类型一致性）匹配即满足；与 §8 的动态接口值不同，`where` 不要求 `Interface.from`，直接单态化静态分发；
-- 编译器在泛型实例化点检查，工具链聚合；
-- 没有宏、没有字符串拼接代码生成；
-- comptime 是部分求值，不是宏系统。
-
----
-
-## 10. 内存模型：显式 Allocator + `defer`
-
-```klang
-fn buildList(allocator: std.mem.Allocator) Result(List, AllocError) {
-    const r: Result(List, AllocError) = List.init(allocator)
-    const list: List = switch (r) {
-        .ok => |l| l,
-        .err => |e| return .{ .err = e },
-    }
-    defer list.deinit()
-
-    const buf: Result([]u8, AllocError) = allocator.alloc(u8, 1024)
-    const b: []u8 = switch (buf) {
-        .ok => |v| v,
-        .err => |e| {
-            list.deinit()
-            return .{ .err = e }
-        },
-    }
-    defer allocator.free(b)
-
-    return .{ .ok = list }
-}
-```
-
-### 规则
-
-- 所有分配显式传 allocator；
-- 只有 `defer`：函数返回时执行，无论成功失败；
-- 错误路径清理显式写在 `err` 分支，不用 `errdefer`；
-- 无隐式分配、无全局 allocator 状态；
-- `defer` 是作用域清理，不是 RAII；
-- 测试/嵌入式/内核可替换分配策略。
-
----
-
-## 11. 控制流
-
-### if / while
-
-```klang
-if (cond) { ... } else { ... }
-
-var i: usize = 0
-while (i < n) {
-    // 循环体
-    i += 1        // 递增显式写在循环体，无 `while (cond) : (inc)` 糖
-}
-```
-
-### for：显式绑定，无管道符
-
-```klang
-// 单绑定
-for items as item: i32 {
-    ...
-}
-
-// 元素 + 索引
-for items as item: i32, idx: usize {
-    ...
-}
-
-// range
-for 0..n as i: usize {
-    ...
-}
-
-// 并行迭代用标准库组合
-const zipped: std.iter.iterator = std.iter.zip(a, b)
-for zipped as pair: (i32, []const u8) {
-    const x: i32 = pair.0
-    const s: []const u8 = pair.1
-    ...
-}
-```
-
-### for 规则
-
-- `as` 引入绑定，读作“把 items 迭代为 item: i32”；
-- 变量名和类型都写出来，和 `const x: T` 一致；
-- 没有管道符 `|item|`；
-- 索引可选：需要时写 `idx: usize`，不需要时不写；
-- 绑定类型必须显式写出，不允许用 `_` 推断；
-- 禁止 C 风格三表达式 `for (init; cond; inc)`；
-- 迭代源：数组/切片/字符串/范围由编译器直接支持；自定义类型采用结构化迭代协议，不要求声明 `Iterable`/`Iterator` 接口。
-
-### 迭代器协议
-
-```klang
-fn (self: *Counter) iterate() CounterIter { ... }
-fn (self: *CounterIter) next() Optional(i32) { ... }
-
-for counter as item: i32 {
-    ...
-}
-```
-
-- 自定义迭代源必须有 `iterate()` 方法，返回迭代器值；迭代器必须有 `next()` 方法，返回 `Optional(T)`；
-- `for` 展开为显式 `iterate()` 与 `next()` 调用；编译器由 `next()` 的返回类型 `Optional(T)` 推导元素类型，并检查与绑定类型 `T` 匹配；
-- 接收者支持值、可变指针、只读指针等常规方法接收者形式；
-- 索引绑定由编译器在循环中独立计数，不要求迭代器提供索引方法；
-- 没有隐式 `.iter()`、没有隐式数组索引；
-- `zip`/`enumerate`/`filter`/`map`/`take`/`skip` 是标准库组合子，返回抽象类型 `std.iter.iterator`，不是语法；`for` 可直接迭代这些组合子结果。
-
-### switch
-
-```klang
-switch (value) {
-    0 => ...,
-    1...10 => ...,
-    else => ...,
-}
-
-const desc: []const u8 = switch (code) {
-    200 => "ok",
-    404 => "not found",
-    else => "unknown",
-}
-```
-
-无异常、无隐式跳转。
-
----
-
-## 12. 类型转换
-
-没有 `@intCast`、`@truncate` 这类编译器特殊形式。全部标准库函数。
-
-```klang
-const a: i64 = i64.from(x)        // 检查溢出，返回 Result(i64, CastError)
-const b: u32 = u32.truncate(z)    // 明确有损，高位丢弃
-const c: u32 = u32.bitCast(f)     // 位模式重解释，同尺寸
-const d: u8 = u8.wrap(y)          // 模运算截断，不检查
-```
-
-| 函数 | 语义 | 溢出/精度行为 |
+| 冲突项 | 裁决 | 说明 |
 |---|---|---|
-| `T.from(x)` | 从另一个类型构造 `T` | 检查，不可表示则返回 `Result(T, CastError)` |
-| `T.truncate(x)` | 截断到 `T` 的位宽 | 明确有损，高位丢弃，返回 `T` |
-| `T.bitCast(x)` | 位模式重解释 | 要求同尺寸，无检查，返回 `T` |
-| `T.wrap(x)` | 模运算截断 | 不检查，按位宽取模，返回 `T` |
+| 迭代器协议 | 采用结构化 `iterate()` / `next()` 协议；删除 `Iterable` / `Iterator` 接口要求 | 与“接口显式构造、where 结构化匹配”一致 |
+| `for` 绑定类型 | 必须显式写出类型；`_` 推断禁止 | 与里程碑 113 一致 |
+| 隐式转换 | 仅允许 §2.8 白名单；其余禁止 | 取代“无隐式类型转换”的绝对措辞 |
+| `T.from` 示例 | 返回 `Result(T, CastError)` | 修正原规范示例类型错误 |
+| `build.klang` | 采用 `std.Build` 普通 klang 代码模型，废弃 stdout 指令协议 | 当前指令协议实现标记为实现中，后续替换 |
+| 任务与调度 | `std.task` 为 `std.runtime` 统一调度器上的栈式协程；`Task(T)` 为泛型句柄 | 当前线程池实现标记为实现中，后续替换 |
+| 多版本与依赖 | `klang.mod` 支持精确版本与语义化版本范围、`git/ref`；锁文件与签名校验为规范行为 | 补齐原规范缺失语法 |
+| 后端降级 | §21 改为具体 ABI 与目标矩阵；`thread_local` 定义为顶层存储限定符 | 消除“需要确定”等非规范措辞 |
+| 字符串与字面量 | 字符串字面量类型为 `[]const u8`；无期望类型整数字面量默认 `i64`，浮点默认 `f64` | 与已冻结实现约定一致 |
+| 位运算与移位 | v1.1 不提供位运算与移位运算符 | 列为非目标，见 R-EXPR-002 |
 
-方向由目标类型表达：`T.from(x)` 读作“T 从 x 构造”。
+### 0.3 术语
 
----
-
-## 13. 多线程：`std.thread`
-
-线程是库 API，不是语言关键字。
-
-```klang
-fn worker(allocator: std.mem.Allocator, id: usize) Result(struct {}, WorkerError) {
-    std.io.println("worker started")
-    return .{ .ok = .{} }
-}
-
-fn main() Result(struct {}, ProcessError) {
-    const t: Result(Thread, ThreadError) = std.thread.spawn(worker, .{allocator, 1})
-    const handle: Thread = switch (t) {
-        .ok => |h| h,
-        .err => |e| return .{ .err = .{ .tag = .Failed, .code = 1, .message = "thread start failed" } },
-    }
-    const r: Result(struct {}, ThreadError) = handle.join()
-    return switch (r) {
-        .ok => .{ .ok = .{} },
-        .err => |e| .{ .err = .{ .tag = .Failed, .code = 1, .message = "thread join failed" } },
-    }
-}
-```
-
-- `std.thread.spawn(fn, args)` 返回 `Result(Thread, ThreadError)`；
-- `Thread.join()` 返回 `Result(struct {}, ThreadError)`；
-- 共享数据用显式同步原语：`std.sync.Mutex`、`std.sync.Atomic`、`std.sync.Channel`；
-- 没有 `go` 关键字、没有 `spawn` 语法糖。
+- **值绑定**：`var name: T = expr` 与 `const name: T = expr`，必须显式写类型。
+- **类型声明**：顶层 `const Name = struct/error/interface/...`，不是值绑定。
+- **模块**：项目根目录全部非测试 `.klang` 文件组成的编译单元。
+- **子包**：项目根目录下除 `test/`、构建产物目录外的子目录。
+- **接口值**：`Interface.from(T, value)` 产生的 `{ptr data, ptr vtable}` 运行时值。
 
 ---
 
-## 14. 协程：`std.task` 与 `std.async`
-
-没有 `go`、没有 `async`、没有 `await` 关键字。协程是标准库类型和函数。
-
-### 14.1 栈式协程（Go 风格）
-
-```klang
-fn worker(id: usize) Result(struct {}, TaskError) {
-    std.io.println("task running")
-    return .{ .ok = .{} }
-}
-
-fn main() Result(struct {}, ProcessError) {
-    const t: Result(Task, TaskError) = std.task.spawn(worker, .{1})
-    const handle: Task = switch (t) {
-        .ok => |h| h,
-        .err => |e| return .{ .err = .{ .tag = .Failed, .code = 1, .message = "task start failed" } },
-    }
-    const r: Result(struct {}, TaskError) = handle.join()
-    return switch (r) {
-        .ok => .{ .ok = .{} },
-        .err => |e| .{ .err = .{ .tag = .Failed, .code = 1, .message = "task join failed" } },
-    }
-}
-```
-
-- `std.task.spawn(fn, args)` 返回 `Result(Task, TaskError)`；
-- `Task.join()` 等待结果；
-- 函数就是普通函数，runtime 管理栈和调度；
-- 没有 `go f()` 语法。
-
-### 14.2 Future/Promise 风格
-
-```klang
-fn compute(x: i32) Result(i32, ComputeError) {
-    return .{ .ok = x * 2 }
-}
-
-fn main() Result(struct {}, ProcessError) {
-    const fut: std.async.Future(i32) = std.async.start(compute, .{21})
-
-    const doubled: std.async.Future(i32) = std.async.map(fut, fn(v: i32) i32 { return v + 1 })
-    const result: Result(i32, AsyncError) = std.async.run(doubled)
-
-    const v: i32 = switch (result) {
-        .ok => |val| val,
-        .err => |e| return .{ .err = .{ .tag = .Failed, .code = 1, .message = "async failed" } },
-    }
-    std.io.println("done")
-    return .{ .ok = .{} }
-}
-```
-
-- `std.async.Future(T)` 是标准库泛型类型；
-- `std.async.start(fn, args)` 启动计算，返回 Future；
-- `std.async.map`、`andThen`、`join`、`race` 是库组合子；
-- `std.async.run(fut)` 阻塞当前任务直到完成；
-- 没有 `async fn`、没有 `await` 语法变换。
-
-### 14.3 两种风格的关系
-
-- 栈式协程：runtime 切换栈，适合阻塞式代码；
-- Future 组合子：显式组合，适合事件驱动、非阻塞；
-- 两者共享 `std.runtime` 调度器，可混用；
-- 全部是库 API，语言层面没有协程关键字。
-
----
-
-## 15. 项目结构与模块系统
-
-```text
-myapp/
-├── klang.mod
-├── klang.lock
-├── main.klang      // 可执行入口
-├── util.klang      // 同模块文件，pub 声明自动可见
-└── net/            // 子包
-    ├── http.klang
-    └── tcp.klang
-```
-
-### 规则
-
-- **项目根 = 模块根**，没有 `src/` 强制目录；
-- `main.klang` 存在 → 构建可执行文件，产物名默认取模块路径最后一段；
-- `lib.klang` 存在 → 构建库，可和 `main.klang` 共存；
-- 测试文件：`*_test.klang` 或 `test/` 目录，`klang test` 自动发现；
-- 同一模块内，`pub` 声明**自动可见**，不需要 `import`；
-- 非 `pub` 声明仅在**定义文件内**可见；
-- 子目录是**独立子包**，有自己的可见性边界；
-- 子包用完整模块路径 + 相对路径 import；
-- 子包不需要自己的 `klang.mod`，继承根模块路径；
-- 跨模块才需要 `import`；
-- 禁止模块间和子包间循环引用。
-
-### 同模块示例
-
-```klang
-// util.klang
-pub fn helper(x: i32) i32 {
-    return x * 2
-}
-
-fn privateHelper(x: i32) i32 {   // 仅 util.klang 内可见
-    return x + 1
-}
-```
-
-```klang
-// main.klang
-fn main() Result(struct {}, ProcessError) {
-    const v: i32 = helper(21)        // 直接用，不需要 import
-    std.io.println("done")
-    return .{ .ok = .{} }
-}
-```
-
-### 子包 import
-
-```klang
-// main.klang
-import "github.com/user1/myapp/net"
-
-fn main() Result(struct {}, ProcessError) {
-    const c: net.http.Client = net.http.Client.init()
-    ...
-    return .{ .ok = .{} }
-}
-```
-
----
-
-## 16. `klang.mod` / `klang.lock` / `klang_path`
-
-### 16.1 `klang.mod`
-
-```klang
-// klang.mod
-module github.com/user1/myapp
-version v1.0.0
-
-require (
-    github.com/user1/http v1.2.3              // 默认版本，无需别名
-    github.com/user1/http v2.0.0 as http2     // 后续版本，必须别名
-    github.com/user2/json v0.9.1
-    github.com/user2/json v1.1.0 as json2
-)
-
-alias (
-    http2 = github.com/user1/http v2.0.0
-    json2 = github.com/user2/json v1.1.0
-)
-```
-
-规则：
-
-- `module` 是模块路径，全局唯一，必须与仓库地址一致；
-- `version` 是本模块版本；
-- `require` 列出直接依赖及版本；
-- 同一模块第一次出现：默认版本，import 用完整模块路径；
-- 同一模块第二次及以后：必须写 `as <alias>`，否则编译错误；
-- `alias` 显式声明别名到「模块路径 + 版本」的映射；
-- 别名在项目内唯一，不得与模块路径最后一段冲突；
-- 别名只对当前项目有效，不传播给依赖方。
-
-### 16.2 `klang.lock`
-
-由工具链自动生成，不手写。
-
-```klang
-// klang.lock
-version 1
-
-module github.com/user1/myapp v1.0.0
-
-require (
-    github.com/user1/http v1.2.3 h1:abc123...
-    github.com/user1/http v2.0.0 h1:def456...
-    github.com/user2/json v0.9.1 h1:789ghi...
-    github.com/user2/json v1.1.0 h1:012jkl...
-)
-```
-
-- 记录模块路径 + 版本 + 内容 hash；
-- 构建时校验 hash，不匹配即失败；
-- lock 文件提交到版本库，保证可复现构建。
-
-### 16.3 `klang_path` 与模块缓存
-
-`klang_path` 是环境变量，默认 `~/.klang`。
-
-```text
-$KLANG_PATH/
-└── pkg/
-    └── mod/
-        └── github.com/
-            └── user1/
-                └── http/
-                    ├── v1.2.3/
-                    │   ├── klang.mod
-                    │   └── src/
-                    └── v2.0.0/
-                        ├── klang.mod
-                        └── src/
-```
-
-- 每个版本独立目录，版本之间互不覆盖；
-- 同一模块多个版本可共存；
-- 内容 hash 校验通过后才写入缓存；
-- `klang_path` 可指向共享缓存（CI、团队镜像）。
-
----
-
-## 17. import 规则
-
-### 17.1 语法
-
-```klang
-// 默认版本：用完整模块路径
-import "github.com/user1/http"
-import "github.com/user1/http/client"
-import "github.com/user2/json"
-
-// 后续版本：用别名
-import "http2"
-import "http2/client"
-import "json2"
-
-// 分组
-import (
-    "github.com/user1/http"
-    "github.com/user2/json"
-    "http2"
-)
-```
-
-- import 路径必须写成双引号字符串字面量，上面所有完整路径与别名统一使用引号；
-- 无引号路径是语法错误（`expected import path string literal`）；
-- 路径不得为空字符串（`import path must not be empty`），不得包含转义序列（`import path must not contain escape sequences`），否则是语法错误。
-
-### 17.2 禁止
-
-```klang
-import "github.com/user1/http/v1/client"   // 错误：路径不能带版本
-import "github.com/user1/http@v2/client"   // 错误：不用 @ 语法
-import github.com/user1/http               // 错误：路径必须加双引号
-```
-
-### 17.3 解析规则
-
-1. `import` 路径先查当前项目 `alias`；
-2. 命中别名 → 解析为 `模块路径 + 版本`，去 `klang_path` 对应版本目录查找；
-3. 不命中别名 → 视为完整模块路径，取该模块的默认版本；
-4. 如果模块在 `require` 里只有别名版本、没有默认版本，则用完整路径 import 是错误，必须用别名；
-5. 缓存缺失则触发 `klang get`，校验 `klang.lock` 的 hash。
-
-### 17.4 多版本共存语义
-
-- 不同版本的类型不互通：`http2.Client` 和 `http.Client` 是不同类型；
-- 跨版本传递值必须显式转换（如果提供了转换函数）；
-- 接口跨版本：`http2` 的 interface 不能直接接受 `http` 的值，除非显式适配；
-- 编译期按版本隔离：`http v1` 和 `http v2` 的符号在类型系统里带版本身份。
-
-```klang
-import "github.com/user1/http"
-import "http2"
-
-fn main() Result(struct {}, ProcessError) {
-    const c1: http.Client = http.Client.init()       // v1
-    const c2: http2.Client = http2.Client.init()      // v2
-    // c1 和 c2 不能互相赋值，类型不同
-    ...
-    return .{ .ok = .{} }
-}
-```
-
-### 17.5 禁止循环引用
-
-- 模块间：A 依赖 B，B 不能直接或间接依赖 A；
-- 子包间：同样检测；
-- 同模块内文件不需要 import，`pub` 声明自动可见，无此问题；
-- 编译期检测，报错时给出循环路径。
-
-```text
-error: circular module dependency
-  A -> B -> A
-```
-
----
-
-## 18. 构建系统
-
-### 默认：按约定构建，不需要 `build.klang`
-
-```bash
-klang build          # 有 main.klang → 可执行文件；有 lib.klang → 库
-klang run            # 构建并运行
-klang test           # 发现 *_test.klang 和 test/
-klang build -Dtarget=aarch64-linux
-klang build -Doptimize=ReleaseFast
-```
-
-- `klang.mod` 是唯一必需的模块声明文件；
-- `klang.lock` 由工具链生成；
-- 目标、优化、调试信息用命令行参数；
-- 简单项目不写构建脚本。
-
-### 可选：`build.klang`（复杂场景）
-
-只在多目标、C 互操作、代码生成、资源打包、自定义链接等场景使用。
-
-```klang
-// build.klang（可选）
-pub fn build(b: *std.Build) struct {} {
-    const target: std.Build.Target = b.standardTargetOptions(.{})
-
-    const exe: std.Build.Artifact = b.addExecutable(.{
-        .name = "myapp",
-        .root_source_file = "main.klang",
-        .target = target,
-    })
-
-    b.installArtifact(exe)
-}
-```
-
-- 不是默认文件，没有它也能构建；
-- 存在时 `klang build` 优先执行 `build.klang` 的 `build` 函数；
-- 是普通 klang 代码，不引入新 DSL。
-
-### 构建流程
-
-```text
-klang build
-  │
-  ├─ 读 klang.mod：模块路径、版本、require、alias
-  ├─ 读 klang.lock：精确版本 + hash
-  ├─ 解析 import：
-  │    ├─ alias 匹配 → 模块路径 + 版本
-  │    ├─ 完整路径 → 默认版本，去 klang_path 查
-  │    └─ 缺失 → 触发 klang get，校验 hash
-  ├─ 检测循环引用
-  ├─ 按依赖拓扑排序编译
-  └─ 输出产物
-```
-
----
-
-## 19. 工具链命令
-
-```bash
-klang build          # 构建当前项目
-klang run            # 构建并运行
-klang test           # 运行测试
-klang fmt            # 格式化代码
-klang vet            # 静态检查
-klang get <module>@<version>              # 拉取指定版本
-klang get <module>@<version> as <alias>   # 拉取并指定别名
-klang mod tidy       # 清理未使用依赖，补齐缺失依赖
-klang mod download   # 预下载所有依赖
-klang doc <pkg>      # 查看文档
-klang version        # 版本信息
-klang list           # 列出依赖树，显示别名映射
-```
-
-### 与 Go 命令对应
-
-| klang | go | 说明 |
+## 1. 词法与语法
+
+### R-LEX-001 源文本与标识符
+
+- **级别**：必须
+- **语法**：
+  ```ebnf
+  source      = { token } ;
+  identifier  = ( letter | "_" ) { letter | digit | "_" } ;
+  keyword     = "fn" | "const" | "var" | "return" | "if" | "else" | "while"
+              | "defer" | "true" | "false" | "struct" | "error" | "switch"
+              | "for" | "as" | "break" | "continue" | "interface"
+              | "comptime" | "where" | "pub" | "import" | "extern" | "thread_local" ;
+  ```
+- **静态语义**：源文件编码为 UTF-8；标识符仅允许 ASCII 字母、数字、下划线且不得以数字开头；保留字不得作为标识符；`usize`、`isize`、`bool`、`i8`、`u8` 等基础类型名与 `str` 不是保留字，而是预声明名称。
+- **动态语义**：无
+- **ABI/降级**：无
+- **诊断**：
+  - `unexpected character '<c>'`：出现词法字符集外字符。
+  - `unexpected token`：保留字出现在需要标识符的位置。
+- **验收**：
+  - 正向：`e2e: lex keywords and identifiers`（待新增）。
+  - 负向：`lex rejects invalid character`（待新增）。
+- **实现**：`src/lexer.zig`
+- **状态**：冻结
+
+### R-LEX-002 注释
+
+- **级别**：必须
+- **语法**：
+  ```ebnf
+  line_comment = "//" { any_character_except_newline } ;
+  ```
+- **静态语义**：仅支持行注释 `//` 到行尾；注释不产生 token；不存在块注释 `/* ... */`。
+- **动态语义**：无
+- **ABI/降级**：无
+- **诊断**：
+  - `unexpected character '/'`：出现 `/` 后既不是 `/` 也不是合法除号表达式。
+- **验收**：
+  - 正向：`e2e: comments are ignored by parser`（待新增）。
+  - 负向：`lex rejects block comment`（待新增）。
+- **实现**：`src/lexer.zig`
+- **状态**：冻结
+
+### R-LEX-003 字面量
+
+- **级别**：必须
+- **语法**：
+  ```ebnf
+  int_literal    = decimal | "0x" hex_digit { hex_digit | "_" }
+                 | "0b" bin_digit { bin_digit | "_" } ;
+  decimal        = digit { digit | "_" } ;
+  float_literal  = digit { digit | "_" } "." digit { digit | "_" }
+                 [ ( "e" | "E" ) [ "+" | "-" ] digit { digit } ] ;
+  string_literal = '"' { char | escape } '"' ;
+  escape         = "\\" ( "n" | "t" | "r" | "\"" | "\\" | "0" ) ;
+  bool_literal   = "true" | "false" ;
+  ```
+- **静态语义**：整数字面量十进制、`0x` 十六进制、`0b` 二进制，可含下划线但下划线不能出现在前缀后首位；浮点字面量必须包含小数点；字符串字面量解码后类型为 `[]const u8`；支持的转义仅 `\n`、`\t`、`\r`、`\"`、`\\`、`\0`。
+- **动态语义**：字面量在运行时求值为对应常量值；字符串为只读字节切片。
+- **ABI/降级**：整数字面量按期望类型直接生成对应 LLVM 整数常量；字符串字面量生成私有全局字节数组与 `{ptr, i64}` 切片值。
+- **诊断**：
+  - `invalid escape sequence in string literal`：字符串包含未列出的转义。
+  - `integer literal <n> is out of range for type '<T>'`：整数字面量超出期望类型范围。
+- **验收**：
+  - 正向：`e2e: run integer and float literals`（待新增）。
+  - 负向：`lex string escape diagnostics`（既有单元测试）。
+- **实现**：`src/lexer.zig`
+- **状态**：冻结
+
+### R-SYN-001 翻译单元与顶层声明
+
+- **级别**：必须
+- **语法**：
+  ```ebnf
+  file        = { import_decl | top_decl } ;
+  import_decl = "import" ( string_literal | "(" { string_literal } ")" ) ;
+  top_decl    = [ "pub" ] ( fn_decl | "const" IDENT "=" type_decl
+                          | "extern" fn_decl | "comptime" fn_decl ) ;
+  type_decl   = "struct" [ "(" param_list ")" ] "{" { field_decl } "}"
+              | "error" "{" { IDENT } "}"
+              | "interface" IDENT [ "(" param_list ")" ] "{" { iface_item } "}" ;
+  field_decl  = [ "pub" ] IDENT ":" type_expr ","? ;
+  iface_item  = fn_signature | "type" IDENT ;
+  ```
+- **静态语义**：顶层声明在同一模块共享命名空间，重名报错；`import` 只能出现在顶层；`pub` 修饰声明对模块内其他文件与子包可见；非 `pub` 仅定义文件可见。
+- **动态语义**：无
+- **ABI/降级**：顶层函数生成模块级 LLVM 函数；`pub` 不改变内部 klang ABI，`extern` 不生成隐藏 env 参数。
+- **诊断**：
+  - `duplicate top-level declaration '<name>'`：同模块顶层重名。
+  - `expected function name`：顶层声明缺少名称。
+- **验收**：
+  - 正向：`e2e: run multi-file module`（待新增）。
+  - 负向：`parse rejects duplicate top-level declaration`（待新增）。
+- **实现**：`src/parser.zig`、`src/sema.zig`
+- **状态**：冻结
+
+### R-SYN-002 语句与换行分隔
+
+- **级别**：禁止
+- **语法**：
+  ```ebnf
+  block       = "{" { newline } { stmt { newline } } "}" ;
+  stmt        = decl_stmt | assign_stmt | expr_stmt | if_stmt | while_stmt
+              | for_stmt | switch_stmt | return_stmt | break_stmt | continue_stmt
+              | defer_stmt | block ;
+  decl_stmt   = ( "const" | "var" ) ( IDENT | tuple_pattern ) [ ":" type_expr ] "=" expr ;
+  ```
+- **静态语义**：语句之间以换行分隔；`;` 在任何位置都是语法错误；表达式内二元或后缀运算符必须与左侧操作数位于同一行（括号、方括号、复合字面量内部除外）；`return` 可带表达式或裸 `return`，裸 `return` 仅在返回类型为 `struct {}` 的函数中合法。
+- **动态语义**：语句按书写顺序执行；块内 `defer` 在块退出时执行。
+- **ABI/降级**：无
+- **诊断**：
+  - `semicolons are not allowed in klang`：出现 `;`。
+  - `missing return value in function returning '<T>'`：非空返回值函数使用裸 `return`。
+- **验收**：
+  - 正向：`e2e: multiline statements parse without semicolons`（待新增）。
+  - 负向：`e2e: reject semicolons`（既有断言 `semicolons are not allowed in klang`）。
+- **实现**：`src/parser.zig`
+- **状态**：冻结
+
+### R-SYN-003 类型语法
+
+- **级别**：必须
+- **语法**：
+  ```ebnf
+  type_expr     = "struct" "{" "}" | "bool" | INT_STR | FLOAT_STR | "usize" | "isize"
+                | "[" INT "]" type_expr | "[" "]" [ "const" ] type_expr
+                | "*" [ "const" ] type_expr
+                | "(" type_expr { "," type_expr } ")"
+                | "fn" "(" [ type_expr { "," type_expr } ] ")" [ type_expr ]
+                | "error" "{" { IDENT } "}"
+                | IDENT [ "(" type_args ")" ] { "." IDENT }
+                | "Self" [ "." IDENT ] ;
+  int_str       = "i8" | "i16" | "i32" | "i64" | "i128"
+                | "u8" | "u16" | "u32" | "u64" | "u128" ;
+  float_str     = "f16" | "f32" | "f64" | "f128" ;
+  ```
+- **静态语义**：类型表达式在声明处与使用处按上下文解析；`[N]T` 的 `N` 必须为可编译期求值的非负整数；`[]T` 为可变切片、`[]const T` 为只读切片；类型实参与泛型参数个数、种类必须匹配。
+- **动态语义**：无
+- **ABI/降级**：类型布局见 §14（R-ABI-*）。
+- **诊断**：
+  - `expected type expression`：缺少类型表达式。
+  - `unknown type '<name>'`：无法解析类型名。
+  - `expected comptime integer array length`：数组长度不可编译期求值或为负。
+- **验收**：
+  - 正向：`e2e: parse and print all type forms`（待新增）。
+  - 负向：`sema rejects non-comptime array length`（既有断言 `array length must be comptime`）。
+- **实现**：`src/parser.zig`、`src/sema.zig`
+- **状态**：冻结
+
+### R-EXPR-002 表达式与运算符
+
+- **级别**：必须
+- **语法**：
+  ```ebnf
+  expr        = logic_or ;
+  logic_or    = logic_and { "||" logic_and } ;
+  logic_and   = equality { "&&" equality } ;
+  equality    = comparison { ( "==" | "!=" ) comparison } ;
+  comparison  = additive { ( "<" | "<=" | ">" | ">=" ) additive } ;
+  additive    = multiplicative { ( "+" | "-" ) multiplicative } ;
+  multiplicative = unary { ( "*" | "/" | "%" ) unary } ;
+  unary       = ( "-" | "!" ) unary | "&" unary | "*" unary | postfix ;
+  postfix     = primary { "(" args ")" | "." IDENT | "[" expr "]" | "[" expr? ".." expr? "]" } ;
+  primary     = INT | FLOAT | STRING | "true" | "false" | IDENT
+              | "(" expr ")" | "(" expr { "," expr } ")" | ".{" list? "}"
+              | IDENT "{" list? "}" | "switch" "(" expr ")" "{" prongs "}" ;
+  ```
+- **静态语义**：运算符优先级与结合性按上面文法从左到右；`&&`、`||` 短路求值且两侧必须为 `bool`；比较运算符返回 `bool`；算术运算符两侧必须为同一数值类型（或字面量可被期望类型吸收），结果类型为操作数类型；不存在位运算与移位运算符；“&” 仅作取地址或错误集并集/接口联合语法，“|” 仅作错误集并集/接口/switch 捕获语法；浮点与整数之间不做隐式算术转换。
+- **动态语义**：整数除法向零截断，整数取余符号与被除数一致；整数除零与有符号最小整数除以 `-1` 行为未定义；无符号整数加减乘按模 `2^N` 回绕，有符号整数溢出行为未定义；浮点运算遵循 IEEE 754（`f16`/`f32`/`f64`/`f128` 对应二进制 16/32/64/128 位）。
+- **ABI/降级**：整数/浮点运算直接映射 LLVM 对应 `add/sub/mul/sdiv/udiv/srem/urem/fadd/fsub/fmul/fdiv/frem/fcmp/icmp`；短路逻辑以基本块控制流降级。
+- **诊断**：
+  - `operator '<op>' requires numeric operands`：操作数类型非数值。
+  - `comparison requires operands of the same type`：比较两侧类型不一致。
+  - `bitwise operators are not supported`：出现未定义的 `~`、`^` 等字符或形式。
+- **验收**：
+  - 正向：`e2e: arithmetic comparison and short circuit`（待新增）。
+  - 负向：`sema rejects mixed numeric operands`（待新增）。
+- **实现**：`src/parser.zig`、`src/sema.zig`、`src/codegen.zig`
+- **状态**：冻结
+
+## 2. 类型系统
+
+### R-TYPE-001 基础类型与数值语义
+
+- **级别**：必须
+- **语法**：见 R-SYN-003 的 `int_str`、`float_str`、`"bool"`、`"usize"`、`"isize"`。
+- **静态语义**：基础类型为有符号整数 `i8/i16/i32/i64/i128`、无符号整数 `u8/u16/u32/u64/u128`、浮点 `f16/f32/f64/f128`、布尔 `bool`；`usize` 固定为 `u64`，`isize` 固定为 `i64`（所有目标平台一致）；`void` 不是类型名，也不是值标识符，使用 `void` 报未定义名称错误。
+- **动态语义**：整数按位宽精确运算；`bool` 仅 `true`/`false`；浮点遵循 IEEE 754 二进制 16/32/64/128 格式。
+- **ABI/降级**：`iN`/`uN` 降级为 LLVM `iN`；`f16/f32/f64/f128` 降级为 `half/float/double/fp128`；`bool` 逻辑值为 `i1`，内存存储占 1 字节、对齐 1；指针宽度由目标平台决定，切片长度为 `i64`。
+- **诊断**：
+  - `undefined type 'void'`：类型位置使用 `void`。
+  - `undefined identifier 'void'`：值位置使用 `void`。
+- **验收**：
+  - 正向：`e2e: run empty struct value and reject void and undefined misuse`（既有断言）。
+  - 负向：`sema rejects void type and value`（既有单元测试）。
+- **实现**：`src/sema.zig`、`src/codegen.zig`
+- **状态**：冻结
+
+### R-TYPE-002 空结构体
+
+- **级别**：必须
+- **语法**：
+  ```ebnf
+  empty_struct_type    = "struct" "{" "}" ;
+  empty_struct_literal = ".{" "}" ;
+  ```
+- **静态语义**：`struct {}` 是空结构体类型，其唯一值写作 `.{}`，字面量不得携带字段；`struct {}` 允许作为变量类型、函数返回值、`Result` 的 ok 载荷（`Result(struct {}, E)`）以及接口方法返回值；禁止作为命名结构体字段、函数参数、数组/切片/指针/元组元素、`Optional` 载荷、泛型实参或容器元素类型；`const x: struct {} = undefined` 合法，但读取前必须初始化。
+- **动态语义**：空结构体值不携带数据，复制与比较无运行时开销；`std.io.println` 打印空结构体值输出 `struct {}`。
+- **ABI/降级**：`struct {}` 降级为 LLVM 空结构体 `{}`，大小 0、对齐 1；在 `Result`/`Optional` 中作为载荷位置时使用 `i8` 占位（不携带数据）。
+- **诊断**：
+  - `empty struct is not allowed as '<position>'`：空结构体出现在禁止位置。
+  - `empty struct literal cannot have fields`：`.{}` 携带字段。
+- **验收**：
+  - 正向：`e2e: run empty struct value and reject void and undefined misuse`（既有断言）。
+  - 负向：`sema rejects empty struct in disallowed positions`（待新增）。
+- **实现**：`src/parser.zig`、`src/sema.zig`、`src/codegen.zig`
+- **状态**：冻结
+
+### R-TYPE-003 命名结构体
+
+- **级别**：必须
+- **语法**：
+  ```ebnf
+  struct_decl   = "struct" [ "(" param_list ")" ] "{" { field_decl } "}" ;
+  struct_lit    = IDENT [ "(" type_args ")" ] "{" [ field_init { "," field_init } ] "}" ;
+  field_init    = IDENT ":" expr | "." IDENT "=" expr ;
+  ```
+- **静态语义**：字段按声明顺序排列，每个字段必须显式写类型；结构体字面量字段顺序任意，但必须完整且不得重复；结构体为值语义（赋值、传参、返回按值复制）；递归结构体必须通过指针或切片间接；`pub` 字段可跨文件/跨包访问，非 `pub` 字段仅定义文件可读写与字面量初始化。
+- **动态语义**：结构体复制按字段浅拷贝；嵌套字段读写作用于同一存储位置；接口值、指针等字段按值复制引用本身。
+- **ABI/降级**：命名结构体布局见 R-ABI-002；字段顺序不重排。
+- **诊断**：
+  - `missing field '<name>' in struct literal`：字面量缺字段。
+  - `duplicate field '<name>' in struct literal`：字面量重复字段。
+  - `field '<name>' of struct '<S>' is private`：跨文件访问非 `pub` 字段。
+  - `recursive struct '<S>' must be indirected through pointer or slice`：非法递归结构体。
+- **验收**：
+  - 正向：`e2e: run struct field and literal semantics`（待新增）。
+  - 负向：`sema rejects incomplete struct literal`（待新增）。
+- **实现**：`src/parser.zig`、`src/sema.zig`、`src/codegen.zig`
+- **状态**：冻结
+
+### R-TYPE-004 数组与切片
+
+- **级别**：必须
+- **语法**：
+  ```ebnf
+  array_type   = "[" INT "]" type_expr ;
+  slice_type   = "[" "]" [ "const" ] type_expr ;
+  index_expr   = expr "[" expr "]" ;
+  slice_expr   = expr "[" [ expr ] ".." [ expr ] "]" ;
+  ```
+- **静态语义**：`[N]T` 为长度 `N` 的固定数组，`N` 必须是编译期非负整数；`[]T` 为可变切片，`[]const T` 为只读切片；数组支持 `.len`、索引、切片；切片支持 `.len`、索引、切片；数组初始化用 `.{ ... }` 且元素数必须等于 `N`；切片索引与切片边界在运行时检查，越界或逆序失败；`[N]T` 可退化为 `[]T`/`[]const T`，`[]T` 可退化为 `[]const T`；`[N]u8`、`[]const u8` 与字符串字面量在需要 `[]const u8` 的上下文中互通。
+- **动态语义**：数组按元素连续存储；切片值是 `{ptr, len}` 视图，不拥有元素内存；索引 `a[i]` 读取或写入第 `i` 个元素；切片 `a[s..e]` 生成 `[s, e)` 视图；越界或逆序调用运行时失败路径，向 stderr 输出 `error: index out of bounds` 并以退出码 1 结束。
+- **ABI/降级**：`[N]T` 降级为 `[N x T]`；切片降级为 `{ptr, i64}`；越界检查以无符号比较与 `@klang.bounds_fail` 调用降级。
+- **诊断**：
+  - `array length must be comptime`：数组长度不是编译期常量。
+  - `array literal has <m> elements, expected <n>`：数组字面量元素数不匹配。
+  - `cannot assign to immutable slice element`：写入 `[]const T` 元素。
+- **验收**：
+  - 正向：`e2e: run array slice indexing and bounds check`（待新增）。
+  - 负向：`e2e: index out of bounds prints error`（既有断言 `error: index out of bounds`）。
+- **实现**：`src/sema.zig`、`src/codegen.zig`
+- **状态**：冻结
+
+### R-TYPE-005 指针
+
+- **级别**：必须
+- **语法**：
+  ```ebnf
+  pointer_type = "*" [ "const" ] type_expr ;
+  addr_expr    = "&" unary ;
+  deref_expr   = "*" unary ;
+  ```
+- **静态语义**：`&lvalue` 取地址得到 `*T`，对不可变左值得到 `*const T`；`*p` 解引用，读要求 `*T` 或 `*const T`，写要求 `*T` 且被指向存储可变；`*T` 可隐式转换为 `*const T`；指针到结构体支持 `.field` 自动解引用，指针到数组/切片/字符串支持索引/切片/`.len`/`for`；不允许对临时值取地址。
+- **动态语义**：指针持有目标存储地址；解引用读取或写入当前值；悬垂指针解引用行为未定义。
+- **ABI/降级**：所有指针降级为 LLVM `ptr`；空指针值为 `null`；取地址与解引用直接映射 LLVM 指针操作。
+- **诊断**：
+  - `cannot take address of temporary value`：对非左值取地址。
+  - `cannot assign through pointer to const`：通过 `*const T` 写入。
+- **验收**：
+  - 正向：`e2e: run pointers dereference and mutation`（待新增）。
+  - 负向：`sema rejects write through const pointer`（待新增）。
+- **实现**：`src/sema.zig`、`src/codegen.zig`
+- **状态**：冻结
+
+### R-TYPE-006 元组与解构
+
+- **级别**：必须
+- **语法**：
+  ```ebnf
+  tuple_type      = "(" type_expr { "," type_expr } ")" ;
+  tuple_literal   = "(" expr { "," expr } ")" | ".{" expr { "," expr } "}" ;
+  tuple_field     = "." INT { "." INT } ;
+  tuple_pattern   = "(" pattern { "," pattern } ")" ;
+  pattern         = IDENT | "_" | tuple_pattern ;
+  destructure_decl = ( "const" | "var" ) tuple_pattern ":" type_expr "=" expr ;
+  destructure_assign = tuple_pattern "=" expr ;
+  ```
+- **静态语义**：元组元素不得为 `struct {}`；数字字段从 `.0` 开始按位置访问，支持链式 `.0.1`；声明位置元组解构必须带显式类型注解 `: (T1, T2, ...)`；赋值位置解构与解构后的写回要求左侧均为可变左值；函数参数位置元组解构的每个元素参数必须写类型；模式中的 `_` 表示丢弃对应元素。
+- **动态语义**：元组字面量先求值所有元素；赋值位置元组解构先整体求值右侧再逐元素写回；嵌套解构按深度优先顺序绑定。
+- **ABI/降级**：元组布局等价于字段名为 `0..n-1` 的结构体，按声明顺序自然对齐（见 R-ABI-002）。
+- **诊断**：
+  - `tuple destructuring requires an explicit type annotation`：声明位置解构缺类型注解。
+  - `tuple element count mismatch`：解构模式与右侧元组长度不一致。
+  - `cannot assign to non-lvalue tuple element`：解构赋值目标不是可变左值。
+- **验收**：
+  - 正向：`e2e: tuple destructuring declaration assignment and parameters`（待新增）。
+  - 负向：`e2e: declarations and for bindings require explicit types`（既有断言 `tuple destructuring requires an explicit type annotation`）。
+- **实现**：`src/parser.zig`、`src/sema.zig`、`src/codegen.zig`
+- **状态**：冻结
+
+### R-TYPE-007 函数类型与函数值
+
+- **级别**：必须
+- **语法**：
+  ```ebnf
+  fn_type      = "fn" "(" [ type_expr { "," type_expr } ] ")" [ type_expr ] ;
+  fn_literal   = "fn" "(" param_list ")" [ type_expr ] block ;
+  ```
+- **静态语义**：函数类型 `fn(T1, T2) R` 表示接收 `T1, T2` 并返回 `R` 的函数值；具名非方法函数名与非捕获/捕获函数字面量均可作为函数值；函数值可赋值、传参、返回并通过变量或参数调用；函数字面量按引用捕获外层局部变量，捕获的不可变变量赋值报错，捕获的可变变量赋值写回外层变量；`const f = fn(...) { ... f(...) ... }` 支持匿名函数自递归；泛型函数值必须显式写类型实参 `f(T)` 且要求函数有运行时参数。
+- **动态语义**：函数值调用等价于以保存的 `env` 与实参调用代码指针；捕获变量位于堆单元，逃逸函数值在调用间共享该单元；非捕获函数值 `env` 为空指针。
+- **ABI/降级**：函数值布局 `{ptr code, ptr env}`（`%klang.fn`）；所有内部 klang 函数带隐藏首参 `ptr %env`，直接调用传 `null`；捕获函数体从 `env` 指向的变量单元指针数组读取/写回捕获变量。
+- **诊断**：
+  - `cannot assign to captured constant`：对捕获的不可变变量赋值。
+  - `function value type mismatch`：函数值与目标函数类型参数/返回不一致。
+- **验收**：
+  - 正向：`e2e: closures by reference and mutable capture`（既有断言）。
+  - 负向：`e2e: reject closure capture constant assignment`（既有断言 `cannot assign to captured constant`）。
+- **实现**：`src/sema.zig`、`src/codegen.zig`
+- **状态**：冻结
+
+### R-TYPE-008 字符串与隐式转换白名单
+
+- **级别**：必须
+- **语法**：无
+- **静态语义**：字符串字面量类型为 `[]const u8`；`str` 是预声明的 `[]const u8` 别名类型，可用于类型标注，与 `[]const u8` 互通且诊断/显示为 `[]const u8`；内部表示与切片一致为 `{ptr, i64}`；除以下白名单外禁止任何隐式类型转换：（1）`[N]T` → `[]T` / `[]const T`；（2）`[]T` → `[]const T`；（3）`*T` → `*const T`；（4）错误集 `E1` → `E2` 当 `E1` 的标签集合是 `E2` 的子集；（5）整数字面量/浮点字面量吸收到期望数值类型；（6）字符串字面量 → `[]const u8`。
+- **动态语义**：隐式转换不产生运行时检查（数组/切片退化仅构造 `{ptr, len}` 视图）；错误集扩展仅改变静态类型，运行时错误标签 ID 不变。
+- **ABI/降级**：转换按白名单生成为零成本视图构造、指针位转换或类型拓宽；窄错误集到宽错误集不改变值表示。
+- **诊断**：
+  - `expected type '<T>', found '<U>'`：不在白名单中的类型不匹配。
+  - `cannot assign '<U>' to '<T>'`：赋值方向不在白名单。
+- **验收**：
+  - 正向：`e2e: implicit array slice and error widening`（待新增）。
+  - 负向：`sema rejects implicit numeric conversion`（待新增）。
+- **实现**：`src/sema.zig`
+- **状态**：冻结
+
+### R-EXPR-001 字面量期望类型
+
+- **级别**：必须
+- **语法**：无
+- **静态语义**：整数与浮点字面量必须能由上下文确定为具体数值类型；有期望类型时按期望类型检查范围；无期望类型的整数字面量默认 `i64`，无期望类型的浮点字面量默认 `f64`；字符串字面量始终为 `[]const u8`；`bool` 字面量始终为 `bool`；`null` 不是字面量关键字，空指针通过指针上下文构造。
+- **动态语义**：字面量在运行时按最终类型求值。
+- **ABI/降级**：无
+- **诊断**：
+  - `integer literal <n> is out of range for type '<T>'`：整数字面量越界。
+  - `float literal is out of range for type '<T>'`：浮点字面量无法表示。
+- **验收**：
+  - 正向：`e2e: untyped integer and float literals default to i64 and f64`（待新增）。
+  - 负向：`sema rejects out of range integer literal`（既有断言 `integer literal 300 is out of range for type 'u8'`）。
+- **实现**：`src/sema.zig`
+- **状态**：冻结
+
+## 3. 声明、作用域与初始化
+
+### R-DECL-001 值绑定必须显式写类型
+
+- **级别**：禁止
+- **语法**：
+  ```ebnf
+  value_decl = ( "var" | "const" ) IDENT ":" type_expr "=" expr ;
+  ```
+- **静态语义**：所有值绑定必须显式写 `: T`；省略类型由编译器报错；不做任何类型推断；`var` 可变，`const` 不可变；`const` 值不可重新赋值；值的类型与初始化表达式必须匹配（允许 R-TYPE-008 白名单转换）。
+- **动态语义**：声明语句创建变量并在当前作用域绑定到初始化值；`var` 后续可通过赋值改变值。
+- **ABI/降级**：局部变量降级为 LLVM `alloca` 或 SSA 值（优化后）；`const` 不改变运行时可变性要求，只影响静态检查。
+- **诊断**：
+  - `variable declaration '<name>' requires an explicit type annotation`：值绑定省略类型。
+  - `cannot assign to immutable variable '<name>'`：向 `const` 赋值。
+- **验收**：
+  - 正向：`e2e: explicit typed variables assign and read`（待新增）。
+  - 负向：`e2e: declarations and for bindings require explicit types`（既有断言）。
+- **实现**：`src/parser.zig`、`src/sema.zig`
+- **状态**：冻结
+
+### R-DECL-002 类型声明
+
+- **级别**：必须
+- **语法**：
+  ```ebnf
+  type_binding = "const" IDENT "=" type_decl ;
+  ```
+- **静态语义**：顶层 `const Name = struct/error/interface/...` 是类型声明，不使用 `: type` 标注；类型声明不产生运行时值；重名类型声明报错；类型声明可被 `pub` 修饰。
+- **动态语义**：无
+- **ABI/降级**：类型声明不产生运行时存储；命名结构体与接口按对应 ABI 规则生成类型定义。
+- **诊断**：
+  - `expected type declaration after '='`：`const Name =` 后不是受支持的类型声明。
+  - `duplicate type declaration '<name>'`：同名类型重复声明。
+- **验收**：
+  - 正向：`e2e: declare struct error and interface types`（待新增）。
+  - 负向：`parse rejects value binding without type annotation`（待新增）。
+- **实现**：`src/parser.zig`、`src/sema.zig`
+- **状态**：冻结
+
+### R-DECL-003 可见性与 `pub`
+
+- **级别**：必须
+- **语法**：`[ "pub" ]` 可修饰顶层 `fn`、`const` 类型声明、`interface`、结构体 `extern` 声明、结构体字段与静态方法。
+- **静态语义**：同一模块内 `pub` 顶层声明自动可见，不需要 `import`；非 `pub` 顶层声明仅在定义文件内可见；同一子包内跨文件访问遵循同样的 `pub` 规则；跨包访问必须使用 `别名.<文件>.<声明>` 且声明必须 `pub`；非 `pub` 字段/方法在定义文件外访问报错；模块内顶层声明共享命名空间且重名报错。
+- **动态语义**：无
+- **ABI/降级**：`pub` 不改变 ABI；`extern` 声明按 C ABI 导出/导入，见 R-ABI-004。
+- **诊断**：
+  - `private function '<name>' is not accessible from this file`：跨文件访问非 `pub` 函数。
+  - `field '<name>' of struct '<S>' is private`：访问非 `pub` 字段。
+  - `private declaration '<name>' is not accessible from package`：跨包访问非 `pub` 声明。
+- **验收**：
+  - 正向：`e2e: same module pub auto visibility`（待新增）。
+  - 负向：`e2e: private declaration cross-file access rejected`（待新增）。
+- **实现**：`src/sema.zig`、`src/packages.zig`
+- **状态**：冻结
+
+### R-DECL-004 作用域、重新赋值与禁止遮蔽
+
+- **级别**：禁止
+- **语法**：无
+- **静态语义**：块、`if`/`else`、`while`、`for` 循环体、`switch` 捕获分支、闭包体均引入内部作用域；函数参数、`for` 元素/索引绑定、`switch` 捕获变量、闭包参数均视为该作用域内的变量声明；同一作用域内重复声明同名变量报 `redefinition of '<name>'`；内部作用域禁止声明与任何外部作用域同名的变量，报 `redeclaration of '<name>' in inner scope is not allowed`；对已声明 `var` 的重新赋值（含在内部作用域对外层可访问变量赋值）合法；兄弟作用域可各自声明同名变量；以 `__klang` 开头的内部合成临时变量不参与遮蔽检查。
+- **动态语义**：重新赋值按作用域查找最近绑定并写回其存储；内部作用域同名变量在规范上不存在。
+- **ABI/降级**：无
+- **诊断**：
+  - `redefinition of '<name>'`：同一作用域重复声明。
+  - `redeclaration of '<name>' in inner scope is not allowed`：内部作用域遮蔽外部变量。
+- **验收**：
+  - 正向：`e2e: reassignment is allowed but inner redeclaration rejected`（既有断言）。
+  - 负向：`sema rejects shadowing outer variables while allowing reassignment`（既有单元测试）。
+- **实现**：`src/sema.zig`
+- **状态**：冻结
+
+### R-DECL-005 `undefined` 与路径敏感初始化
+
+- **级别**：禁止
+- **语法**：
+  ```ebnf
+  undef_decl = "var" IDENT ":" type_expr "=" "undefined" ;
+  ```
+- **静态语义**：`undefined` 仅允许出现在 `var name: T = undefined` 的初始化位置；`const`、赋值右值、函数参数/返回值、结构体/数组/元组字段及嵌套表达式中的 `undefined` 均报错；抽象类型注解（`Task`、`Result(Task, ...)`、迭代器等）不允许 `undefined`；读取未初始化变量报 `use of uninitialized variable '<name>'`；初始化采用路径敏感检查：整体赋值、字段/索引赋值（如 `s.field = ...`、`buf[0] = 65`）或对变量取地址 `&x` 视为已初始化；复合赋值 `+=` 等先读后写，未初始化时按非法读取处理；`if`/`else` 所有继续执行路径完成初始化后才视为已初始化；`switch` 各继续分支按合并规则处理；循环体中的赋值在循环后保留初始化状态；变量一旦被赋值为 `undefined` 之后的读取行为等同未初始化。
+- **动态语义**：未初始化存储内容未定义，但规范禁止任何可能读取它的路径通过编译；`var ... = undefined` 生成未初始化栈/寄存器值。
+- **ABI/降级**：`undefined` 降级为 LLVM `undef`；初始化分析仅存在于前端语义检查。
+- **诊断**：
+  - `'undefined' is only allowed as uninitialized placeholder of a 'var' declaration`：`undefined` 出现在禁止位置。
+  - `use of uninitialized variable '<name>'`：读取未初始化变量。
+- **验收**：
+  - 正向：`e2e: path sensitive initialization across branches`（待新增）。
+  - 负向：`sema rejects undefined outside var uninitialized placeholder`（既有单元测试）。
+- **实现**：`src/sema.zig`、`src/codegen.zig`
+- **状态**：冻结
+
+### R-DECL-006 静态结构体方法与 comptime 静态方法
+
+- **级别**：必须
+- **语法**：
+  ```ebnf
+  static_method = [ "pub" ] "fn" IDENT "." IDENT "(" param_list ")" [ "where_clause" ] [ type_expr ] block ;
+  comptime_static_method = [ "pub" ] "comptime" "fn" IDENT "." IDENT "(" param_list ")" [ type_expr ] block ;
+  ```
+- **静态语义**：`fn Type.name(...)` 声明静态方法，以 `Type.name(args...)` 或跨包 `alias.file.Type.name(args...)` 调用；类型可为当前文件、子包或导入包的类型或泛型结构体名；跨包调用要求方法 `pub`；静态方法可带 `comptime` 参数成为泛型静态方法，支持显式类型实参与类型推断；泛型结构体静态方法必须带 `comptime` 参数；`comptime fn Type.name(...)` 只能在 comptime 上下文调用，运行期调用报错；未知静态方法报错。
+- **动态语义**：普通静态方法按普通函数调用；comptime 静态方法在语义分析阶段求值，不生成运行时函数。
+- **ABI/降级**：普通静态方法符号为 `Type.name` 对应的内部函数符号，带隐藏 `ptr %env`；comptime 静态方法不生成 IR。
+- **诊断**：
+  - `unknown static method '<T>.<m>'`：未知静态方法。
+  - `generic struct static method must have a comptime parameter`：泛型结构体静态方法缺 comptime 参数。
+  - `comptime function cannot be called at runtime`：运行期调用 comptime 函数。
+- **验收**：
+  - 正向：`e2e: generic inference static methods and nested Self dispatch`（既有断言）。
+  - 负向：`e2e: reject runtime call to comptime static method`（既有断言）。
+- **实现**：`src/sema.zig`、`src/codegen.zig`
+- **状态**：冻结
+
+## 4. 控制流
+
+### R-CTRL-001 `while`、`break` 与 `continue`
+
+- **级别**：必须
+- **语法**：
+  ```ebnf
+  while_stmt = "while" "(" expr ")" block ;
+  break_stmt = "break" ;
+  continue_stmt = "continue" ;
+  ```
+- **静态语义**：`while` 条件表达式必须为 `bool`；循环体为块；`break`/`continue` 只能出现在循环体内（含嵌套 `switch` 位于循环内时 `break` 仍作用于最近循环；`switch` 分支不使用 `break` 语句退出）；`break`/`continue` 路径执行经过的 `defer` 清理。
+- **动态语义**：每次迭代先求值条件，为 `true` 执行循环体，为 `false` 退出；`continue` 跳到下一次条件检查；`break` 退出当前循环；循环合并时保留循环体内已完成的初始化状态。
+- **ABI/降级**：降级为 LLVM 基本块与条件分支；`defer` 清理块在跳转前插入。
+- **诊断**：
+  - `'break' outside loop`：非循环内使用 `break`。
+  - `'continue' outside loop`：非循环内使用 `continue`。
+  - `while condition must be bool`：条件类型非 `bool`。
+- **验收**：
+  - 正向：`e2e: run while loop with break continue and defer`（待新增）。
+  - 负向：`sema rejects break outside loop`（待新增）。
+- **实现**：`src/parser.zig`、`src/sema.zig`、`src/codegen.zig`
+- **状态**：冻结
+
+### R-CTRL-002 `for` 与迭代器协议
+
+- **级别**：必须
+- **语法**：
+  ```ebnf
+  for_stmt = "for" iter_src "as" IDENT ":" type_expr [ "," IDENT ":" type_expr ] block ;
+  iter_src = expr | expr ".." expr ;
+  ```
+- **静态语义**：`for` 绑定必须写元素类型，索引绑定（若写）必须写 `usize` 类型；禁止 `_` 作为 `for` 绑定类型；`for` 单绑定为 `item: T`，双绑定为 `item: T, idx: usize`；内建迭代源支持数组、切片、字符串、整数范围 `a..b`（左闭右开，`a`、`b` 为同类型整数）；自定义源必须具有 `iterate()` 方法，其返回的迭代器值必须具有 `next()` 方法且返回 `Optional(T)`；编译器在 `for` 展开时检查 `next()` 的 `Optional(T)` 载荷与绑定类型一致；索引绑定由编译器独立计数从 0 递增，不要求迭代器提供索引方法；迭代器接收者形式支持值、指针、`*const` 与接口动态分发；`std.iter` 组合子结果可直接迭代。
+- **动态语义**：执行流程为对源求值一次（若自定义源调用 `iterate()`），随后循环调用 `next()`：`.some(v)` 时绑定元素并执行循环体，`.none` 时结束；索引从 0 开始每次迭代递增 1；`break`/`continue` 语义与 R-CTRL-001 一致并执行 `defer`。
+- **ABI/降级**：数组/切片/字符串/范围降级为索引循环与长度比较；自定义源按普通方法调用 `iterate` 与 `next`；`Optional(T)` 按 R-ABI-003 标签检查。
+- **诊断**：
+  - `for item binding '<name>' requires an explicit type`：元素绑定缺类型或写 `_`。
+  - `for index binding '<name>' requires an explicit type`：索引绑定缺类型或写 `_`。
+  - `type '<T>' is not iterable`：源无 `iterate`/`next` 协议。
+  - `iterator next must return Optional(T)`：`next` 返回类型不符。
+- **验收**：
+  - 正向：`e2e: run builtin and custom iterator protocols`（待新增）。
+  - 负向：`e2e: declarations and for bindings require explicit types`（既有断言）。
+- **实现**：`src/sema.zig`、`src/codegen.zig`
+- **状态**：冻结
+
+### R-CTRL-003 `defer`
+
+- **级别**：必须
+- **语法**：
+  ```ebnf
+  defer_stmt = "defer" expr ;
+  ```
+- **静态语义**：`defer` 作用于其所在块作用域；同一作用域多个 `defer` 按声明逆序执行；`return`、`break`、`continue`、到达块末尾以及错误路径退出均先执行所有尚未执行的 `defer`；错误路径清理必须显式写在 `err` 分支；不存在 `errdefer`。
+- **动态语义**：`defer` 在控制流离开作用域时执行一次；若 `defer` 语句在声明后已被执行到，则在退出时执行；块内每次循环迭代的 `defer` 在该次迭代作用域退出时执行。
+- **ABI/降级**：降级为在每个基本块终结指令（`ret`/跳转）之前插入对应 cleanup 基本块；嵌套作用域按逆序链式清理；无 `errdefer` 特殊降级。
+- **诊断**：
+  - `defer requires an expression`：缺少表达式。
+  - `unknown keyword 'errdefer'`：使用不存在的 `errdefer`。
+- **验收**：
+  - 正向：`e2e: defer runs on return break continue and error paths`（待新增）。
+  - 负向：`parse rejects errdefer`（待新增）。
+- **实现**：`src/sema.zig`、`src/codegen.zig`
+- **状态**：冻结
+
+### R-SWITCH-001 `switch`
+
+- **级别**：必须
+- **语法**：
+  ```ebnf
+  switch_expr = "switch" "(" expr ")" "{" prong { "," prong } ","? "}" ;
+  prong       = ( INT [ "..." INT ] | "." IDENT | "else" )
+                [ "=>" ( "|" IDENT "|" )? ( expr | block | "return" [ expr ] ) ] ;
+  ```
+- **静态语义**：整数 `switch` 支持字面量分支与闭区间 `a...b`，必须有 `else`；错误集/`Result`/`Optional` 标签分支必须穷尽或写 `else`；重复或重叠分支报错；`=> |name|` 捕获 payload 并绑定为该标签载荷类型；分支体可为表达式、块或 `return`；`switch` 可作表达式与语句，作表达式时所有非 `return` 分支类型一致；`switch` 标签分支匹配错误标签值、`Result` 的 `ok`/`err`、`Optional` 的 `some`/`none`。
+- **动态语义**：按书写顺序求值分支条件并匹配第一个命中分支；整数范围匹配包含两端；标签匹配读取 `Result`/`Optional` 的第一个 `i8` tag 字段并比对；无匹配且无 `else` 为未定义，但穷尽检查禁止其通过编译。
+- **ABI/降级**：整数分支降级为条件比较链；标签分支降级为读取 tag 与载荷提取（`Result` tag `0=ok, 1=err`，`Optional` tag `0=none, 1=some`）。
+- **诊断**：
+  - `switch on integer requires else branch`：整数分支缺少 `else`。
+  - `duplicate switch case`：重复分支。
+  - `non-exhaustive switch`：标签分支不穷尽。
+- **验收**：
+  - 正向：`e2e: switch integer ranges and tag captures`（待新增）。
+  - 负向：`sema rejects non-exhaustive switch`（待新增）。
+- **实现**：`src/parser.zig`、`src/sema.zig`、`src/codegen.zig`
+- **状态**：冻结
+
+## 5. 错误与可选
+
+### R-ERR-001 错误集与错误值
+
+- **级别**：必须
+- **语法**：
+  ```ebnf
+  error_set_decl = "error" "{" [ IDENT { "," IDENT } ] "}" ;
+  error_union    = type_expr "|" type_expr ;
+  error_literal  = "." IDENT ;
+  ```
+- **静态语义**：错误集是显式声明的类型联合，不通过函数体推断；`error{Empty, InvalidChar}` 定义标签集合；`A | B` 合并两个错误集；错误标签字面量 `.Tag` 具有上下文期望的错误集类型，且 `Tag` 必须属于该集合；窄错误集可赋值给包含其全部标签的宽错误集；错误集与具体错误载荷结构可由 `switch` 穷尽匹配；错误不能作为普通值无条件比较，只能通过 `switch` 标签匹配或 `Result` 解包。
+- **动态语义**：错误集值携带单个错误标签 ID；`switch` 标签匹配比较该 ID；错误集并集求值后保留原标签。
+- **ABI/降级**：错误集值降级为 `i32`；标签 ID 为标签 UTF-8 名称的 32 位 FNV-1a 哈希（offset basis `2166136261`，prime `16777619`，按字节异或后乘），同一程序内若两个不同标签 ID 冲突报编译诊断；`Result(T, E)` 的 `E` 载荷为该 `i32`；`struct { tag: error{...}, ... }` 的 `tag` 字段同样为该 `i32`。错误集并集不分配独立表示。
+- **诊断**：
+  - `unknown error tag '<Tag>'`：`.Tag` 不在期望错误集中。
+  - `error tag id collision between '<A>' and '<B>'`：32 位标签哈希冲突。
+  - `error set '<E>' cannot be assigned to '<F>'`：错误集不是目标子集。
+- **验收**：
+  - 正向：`e2e: run error set union and switch exhaustiveness`（待新增）。
+  - 负向：`sema rejects unknown error tag`（待新增）。
+- **实现**：`src/sema.zig`、`src/codegen.zig`（当前标签 ID 为顺序分配，需改为哈希 ID）
+- **状态**：实现中
+
+### R-ERR-002 带载荷错误结构
+
+- **级别**：必须
+- **语法**：无
+- **静态语义**：配对的错误载荷写作 `const E = struct { tag: error{...}, ... }`，可作为 `Result(T, E)` 的 `E`；构造使用普通结构体字面量；`switch` 匹配 `Result` 的 `.err => |e|` 后通过 `e.tag` 与其余字段访问载荷；`Result.map_err`、`or_else`、`context` 按普通错误类型处理；打印递归输出 `Name{ .tag = Tag, ... }`。
+- **动态语义**：与普通结构体相同的字段语义；`tag` 字段保存错误标签 ID。
+- **ABI/降级**：按普通结构体布局（R-ABI-002），不特殊处理；`tag` 字段占 4 字节对齐 4。
+- **诊断**：
+  - `error payload struct requires field 'tag' of error set type`：错误载荷结构缺少合法 `tag` 字段。
+- **验收**：
+  - 正向：`e2e: run error payload struct printing and access`（待新增）。
+  - 负向：`sema rejects invalid error payload struct`（待新增）。
+- **实现**：`src/sema.zig`、`src/codegen.zig`
+- **状态**：冻结
+
+### R-ERR-003 `Result(T, E)` 与组合子
+
+- **级别**：必须
+- **语法**：
+  ```ebnf
+  result_literal = ".{" ".ok" "=" expr "}" | ".{" ".err" "=" expr "}" ;
+  ```
+- **静态语义**：`Result(T, E)` 由 prelude 的 `pub fn Result(comptime T: type, comptime E: type) type` 以 `union(enum) { ok: T, err: E }` 定义，编译器 lowering 为内建泛型表示；成功值写 `.{ .ok = v }`，错误值写 `.{ .err = e }`；`T=struct {}` 写 `.{ .ok = .{} }`；只能通过 `switch` 穷尽解包或组合子访问载荷；没有 `try`、`?`、`catch`；传播必须显式写 `switch` + `return`；组合子：`Result.isOk(r)`/`Result.isErr(r)` 返回 `bool`；`Result.unwrapOr(r, default)` 要求 `T` 非 `struct {}`；`Result.toOptional(r)` 要求 `T` 非 `struct {}`；`Result.map(r, f)`、`Result.map_err(r, f)`、`Result.or_else(r, f)`、`Result.context(r, ctx)` 语义见 R-STD-001。
+- **动态语义**：每个 `Result` 仅为 ok 或 err 之一；构造写入标签与对应载荷；组合子仅在对应标签下读取载荷。
+- **ABI/降级**：布局为 `{ i8 tag, T_payload, E_payload }`，`tag` 固定 `0=ok`、`1=err`；`T` 或 `E` 为 `struct {}` 时载荷位为 `i8`；`tag` 偏移 0，ok 载荷偏移 `alignUp(1, align(T))`，err 载荷偏移 `alignUp(ok_end, align(E))`；整体对齐为各字段最大对齐；聚合返回遵循目标平台 C ABI（必要时由 LLVM 生成 `sret`）。
+- **诊断**：
+  - `switch on Result requires ok and err branches`：缺少穷尽分支。
+  - `cannot use Result value directly`：未解包直接访问载荷。
+- **验收**：
+  - 正向：`e2e: optional and result combinators`（既有断言）。
+  - 负向：`sema rejects non-exhaustive Result switch`（待新增）。
+- **实现**：`src/std/prelude.klang`、`src/sema.zig`、`src/codegen.zig`
+- **状态**：冻结
+
+### R-OPT-001 `Optional(T)`
+
+- **级别**：必须
+- **语法**：
+  ```ebnf
+  optional_literal = ".{" ".some" "=" expr "}" | ".{" ".none" "}" ;
+  ```
+- **静态语义**：`Optional(T)` 由 prelude 的 `pub fn Optional(comptime T: type) type` 以 `union(enum) { some: T, none }` 定义并 lowering 为内建泛型表示；`T` 不得为 `struct {}`；只能通过 `switch` 穷尽解包或组合子访问；没有 `?T` 语法与 `orelse` 糖；组合子：`Optional.unwrapOr(opt, default)`、`Optional.map(opt, f)`、`Optional.isSome(opt)`、`Optional.isNone(opt)`、`Optional.mapOr(opt, default, f)`（`f: fn(T) U` 且 `U` 非 `struct {}`）；`T` 与 `Result(T, E)` 语义分离。
+- **动态语义**：`Optional` 仅为 some 或 none 之一；`map` 在 some 时调用函数并包装结果、none 时返回 `.none`；`mapOr` 在 some 时调用 `f` 返回结果、none 时返回 `default`。
+- **ABI/降级**：布局 `{ i8 tag, payload }`，`tag` 固定 `0=none`、`1=some`；payload 偏移 `alignUp(1, align(T))`；`T` 为 `struct {}` 时载荷占 `i8`（但类型本身禁止）；整体按目标 C ABI 返回。
+- **诊断**：
+  - `Optional payload cannot be struct {}`：载荷为空结构体。
+  - `switch on Optional requires some and none branches`：缺少穷尽分支。
+- **验收**：
+  - 正向：`e2e: run Optional construction switch and combinators`（待新增）。
+  - 负向：`sema rejects non-exhaustive Optional switch`（待新增）。
+- **实现**：`src/std/prelude.klang`、`src/sema.zig`、`src/codegen.zig`
+- **状态**：冻结
+
+## 6. 函数、入口与方法
+
+### R-FN-001 函数声明、调用与返回路径
+
+- **级别**：必须
+- **语法**：
+  ```ebnf
+  fn_decl    = "fn" IDENT "(" [ param_list ] ")" [ type_expr ] [ where_clause ] block ;
+  param_list = param { "," param } ;
+  param      = [ "comptime" ] IDENT ":" type_expr [ where_clause ] ;
+  where_clause = "where" IDENT ":" IDENT [ "(" type_args ")" ] ;
+  return_stmt = "return" [ expr ] ;
+  ```
+- **静态语义**：函数参数与返回值必须显式写类型（无返回值写 `struct {}` 或省略返回类型等价于 `struct {}`）；支持递归与前向引用；非 `struct {}` 返回类型的函数必须在所有可能继续的路径显式返回，否则报 `missing return in function '<name>'`；返回类型为 `struct {}` 的函数允许执行到函数体末尾并隐式返回 `.{}`；`return` 表达式类型必须与返回类型一致；函数调用实参与形参按位置逐一匹配。
+- **动态语义**：调用求值实参后创建栈帧，执行函数体；`return expr` 求值后执行所有 `defer` 清理并返回；`struct {}` 函数末尾执行清理后返回空结构体值。
+- **ABI/降级**：除 `main` 与 `extern fn` 外所有内部 klang 函数带隐藏首参 `ptr %env`；函数返回遵循目标 C ABI 的聚合返回规则；`defer` 清理块插入所有退出路径前。
+- **诊断**：
+  - `missing return in function '<name>'`：非 `struct {}` 函数存在未返回路径。
+  - `expected type '<T>', found '<U>'`：实参或返回值类型不匹配。
+  - `wrong number of arguments`：实参数量不符。
+- **验收**：
+  - 正向：`e2e: functions recursion forward reference and returns`（待新增）。
+  - 负向：`sema rejects missing return`（既有单元测试）。
+- **实现**：`src/parser.zig`、`src/sema.zig`、`src/codegen.zig`
+- **状态**：冻结
+
+### R-FN-002 `main` 入口与 `ProcessError` 运行时
+
+- **级别**：必须
+- **语法**：`fn main() Result(struct {}, ProcessError)`。
+- **静态语义**：可执行项目入口仅允许 `fn main() Result(struct {}, ProcessError)`，无参数，不可为泛型或 comptime 函数；其他签名（包括 `fn main()`、`fn main() struct {}`、`fn main() i32`、`Result(i32, ProcessError)`、错误类型非 `ProcessError`）报 `main must return 'Result(struct {}, ProcessError)'`；`ProcessError` 是内置结构：`struct { tag: error{Usage, NotFound, Io, Failed}, code: u8, message: []const u8 }`；`main` 必须每条路径显式返回：成功写 `return .{ .ok = .{} }`，失败写 `return .{ .err = .{ .tag = ..., .code = ..., .message = ... } }`；末尾未返回报 `missing return in function 'main'`，裸 `return` 报 `missing return value in function returning 'Result(struct {}, ProcessError)'`；领域错误必须在 `main` 内显式映射为 `ProcessError`，不做隐式转换。
+- **动态语义**：返回 `.ok` 时进程退出码为 0；返回 `.err` 时先执行 `main` 内所有 `defer`，刷新 stdout 并重定向到 stderr，再向 stderr 输出 `error: <Tag>: <message>`（`message` 为空输出 `error: <Tag>`），以 `code` 退出（`code` 为 0 时归一为 1，`code` 为 1..255 原样使用）。
+- **ABI/降级**：入口包装函数调用 `main`，读取 `Result` 的 `tag` 与载荷，`ok` 调用退出 0，`err` 按上述输出后退出；Windows 目标在入口调用 `_setmode(1, 32768)` 与 `_setmode(2, 32768)` 将 stdout/stderr 切换为二进制模式。
+- **诊断**：
+  - `missing main function`：项目无可执行入口。
+  - `main must return 'Result(struct {}, ProcessError)'`：入口签名不合法。
+  - `missing return value in function returning 'Result(struct {}, ProcessError)'`：裸 `return`。
+- **验收**：
+  - 正向：`e2e: main Result ok exits zero`（既有断言）。
+  - 负向：`e2e: main error prints tag message and exits with code`（既有断言）。
+- **实现**：`src/sema.zig`、`src/codegen.zig`
+- **状态**：冻结
+
+### R-METH-001 方法：外置函数与接收者语法糖
+
+- **级别**：必须
+- **语法**：
+  ```ebnf
+  method_decl = "fn" "(" param_list ")" IDENT "(" param_list ")" [ type_expr ] block ;
+  method_call = postfix "." IDENT "(" args ")" ;
+  ```
+- **静态语义**：方法不是语言实体，`fn (self: T) name(...) R` 与 `fn name(self: T, ...) R` 完全等价，按首参接收者类型区分同名方法；无 `impl` 块、无孤儿规则、无同包约束；任何模块可给任何类型写函数；`x.f()` 解析顺序为当前模块 → 导入模块 → 显式限定 `mod.f(x)`；存在多个候选且无法唯一确定时报歧义编译错误，要求显式模块路径；接收者首参为 `*T` 且接收者为可变左值时自动取址，首参为值类型且接收者为指针时自动解引用；接收者语法糖纯展开为普通函数调用，不改控制流。
+- **动态语义**：`x.f(args)` 等价于 `f(x, args)`，自动取址/解引用仅改变实参指针值，不改变求值顺序（接收者先求值）。
+- **ABI/降级**：方法按普通函数符号生成；接收者作为第一个显式参数，隐藏 `env` 仍为首个隐藏参数。
+- **诊断**：
+  - `ambiguous method '<name>'`：存在多个候选方法。
+  - `method '<name>' not found for type '<T>'`：无匹配方法。
+  - `cannot take address of immutable receiver`：值接收者需自动取址但接收者不可变。
+- **验收**：
+  - 正向：`e2e: method receiver sugar and auto address dereference`（待新增）。
+  - 负向：`sema rejects ambiguous method call`（待新增）。
+- **实现**：`src/sema.zig`、`src/codegen.zig`
+- **状态**：冻结
+
+## 7. 接口：声明、显式构造与动态分发
+
+### R-IFACE-001 `interface` 声明与 `Self`
+
+- **级别**：必须
+- **语法**：
+  ```ebnf
+  iface_decl = "interface" IDENT [ "(" param_list ")" ] "{" { iface_item } "}" ;
+  iface_item = fn_signature | "type" IDENT ;
+  fn_signature = "fn" IDENT "(" [ param_list ] ")" [ type_expr ] ;
+  ```
+- **静态语义**：`interface` 不携带数据、不参与继承、不要求 `implements` 声明；`Self` 是接口方法签名中的占位类型，表示实现者自身类型；方法签名可在外层、指针、切片/数组、`Optional`、`Result`、函数类型中使用 `Self`；接口体内可声明关联类型 `type Item`；接口可声明 `comptime` 参数成为泛型接口；接口方法只有签名没有函数体；接口类型可作为变量类型、参数类型、返回值类型与结构体字段类型。
+- **动态语义**：无
+- **ABI/降级**：每个接口生成接口值类型 `%klang.iface.<Name> = { ptr, ptr }` 与 vtable 类型 `%klang.vtable.<Name> = { ptr, ... }`；命名规则见 R-IFACE-003/R-IFACE-004。
+- **诊断**：
+  - `interface method '<m>' must have a signature`：接口方法带函数体。
+  - `unknown associated type '<Item>'`：使用未声明关联类型。
+- **验收**：
+  - 正向：`e2e: declare interface and construct dynamic value`（待新增）。
+  - 负向：`sema rejects interface method body`（待新增）。
+- **实现**：`src/parser.zig`、`src/sema.zig`、`src/codegen.zig`
+- **状态**：冻结
+
+### R-IFACE-002 动态接口值的显式构造
+
+- **级别**：必须
+- **语法**：`InterfaceName.from(T, value)`（泛型接口写 `InterfaceName(args).from(T, value)`）。
+- **静态语义**：动态接口值必须通过 `Interface.from(T, value)` 显式构造，禁止任何隐式转换为接口值；构造点检查 `T` 的方法集：每个接口方法必须有对应 `T` 方法，接收者形式（`*Self`、`*const Self`、`Self`）、参数类型与返回类型逐一匹配（含 `Self` 与关联类型绑定）；第二参数可以是 `*T`/`*const T` 指针（共享原值）或具体 `T` 值（运行时堆拷贝并持有）；构造失败报 `type '<T>' does not satisfy interface '<I>'`，并列出缺失或签名不匹配的方法；构造通过生成该 `T` 对应的 vtable。
+- **动态语义**：`value` 为指针时接口值 `data` 指针直接指向该具体值；`value` 为具体值时运行时在堆上复制一份具体值，`data` 指向副本；接口值复制仅复制 `{data, vtable}` 两个指针，不复制或释放具体值。
+- **ABI/降级**：接口值布局 `{ptr data, ptr vtable}`；`from` 生成 vtable 全局常量 `@klang_vtable_<If>.N` 与构造指令；指针参数直接使用原指针，值参数生成堆拷贝。
+- **诊断**：
+  - `type '<T>' does not satisfy interface '<I>'`：方法集不满足。
+  - `missing method: <signature>`：缺失方法，跟随上条诊断输出。
+  - `method '<m>' has incompatible signature`：接收者或参数/返回类型不匹配。
+- **验收**：
+  - 正向：`e2e: generic interface constraints and associated type dispatch`（既有断言）。
+  - 负向：`e2e: reject type not satisfying interface`（既有断言 `does not satisfy interface`）。
+- **实现**：`src/sema.zig`、`src/codegen.zig`
+- **状态**：冻结
+
+### R-IFACE-003 动态接口值的布局与所有权
+
+- **级别**：必须
+- **语法**：无
+- **静态语义**：动态接口值运行时表示固定为 `{data: *anyopaque, vtable: *const VTable}`，两个字段均为指针宽度；接口值按值传递与赋值只复制这两个指针；`Interface.from(T, &value)` 共享原值，调用方必须保证具体值生命周期覆盖所有接口值使用；`Interface.from(T, value)` 产生堆副本，接口值使用期间独立于原值；v1.1 不提供接口值的自动析构或释放接口，值参数构造的堆副本由实现分配并保持到进程结束（生命周期由运行时管理，不要求用户释放）。
+- **动态语义**：通过接口值调用方法时读取 `data` 与 `vtable` 两个字段；空 `data` 或非法 `vtable` 触发 R-IFACE-007 的运行时校验。
+- **ABI/降级**：接口值降级为 `%klang.iface.<Name> = type { ptr, ptr }`；字段 0 为 `data`、字段 1 为 `vtable`；跨模块一致。
+- **诊断**：
+  - `cannot construct interface from temporary value by pointer`：对临时值传 `&temp`（指针要求左值）。
+- **验收**：
+  - 正向：`e2e: dynamic interface pointer and value boxing`（待新增）。
+  - 负向：`e2e: reject interface construction from temporary address`（待新增）。
+- **实现**：`src/sema.zig`、`src/codegen.zig`
+- **状态**：冻结
+
+### R-IFACE-004 vtable 布局与动态调用
+
+- **级别**：必须
+- **语法**：无
+- **静态语义**：每个接口（及其具体构造绑定）生成一个 vtable 类型，字段为指向方法的函数指针，顺序严格等于接口声明中 `fn` 方法出现的顺序（关联类型 `type` 不占 vtable 槽位）；每个槽位指向针对具体类型 `T` 生成的 thunk；动态调用 `r.method(args...)` 从接口值 `vtable` 读取第 `i` 个函数指针，传入 `data` 与实参；vtable 布局由接口声明决定，跨模块稳定。
+- **动态语义**：thunk 首参接收 `data`：接收者为 `*Self`/`*const Self` 时把 `data` 转为对应指针，接收者为 `Self` 时把 `data` 指向的具体值按值加载；调用具体类型方法后按签名转换返回（含 `Self` 嵌套）。
+- **ABI/降级**：vtable 类型降级为 `%klang.vtable.<Name> = type { ptr, ptr, ... }`；vtable 全局常量为 `private constant`，每方法每构造点一个 thunk 符号 `@klang_iface_<Name>_<vtable_index>_<method_index>`；动态调用通过 GEP 读取 vtable 槽并间接调用。
+- **诊断**：
+  - `dynamic call on unbound associated type method`：未绑定关联类型的接口值调用关联类型方法。
+- **验收**：
+  - 正向：`e2e: vtable layout and dynamic dispatch order`（待新增）。
+  - 负向：`e2e: reject dynamic call on unbound associated type`（既有断言 `associated type`）。
+- **实现**：`src/sema.zig`、`src/codegen.zig`
+- **状态**：冻结
+
+### R-IFACE-005 关联类型 `Self.Item`
+
+- **级别**：必须
+- **语法**：
+  ```ebnf
+  assoc_decl  = "type" IDENT ;
+  assoc_use   = "Self" "." IDENT ;
+  ```
+- **静态语义**：接口体内 `type Item` 声明关联类型；接口方法签名可使用 `Self.Item`；动态构造 `Interface.from(T, value)` 时按 `T` 的方法集推导并绑定 `Self.Item` 到具体类型，并检查所有方法中同一 `Self.Item` 绑定一致；绑定后的接口值类型携带该绑定，动态调用解析绑定类型；未绑定关联类型的接口值调用 `Self.Item` 方法报错；泛型函数体内 `Self.Item` 按具体类型方法集绑定，未绑定报错；静态 `where T: Interface` 约束按方法逐一统一 `Self.Item` 与实现方法的具体类型并要求跨方法一致。
+- **动态语义**：关联类型的绑定仅存在于编译期；运行时关联类型方法的参数/返回值按具体类型布局进行装箱、解包与传递。
+- **ABI/降级**：绑定接口类型生成独立的 `%klang.iface.<Name>_<binding>` 与 vtable；thunk 按绑定后的具体类型签名转换；未绑定接口值不生成关联方法 thunk。
+- **诊断**：
+  - `associated type '<Item>' is not bound for interface '<I>'`：动态调用未绑定关联类型方法。
+  - `inconsistent associated type binding for '<Item>'`：不同方法统一出不同具体类型。
+- **验收**：
+  - 正向：`e2e: generic interface constraints and associated type dispatch`（既有断言）。
+  - 负向：`e2e: reject inconsistent associated type binding`（既有断言 `associated type`）。
+- **实现**：`src/sema.zig`、`src/codegen.zig`
+- **状态**：冻结
+
+### R-IFACE-006 静态约束与泛型接口
+
+- **级别**：必须
+- **语法**：`where T: Interface` 或 `where T: GenericInterface(args)`。
+- **静态语义**：`where T: Interface` 是静态结构化约束，不要求 `implements` 或 `Interface.from`，在泛型实例化点检查 `T` 的方法集（方法名、接收者形式、参数与返回类型、`Self`/关联类型一致性），匹配失败在实例化点报错；满足时直接单态化静态分发方法调用；`where T: GenericInterface(args)` 先按 `args` 实例化泛型接口，再执行同样结构化匹配；接口声明中的泛型参数支持类型参数与 comptime 值参数；`where` 仅支持单个 comptime 类型参数、单个接口约束，多参数联合约束与值参数约束见 R-GEN-004（非目标）。
+- **动态语义**：静态约束调用在编译期展开为具体类型的方法调用，无 vtable 与运行时类型检查；动态接口值调用仍走 R-IFACE-004。
+- **ABI/降级**：单态化后无泛型参数残留，直接生成具体函数调用或内联 thunk；不生成接口值装箱，除非方法签名本身包含接口类型。
+- **诊断**：
+  - `type '<T>' does not satisfy interface '<I>'`：实例化点方法集不匹配。
+  - `'where' constraint must refer to a comptime type parameter`：`where` 未约束类型参数。
+  - `value parameter constraints are not supported`：对 comptime 值参数写 `where`。
+- **验收**：
+  - 正向：`e2e: where constraint static dispatch`（待新增）。
+  - 负向：`e2e: reject unsatisfied where constraint`（既有断言）。
+- **实现**：`src/parser.zig`、`src/sema.zig`、`src/codegen.zig`
+- **状态**：冻结
+
+### R-IFACE-007 动态接口值运行时校验
+
+- **级别**：必须
+- **语法**：无
+- **静态语义**：动态接口方法调用前必须校验接口值 `data` 非空且 `vtable` 属于该接口或其绑定接口的已知 vtable 集合；校验仅针对可能由未初始化或非法构造得到的接口值，所有合法 `from` 构造的接口值必然通过；校验失败输出 `error: invalid interface value` 并以退出码 1 结束。
+- **动态语义**：调用点检查 `data != null` 且 `vtable` 等于该接口任一已注册 vtable 指针；通过后执行 R-IFACE-004 的间接调用；失败调用运行时失败路径终止进程。
+- **ABI/降级**：校验降级为空指针比较与 vtable 指针相等比较链；失败调用运行时辅助函数输出消息并 `exit(1)`。
+- **诊断**：
+  - 运行期：`error: invalid interface value`（stderr，退出码 1）。
+- **验收**：
+  - 正向：`e2e: valid dynamic interface call succeeds`（待新增）。
+  - 负向：`e2e: invalid interface value reports error and exits`（待新增）。
+- **实现**：`src/codegen.zig`
+- **状态**：冻结
+
+### R-IFACE-008 嵌套 `Self` 的转换
+
+- **级别**：必须
+- **语法**：无
+- **静态语义**：接口方法签名中的 `Self` 出现在顶层、`*Self`/`*const Self`、切片、数组、`Optional`、`Result`、函数类型时，动态构造与动态分发必须递归替换为具体类型 `T`；thunk 在接口值与具体值之间递归转换：顶层 `Self` 装箱/解包，指针到 `Self` 分配接口值单元，切片/数组逐元素转换，`Optional`/`Result` 按标签转换载荷，函数类型生成适配 trampoline 转换参数与返回值；递归转换必须保持值与所有权语义。
+- **动态语义**：动态调用时 thunk 对每个嵌套位置执行对应转换；`Optional.none` 与 `Result.err` 分支不转换无关载荷；函数 trampoline 在调用时转换实参与返回值。
+- **ABI/降级**：thunk 符号与接口 vtable 同布局；嵌套转换在 thunk 内以 GEP/加载/存储/标签分支/逐元素循环及调用生成；trampoline 生成内部函数符号。
+- **诊断**：
+  - `type '<T>' does not satisfy interface '<I>'`：嵌套位置的 `Self` 具体类型无法统一或不匹配。
+- **验收**：
+  - 正向：`e2e: generic inference static methods and nested Self dispatch`（既有断言）。
+  - 负向：`e2e: reject nested Self mismatch`（待新增）。
+- **实现**：`src/sema.zig`、`src/codegen.zig`
+- **状态**：冻结
+
+## 8. 泛型与 comptime
+
+### R-GEN-001 泛型函数、单态化与类型实参推断
+
+- **级别**：必须
+- **语法**：
+  ```ebnf
+  generic_fn = "fn" IDENT "(" [ param_list ] ")" [ type_expr ] block ;
+  type_args  = type_expr { "," type_expr } ;
+  call_args  = [ type_args "," ] expr { "," expr } ;
+  ```
+- **静态语义**：`comptime T: type` 声明类型参数；`comptime n: T` 声明编译期值参数；泛型函数调用可显式写全部类型/值实参，也可省略并从运行时实参推断（直接类型参数以及切片/数组/指针/Optional/Result/泛型结构体/接口/元组/函数类型内递归统一，冲突或无法推断报错）；推断成功后按具体类型与值单态化函数体并生成特化函数；不生成运行时类型对象或动态分发；泛型函数值必须显式写类型实参 `f(T)` 且要求函数有运行时参数。
+- **动态语义**：每次调用直接调用单态化后的具体函数；comptime 值参数以常量立即数进入函数体。
+- **ABI/降级**：单态化先于 LLVM IR 生成；特化函数名包含具体类型编码；无泛型参数残留；同一实例化在编译单元内复用。
+- **诊断**：
+  - `cannot infer type parameter '<T>'`：无法从实参推断类型参数。
+  - `conflicting type arguments for '<T>'`：推断冲突。
+  - `expected type argument`：显式类型实参位置传入值或数量不匹配。
+  - `not a comptime value`：值参数实参不是编译期常量。
+- **验收**：
+  - 正向：`e2e: generic function monomorphization and inference`（待新增）。
+  - 负向：`e2e: reject ambiguous generic inference`（既有断言）。
+- **实现**：`src/sema.zig`、`src/codegen.zig`
+- **状态**：冻结
+
+### R-GEN-002 泛型结构体
+
+- **级别**：必须
+- **语法**：
+  ```ebnf
+  generic_struct = "struct" "(" param_list ")" "{" { field_decl } "}" ;
+  instance_type  = IDENT "(" type_args ")" ;
+  composite_lit  = IDENT [ "(" type_args ")" ] "{" [ field_init_list ] "}" ;
+  ```
+- **静态语义**：泛型结构体参数可混合类型参数与 comptime 值参数（如 `struct(comptime T: type, comptime N: i32)`）；实例化写作 `Box(i32)` / `Box(i32, 3)`，在类型注解、复合字面量、静态方法 `from` 与 `where T: Box(3)` 约束中按声明参数类型求值并替换；值参数可用于字段/方法签名/数组长度等类型位置；类型实参位置传入值或值实参类型不匹配报错；复合字面量可省略类型实参 `Box{ .value = 5 }` 并从字段值推断类型参数（无法推断报错）；泛型结构体支持字段读写/嵌套、接收者方法、递归经指针/切片间接；打印显示 `Box{ ... }`。
+- **动态语义**：每个具体实例化是独立具体类型布局与函数集合；同名字段与值语义遵循 R-TYPE-003；运行时无泛型标记。
+- **ABI/降级**：每个实例化生成独立的 `%struct.<name>` 与单态化方法；布局按具体字段类型应用 R-ABI-002；值参数在实例化时以常量替换。
+- **诊断**：
+  - `generic type '<G>' requires type arguments`：未提供参数且无法推断。
+  - `type argument '<n>' must be comptime value`：值参数实参不可编译期求值或类型不符。
+- **验收**：
+  - 正向：`e2e: comptime value params in generic types and array lengths`（既有断言）。
+  - 负向：`e2e: reject generic struct value arg type mismatch`（既有断言）。
+- **实现**：`src/parser.zig`、`src/sema.zig`、`src/codegen.zig`
+- **状态**：冻结
+
+### R-GEN-003 `where` 约束的检查时机
+
+- **级别**：必须
+- **语法**：`where T: Interface` / `where T: GenericInterface(args)`。
+- **静态语义**：约束写在函数/类型签名中，不藏在函数体；约束只能引用前面的 comptime 类型参数；约束目标必须是接口类型（可带泛型实参）；在泛型实例化点（调用点、类型实例化点、复合字面量推断完成点）检查方法集结构化匹配；检查内容包括方法名、接收者形式、参数与返回类型、`Self` 展开及关联类型跨方法一致性；不要求 `implements` 声明；不生成运行时约束检查。
+- **动态语义**：无
+- **ABI/降级**：无
+- **诊断**：
+  - `'where' constraints require a comptime parameter`：`where` 前无 comptime 参数。
+  - `'where' constraint must refer to the preceding parameter`：约束名与前一参数不一致。
+  - `expected interface name in 'where' constraint`：约束目标不是接口。
+- **验收**：
+  - 正向：`parse generic function where constraint and if expression`（既有单元测试）。
+  - 负向：`parse rejects invalid where constraint target`（待新增）。
+- **实现**：`src/parser.zig`、`src/sema.zig`
+- **状态**：冻结
+
+### R-GEN-004 `where` 多约束与值参数约束（非目标）
+
+- **级别**：禁止
+- **语法**：无
+- **静态语义**：本版本不支持同一参数写多个 `where` 约束、多个类型参数联合约束、对 comptime 值参数写约束、约束目标为非接口类型；出现上述形式必须报错而非忽略或猜测。
+- **动态语义**：无
+- **ABI/降级**：无
+- **诊断**：
+  - `multiple where constraints are not supported`：单个参数多个约束。
+  - `where constraint target must be an interface`：约束目标非接口。
+  - `value parameter constraints are not supported`：约束值参数。
+- **验收**：
+  - 正向：`parse accepts single where constraint`（既有单元测试）。
+  - 负向：`parse rejects multiple where constraints`（待新增）。
+- **实现**：`src/parser.zig`、`src/sema.zig`
+- **状态**：非目标
+
+### R-CT-001 `comptime` 函数、表达式与类型函数
+
+- **级别**：必须
+- **语法**：
+  ```ebnf
+  comptime_fn   = [ "pub" ] "comptime" "fn" IDENT "(" [ param_list ] ")" type_expr block ;
+  comptime_expr = "comptime" expr ;
+  type_expr_fn  = "pub" "fn" IDENT "(" param_list ")" "type" block ;
+  union_enum    = "union" "(" "enum" ")" "{" union_fields "}" ;
+  ```
+- **静态语义**：`comptime fn` 只能在 comptime 上下文调用，运行期调用报错；`comptime <expr>` 在语义分析阶段求值并替换为常量；`type` 可作为 comptime 函数返回类型；`union(enum) { ok: T, err: E }` / `{ some: T, none }` 由编译器内建泛型 lowering 识别为 `Result`/`Optional` 表示；`Result`/`Optional` 定义来自 `src/std/prelude.klang`，不在类型解析中按名称硬编码；comptime 求值在代码生成之前完成，是部分求值而非宏系统，不生成字符串拼接代码；运行时局部变量初始化为 comptime 可求值表达式且未取址/捕获时可在后续 comptime 上下文引用其常量值。
+- **动态语义**：编译期已完成求值的表达式在运行时无指令（使用常量）；comptime 函数不生成运行时函数体。
+- **ABI/降级**：comptime 值降级为 LLVM 常量；类型函数仅影响类型解析与单态化，不生成 IR。
+- **诊断**：
+  - `comptime function '<name>' can only be called in comptime context`：运行期调用。
+  - `expected comptime expression`：`comptime` 后缺少表达式。
+- **验收**：
+  - 正向：`e2e: comptime control flow and generic calls`（既有断言）。
+  - 负向：`e2e: reject runtime call to comptime function`（待新增）。
+- **实现**：`src/parser.zig`、`src/sema.zig`、`src/codegen.zig`
+- **状态**：冻结
+
+### R-CT-002 comptime 求值能力与限制
+
+- **级别**：必须
+- **语法**：无
+- **静态语义**：comptime 解释器必须支持：整型/布尔/浮点/字符串字面量；局部变量与赋值/复合赋值；`if`/`while`/`for`（整数范围与数组/字符串源）/`switch`/`return`/`break`/`continue`/`defer`；算术/比较/逻辑（短路）；数组/结构体/元组字面量、索引、字段访问、`.len` 与 `for` 迭代；comptime 函数与纯函数递归调用；comptime 泛型函数调用与值参数；`comptime` 整数范围检查、除零/溢出诊断；局部 `const`/`var` 可求值初始化、简单/复合赋值常量传播、聚合字段/索引路径（含嵌套路径）与元组解构赋值传播、取址后自身赋值传播、闭包不可变/可变捕获只读传播；循环迭代上限为 100000 次，超过报 `comptime loop iteration limit exceeded`；运行时赋值、对捕获变量赋值、指针写入、运行时调用、路径/右值不可编译期求值时使相关常量失效，后续引用报 `not a compile-time constant`。
+- **动态语义**：无（均在编译期求值）。
+- **ABI/降级**：comptime 求值结果直接作为常量进入 IR；常量失效时不生成错误 IR，而是使后续 comptime 引用编译失败。
+- **诊断**：
+  - `comptime loop iteration limit exceeded`：循环超限。
+  - `not a compile-time constant`：引用已失效或不可求值变量。
+  - `division by zero in comptime expression`：编译期除零。
+  - `integer overflow in comptime expression`：编译期整数溢出。
+- **验收**：
+  - 正向：`e2e: comptime aggregate field index propagation`（既有断言）。
+  - 负向：`e2e: reject comptime reference after runtime assignment`（既有断言 `not a compile-time constant`）。
+- **实现**：`src/sema.zig`
+- **状态**：冻结
+
+### R-CT-003 comptime 常量传播规则
+
+- **级别**：必须
+- **语法**：无
+- **静态语义**：局部 `const` 与 `var` 的初始化表达式在编译期可求值时记录常量值，可用于后续 `comptime` 表达式、数组长度与编译期下标；简单赋值 `x = expr` 与复合赋值 `x += expr` 等右值可编译期求值且变量未取址/捕获时更新常量值（支持 `x = x + 1` 链式传播）；结构体字段/数组索引路径（含嵌套路径）与元组解构赋值在根变量常量有效、未取址/捕获、索引与右值可编译期求值时复制并更新聚合常量；取可变地址 `&x` 或闭包捕获变量时保留当前常量值供只读 comptime 求值（捕获可变变量同样保留当前值）；一旦发生指针写入、运行时调用、运行时赋值或对捕获变量赋值，清除相关变量常量值；规则必须与 R-CT-002 的诊断一致。
+- **动态语义**：无
+- **ABI/降级**：无
+- **诊断**：
+  - `not a compile-time constant`：常量失效或不可求值。
+- **验收**：
+  - 正向：`e2e: comptime address-taken assignment propagation`（既有断言）。
+  - 负向：`e2e: comptime captured mutable read propagation`（既有负向断言）。
+- **实现**：`src/sema.zig`
+- **状态**：冻结
+
+### R-CT-004 comptime 标准库求值白名单
+
+- **级别**：必须
+- **语法**：无
+- **静态语义**：comptime 解释器允许求值以下标准库函数：`std.string.eql`、`startsWith`、`endsWith`、`contains`、`trim`（ASCII 空白裁剪）；`std.iter.count`、`any`、`all`、`fold`，源支持数组常量、字符串常量与整数范围 `a..b`，谓词/归约函数支持命名纯函数（`any`/`all` 短路并返回 `bool`，`fold` 以函数名归约）；结果可用于 comptime 表达式与数组长度；非字符串参数报 `string arguments`；非字符串/数组/范围参数报 `string or array argument` 或 `range bounds must be integers`；非 bool 谓词报 `predicate must return bool`。
+- **动态语义**：无
+- **ABI/降级**：无
+- **诊断**：
+  - `std.string comptime functions require string arguments`：字符串函数参数非字符串。
+  - `std.iter.count requires a string or array argument`：count 参数非法。
+  - `range bounds must be integers`：范围边界非整数。
+  - `predicate must return bool`：谓词返回非 `bool`。
+- **验收**：
+  - 正向：`e2e: comptime std iter range source`（既有断言）。
+  - 负向：`e2e: reject comptime std.string non-string args`（既有断言）。
+- **实现**：`src/sema.zig`
+- **状态**：冻结
+
+## 9. 内存模型与类型转换
+
+### R-MEM-001 显式分配与 `std.mem.Allocator`
+
+- **级别**：必须
+- **语法**：无
+- **静态语义**：所有堆分配必须显式传入 `std.mem.Allocator`，禁止隐式分配、全局 allocator 状态与隐式清理；`std.mem.Allocator` 布局与回调方法：`alloc(T, n) Result([]T, AllocError)`、`dupe(T, slice) Result([]T, AllocError)`、`realloc(slice, n) Result([]T, AllocError)`、`free(slice|ptr) struct {}`；`Allocator.init(ctx, alloc, free, realloc)` 构造自定义分配器，回调签名分别为 `fn(*u8, usize) Optional(*u8)`、`fn(*u8, *u8) struct {}`、`fn(*u8, *u8, usize) Optional(*u8)`；内置 `std.heap.page_allocator` 在回调为空时回退 `malloc`/`free`/`realloc`；内置 `AllocError = error{OutOfMemory}`；`alloc` 在 `n=0` 时分配 1 字节，失败或回调返回 `.none` 时返回 `.err = .OutOfMemory`；`realloc` 失败保留原切片；除列出的静态/实例方法外其他方法报错。
+- **动态语义**：`alloc` 调用回调并返回指向新内存的切片（长度 `n`）；`dupe` 分配后复制；`free` 调用回调释放；失败路径不泄漏新分配并保持原值；Allocator 可按值传递/存储。
+- **ABI/降级**：`%klang.allocator = type { ptr, ptr, ptr, ptr }`，依次为 `ctx`、`alloc_fn`、`free_fn`、`realloc_fn`；`page_allocator` 为零值；捕获型闭包回调经 `%klang.alloc_ctx` 与 `@klang.alloc_adapt`/`@klang.free_adapt`/`@klang.realloc_adapt` 适配，保持 4 指针布局。
+- **诊断**：
+  - `unknown Allocator method '<name>'`：未支持的 Allocator 方法。
+  - `allocator callback signature mismatch`：`Allocator.init` 回调签名不符。
+- **验收**：
+  - 正向：`e2e: run explicit allocator alloc dupe realloc and free`（待新增）。
+  - 负向：`e2e: reject unknown Allocator method`（既有断言）。
+- **实现**：`src/sema.zig`、`src/codegen.zig`
+- **状态**：冻结
+
+### R-CAST-001 类型转换函数
+
+- **级别**：必须
+- **语法**：无
+- **静态语义**：没有 `@intCast`/`@truncate` 等编译器内建；转换全部由标准库函数提供：
+  - `T.from(x)`：支持整数↔整数、整数→浮点、浮点→整数、浮点↔浮点；检查范围，不可表示返回 `Result(T, CastError)`，`CastError = error{Overflow}`；浮点→整数按截断向零取整，`NaN` 或无穷或截断后越界返回 `.Overflow`；浮点窄化允许 `NaN` 与无穷（保留对应值或返回 `.Overflow` 仅当目标格式无法表示该有限值）；浮点宽化不失败。
+  - `T.truncate(x)`：同类整数或同类浮点窄化到 `T` 的位宽，目标位宽必须小于源位宽，明确有损，高位丢弃，返回 `T`；整数截断按目标位宽取低位，浮点窄化遵循 IEEE 舍入到最近偶数，超出范围产生无穷或零。
+  - `T.bitCast(x)`：同尺寸位模式重解释，支持整数↔整数、整数↔浮点、浮点↔浮点且两侧位宽相同，无检查，返回 `T`。
+  - `T.wrap(x)`：仅整数，目标位宽必须小于或等于源位宽，按目标位宽取模截断，不检查，返回 `T`；目标宽于源类型报错。
+  - 示例修正：`const r: Result(i64, CastError) = i64.from(x)`。
+- **动态语义**：`from` 在运行时或编译期执行范围检查并返回标签结果；`truncate`/`wrap` 直接截断位；`bitCast` 直接重解释寄存器/存储位。
+- **ABI/降级**：`from` 降级为范围比较 + `select` 分支返回 `Result`；`truncate` 降级为 `trunc`；`wrap` 降级为 `trunc`/`zext` 组合；`bitCast` 降级为 LLVM `bitcast`。
+- **诊断**：
+  - `truncate target type must be narrower than source`：`truncate` 目标不窄于源。
+  - `wrap target type must not be wider than source`：`wrap` 目标宽于源。
+  - `bitCast requires same bit width`：`bitCast` 位宽不一致。
+  - `invalid cast source type`：源/目标类型不支持该转换。
+- **验收**：
+  - 正向：`e2e: run integer and float casts from truncate bitCast wrap`（待新增）。
+  - 负向：`e2e: reject widening wrap and mismatched bitCast`（待新增）。
+- **实现**：`src/sema.zig`、`src/codegen.zig`
+- **状态**：冻结
+
+## 10. 并发：线程、任务、协程与异步
+
+### R-THREAD-001 `std.thread`
+
+- **级别**：必须
+- **语法**：无
+- **静态语义**：内置 `ThreadError = error{SpawnFailed}`；`std.thread.spawn(worker, args)` 要求 `worker` 为返回 `Result(struct {}, E)` 的函数值，`args` 为与 `worker` 参数逐项匹配的元组（常写 `. { ... }`），返回 `Result(Thread, ThreadError)`；`Thread.join()` 等待线程结束并返回 `Result(struct {}, ThreadError)`，worker 返回值不向 `join` 传播；`Thread.detach()` 分离线程并返回 `struct {}`；没有 `go` 关键字或 `spawn` 语法糖；共享数据使用 `std.sync.Mutex`、`std.sync.Atomic`、`std.sync.Channel` 等显式同步原语。
+- **动态语义**：`spawn` 创建 OS 线程并在线程入口调用 worker，成功返回句柄，失败返回 `.err = .SpawnFailed`；`join` 阻塞调用线程直到目标线程结束；`detach` 分离后线程结束时由系统回收资源；对同一线程重复 `join` 行为未定义；worker 成功/失败结果均不改变 `join` 的 `.ok` 语义（`join` 仅报告线程回收结果）。
+- **ABI/降级**：经平台线程 API 降级：POSIX 使用 `pthread_create`/`pthread_join`/`pthread_detach`，`pthread_t` 在 32 位目标（`x86`/`arm`/`wasm32`）为 `i32`，64 位目标为 `i64`；Windows 使用对应线程 API；`wasm32`/`freestanding` 目标使用线程/任务/异步/同步/通道时在代码生成阶段报 `not supported on wasm32/freestanding targets`。
+- **诊断**：
+  - `std.thread.spawn worker must return Result(struct {}, E)`：worker 返回类型不符。
+  - `std.thread.spawn arguments must match worker parameters`：实参元组不匹配。
+  - `not supported on wasm32/freestanding targets`：不支持目标使用并发原语。
+- **验收**：
+  - 正向：`e2e: run std.thread spawn join detach`（待新增）。
+  - 负向：`e2e: reject wasm32 thread usage`（既有断言 `not supported on wasm32/freestanding targets`）。
+- **实现**：`src/sema.zig`、`src/codegen.zig`
+- **状态**：冻结
+
+### R-THREAD-002 `thread_local` 线程局部存储
+
+- **级别**：必须
+- **语法**：
+  ```ebnf
+  tls_decl = "thread_local" "var" IDENT ":" type_expr "=" expr ;
+  ```
+- **静态语义**：`thread_local var name: T = expr` 仅允许在顶层声明；`T` 不得为 `struct {}`、`Optional` 载荷、抽象类型或接口类型；每个 OS 线程拥有独立的变量实例，初始化表达式在该线程第一次访问时或线程启动时求值（实现可选，但必须保证每线程首次读取看到完整初始化值）；不允许对 `thread_local` 变量取地址跨线程传递；`thread_local const` 禁止；不得在函数内声明；线程局部变量在进程退出时随线程销毁，不提供全局析构。
+- **动态语义**：读写只作用于当前线程的实例；不同线程之间互不可见；子线程不继承父线程的值。
+- **ABI/降级**：降级为 LLVM `thread_local` 全局变量（目标支持时使用本地/初始执行 TLS 模型，Windows 使用 `__declspec(thread)`/TLS 等价降级）；初始化函数在线程启动时或首次访问时调用一次。
+- **诊断**：
+  - `thread_local is only allowed at top level`：非顶层声明。
+  - `thread_local requires a var declaration`：修饰 `const` 或非变量。
+  - `thread_local variable cannot be struct {}`：非法类型。
+- **验收**：
+  - 正向：`e2e: thread_local values are per thread`（待新增）。
+  - 负向：`e2e: reject thread_local in function scope`（待新增）。
+- **实现**：`src/lexer.zig`、`src/parser.zig`、`src/sema.zig`、`src/codegen.zig`（尚未实现，需补齐）
+- **状态**：实现中
+
+### R-TASK-001 `std.task` 与统一调度器 `std.runtime`
+
+- **级别**：必须
+- **语法**：无
+- **静态语义**：内置 `TaskError = error{SpawnFailed}`；`std.runtime` 是统一调度器模块，`std.task` 与 `std.async` 共享同一调度器实例；`std.task.spawn(worker, args)` 要求 `worker` 为函数值且返回 `Result(T, E)`（`T`、`E` 为任意具体类型），`args` 为逐项匹配的元组，返回 `Result(Task(T), TaskError)`；`Task(T).join()` 等待任务完成并返回 `Result(T, TaskError)`，成功时传播 worker 的 ok 载荷 `T`，worker 失败或调度失败返回 `.err = .SpawnFailed`；`Task(T).isDone()` 在同步保护下返回 `bool`；没有 `go`/`async`/`await` 关键字；协程函数是普通函数，runtime 管理用户态栈与调度。
+- **动态语义**：`spawn` 创建独立用户态栈的任务并加入统一调度器队列；当前在调度器任务中调用 `join` 时挂起当前任务让出执行权，在调度器外（普通线程）调用时阻塞等待；任务按依赖顺序可并发执行，未规定未约束任务间的执行顺序；`isDone` 在任务完成后返回 `true` 且此后保持 `true`；任务失败状态在 `join` 后可见；`std.async` 的 Future 组合子在同一调度器上执行，二者可混用且不产生互不兼容的线程池。
+- **ABI/降级**：任务状态包含用户态栈（映射/分配内存）、入口函数值、参数元组与结果标签；`std.runtime` 提供调度、让出、阻塞唤醒原语；调度器工作线程数量由 runtime 决定；`join`/`isDone` 使用互斥与条件变量或调度器原语同步。
+- **诊断**：
+  - `std.task.spawn worker must return Result(T, E)`：worker 返回类型不符。
+  - `std.task.spawn arguments must match worker parameters`：实参不匹配。
+  - `Task.join result type mismatch`：join 期望类型与 worker ok 类型不一致。
+- **验收**：
+  - 正向：`e2e: unified runtime task spawn join and isDone`（待新增）。
+  - 负向：`e2e: reject invalid task worker signature`（待新增）。
+- **实现**：`src/sema.zig`、`src/codegen.zig`（当前为固定 4 线程池实现，需按 R-TASK-001 替换）
+- **状态**：实现中
+
+### R-CORO-001 `std.coroutine` 栈式协程
+
+- **级别**：必须
+- **语法**：无
+- **静态语义**：内置 `CoroutineError = error{CreateFailed}`；`std.coroutine.start(worker, args)` 要求 `worker` 为返回 `Result(struct {}, E)` 的函数值，`args` 为逐项匹配元组，返回 `Result(Coroutine, CoroutineError)`；`Coroutine.resume()` 恢复协程执行，直到调用 `std.coroutine.yield()` 或协程完成；`Coroutine.isDone()` 返回 `bool`；`std.coroutine.yield()` 暂停当前协程并切回恢复者；类型名可用于 `Coroutine`/`std.coroutine.Coroutine`/`*std.coroutine.Coroutine` 标注；`Coroutine` 不允许 `undefined` 占位。
+- **动态语义**：`start` 分配独立栈并初始化上下文但不执行 worker；首次 `resume` 从入口开始执行直到 `yield` 或返回；`yield` 保存当前上下文并切回上次 `resume` 的调用者；协程返回后 `isDone` 为 `true`，再次 `resume` 不执行 worker 体；多个协程可独立交错调度；协程内可 `start`/`resume` 嵌套协程，`resume` 目标必须恢复调用链正确；`start` 失败返回 `.err = .CreateFailed`。
+- **ABI/降级**：按目标平台选择上下文切换后端：Windows 使用 Fiber（`ConvertThreadToFiber`/`CreateFiber`/`SwitchToFiber`）；`x86_64-linux-gnu` 使用 ucontext（`getcontext`/`makecontext`/`swapcontext`）；`x86_64-linux-musl` 使用内嵌 x86_64 汇编（保存/恢复 `rbx`/`rbp`/`r12`-`r15`/`rsp`/`rip`，符号 `klang_ctx_switch`/`klang_ctx_entry`）；`aarch64-linux-musl` 使用内嵌 aarch64 汇编（`x19`-`x30`/`sp`/`d8`-`d15`，256 字节上下文）；`riscv64-linux-musl` 使用内嵌 riscv64 汇编（`s0`-`s11`/`ra`/`sp`/`fs0`-`fs11`）；`x86-linux-musl` 使用内嵌 i386 汇编（`ebx`/`esi`/`edi`/`ebp`/`esp`/`eip`，64 字节上下文）；`arm-linux-musl` 映射为 `arm-linux-musleabihf` 并使用内嵌 ARM 汇编（`r4`-`r11`/`sp`/`lr`/`d8`-`d15`）；`x86_64-macos` 与 `aarch64-macos` 使用内嵌汇编与 Mach-O 符号 `_klang_ctx_switch`/`_klang_ctx_entry`；`wasm32`/`freestanding` 不支持协程。
+- **诊断**：
+  - `std.coroutine.start worker must return Result(struct {}, E)`：worker 返回类型不符。
+  - `std.coroutine.start arguments must match worker parameters`：实参不匹配。
+  - `not supported on wasm32/freestanding targets`：不支持目标使用协程。
+- **验收**：
+  - 正向：`e2e: user-space stackful coroutine`（既有断言）。
+  - 负向：`e2e: reject invalid coroutine worker`（既有断言）。
+- **实现**：`src/sema.zig`、`src/codegen.zig`
+- **状态**：冻结
+
+### R-ASYNC-001 `std.async` Future 组合子
+
+- **级别**：必须
+- **语法**：无
+- **静态语义**：内置 `AsyncError = error{AsyncFailed}`；`std.async.Future(T)` 为泛型类型，`T` 不得为 `struct {}`；`std.async.start(worker, args)` 要求 `worker` 返回 `Result(T, E)`、`args` 逐项匹配，返回 `Future(T)`；`std.async.map(fut, f)` 要求 `f: fn(T) U` 且 `U` 非 `struct {}`，失败状态传播；`std.async.andThen(fut, f)` 要求 `f: fn(T) Future(U)`，失败时不调用 `f` 并传播失败；`std.async.join(f1, f2)` 返回 `Future((T1, T2))`，任一失败则失败；`std.async.race(f1, f2)` 要求两 Future 元素类型相同，返回首个成功 Future，均失败则失败；`std.async.run(fut)` 返回 `Result(T, AsyncError)`；`Future(T)` 不允许 `undefined` 占位；没有 `async fn`/`await` 语法变换。
+- **动态语义**：`start` 提交 worker 到 R-TASK-001 的统一 `std.runtime` 调度器并立即返回 Future；`run` 阻塞调用者直到 Future 完成并返回结果；`map`/`andThen`/`join`/`race` 各自创建依赖任务在统一调度器上解析输入 Future、计算并写入结果；`race` 取最先成功的分支并取消/忽略其余分支结果；调度器不可用或任务启动失败时 `run` 返回 `.err = .AsyncFailed`；Future 组合子可嵌套并与 `std.task` 互操作。
+- **ABI/降级**：Future 状态包含元素类型结果标签/载荷、同步原语与调度器任务句柄；`Future(T)` 具体类型按单态化布局；`@klang.async.resolve` 等内部辅助仅作为降级实现细节，不暴露为语言语法。
+- **诊断**：
+  - `std.async.Future payload cannot be struct {}`：载荷为空结构体。
+  - `std.async.map function must not return struct {}`：`map` 返回空结构体。
+  - `std.async.andThen function must return Future(U)`：`andThen` 返回类型不符。
+  - `std.async.race futures must have the same element type`：`race` 元素类型不同。
+- **验收**：
+  - 正向：`e2e: std.async start map andThen join race run`（待新增）。
+  - 负向：`e2e: reject invalid async combinator signatures`（待新增）。
+- **实现**：`src/sema.zig`、`src/codegen.zig`（当前为独立 OS 线程实现，需接入统一调度器）
+- **状态**：实现中
+
+### R-SYNC-001 `std.sync` 同步原语
+
+- **级别**：必须
+- **语法**：无
+- **静态语义**：`std.sync.Mutex`：`std.sync.Mutex.init()` 返回值，实例方法 `lock()`、`unlock()`、`tryLock() (bool)`、`deinit()`；`std.sync.RwLock`：`init()` 返回值，方法 `lockRead()`、`unlockRead()`、`lockWrite()`、`unlockWrite()`、`deinit()`，多读者并发、单写者互斥且写者优先；`std.sync.Condvar`：`init()` 返回值，方法 `wait(mutex)`（接受 `Mutex` 或 `*Mutex`）、`signal()`、`broadcast()`、`deinit()`；`std.sync.Atomic(T)`：`T` 为位宽 ≤128 整数或 `f16`/`f32`/`f64`，`Atomic(T).init(v)` 返回值，方法 `load()`、`store(v) struct {}`、`fetchAdd(v)`、`fetchSub(v)`、`swap(v)`、`fetchAnd(v)`、`fetchOr(v)`、`fetchXor(v)`、`cmpxchg(expected, desired) (bool, T)`，`fetchAnd`/`fetchOr`/`fetchXor` 仅整数；`std.sync.Channel(T)`：`T` 不得为 `struct {}`，`Channel(T).init()` 无界或 `init(capacity)` 有界，方法 `send(v)`、`trySend(v) (bool)`、`receive() Optional(T)`、`tryReceive() Optional(T)`、`close()`、`len() usize`、`isEmpty() bool`、`isClosed() bool`；上述类型支持值与指针接收者（值接收者须为可赋值左值），类型名可用于 `std.sync.X`/`*std.sync.X` 标注。
+- **动态语义**：Mutex 加锁阻塞直到可用，`tryLock` 不阻塞失败返回 `false`；RwLock 写者优先；Condvar `wait` 原子释放互斥并阻塞，被唤醒后重新加锁返回；Atomic 所有操作 `seq_cst`，`load`/`fetch*`/`swap` 返回操作前旧值，`cmpxchg` 返回成功标志与旧值，128 位原子经全局自旋锁串行化；Channel 无界入队不阻塞、有界满时 `send` 阻塞等待（关闭后丢弃返回），`trySend` 满或关闭返回 `false`，`receive` 空时阻塞，关闭且空返回 `.none`，`tryReceive` 空立即 `.none`，`close` 广播唤醒所有等待者并禁止新入队，`len`/`isEmpty`/`isClosed` 查询当前状态并保证线程安全。
+- **ABI/降级**：Mutex/RwLock/Condvar 通过堆上 `pthread_mutex_t`/`pthread_cond_t` 或 Windows 等价原语实现；Atomic 使用 LLVM 原子指令 `atomicrmw`/`cmpxchg`/原子 `load`/`store`，浮点原子按同宽整数位级转换，128 位整数经全局自旋锁；Channel 使用互斥锁、条件变量与链表队列；`wasm32`/`freestanding` 目标使用上述类型报 `not supported on wasm32/freestanding targets`。
+- **诊断**：
+  - `Atomic type parameter must be integer or f16/f32/f64`：`Atomic(T)` 类型非法。
+  - `fetchAnd/fetchOr/fetchXor require integer type`：浮点原子使用位运算 fetch。
+  - `Channel payload cannot be struct {}`：`Channel(T)` 载荷非法。
+  - `not supported on wasm32/freestanding targets`：目标限制。
+- **验收**：
+  - 正向：`e2e: run std.sync Mutex Condvar and broadcast`（既有断言）。
+  - 负向：`e2e: reject invalid Atomic type`（待新增）。
+- **实现**：`src/sema.zig`、`src/codegen.zig`
+- **状态**：冻结
+
+## 11. 项目结构、模块与包管理
+
+### R-MOD-001 项目结构、产物与测试发现
+
+- **级别**：必须
+- **语法**：
+  ```ebnf
+  klang_mod = { line } ; (* 语法见 R-PKG-001 *)
+  ```
+- **静态语义**：项目根目录即模块根，无 `src/` 强制目录；`main.klang` 存在 → 构建可执行文件；`lib.klang` 存在 → 构建库，可与 `main.klang` 共存；可执行产物名默认取模块路径最后一段；测试文件为 `*_test.klang` 或 `test/` 目录下 `.klang`（排除根目录同名非测试语义）；同一模块非测试 `.klang` 文件合并为同一模块；`build.klang` 不属于模块源文件；产物目录固定为 `.klang/out/`，可执行项目生成 `<name>.ll`、`<name>.obj`、`<name>.exe`（非 Windows 无 `.exe`）；仅含 `lib.klang` 且无 `main.klang` 时生成 `<name>.ll`、`<name>.obj` 与静态库 `<name>.lib`（Windows）或 `<name>.a`（其他平台），不要求 `main` 函数，`klang run` 仍要求 `main.klang`。
+- **动态语义**：`klang test` 将每个测试文件按独立 klang 程序编译运行，退出码 0 即通过，任一失败使整体非零退出；`klang run` 构建并运行项目可执行文件。
+- **ABI/降级**：库产物导出 `pub extern fn` 的 C ABI 符号与 `pub fn` 的内部 klang ABI 符号（见 R-ABI-004），静态库归档使用 `zig ar rcs` 或等价工具。
+- **诊断**：
+  - `klang.mod not found in current directory`：项目根缺少 `klang.mod`。
+  - `main.klang not found in current directory`：`klang run` 缺少入口。
+  - `missing main function`：可执行项目缺少 `main`。
+- **验收**：
+  - 正向：`e2e: build library and executable in same project`（待新增）。
+  - 负向：`e2e: run rejects missing main.klang`（既有断言）。
+- **实现**：`src/driver.zig`、`src/packages.zig`
+- **状态**：冻结
+
+### R-MOD-002 模块与子包可见性
+
+- **级别**：必须
+- **语法**：无
+- **静态语义**：同一模块内 `pub` 顶层声明自动可见，不需要 `import`；非 `pub` 声明仅定义文件内可见；同模块顶层声明共享命名空间，重名报错；根目录下除 `test/`、构建产物目录与 `*_test.klang` 外的子目录各自为独立子包，子包有自己的可见性边界；子包不需要自己的 `klang.mod`，继承根模块路径；子包内同包 `pub` 声明跨文件可见、非 `pub` 仅文件内可见；子包可通过 `import "<根模块路径>"` 导入根包（别名取模块路径最后一段）访问根包 `pub` 声明，根包与子包相互引用不作为循环依赖；未知包、重复别名、根包导入根包、子包间循环依赖与跨包私有访问报错。
+- **动态语义**：无
+- **ABI/降级**：子包模块路径用于符号与类型身份限定；同模块多文件合并后统一生成模块化 IR。
+- **诊断**：
+  - `duplicate alias '<alias>'`：重复别名。
+  - `circular module dependency`：循环依赖。
+  - `package '<name>' not found`：未知包。
+- **验收**：
+  - 正向：`e2e: subpackage import and visibility`（待新增）。
+  - 负向：`e2e: reject circular subpackage dependency`（既有断言）。
+- **实现**：`src/packages.zig`、`src/driver.zig`
+- **状态**：冻结
+
+### R-PKG-001 `klang.mod` 文法与校验
+
+- **级别**：必须
+- **语法**：
+  ```ebnf
+  klang_mod   = { mod_line } ;
+  mod_line    = "module" module_path
+              | "version" version
+              | "require" require_entry
+              | "require" "(" { require_entry } ")"
+              | "alias" alias_entry
+              | "alias" "(" { alias_entry } ")" ;
+  require_entry = module_path version_range [ "as" IDENT ] [ "git" url [ "ref" ref ] ] ;
+  alias_entry = IDENT "=" module_path version_range ;
+  version_range = "^" version | "~" version | ( ">=" | ">" | "<=" | "<" ) version
+                | version "." "x" | version "." version "." "x" | "*" | version ;
+  ```
+- **静态语义**：`module` 是模块路径，全局唯一，必须与仓库地址一致；`version` 是本模块版本；`require` 列出直接依赖；同一模块第一次出现可用默认版本与完整模块路径导入，第二次及以后必须写 `as <alias>`；`alias` 显式声明别名到「模块路径 + 版本」映射；别名在项目内唯一，不得与模块路径最后一段冲突，且只能指向 `require` 中已出现的模块版本；行注释仅识别行首或空白后的 `//`，保留 URL 中的 `://`；未知指令、重复 `module`/`version`、非法模块路径/别名/版本格式均报错；`require` 支持单行与块形式；`git <url> [ref <ref>]` 指定 Git 源。
+- **动态语义**：无
+- **ABI/降级**：无
+- **诊断**：
+  - `invalid module path in require`：模块路径非法。
+  - `duplicate alias in require entry`：同一 require 行重复 `as`。
+  - `alias '<name>' conflicts with module path last segment`：别名冲突。
+  - `unknown directive '<d>' in klang.mod`：未知指令。
+- **验收**：
+  - 正向：`e2e: parse klang.mod block and single line forms`（待新增）。
+  - 负向：`e2e: reject alias conflicting with module path`（既有断言）。
+- **实现**：`src/mod.zig`
+- **状态**：冻结
+
+### R-PKG-002 `klang.lock` 与缓存
+
+- **级别**：必须
+- **语法**：
+  ```ebnf
+  lock_file = "version" "1" { "module" module_path version } { "require" "(" { lock_entry } ")" } ;
+  lock_entry = module_path version "h1:" hex_hash ;
+  ```
+- **静态语义**：`klang.lock` 由工具链自动生成，不手写；记录模块路径、版本与依赖文件集合 SHA-256 哈希（`h1:` 前缀）；构建时校验哈希，不匹配即失败；锁文件提交到版本库；`klang get` 无参数校验本地缓存并重写锁文件；`klang.mod` 依赖变更后锁文件刷新。`klang_path` 默认 `~/.klang`，缓存目录 `${KLANG_PATH}/pkg/mod/<module>/<version>/`，每个版本独立目录互不覆盖；缓存源码根为版本目录下 `src/`（存在时）或版本目录本身；内容哈希校验通过后才写入缓存。
+- **动态语义**：构建/运行时读取锁文件选择精确版本；哈希不符报告校验失败并终止；缓存缺失且离线时报 `missing package '<module>@<version>' in klang_path`。
+- **ABI/降级**：哈希计算覆盖依赖版本目录内全部文件（相对路径与内容，按确定性顺序），具体清单格式由 `src/lock.zig` 定义并在所有平台一致。
+- **诊断**：
+  - `lock hash mismatch for '<module>@<version>'`：锁文件哈希与缓存内容不符。
+  - `missing package '<module>@<version>' in klang_path`：离线缓存缺失。
+- **验收**：
+  - 正向：`e2e: klang.lock generated and validated`（待新增）。
+  - 负向：`e2e: reject modified cached dependency hash`（待新增）。
+- **实现**：`src/lock.zig`、`src/driver.zig`
+- **状态**：冻结
+
+### R-PKG-003 注册表、签名与版本求解
+
+- **级别**：必须
+- **语法**：无
+- **静态语义**：设置 `KLANG_REGISTRY=<base_url>` 后启用网络依赖能力：包地址 `<base_url>/mod/<module>/@v/<version>.klpkg`（格式为 `KLANGPKG1`，包含文件数、逐项路径长度/内容长度与内容）；签名地址 `<base_url>/mod/<module>/@v/<version>.sig`（Ed25519 十六进制签名），使用 `KLANG_REGISTRY_PUBKEY`（64 位十六进制公钥）校验，校验通过且 `klang.mod` 的模块/版本匹配后才写入缓存；版本列表地址 `<base_url>/mod/<module>/versions`，必须同时获取 `<base_url>/mod/<module>/versions.sig` 并用同一公钥校验，缺失公钥或校验失败报错且不解析；版本范围选择：单范围取最高匹配（离线优先锁文件）；精确版本与范围共同存在且精确版本满足全部约束时采用精确版本；多个范围约束取满足全部约束的最低版本；无共同版本时精确冲突报 `dependency conflict for '<module>': '<v1>' and '<v2>'`，范围冲突报 `dependency conflict for '<module>': no version satisfies ...`；求解结果变化时重启依赖加载直到稳定；根项目显式 `require` 的多版本隔离不受影响；缺失的直接依赖可并发下载（每依赖独立线程），失败或签名/包格式/manifest 校验失败报错且不写缓存；`git <url> [ref <ref>]` 依赖使用 `git clone --depth 1 --recurse-submodules --shallow-submodules` 拉取，指定 ref 检出失败时 `git fetch --depth 1 origin <ref>` 后重试，随后递归移除缓存目录中全部 `.git` 元数据。
+- **动态语义**：无网络或缺少 `KLANG_REGISTRY`/`KLANG_REGISTRY_PUBKEY` 时不会静默降级；离线模式仅使用已有缓存与锁文件。
+- **ABI/降级**：Ed25519 校验使用标准算法，公钥/签名十六进制解码失败报校验错误；包内路径不得越出缓存目录。
+- **诊断**：
+  - `signature verification failed for versions list of '<module>'`：版本列表签名校验失败。
+  - `package signature verification failed for '<module>@<version>'`：包签名失败。
+  - `dependency conflict for '<module>': ...`：版本冲突。
+- **验收**：
+  - 正向：`e2e: transitive dependency version ranges`（既有断言）。
+  - 负向：`e2e: registry dependency download and version ranges`（既有错误签名断言）。
+- **实现**：`src/registry.zig`、`src/semver.zig`、`src/driver.zig`
+- **状态**：冻结
+
+### R-IMPORT-001 `import` 语法与解析顺序
+
+- **级别**：必须
+- **语法**：
+  ```ebnf
+  import_decl = "import" string_literal | "import" "(" { string_literal } ")" ;
+  ```
+- **静态语义**：import 路径必须为双引号字符串字面量，完整模块路径与别名统一加引号；无引号路径报 `expected import path string literal`；空串报 `import path must not be empty`；含转义序列报 `import path must not contain escape sequences`；路径不能带版本段（如 `/v1/` 或 `@v2`）；解析顺序：先查当前项目 `alias`，命中别名解析为「模块路径 + 版本」去缓存查找；不命中视为完整模块路径取默认版本；若模块在 `require` 中只有别名版本无默认版本，完整路径 import 报错，必须用别名；缓存缺失触发 `klang get` 并校验 `klang.lock` 哈希；不同版本类型不互通（类型系统带版本身份），跨版本传递值必须显式转换或通过适配接口。
+- **动态语义**：无
+- **ABI/降级**：不同版本模块符号在内部名称改写中带版本限定，避免链接冲突；子包导入别名取相对目录最后一段，用 `别名.<文件stem>.<声明>` 或 `别名.<声明>` 访问。
+- **诊断**：
+  - `expected import path string literal`：路径未加引号。
+  - `import path must not be empty`：空路径。
+  - `import path must not contain escape sequences`：含转义。
+  - `import path must not include version`：路径带版本。
+  - `module '<m>' has no default version; use alias`：只有别名版本。
+- **验收**：
+  - 正向：`e2e: quoted import paths allow keyword and digit segments`（既有断言）。
+  - 负向：`parse import requires string literal path`（既有断言）。
+- **实现**：`src/parser.zig`、`src/packages.zig`、`src/driver.zig`
+- **状态**：冻结
+
+### R-IMPORT-002 循环依赖禁止
+
+- **级别**：禁止
+- **语法**：无
+- **静态语义**：模块间依赖图（A 依赖 B）不得出现直接或间接环；子包间依赖同样禁止；同模块内文件无需 import、`pub` 自动可见，不产生模块级循环；编译期检测并给出循环路径；根包与子包相互引用按 R-MOD-002 例外处理，不计为循环依赖。
+- **动态语义**：无
+- **ABI/降级**：无
+- **诊断**：
+  - `circular module dependency`：循环依赖，输出 `A -> B -> A` 路径。
+- **验收**：
+  - 正向：`e2e: sibling subpackages import each other`（待新增）。
+  - 负向：`e2e: reject circular module dependency`（既有断言）。
+- **实现**：`src/packages.zig`、`src/driver.zig`
+- **状态**：冻结
+
+## 12. 构建系统与工具链
+
+### R-BUILD-001 默认约定构建与构建参数
+
+- **级别**：必须
+- **语法**：
+  ```ebnf
+  cli_build = "klang" ( "build" | "run" | "test" ) { build_flag } ;
+  build_flag = "-Doptimize=" ( "Debug" | "ReleaseSafe" | "ReleaseFast" | "ReleaseSmall" )
+             | "-Dtarget=" target_triple
+             | "-Dlto" | "-Dlto=" ( "true" | "false" ) ;
+  target_triple = arch "-" os [ "-" abi ] ;
+  arch = "x86_64" | "x86" | "aarch64" | "arm" | "riscv64" | "wasm32" ;
+  os = "linux" | "windows" | "macos" | "freestanding" ;
+  abi = "gnu" | "musl" | "none" | "msvc" ;
+  ```
+- **静态语义**：默认按约定构建，不需要 `build.klang`；`-Doptimize` 默认 `Debug`，分别使用 LLVM codegen 级别 0/2/3/2 与 pass 串 `mem2reg,instcombine<no-verify-fixpoint>,simplifycfg`/`default<O2>`/`default<O3>`/`default<O2>`；`-Dtarget` 支持上述架构/OS/ABI 组合，显式目标通过 LLVM-C 初始化 X86/AArch64/ARM/RISCV/WebAssembly 目标并用 `zig cc -target <target>` 链接；`-Dlto` 启用 LTO：非 `pub` 非 `extern` 函数生成 `internal` 链接，使用 `default<O2>,globaldce` 或 `default<O3>,globaldce` 删除未使用函数并写出 `.klang/out/<name>.bc`；非法优化/目标/LTO 值报错；`build`/`run`/`test` 在 `.klang/out/<name>.cache` 记录源文件内容、依赖模块、产物名、优化级别、目标、LTO 开关与链接库内容/路径的 SHA-256 指纹；产物齐全且指纹一致时跳过解析、语义检查、代码生成与链接（`klang run` 仍运行已构建可执行文件），任一输入变化或产物缺失时重建；`arm-linux-musl` 映射为 `arm-linux-musleabihf`；`Klang` 读取环境变量 `LLVM_LIB_DIR`/`LLVM_C_LIB` 用于链接 LLVM-C。
+- **动态语义**：构建失败退出码非零且不写部分产物为成功状态；运行退出码传给调用方；`klang test` 全部测试文件通过退出码 0，任一失败非零。
+- **ABI/降级**：链接由 `zig cc` 完成；Windows 额外复制/安装 `LLVM-C.dll` 到可执行目录；目标平台 ABI 由 `src/llvm_c.zig` 与 `src/driver.zig` 配置。
+- **诊断**：
+  - `invalid optimize mode '<mode>'`：非法优化级别。
+  - `unknown target '<triple>'`：非法/未知目标。
+  - `invalid lto value '<value>'`：非法 LTO 值。
+- **验收**：
+  - 正向：`e2e: build target matrix and lto flags`（既有断言）。
+  - 负向：`e2e: reject invalid optimize target and lto`（既有断言）。
+- **实现**：`src/driver.zig`、`src/llvm_c.zig`、`src/main.zig`
+- **状态**：冻结
+
+### R-BUILD-002 可选 `build.klang` 与 `std.Build`
+
+- **级别**：必须
+- **语法**：
+  ```ebnf
+  build_file = { build_item } ;
+  build_fn   = "pub" "fn" "build" "(" "b" ":" "*" "std" "." "Build" ")" "struct" "{}" block ;
+  ```
+- **静态语义**：`build.klang` 仅在需要多目标、C 互操作、代码生成、资源打包、自定义链接等复杂场景使用；存在时 `klang build` 优先执行其中的 `pub fn build(b: *std.Build) struct {}`（函数允许执行到末尾隐式返回 `.{}`）；`build.klang` 是普通 klang 代码，由工具链作为宿主程序编译运行，不纳入模块源文件，不引入新 DSL；本版本冻结的 `std.Build` API 表面为：`std.Build.Target`（目标描述类型）、`std.Build.Artifact`（构建产物句柄）、`b.standardTargetOptions(.{})` 返回遵循 `-Dtarget` 或宿主默认的 `std.Build.Target`、`b.addExecutable(.{ .name: []const u8, .root_source_file: []const u8, .target: std.Build.Target })` 返回 `std.Build.Artifact`、`b.installArtifact(artifact: std.Build.Artifact) struct {}` 将产物安装到 `.klang/out/`；`std.Build` 模块由编译器预置供 `build.klang` 导入使用；`build` 函数缺失、签名不符、未知方法/字段或运行失败报错；`build.klang` 编译运行失败或非零退出使构建失败；stdout 指令协议（`name`/`optimize`/`target`/`extra-exe`/`link-lib`）在规范中废弃，实现必须迁移到 `std.Build` 模型。
+- **动态语义**：`klang build` 将 `build.klang` 编译为宿主可执行程序并运行，运行期 `b` 指向构建上下文；`addExecutable` 注册产物描述；`installArtifact` 将对应产物加入安装步骤；运行结束后按注册表生成产物；若未调用任何构建 API，则按约定回退默认构建或报错不得静默成功。
+- **ABI/降级**：`std.Build` 与构建上下文由编译器提供宿主模块，通过编译器内部 C ABI/运行时辅助函数实现；生成的产物仍写入 `.klang/out/` 并遵守 R-BUILD-001 的缓存指纹规则。
+- **诊断**：
+  - `build.klang requires 'pub fn build(b: *std.Build) struct {}'`：缺少合法 build 函数。
+  - `unknown std.Build method '<name>'`：未知构建 API。
+  - `build.klang failed with exit code <n>`：构建脚本失败。
+- **验收**：
+  - 正向：`e2e: build.klang uses std.Build api`（待新增，替换旧指令协议用例）。
+  - 负向：`e2e: reject invalid build.klang signature`（待新增）。
+- **实现**：`src/driver.zig`（当前实现为 stdout 指令协议，需替换为 `std.Build` 宿主模块）
+- **状态**：实现中
+
+### R-CLI-001 工具链命令契约
+
+- **级别**：必须
+- **语法**：
+  ```ebnf
+  cli = "klang" ( "build" | "run" | "test" | "fmt" | "vet" | "get" | "mod"
+                | "doc" | "version" | "list" ) { arg } ;
+  ```
+- **静态语义**：`klang build` 构建当前项目并输出 `.klang/out/` 产物；`klang run` 构建并运行可执行文件；`klang test` 发现并运行测试文件；`klang fmt` 格式化，`-d` 显示差异、`-w` 写回；`klang vet` 对当前项目（含依赖）执行解析与语义检查但不写产物；`klang get` 无参数校验本地缓存并重写锁文件，`klang get <module>@<version> [as <alias>]` 拉取/校验指定版本并更新 `klang.mod` 与 `klang.lock`；`klang mod tidy` 清理未使用 `require`/`alias`，补齐缺失依赖并规范化重写 `klang.mod` 与 `klang.lock`；`klang mod download` 预下载 `klang.mod`/`klang.lock` 中全部依赖到缓存（配置 `KLANG_REGISTRY` 时可联网，未配置时仅校验本地缓存并报缺失）；`klang doc [pkg]` 输出当前项目、子包或依赖包声明签名；`klang version` 输出版本信息；`klang list` 列出依赖树与别名映射；未知命令报 `unknown command '<cmd>'`；`klang.mod` 缺失报 `error: klang.mod not found in current directory`；CLI 错误输出到 stderr 并以非零退出。
+- **动态语义**：命令按上述行为执行并以退出码 0 表示成功、非零表示失败；`klang vet` 不修改磁盘；`klang fmt` 无 `-w` 时不修改文件，`-d` 输出 unified diff 风格差异，`-w` 原子写回；`klang get <module>@<version>` 在本地缓存基本命中时不联网，缺失时按 R-PKG-003 拉取；`klang doc` 输出声明签名（函数、结构体、接口、错误集、常量）。
+- **ABI/降级**：无
+- **诊断**：
+  - `unknown command '<cmd>'`：未知子命令。
+  - `klang.mod not found in current directory`：缺少清单。
+- **验收**：
+  - 正向：`e2e: vet doc list and version commands`（待新增）。
+  - 负向：`e2e: unknown command exits nonzero`（既有断言 `error: unknown command 'nope'`）。
+- **实现**：`src/main.zig`、`src/driver.zig`（`klang mod download` 联网预下载行为待补齐）
+- **状态**：实现中
+
+### R-FMT-001 `klang fmt` 格式化规则
+
+- **级别**：必须
+- **语法**：无
+- **静态语义**：输出唯一标准格式；缩进 4 空格；左花括号不换行；运算符两侧空格；逗号后空格；最大行宽 100 列，超宽表达式/参数列表/复合字面量/链式调用必须按确定性规则折行（优先在顶层逗号、二元运算符后折行，续行缩进 4 空格，无法在不切分 token 的情况下满足时允许超过 100 列但不得引入/删除语义）；无分号；import 分组并按字典序排序（重复导入去重或报错按 R-IMPORT-001 执行）；不接受任何风格选项；`klang fmt -d` 显示差异，`klang fmt -w` 写回；格式化必须幂等（`fmt(fmt(x)) == fmt(x)`）。
+- **动态语义**：`klang fmt -w` 原地重写文件并保持换行/文件权限语义；`-d` 对已格式化文件无输出且退出码 0；存在差异时输出差异并以约定退出码报告。
+- **ABI/降级**：无
+- **诊断**：
+  - `format diff requires canonical form`：内部格式化失败。
+- **验收**：
+  - 正向：`format sorts grouped imports idempotent`（既有单元测试）与 `e2e: fmt wraps lines at 100 columns`（待新增）。
+  - 负向：`e2e: fmt -d reports diff for unformatted file`（既有断言）。
+- **实现**：`src/fmt.zig`（100 列折行待实现）
+- **状态**：实现中
+
+### R-DIAG-001 诊断格式与退出码
+
+- **级别**：必须
+- **语法**：无
+- **静态语义**：编译期文件级诊断输出格式为 `<path>:<line>:<col>: error: <message>`；命令行/工具链级诊断输出 `error: <message>`；构建失败时 stdout 为空（除非命令本身输出文档/列表），stderr 含诊断；编译/构建错误退出码为 1；`klang run` 子进程非零退出时整体非零；运行时失败路径按规则输出 `error: <message>` 并以退出码 1 结束；所有错误消息必须为英文原文模式（与各规则“诊断”字段一致）；禁止静默忽略错误或把失败报告为成功。
+- **动态语义**：诊断按发生顺序写出，遇到致命错误终止后续阶段。
+- **ABI/降级**：无
+- **诊断**：见各规则字段。
+- **验收**：
+  - 正向：`e2e: compiler diagnostics include path line col`（待新增）。
+  - 负向：`e2e: build error exits one with empty stdout`（既有断言）。
+- **实现**：`src/sema.zig`、`src/driver.zig`、`src/main.zig`
+- **状态**：冻结
+
+## 13. ABI、LLVM 降级与目标平台
+
+### R-ABI-001 基本数据布局与对齐
+
+- **级别**：必须
+- **语法**：无
+- **静态语义**：所有布局以目标平台数据布局为准；基础类型大小/对齐为：`bool` 1/1，`iN`/`uN` 位宽向上取整到字节（`i8` 1、`i16` 2、`i32` 4、`i64` 8、`i128` 16，`uN` 同宽），按目标自然对齐；`f16`/`f32`/`f64`/`f128` 为 2/4/8/16 字节 IEEE 754；`usize`=`u64`（8 字节）、`isize`=`i64`（8 字节）；指针大小为目标指针宽度（32 位目标 4 字节、64 位目标 8 字节），对齐同指针大小；切片与字符串（`str`）表示 `{ptr, i64}`，按目标自然布局；`struct {}` 大小 0、对齐 1；错误集值 `i32` 大小 4、对齐 4。
+- **动态语义**：无
+- **ABI/降级**：上述类型直接映射 LLVM 基础类型（`i1`/`iN`/`half`/`float`/`double`/`fp128`/`ptr`）；内存存储中的 `bool` 占 1 字节；`usize`/`isize` 在所有目标上均为 64 位（与指针宽度解耦，切片长度字段始终 `i64`）。
+- **诊断**：
+  - `target pointer width conflicts with fixed usize size`：内部一致性检查失败。
+- **验收**：
+  - 正向：`e2e: ABI primitive size and slice layout`（待新增）。
+  - 负向：`e2e: reject invalid target data layout`（待新增）。
+- **实现**：`src/codegen.zig`、`src/llvm_c.zig`
+- **状态**：冻结
+
+### R-ABI-002 聚合类型布局
+
+- **级别**：必须
+- **语法**：无
+- **静态语义**：命名结构体与元组均为按声明顺序的字段序列，不重排；每个字段偏移为 `alignUp(prev_end, align(field))`，结构体大小 `alignUp(last_end, max_field_align)`；空结构体/零字段结构体大小 0、对齐 1；数组 `[N]T` 元素连续，元素步长 `alignUp(size(T), align(T))`，数组对齐 `align(T)`，大小 `N * stride`（`N=0` 大小 0）；嵌套聚合递归应用本规则；C ABI `extern` 结构体使用同一规则，且字段顺序、对齐与大小必须与目标平台 C 编译器布局一致。
+- **动态语义**：值复制按结构体字节大小与对齐进行（可由 LLVM 聚合 load/store 完成）。
+- **ABI/降级**：命名结构体降级为 `%struct.<Name> = type { F0, F1, ... }`；元组降级为等价匿名/字面结构体；数组降级为 `[N x T]`；填充由 LLVM 按目标数据布局自然产生；跨模块同名结构体必须得到相同字段顺序与类型。
+- **诊断**：
+  - `struct layout is not C compatible`：`extern` 结构体含不兼容字段时报告。
+- **验收**：
+  - 正向：`e2e: struct tuple and array layout offsets`（待新增）。
+  - 负向：`e2e: C ABI structs extern function values and asm operands`（既有断言，覆盖布局检查）。
+- **实现**：`src/codegen.zig`、`src/llvm_c.zig`
+- **状态**：冻结
+
+### R-ABI-003 标记联合、接口与函数值布局
+
+- **级别**：必须
+- **语法**：无
+- **静态语义**：`Result(T, E)` 布局 `{ i8 tag, ok_slot, err_slot }`，`tag` 0=ok、1=err，空载荷位为 `i8`，偏移规则见 R-ERR-003；`Optional(T)` 布局 `{ i8 tag, payload_slot }`，`tag` 0=none、1=some，偏移见 R-OPT-001；接口值布局 `{ptr data, ptr vtable}`，vtable 为按接口方法声明顺序排列的纯指针字段结构体；函数值布局 `{ptr code, ptr env}`；`std.mem.Allocator` 布局 `{ptr ctx, ptr alloc_fn, ptr free_fn, ptr realloc_fn}`；`std.async.Future(T)`/`std.task.Task(T)` 等标准库抽象类型布局由具体实现定义，但不得暴露为语言语法，且跨模块布局必须一致。
+- **动态语义**：无
+- **ABI/降级**：`Result`/`Optional` 聚合返回遵循目标 C ABI，超过目标寄存器返回能力时由 LLVM 以隐式 `sret` 指针参数返回，调用方分配返回槽；接口值、函数值、Allocator 按值传递/返回同样遵循目标 C ABI；所有标记联合的 tag 位于偏移 0。
+- **诊断**：
+  - `aggregate return layout mismatch`：跨模块布局校验失败（内部诊断）。
+- **验收**：
+  - 正向：`e2e: ABI result optional interface and fn value layouts`（待新增）。
+  - 负向：`e2e: cross module interface layout stability`（待新增）。
+- **实现**：`src/codegen.zig`、`src/llvm_c.zig`
+- **状态**：冻结
+
+### R-ABI-004 函数调用约定、C 互操作与内部 klang ABI
+
+- **级别**：必须
+- **语法**：
+  ```ebnf
+  extern_decl   = [ "pub" ] "extern" "fn" IDENT "(" [ param_list ] ")" [ type_expr ] ;
+  extern_export = [ "pub" ] "extern" "fn" IDENT "(" [ param_list ] ")" [ type_expr ] block ;
+  extern_klang  = "extern" "klang" "fn" IDENT "(" [ param_list ] ")" [ type_expr ] ;
+  ```
+- **静态语义**：`extern fn name(params) Ret` 声明外部 C ABI 函数（无隐藏 env 参数，LLVM `declare` 外部符号，支持 `pub`、基础类型、指针、命名结构体、末尾 `...` 可变参数按 C 默认提升）；`extern fn name(params) Ret { ... }` 导出 C ABI 函数（无隐藏 env，符号为原名，供跨模块/外部调用）；`extern fn` 不可为 comptime/泛型，可作函数值（经内部 `internal` 包装 `@klang.extern_wrap.<symbol>(ptr %env, ...)` 适配隐藏 env）与接收者方法 `extern fn (self: T) name(...)`；`extern klang fn name(params) Ret` 声明内部 klang ABI 库函数（隐藏首参 `ptr %env`、不可变参、不可带函数体，直接调用传 `ptr null`，可作函数值）；内部非 `main` klang 函数带隐藏首参 `ptr %env`；`link-lib <path>` 静态库由 `build.klang` 或链接步骤消费。
+- **动态语义**：`extern fn` 调用按目标平台 C ABI 传递参数与返回值；内部 klang 函数调用按隐藏 env + 普通参数；跨模块库/消费项目通过上述符号互操作。
+- **ABI/降级**：C ABI 遵循目标平台调用约定；`extern fn` 出口无 env 参数；内部 klang ABI 符号为函数名，隐藏首参 `ptr %env`；可变参数按 C 默认提升（整数/浮点/指针）；结构体参数/返回按 R-ABI-002 的 C 兼容布局传递。
+- **诊断**：
+  - `extern function cannot be comptime or generic`：限制被违反。
+  - `extern variable arguments require at least one named parameter`：非法可变参数声明。
+  - `extern klang function cannot have a body`：内部 ABI 声明带函数体。
+- **验收**：
+  - 正向：`e2e: C ABI structs extern function values and asm operands`（既有断言）。
+  - 负向：`e2e: reject non-extern variadic declaration`（既有断言）。
+- **实现**：`src/sema.zig`、`src/codegen.zig`、`src/driver.zig`
+- **状态**：冻结
+
+### R-ABI-005 内联汇编
+
+- **级别**：必须
+- **语法**：
+  ```ebnf
+  asm_expr = "asm" "(" string_literal [ "," string_literal [ "," expr { "," expr } ] ] ")" ;
+  ```
+- **静态语义**：`asm("...")` 无操作数形式生成 `call void asm sideeffect "<...>", ""()`；`asm("template", "constraints", operands...)` 形式要求约束用逗号分隔，至多一个以 `=` 开头的输出约束且输出操作数须为可变左值，输出操作数在前、输入在后；约束字符仅允许目标支持的合法集合，空约束、操作数/约束数量不匹配、非法操作数类型或非左值输出报错；模板与约束字符串必须为字符串字面量。
+- **动态语义**：按 LLVM 内联汇编副作用语义执行；输出值写回对应左值；输入操作数求值后传入；汇编代码对内存/寄存器的副作用由 sideeffect 标记保证不被删除。
+- **ABI/降级**：生成 LLVM `call <ty> asm sideeffect "<template>", "<constraints>"(<args>)`；有输出时返回 `ty` 并写回输出左值；无输出时 `call void`；符号约束与目标平台 LLVM 后端一致。
+- **诊断**：
+  - `asm requires string template`：模板不是字符串。
+  - `asm constraint count does not match operand count`：约束与操作数数量不匹配。
+  - `asm output operand must be a mutable lvalue`：输出不是可变左值。
+- **验收**：
+  - 正向：`e2e: C ABI structs extern function values and asm operands`（既有断言）。
+  - 负向：`e2e: reject invalid asm constraint or operand`（既有断言）。
+- **实现**：`src/parser.zig`、`src/sema.zig`、`src/codegen.zig`
+- **状态**：冻结
+
+### R-LOWER-001 控制流、`defer` 与迭代协议降级
+
+- **级别**：必须
+- **语法**：无
+- **静态语义**：前端产出语义检查完成的 AST 与类型信息后，由 `src/codegen.zig` 生成 LLVM IR：`return .{ .err = e }`/`.ok = v` 构造对应标记联合值；`switch` 降级为 tag/取值条件分支并提取载荷；`defer` 在所有退出路径（`ret`、`break`、`continue`、错误返回、块末尾、`switch` 分支退出）前插入 cleanup 基本块，嵌套作用域按逆序链式清理；`for` 展开为 `iterate()` 与 `next()` 调用（或内建源循环），检查 `.some`/`.none` 标签并绑定元素与索引；`if`/`while`/`switch` 表达式按控制流合并生成值；`std.task`/`std.async` 等标准库原语通过对应运行时辅助与 @klang.* 内建降级，语言层不暴露协程关键字。
+- **动态语义**：生成的 IR 必须保持源语义求值顺序与 `defer` 清理；错误标签分支与载荷提取结果与前端类型一致。
+- **ABI/降级**：Result/Optional 按 R-ABI-003 构造与解包；switch 整数范围降级为比较链，标签分支读取偏移 0 的 `i8` tag；defer 清理块终结后跳转原目标基本块；for 循环变量与索引使用独立 SSA 值。
+- **诊断**：
+  - `codegen failed for function '<name>'`：IR 生成内部失败。
+  - `unreachable codegen state`：类型/标签与 AST 不一致。
+- **验收**：
+  - 正向：`e2e: defer runs on return break continue and error paths`（待新增）与既有 `e2e: comptime control flow and generic calls`。
+  - 负向：`e2e: build rejects invalid control flow types`（既有断言）。
+- **实现**：`src/codegen.zig`
+- **状态**：冻结
+
+### R-LOWER-002 `comptime` 求值与单态化前端化
+
+- **级别**：必须
+- **语法**：无
+- **静态语义**：`comptime` 求值在**前端/中端**完成，必须先于 LLVM IR 生成：编译器在语义分析阶段用编译期解释器执行 comptime 函数与表达式、常量传播与数组长度求值；泛型函数/结构体/接口在实例化点单态化并替换 `Self`/关联类型/值参数；交给 LLVM 后端的是已单态化、无泛型参数的函数与固定布局类型；comptime 是部分求值，不是宏系统，不生成字符串拼接代码。
+- **动态语义**：无
+- **ABI/降级**：单态化实例函数符号编码具体类型与值参数；comptime 常量直接作为 LLVM 常量；无效/未完成单态化的泛型残留不得进入 IR。
+- **诊断**：
+  - `internal error: unresolved generic type in codegen`：单态化不完整。
+- **验收**：
+  - 正向：`e2e: comptime value params in generic types and array lengths`（既有断言）。
+  - 负向：`e2e: reject runtime generic parameter`（待新增）。
+- **实现**：`src/sema.zig`、`src/codegen.zig`
+- **状态**：冻结
+
+### R-LOWER-003 优化管线与增量缓存
+
+- **级别**：必须
+- **语法**：无
+- **静态语义**：优化管线按 `-Doptimize` 选择：Debug 使用 LLVM codegen 级别 0 与 `mem2reg,instcombine<no-verify-fixpoint>,simplifycfg`；ReleaseSafe/ReleaseSmall 使用 `default<O2>`；ReleaseFast 使用 `default<O3>`；`-Dlto` 追加 `globaldce` 全程序删除未使用内部函数并输出 `.bc`；增量缓存指纹包含源文件内容、依赖模块、产物名、优化级别、目标、LTO 开关与链接库内容/路径的 SHA-256；指纹一致且全部产物存在时跳过解析、语义检查、代码生成与链接；任何输入变化或产物缺失时重建；缓存失效不得产生错误产物或静默使用旧产物。
+- **动态语义**：`klang run` 在缓存命中时仍实际运行可执行文件；缓存重建与全量构建输出等价。
+- **ABI/降级**：优化 pass 由 `src/llvm_c.zig` 通过 LLVM-C 运行；增量缓存文件位于 `.klang/out/<name>.cache`；LTO 产物含 `.klang/out/<name>.bc`。
+- **诊断**：
+  - `cache fingerprint mismatch`：内部缓存校验失败（重建即可）。
+- **验收**：
+  - 正向：`e2e: incremental cache skips rebuild and invalidates on changes`（待新增）。
+  - 负向：`e2e: invalid lto value rejected`（既有断言）。
+- **实现**：`src/driver.zig`、`src/llvm_c.zig`
+- **状态**：冻结
+
+### R-DWARF-001 调试信息
+
+- **级别**：必须
+- **语法**：无
+- **静态语义**：调试构建必须为每个模块生成完整 DWARF 元数据：`!llvm.dbg.cu`、`!llvm.module.flags` 中 `Dwarf Version` 与 `Debug Info Version`、`DICompileUnit`、每个源文件 `DIFile`、`DISubroutineType`、带实际文件/起始行号的 `DISubprogram`、按语句/表达式位置生成的 `DILocation`、`DIBasicType` 与局部变量 `DILocalVariable`/`llvm.dbg.declare`；函数定义与指令附带对应 `!dbg` 位置；目标文件包含 `.debug_info` 等 DWARF 段；调试器能显示变量值、`Result` 的 tag 与 payload、接口值具体类型。
+- **动态语义**：无
+- **ABI/降级**：DWARF 发射通过 LLVM 调试元数据完成，不改变生成代码语义；ReleaseFast 可省略调试信息但 Debug 必须包含。
+- **诊断**：
+  - `missing debug information for function '<name>'`：内部调试元数据缺失诊断。
+- **验收**：
+  - 正向：`e2e: DWARF debug info generation`（既有断言：目标文件包含 `.debug_info`、源文件名、行号信息）。
+  - 负向：`e2e: debug info missing symbol fails assertion`（待新增）。
+- **实现**：`src/codegen.zig`
+- **状态**：冻结
+
+### R-TARGET-001 目标平台矩阵与限制
+
+- **级别**：必须
+- **语法**：无
+- **静态语义**：支持架构 `x86_64`、`x86`、`aarch64`、`arm`、`riscv64`、`wasm32`；支持 OS `linux`、`windows`、`macos`、`freestanding`；ABI `gnu`、`musl`、`none`、`msvc`；`arm-linux-musl` 映射为 `arm-linux-musleabihf`；`wasm32`/`freestanding` 目标上使用 `std.thread`/`std.task`/`std.async`/`std.sync` 互斥锁/读写锁/条件变量/通道/协程时，代码生成返回 `UnsupportedTarget` 并报 `not supported on wasm32/freestanding targets`；Windows 目标在 `main` 入口把 stdout/stderr 切为二进制模式（`_setmode(1, 32768)`/`_setmode(2, 32768)`），所有目标输出行尾统一 `\n`；`pthread_t` 在 32 位目标（`x86`/`arm`/`wasm32`）为 `i32`、64 位目标为 `i64`；`src/llvm_c.zig` 按目标初始化 LLVM 目标机（riscv64：`generic-rv64` 与 `+m,+a,+f,+d,+c`；arm：`generic` 与 `+vfp3,+d16,+thumb2,+neon`）；协程后端按 R-CORO-001 的目标矩阵选择。
+- **动态语义**：无
+- **ABI/降级**：显式目标通过 LLVM-C 初始化对应目标机并以 `zig cc -target <target>` 链接；Linux 目标产物可运行，其他部分目标仅交叉构建验证；不支持的架构/OS/ABI 组合报错。
+- **诊断**：
+  - `unknown target '<triple>'`：非法目标。
+  - `not supported on wasm32/freestanding targets`：目标限制。
+  - `UnsupportedTarget`：代码生成返回的不支持目标错误。
+- **验收**：
+  - 正向：`e2e: cross target build matrix`（既有断言）。
+  - 负向：`e2e: std.iter reductions string time containers and target restrictions`（既有断言 `not supported on wasm32/freestanding targets`）。
+- **实现**：`src/driver.zig`、`src/codegen.zig`、`src/llvm_c.zig`
+- **状态**：冻结
+
+## 14. 标准库契约
+
+### R-STD-001 prelude、内建错误类型与组合子
+
+- **级别**：必须
+- **语法**：无
+- **静态语义**：`src/std/prelude.klang` 提供 `Result` 与 `Optional` 的类型函数定义（见 R-ERR-003/R-OPT-001）；内建错误类型固定为：`ProcessError = struct { tag: error{Usage, NotFound, Io, Failed}, code: u8, message: []const u8 }`、`CastError = error{Overflow}`、`AllocError = error{OutOfMemory}`、`ThreadError = error{SpawnFailed}`、`TaskError = error{SpawnFailed}`、`CoroutineError = error{CreateFailed}`、`AsyncError = error{AsyncFailed}`；`Result` 组合子：`Result.isOk(r)`/`Result.isErr(r)` 返回 `bool`；`Result.unwrapOr(r, default)` 要求 ok 类型非 `struct {}`，成功返回载荷否则返回 `default`；`Result.toOptional(r)` 要求 ok 类型非 `struct {}`，ok 转 `.some`、err 转 `.none`；`Result.map(r, f)` 对 ok 调用 `f` 并包装结果、err 透传；`Result.map_err(r, f)` 对 err 调用 `f` 并返回新错误、ok 透传；`Result.or_else(r, f)` 在 ok 时转换错误类型并保持成功、err 时调用 `f: fn(E) Result(T, F)`；`Result.context(r, ctx)` 在 err 时以 `ctx`（错误集值、字符串或带 payload 错误结构）替换错误并返回 `Result(T, CtxType)`；`Optional` 组合子见 R-OPT-001；对要求非 `struct {}` 的函数返回 `struct {}` 报错。
+- **动态语义**：组合子仅在对应标签下调用用户函数，避免访问无效载荷；`map_err`/`or_else`/`context` 的返回错误类型由函数返回或上下文类型确定。
+- **ABI/降级**：组合子为静态单态化的普通函数，内联或直接调用；Result/Optional 布局遵循 R-ERR-003/R-OPT-001；错误集扩展遵循 R-ERR-001。
+- **诊断**：
+  - `Result.map function must not return struct {}`：`map` 回调返回空结构体。
+  - `Result.map_err function must not return struct {}`：`map_err` 回调返回空结构体。
+  - `Optional.map function must not return struct {}`：`Optional.map` 回调返回空结构体。
+- **验收**：
+  - 正向：`e2e: optional and result combinators`（既有断言）。
+  - 负向：`e2e: reject struct {} combinator results`（既有断言）。
+- **实现**：`src/std/prelude.klang`、`src/sema.zig`、`src/codegen.zig`
+- **状态**：冻结
+
+### R-STD-002 `std.io.print` / `std.io.println` 输出契约
+
+- **级别**：必须
+- **语法**：无
+- **静态语义**：`std.io.print(x)` 不追加换行，`std.io.println(x)` 追加换行 `\n`；两者支持相同类型集合：字符串/字节切片、`bool`、全部整数（含 `i128`/`u128`）、`f16`/`f32`/`f64`/`f128`、错误集（打印标签名）、命名结构体（递归 `Name{ .f = v, ... }`，空结构体 `Name{}`）、空结构体 `struct {}`、元组 `(a, b)`、`Optional(T)`（`some(v)`/`none`）、`Result(T, E)`（`ok(v)`/`err(e)`）、非 `u8` 数组/切片 `[a, b, ...]`、指针 `0x<hex>`、函数值 `fn@0x<hex>`、接口 `Name@0x<hex>`、`Allocator`（`Allocator`）；嵌套字符串加双引号并转义换行/制表/回车/引号/反斜杠；嵌套原始值复用无换行格式；`U*` 字符串 `println` 输出原字节加换行；其他未支持类型报 `unsupported type for std.io printing`。
+- **动态语义**：字符串经 `printf("%.*s\n")`（`print` 无换行）输出；`bool` 经 `puts`/`printf`；≤64 位整数经 `printf` 格式；`i128`/`u128` 经 IR 辅助 `@klang.print.i128`/`@klang.print.u128` 逐位输出；`f16`/`f32` 经 `fpext` 转 `double` 后按 `%.6f` 风格输出；`f128` 按 IEEE binary128 位级转换为十进制（极大/极小/特殊值回退 `double` `%.20f`）；错误集通过标签 ID 选择标签名输出；结构体/元组/可选/结果递归打印；指针/函数值/接口打印十六进制地址；空结构体输出 `struct {}`；所有输出以 `\n` 结尾（`print` 除外）。
+- **ABI/降级**：`println`/`print` 降级为对 `printf`/`puts`/`putchar` 及 IR 打印辅助函数的调用；字符串输出保持原始字节（不截断 NUL，长度用 `%.*s`）；Windows 二进制模式保证 `\n` 不转为 `\r\n`。
+- **诊断**：
+  - `unsupported type for std.io printing`：打印不支持的类型。
+- **验收**：
+  - 正向：`e2e: println formats primitives containers optionals results and aggregates`（既有断言）。
+  - 负向：`e2e: reject unsupported println type`（待新增）。
+- **实现**：`src/sema.zig`、`src/codegen.zig`
+- **状态**：冻结
+
+### R-STD-003 容器 `std.ArrayList` 与 `std.ArrayListUnmanaged`
+
+- **级别**：必须
+- **语法**：无
+- **静态语义**：`std.ArrayList(T)` 布局 `{ptr, len, cap, allocator}`；支持 `init(allocator)`、`append(v)`、`appendSlice(slice)`、`clearRetainingCapacity()`、`pop() Optional(T)`、`insert(index, v)`、`get(index)`、`set(index, v)`、`first()`、`last()`、`indexOf(v) Optional(usize)`（整数/布尔/浮点/指针元素）、`contains(v) bool`、`reverse()`（原地反转）、`orderedRemove(index)`、`swapRemove(index)`（返回被移除元素）、`ensureTotalCapacity(n)`、`ensureUnusedCapacity(additional)`、`resize(new_len, value)`（均返回 `Result(struct {}, AllocError)`）、`shrinkRetainingCapacity(new_len)`、`deinit()`、`toOwnedSlice() Result([]T, AllocError)` 与 `.items` 字段；`std.ArrayListUnmanaged(T)` 布局 `{ptr, len, cap}`，支持 `init()`、`append(allocator, v)`、`appendSlice(allocator, slice)`、`clearRetainingCapacity()`、`pop()`、`deinit(allocator)`、`toOwnedSlice(allocator)`、`get(index)`、`set(index, v)`、`first()`、`last()`、`indexOf(v)`、`contains(v)`、`reverse()`、`insert(allocator, index, v)`、`orderedRemove(allocator, index)`、`swapRemove(allocator, index)`、`ensureTotalCapacity(allocator, n)`、`ensureUnusedCapacity(allocator, additional)`、`resize(allocator, new_len, value)`、`shrinkRetainingCapacity(allocator, new_len)` 与 `.items` 字段；`T` 不得为 `struct {}`；越界索引报运行时错误；容量不足时倍增策略经 allocator `realloc` 扩容，失败返回 `.err = .OutOfMemory`；`toOwnedSlice` 转移所有权并清空原列表。
+- **动态语义**：`append` 追加到末尾；`pop` 空时 `.none` 否则返回最后一个元素并减 len；`insert` 在 `index` 前插入并右移元素；`orderedRemove` 保持顺序左移，`swapRemove` 以末尾元素覆盖目标并减 len；`reverse` 原地翻转；`clearRetainingCapacity` 仅 len 置 0 保留容量；`deinit` 释放底层内存并将指针置空。
+- **ABI/降级**：列表为普通结构体布局；容量扩容与元素搬移使用 `malloc`/`realloc`（经 allocator 回调）与 `llvm.memmove`/`llvm.memcpy`；`ArrayList(T)` 的方法为单态化静态函数。
+- **诊断**：
+  - `ArrayList payload cannot be struct {}`：元素类型为空结构体。
+  - `ArrayList index out of bounds`：运行时索引越界。
+  - `unknown ArrayList method '<name>'`：未支持方法。
+- **验收**：
+  - 正向：`e2e: ArrayList insert remove ensure resize shrink`（既有断言）。
+  - 负向：`e2e: reject ArrayList struct {} payload`（待新增）。
+- **实现**：`src/sema.zig`、`src/codegen.zig`
+- **状态**：冻结
+
+### R-STD-004 `std.string`
+
+- **级别**：必须
+- **语法**：无
+- **静态语义**：`std.string.eql(a, b)`、`startsWith(s, prefix)`、`endsWith(s, suffix)`、`contains(s, needle)` 接受字符串/字节切片并返回 `bool`（长度检查与 `memcmp`，空串语义正确：`startsWith(s,"") == true`、`endsWith(s,"") == true`、`contains(s,"") == true`）；`indexOf(s, needle)` 返回 `Optional(usize)`（空 needle 返回 `.some = 0`，未找到返回 `.none`）；`trim(s)` 去除首尾 ASCII 空白（空格 `0x20`、制表 `0x09`、换行 `0x0A`、回车 `0x0D`）并返回子切片；参数必须是字符串/字节切片，否则报错。
+- **动态语义**：参与比较的字节按无符号字节序比较；`indexOf` 返回首个匹配起点；`trim` 不分配新内存，返回原切片视图。
+- **ABI/降级**：降级为长度检查与 `memcmp`/`memchr` 或逐字节比较循环；`trim` 通过边界指针计算生成新切片；无堆分配。
+- **诊断**：
+  - `std.string function requires string or byte slice arguments`：参数类型不符。
+- **验收**：
+  - 正向：`e2e: string search trim and list reverse`（既有断言）。
+  - 负向：`e2e: reject invalid std.string argument type`（既有断言）。
+- **实现**：`src/sema.zig`、`src/codegen.zig`
+- **状态**：冻结
+
+### R-STD-005 `std.time`
+
+- **级别**：必须
+- **语法**：无
+- **静态语义**：`std.time.timestamp()` 经 libc `time(null)` 返回 Unix 秒数 `i64`；`std.time.nanoTimestamp()` 经 `timespec_get` 返回纳秒时间戳 `i64`；`std.time.millis()` 经 `timespec_get` 返回毫秒时间戳 `i64`；`std.time.sleep(ms)` 接受 `i64` 毫秒并调用 `Sleep`（Windows）或 `usleep`（其他目标）；非整数参数报错。
+- **动态语义**：时间戳为自 Unix 纪元起的正/负时间值（当前时间通常为正）；`sleep` 阻塞当前线程至少 `ms` 毫秒（`ms` 为负按 0 或平台行为处理，规范要求参数校验拒绝负值并报错）；`nanoTimestamp`/`millis` 与 `timestamp` 在秒级保持一致。
+- **ABI/降级**：`timestamp` 调用 `time(null)` 返回 `i64`（平台 `time_t` 宽度不同时按目标转换）；`timespec_get` 返回结构体后计算秒/纳秒；`sleep` 在 Windows 调用 `Sleep`（`u32`，超过上限分片或截断实现需保证至少睡眠请求值）、其他目标 `usleep`（毫秒转微秒，注意参数范围）；无隐式分配。
+- **诊断**：
+  - `std.time.sleep requires integer milliseconds`：参数类型不符。
+  - `std.time.sleep duration must be non-negative`：负数毫秒。
+- **验收**：
+  - 正向：`e2e: time nanosecond timestamps and task completion`（既有断言）。
+  - 负向：`e2e: reject negative sleep duration`（待新增）。
+- **实现**：`src/sema.zig`、`src/codegen.zig`
+- **状态**：冻结
+
+### R-STD-006 `std.iter`
+
+- **级别**：必须
+- **语法**：无
+- **静态语义**：提供组合子：`std.iter.zip(a, b)` 返回 `(A, B)` 元组迭代器（长度取较短者）；`std.iter.enumerate(src)` 返回 `(usize, T)` 元组迭代器；`std.iter.filter(src, pred: fn(T) bool)`、`std.iter.map(src, f: fn(T) U 且 U 非 struct {})`、`std.iter.take(src, n)`/`std.iter.skip(src, n)` 返回元素迭代器；归约：`std.iter.fold(src, init, f: fn(Acc, T) Acc)`（初始值不得为 `struct {}`）、`std.iter.any(src, pred)`/`all(src, pred)` 短路返回 `bool`、`count(src)` 返回 `usize`；查找：`find(src, pred)` 返回首个满足谓词的 `Optional(T)`、`position(src, pred)` 返回下标 `Optional(usize)`、`last(src)` 返回末尾元素 `Optional(T)`、`nth(src, n)` 返回第 `n` 个元素 `Optional(T)`（负索引或越界返回 `.none`）；源支持数组（自动退化为切片）、切片、字符串、整数范围 `a..b`（左闭右开）及带 `iterate`/`next` 协议的自定义类型；组合子结果可直接用于 `for` 或存入 `std.iter.iterator` 变量后迭代；迭代器抽象类型 `std.iter.iterator` 可作变量类型标注，初始化值必须是具体迭代器；`zip`/`enumerate`/`filter`/`map`/`take`/`skip` 结果惰性、流式缓冲源元素。
+- **动态语义**：所有组合子按源顺序单遍消费元素；`take` 取前 `n` 个后停止；`skip` 跳过前 `n` 个；`filter` 仅产出谓词为 `true` 的元素；`map` 每次 `next` 调用一次函数；`fold` 从左到右以 `acc = f(acc, elem)` 归约；`any`/`all` 遇短路条件提前结束；`nth` 对 `n < 0` 或越界返回 `.none`；迭代器保存源状态（数组/切片/字符串引用源视图，范围保存当前值/结束值，组合子保存内部迭代器）。
+- **ABI/降级**：组合子为单态化结构体迭代器，字段包含状态与内部迭代器；`for` 循环降级为 `next` 调用与 `Optional` 标签检查；无隐式堆分配（除用户源自身）。
+- **诊断**：
+  - `std.iter.map function must not return struct {}`：`map` 回调返回空结构体。
+  - `std.iter.fold initial value cannot be struct {}`：`fold` 初始值非法。
+  - `iterator next must return Optional(T)`：迭代器协议返回类型非法。
+- **验收**：
+  - 正向：`e2e: std.iter map take and skip`（既有断言）。
+  - 负向：`e2e: reject invalid std.iter combinator signature`（待新增）。
+- **实现**：`src/sema.zig`、`src/codegen.zig`
+- **状态**：冻结
+
+### R-STD-007 内建类型名与类型标注校验
+
+- **级别**：必须
+- **语法**：无
+- **静态语义**：以下类型名可用于显式类型标注：`Thread`/`std.thread.Thread`、`Task`/`std.task.Task`（泛型实参可写 `Task(T)`）、`Coroutine`/`std.coroutine.Coroutine`、`std.iter.iterator`、`std.async.Future(T)`、`std.sync.Atomic(T)`、`std.sync.Channel(T)`、`std.sync.Mutex`、`std.sync.RwLock`、`std.sync.Condvar`、`std.ArrayList(T)`、`std.ArrayListUnmanaged(T)`、`std.mem.Allocator`、`std.Build.Target`、`std.Build.Artifact`；变量声明的注解若为抽象类型（`Task`、`Result(Task, ...)`、`std.iter.iterator`、`Future`）必须按初始化值校验为对应具体类型；`undefined` 不允许用于上述抽象类型注解；类型名不可用时的未定义名称报错。
+- **动态语义**：无
+- **ABI/降级**：内置类型名在单态化后替换为具体结构体/迭代器/任务布局；`std.Build.Target`/`Artifact` 仅构建宿主程序可用。
+- **诊断**：
+  - `abstract type '<T>' cannot be initialized with '<U>'`：初始值与抽象类型标注不匹配。
+  - `undefined is not allowed for abstract type '<T>'`：抽象类型使用 `undefined`。
+- **验收**：
+  - 正向：`e2e: declarations and for bindings require explicit types`（既有断言覆盖内置类型标注）。
+  - 负向：`e2e: reject mismatched abstract type initializer`（待新增）。
+- **实现**：`src/sema.zig`
+- **状态**：冻结
+
+## 15. 附录：实现差距与规则索引
+
+### 15.1 本版本标记为 `实现中` 的规则
+
+| 规则 | 当前实现差异 | 后续动作 |
 |---|---|---|
-| `klang build` | `go build` | 构建 |
-| `klang run` | `go run` | 运行 |
-| `klang test` | `go test` | 测试 |
-| `klang fmt` | `gofmt` | 格式化 |
-| `klang vet` | `go vet` | 静态检查 |
-| `klang get` | `go get` | 拉取/更新依赖 |
-| `klang mod tidy` | `go mod tidy` | 清理依赖 |
-| `klang mod download` | `go mod download` | 预下载 |
-| `klang doc` | `go doc` | 文档 |
+| R-ERR-001 | 错误标签 ID 当前按注册顺序分配 | 按 UTF-8 名称 32 位 FNV-1a 哈希生成并加冲突诊断 |
+| R-THREAD-002 | 未实现 `thread_local` 顶层声明与 TLS 降级 | 词法/解析/sema/codegen 增加 `thread_local` 支持与验收 e2e |
+| R-TASK-001 | `std.task` 当前为固定 4 工作线程池，无 `std.runtime` 统一调度器 | 实现统一调度器与栈式任务、`Task(T)` 泛型句柄 |
+| R-ASYNC-001 | `std.async` 当前独立 OS 线程执行，未接入 `std.runtime` | 接入统一调度器并保持 Future 组合子语义 |
+| R-BUILD-002 | `build.klang` 当前使用 stdout 指令协议（`name`/`optimize`/`target`/`extra-exe`/`link-lib`） | 提供 `std.Build` 宿主模块并替换指令协议 |
+| R-CLI-001 | `klang mod download` 当前仅离线校验缓存 | 支持配置 `KLANG_REGISTRY` 时联网预下载 |
+| R-FMT-001 | `klang fmt` 未实现 100 列确定性折行 | 实现折行规则并补 100 列用例 |
+
+### 15.2 验收总清单
+
+- 每条规则“验收”字段列出的自动化断言全部通过；
+- 规范结构校验用例 `spec rule format is machine checkable` 通过；
+- 实现规则必须保持既有 e2e 断言不弱化、不删除；
+- 标记 `实现中` 的规则在实现完成后更新状态为 `冻结` 并补齐对应验收断言。
 
 ---
 
-## 20. 格式化：`klang fmt`
-
-格式化是强制的：`klang fmt` 输出唯一标准格式，CI 里校验。
-
-```klang
-fn add(a: i32, b: i32) i32 {
-    return a + b
-}
-```
-
-规则：
-
-- 缩进 4 空格；
-- 左花括号不换行；
-- 运算符两侧空格；
-- 逗号后空格；
-- 行宽 100；
-- 无分号；
-- import 分组排序；
-- 不接受风格选项；
-- `klang fmt -d` 显示差异，`klang fmt -w` 写回。
-
----
-
-## 21. LLVM 后端语义降级规范
-
-klang 选择 LLVM 作为后端，不重新发明指令选择和寄存器分配，而是构建一个**klang 语义降级层**：把 klang 的高级语义翻译成 LLVM IR。以下内容必须在阶段 1-2 补齐。
-
-### 21.1 ABI 与数据布局
-
-**聚合类型返回的 ABI**：
-
-- `Result(T, E)` 和 `Optional(T)` 是聚合类型，需要确定：
-  - 小尺寸聚合（如 `Result(i32, error)`）是否通过寄存器返回；
-  - 大尺寸聚合是否通过 `sret` 隐式指针参数返回；
-  - tag 与 payload 的对齐和偏移；
-- 错误 tag 的位宽：错误集合并后需要足够的整数类型容纳所有 tag；
-- 跨模块 ABI 必须稳定：布局规则写进规范，不同编译器版本生成一致布局。
-
-**vtable 布局**：
-
-```text
-interface 值 = { ptr: *anyopaque, vtable: *const VTable }
-VTable = { method1: fn(...), method2: fn(...), ... }
-```
-
-- 每个 interface 生成一个全局函数指针表结构；
-- `interface` 值内部存储 `{ptr, vtable_ptr}`；
-- 动态调用通过 GEP 从 interface 值加载 vtable 指针，再间接调用；
-- vtable 布局由 interface 声明决定，跨模块稳定。
-
-**C ABI 互操作**：
-
-- `[N]T`、`*T`、`[]T` 的布局必须与 C 结构体对齐；
-- `[]T` 是 `{ptr, len}`，和 C 的指针+长度约定一致；
-- 外部函数调用遵循目标平台的 C ABI。
-
-### 21.2 `Result` / `Optional` 的降级
-
-- `return .{ .err = e }` 降级为：栈上分配 `Result` 结构体，写入 tag 和 payload，返回；
-- `switch` 匹配降级为：条件分支检查 tag，提取 payload；
-- 错误集合并 `ParseError | IoError` 映射为足够宽的整数类型，合并后的布局跨模块一致；
-- 错误 payload 结构体按普通结构体布局，不特殊处理。
-
-### 21.3 `defer` 与 CFG 构建
-
-- `defer` 需要在函数的所有退出路径（正常返回、错误返回）上执行；
-- 后端在构建 CFG 时，在每个基本块的终结指令（`ret`）之前插入 `defer` 清理代码块；
-- 多层嵌套作用域需要 cleanup scope 机制管理清理顺序；
-- 错误传播是显式 `switch` + `return`，`defer` 清理路径与错误返回路径分离，后端确保无论从哪个分支 `return`，控制流都先经过外层 `defer` 再返回；
-- 没有 `errdefer`，错误路径清理显式写在 `err` 分支，后端不特殊处理。
-
-### 21.4 `comptime` 与单态化
-
-`comptime` 求值在**前端/中端**完成，在生成 LLVM IR 之前：
-
-- **编译期解释器**：klang 需要 comptime 求值器，在语义分析和单态化阶段执行 comptime 函数和表达式；
-- **单态化**：`fn max(comptime T: type where T: Ordered, ...)` 根据调用点具体类型 `T` 实例化函数体；
-- 交给 LLVM 后端的是**已单态化、无泛型参数**的函数；
-- comptime 是部分求值，不是宏系统，不生成字符串拼接代码。
-
-### 21.5 并发与协程的底层原语
-
-LLVM 后端不负责调度，但需要为 `std.thread`/`std.task`/`std.async` 提供底层原语：
-
-- **原子操作**：`std.sync.Atomic` 映射到 LLVM 原子指令（`atomicrmw`、`cmpxchg`）；
-- **线程局部存储**：`thread_local` 全局变量；
-- **栈切换**：栈式协程的 `spawn` 需要运行时分配栈并切换上下文，通过内联汇编或 LLVM 的 `llvm.eh.sjlj`（Setjmp/Longjmp）风格机制实现；
-- 后端暴露这些原语供标准库调用，语言层不暴露协程关键字。
-
-### 21.6 调试信息与工具链
-
-- **DWARF 调试信息**：为变量、函数、`Result` 的 tag 和 payload 生成准确调试信息，调试器能正确显示错误值和 `interface` 的具体类型；
-- **内联汇编**：支持系统编程（内核、驱动）需要内联汇编；
-- LLVM 对某些汇编语法（如 Intel 语法）的支持可能有 bug，后端需要适配或提供自己的汇编器。
-
-### 21.7 明确后置的优化
-
-以下内容**不在阶段 3 之前投入**：
-
-- 增量编译的缓存键：依赖语义稳定的哈希，语义冻结后再做；
-- 激进 LTO：语义和 ABI 未冻结前可能暴露布局不兼容，作为后期优化；
-- 自托管后端的指令选择：LLVM 已经做得很好，除非有极端性能需求，不在阶段 3 之前投入。
-
-### 21.8 LLVM 后端验收标准
-
-- 语义降级规范写进文档，覆盖 ABI、vtable、`Result`、`defer`、`comptime`、并发原语；
-- 样本代码（驱动、网络服务、嵌入式、C 互操作）在 LLVM 后端上跑通；
-- 跨模块 ABI 稳定：不同编译单元生成的 `Result`/`interface` 布局一致；
-- 调试器能正确显示错误值和 interface 具体类型。
-
----
-
-## 22. 语义冻结清单
-
-阶段 0 必须冻结：
-
-1. **错误模型**：`Result(T, E)`、错误集显式、无 `try`/`catch`/`?`；
-2. **可选模型**：`Optional(T)`，无 `?T` 语法；
-3. **接口模型**：`interface` 声明、显式构造、vtable 编译器生成；
-4. **内存模型**：显式 allocator、只有 `defer`、无 `errdefer`；
-5. **方法模型**：外置函数、接收者语法糖、无孤儿规则；
-6. **组合模型**：comptime + `where` 显式约束；
-7. **线程/协程模型**：`std.thread`、`std.task`、`std.async`，无语言关键字；
-8. **模块模型**：项目根即模块根、`klang.mod`、`klang.lock`、`klang_path`、import 不带版本、多版本别名、禁止循环引用；
-9. **类型转换模型**：`T.from`/`T.truncate`/`T.bitCast`/`T.wrap`，无 `@` 内建；
-10. **数组/切片模型**：`[N]T`、`[]T`；
-11. **控制流模型**：无 `while (cond) : (inc)` 糖；`for ... as ...` 显式绑定，无管道符，无 C 风格三表达式 for；
-12. **迭代器协议**：`Iterable` + `Iterator` 接口，`for` 展开为显式调用；
-13. **构建模型**：默认按约定构建，`build.klang` 仅复杂场景可选。
-
-验收标准：写一批样本代码（驱动、网络服务、嵌入式、C 互操作），**半年内不需要因语义变化重写**。
-
----
-
-## 23. 路线图
-
-| 阶段 | 内容 | 验收 |
-|---|---|---|
-| 0 | 语义冻结：错误、可选、接口、内存、线程/协程、模块、转换、数组、控制流 | 样本代码半年不需因语义重写 |
-| 1 | 标准库 + `klang.mod`/`klang.lock`/`klang_path` + 工具链 + `klang fmt` + LLVM 语义降级规范 | 最小生态闭环 |
-| 2 | LLVM 后端实现 + 可选 `build.klang` 复杂构建 + 远程缓存 + C 互操作 | 大型工程可用 |
-| 3 | 后端替代 + 增量编译 + comptime 优化 | LLVM 先跑稳，语义冻结后再迁 |
-| 4 | 1.0 + 稳定承诺 | 只做兼容扩展 |
-
----
-
-## 24. 与 Zig / Rust / Go 对比
-
-| 特性 | Zig | Rust | Go | klang |
-|---|---|---|---|---|
-| 错误 | `!T` 推断 | `Result<T, E>` + `?` | `(T, error)` | `Result(T, E)`，无糖 |
-| 可选 | `?T` 语法 | `Option<T>` | 多返回值 | `Optional(T)`，无语法 |
-| 传播 | `try` 糖 | `?` 糖 + `From` | `if err != nil` | 显式 `switch` + `return` |
-| 错误集可见 | 否 | 是 | 是 | 是 |
-| 数组 | `[N]T` | `[T; N]` | `[N]T` | `[N]T` |
-| 清理 | `defer`/`errdefer` | RAII | `defer` | 只有 `defer`，错误清理显式 |
-| 方法 | 自由函数 UFCS | `impl` 块 | 接收者 + 同包 | 外置 + 接收者糖 |
-| 接口 | 手写 vtable | trait | 隐式接口 | `interface` + 显式构造 |
-| 泛型约束 | comptime 鸭子类型 | trait bound | 无 | `where T: Ordered` |
-| 线程 | 标准库 | 标准库 | `go` 关键字 | `std.thread`，无关键字 |
-| 协程 | async 语法（重做中） | `async`/`await` 语法 | `go` 关键字 | `std.task` / `std.async`，无关键字 |
-| 转换 | `@intCast` 等 | `as`/`From` | 显式 | `T.from`/`T.truncate` 等 |
-| for 绑定 | `\|item\|` 管道 | `\|item\|` 管道 | `for i, v := range` | `for x as item: T`，无管道 |
-| while 递增 | `while (c) : (i += 1)` | `while` + 循环体 | `for` 三表达式 | 标准 `while`，递增显式 |
-| 模块 | `build.zig.zon` | Cargo.toml | go.mod | `klang.mod` + `klang.lock` |
-| import 版本 | 无统一 | Cargo 版本解析 | 路径带 `/vN` | 路径不带版本，多版本必须别名 |
-| 构建 | `build.zig` | Cargo | `go build` | 默认约定构建，`build.klang` 可选 |
-
----
-
-**一句话**：klang 是 **Zig 的显式哲学 + Rust 的错误/可选契约 + Go 的接收者可读性和模块工具链 + 统一的 interface 收口 + 全库层并发模型 + 显式绑定控制流 + 约定优先构建 + LLVM 语义降级层**，用语义冻结和路线纪律换 1.0 承诺。
+**一句话**：klang 是 Zig 的显式哲学 + Rust 的错误/可选契约 + Go 的接收者可读性和模块工具链 + 统一的 interface 收口 + 全库层并发模型 + 显式绑定控制流 + 约定优先构建 + LLVM 语义降级层；本规范以可判定条目、诊断与自动化验收约束实现。

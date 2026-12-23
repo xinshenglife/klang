@@ -10960,3 +10960,179 @@ test "e2e: declarations and for bindings require explicit types" {
         \\
     , "for index binding 'idx' requires an explicit type");
 }
+
+const spec_required_fields = [_][]const u8{
+    "- **级别**：",
+    "- **语法**：",
+    "- **静态语义**：",
+    "- **动态语义**：",
+    "- **ABI/降级**：",
+    "- **诊断**：",
+    "- **验收**：",
+    "- **实现**：",
+    "- **状态**：",
+};
+
+const spec_required_ids = [_][]const u8{
+    "R-LEX-001",
+    "R-SYN-001",
+    "R-TYPE-001",
+    "R-DECL-001",
+    "R-CTRL-001",
+    "R-FN-001",
+    "R-ERR-001",
+    "R-OPT-001",
+    "R-IFACE-001",
+    "R-GEN-001",
+    "R-CT-001",
+    "R-MEM-001",
+    "R-CAST-001",
+    "R-THREAD-001",
+    "R-TASK-001",
+    "R-MOD-001",
+    "R-PKG-001",
+    "R-BUILD-001",
+    "R-CLI-001",
+    "R-FMT-001",
+    "R-ABI-001",
+    "R-LOWER-001",
+    "R-STD-001",
+    "R-DIAG-001",
+};
+
+const SpecRuleError = error{
+    MissingSpecField,
+    InvalidRuleId,
+    DuplicateRuleId,
+    InvalidLevel,
+    InvalidStatus,
+    MissingRequiredRule,
+};
+
+const SpecRuleCheck = struct {
+    found: [spec_required_fields.len]bool = @splat(false),
+    level: []const u8 = "",
+    status: []const u8 = "",
+
+    fn reset(self: *SpecRuleCheck) void {
+        self.found = @splat(false);
+        self.level = "";
+        self.status = "";
+    }
+
+    fn observe(self: *SpecRuleCheck, line: []const u8) void {
+        for (spec_required_fields, 0..) |marker, i| {
+            if (std.mem.startsWith(u8, line, marker)) {
+                self.found[i] = true;
+                if (i == 0) self.level = std.mem.trim(u8, line[marker.len..], " \t\r");
+                if (i == 8) self.status = std.mem.trim(u8, line[marker.len..], " \t\r");
+            }
+        }
+    }
+
+    fn finish(self: *const SpecRuleCheck) SpecRuleError!void {
+        for (self.found) |ok| {
+            if (!ok) return error.MissingSpecField;
+        }
+        const levels = [_][]const u8{ "必须", "禁止", "未定义", "诊断" };
+        var level_ok = false;
+        for (levels) |level| {
+            if (std.mem.eql(u8, self.level, level)) level_ok = true;
+        }
+        if (!level_ok) return error.InvalidLevel;
+        const statuses = [_][]const u8{ "冻结", "实现中", "非目标" };
+        var status_ok = false;
+        for (statuses) |status| {
+            if (std.mem.eql(u8, self.status, status)) status_ok = true;
+        }
+        if (!status_ok) return error.InvalidStatus;
+    }
+};
+
+fn validateSpecText(allocator: std.mem.Allocator, text: []const u8) !usize {
+    var ids: std.ArrayList([]const u8) = .empty;
+    defer ids.deinit(allocator);
+
+    var active = false;
+    var current: SpecRuleCheck = .{};
+    var count: usize = 0;
+    var it = std.mem.splitScalar(u8, text, '\n');
+    while (it.next()) |raw| {
+        const line = std.mem.trimEnd(u8, raw, "\r");
+        if (std.mem.startsWith(u8, line, "### R-")) {
+            if (active) {
+                try current.finish();
+                count += 1;
+            }
+            const rest = line[4..];
+            const end = std.mem.indexOfScalar(u8, rest, ' ') orelse rest.len;
+            const id = rest[0..end];
+            if (id.len < 7) return error.InvalidRuleId;
+            for (id) |c| {
+                const valid = (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '-';
+                if (!valid) return error.InvalidRuleId;
+            }
+            for (ids.items) |seen| {
+                if (std.mem.eql(u8, seen, id)) return error.DuplicateRuleId;
+            }
+            try ids.append(allocator, id);
+            current.reset();
+            active = true;
+        } else if (std.mem.startsWith(u8, line, "## ") or std.mem.startsWith(u8, line, "### ")) {
+            if (active) {
+                try current.finish();
+                count += 1;
+                active = false;
+            }
+        } else if (active) {
+            current.observe(line);
+        }
+    }
+    if (active) {
+        try current.finish();
+        count += 1;
+    }
+    for (spec_required_ids) |required| {
+        var present = false;
+        for (ids.items) |seen| {
+            if (std.mem.eql(u8, seen, required)) present = true;
+        }
+        if (!present) return error.MissingRequiredRule;
+    }
+    return count;
+}
+
+test "spec rule format is machine checkable" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const spec = try Io.Dir.cwd().readFileAlloc(io, "docs/spec-v1.1.md", arena, .limited(1 << 20));
+    const rule_count = try validateSpecText(arena, spec);
+    try std.testing.expect(rule_count >= 60);
+
+    try std.testing.expectError(
+        error.MissingSpecField,
+        validateSpecText(arena, "### R-BAD-001 incomplete\n- **级别**：必须\n"),
+    );
+
+    const complete_rule =
+        "### R-BAD-001 complete\n" ++
+        "- **级别**：必须\n" ++
+        "- **语法**：无\n" ++
+        "- **静态语义**：无\n" ++
+        "- **动态语义**：无\n" ++
+        "- **ABI/降级**：无\n" ++
+        "- **诊断**：无\n" ++
+        "- **验收**：无\n" ++
+        "- **实现**：无\n" ++
+        "- **状态**：冻结\n";
+    try std.testing.expectError(
+        error.InvalidLevel,
+        validateSpecText(arena, "### R-BAD-001 bad\n- **级别**：错误\n- **语法**：无\n- **静态语义**：无\n- **动态语义**：无\n- **ABI/降级**：无\n- **诊断**：无\n- **验收**：无\n- **实现**：无\n- **状态**：冻结\n"),
+    );
+    try std.testing.expectError(
+        error.DuplicateRuleId,
+        validateSpecText(arena, complete_rule ++ complete_rule),
+    );
+}
