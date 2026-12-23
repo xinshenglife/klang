@@ -11110,6 +11110,13 @@ test "spec rule format is machine checkable" {
     const spec = try Io.Dir.cwd().readFileAlloc(io, "docs/spec-v1.1.md", arena, .limited(1 << 20));
     const rule_count = try validateSpecText(arena, spec);
     try std.testing.expect(rule_count >= 60);
+    try std.testing.expect(std.mem.startsWith(u8, spec, "# klang 语言规范 v0.1"));
+    try std.testing.expect(std.mem.indexOf(u8, spec, "### R-CTRL-002 `for` 与内建迭代源") != null);
+    try std.testing.expect(std.mem.indexOf(u8, spec, "仅支持内建迭代源") != null);
+    try std.testing.expect(std.mem.indexOf(u8, spec, "std.iter.Iterator(T)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, spec, "std.iter.toSlice(allocator, it)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, spec, "std.iter.iterator") == null);
+    try std.testing.expect(std.mem.indexOf(u8, spec, "### R-CTRL-002 `for` 与迭代器协议") == null);
 
     try std.testing.expectError(
         error.MissingSpecField,

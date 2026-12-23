@@ -1,4 +1,4 @@
-# klang 语言规范 v1.1（AI 可执行规范）
+# klang 语言规范 v0.1（AI 可执行规范）
 
 > **规范地位**：本文件是 klang 语言、标准库、工具链与后端降级的唯一规范来源。实现、测试与文档与本文件冲突时，以本文件为准；实现差异必须在规则“实现”字段与状态中如实标注。
 >
@@ -32,7 +32,7 @@
 
 | 冲突项 | 裁决 | 说明 |
 |---|---|---|
-| 迭代器协议 | 采用结构化 `iterate()` / `next()` 协议；删除 `Iterable` / `Iterator` 接口要求 | 与“接口显式构造、where 结构化匹配”一致 |
+| 迭代 | `for` 仅支持内建源（数组/切片/字符串/整数范围），零协议、零接口、零展开；自定义迭代用 `while` + `std.iter` 组合子；组合子返回 `std.iter.Iterator(T)` 由 `while` 显式 `next()` 消费，或经 `toSlice` 物化为切片/数组 | 移除语言级迭代协议与接口耦合 |
 | `for` 绑定类型 | 必须显式写出类型；`_` 推断禁止 | 与里程碑 113 一致 |
 | 隐式转换 | 仅允许 §2.8 白名单；其余禁止 | 取代“无隐式类型转换”的绝对措辞 |
 | `T.from` 示例 | 返回 `Result(T, CastError)` | 修正原规范示例类型错误 |
@@ -41,7 +41,7 @@
 | 多版本与依赖 | `klang.mod` 支持精确版本与语义化版本范围、`git/ref`；锁文件与签名校验为规范行为 | 补齐原规范缺失语法 |
 | 后端降级 | §21 改为具体 ABI 与目标矩阵；`thread_local` 定义为顶层存储限定符 | 消除“需要确定”等非规范措辞 |
 | 字符串与字面量 | 字符串字面量类型为 `[]const u8`；无期望类型整数字面量默认 `i64`，浮点默认 `f64` | 与已冻结实现约定一致 |
-| 位运算与移位 | v1.1 不提供位运算与移位运算符 | 列为非目标，见 R-EXPR-002 |
+| 位运算与移位 | v0.1 不提供位运算与移位运算符 | 列为非目标，见 R-EXPR-002 |
 
 ### 0.3 术语
 
@@ -554,27 +554,27 @@
 - **实现**：`src/parser.zig`、`src/sema.zig`、`src/codegen.zig`
 - **状态**：冻结
 
-### R-CTRL-002 `for` 与迭代器协议
+### R-CTRL-002 `for` 与内建迭代源
 
 - **级别**：必须
 - **语法**：
   ```ebnf
-  for_stmt = "for" iter_src "as" IDENT ":" type_expr [ "," IDENT ":" type_expr ] block ;
-  iter_src = expr | expr ".." expr ;
+  for_stmt = "for" iter_source "as" IDENT ":" type_expr [ "," IDENT ":" type_expr ] block ;
+  iter_source = expr | expr ".." expr ;
   ```
-- **静态语义**：`for` 绑定必须写元素类型，索引绑定（若写）必须写 `usize` 类型；禁止 `_` 作为 `for` 绑定类型；`for` 单绑定为 `item: T`，双绑定为 `item: T, idx: usize`；内建迭代源支持数组、切片、字符串、整数范围 `a..b`（左闭右开，`a`、`b` 为同类型整数）；自定义源必须具有 `iterate()` 方法，其返回的迭代器值必须具有 `next()` 方法且返回 `Optional(T)`；编译器在 `for` 展开时检查 `next()` 的 `Optional(T)` 载荷与绑定类型一致；索引绑定由编译器独立计数从 0 递增，不要求迭代器提供索引方法；迭代器接收者形式支持值、指针、`*const` 与接口动态分发；`std.iter` 组合子结果可直接迭代。
-- **动态语义**：执行流程为对源求值一次（若自定义源调用 `iterate()`），随后循环调用 `next()`：`.some(v)` 时绑定元素并执行循环体，`.none` 时结束；索引从 0 开始每次迭代递增 1；`break`/`continue` 语义与 R-CTRL-001 一致并执行 `defer`。
-- **ABI/降级**：数组/切片/字符串/范围降级为索引循环与长度比较；自定义源按普通方法调用 `iterate` 与 `next`；`Optional(T)` 按 R-ABI-003 标签检查。
+- **静态语义**：`for` 是内建控制流语句，仅支持内建迭代源：数组 `[N]T`、切片 `[]T`/`[]const T`、字符串/字节切片 `[]const u8`/`str`、整数范围 `a..b`（左闭右开，`a`、`b` 必须为同一整数类型）；`for` 不定义也不识别任何迭代协议、接口或源到源展开规则：不调用 `iterate()`/`next()`，不识别用户自定义类型、`interface` 值、`std.iter.Iterator(T)` 或任何标准库组合子结果；对非内建源使用 `for` 报 `type '<T>' is not a builtin iterable`；绑定必须显式写元素类型，索引绑定（若写）必须写 `usize`；禁止 `_`；单绑定为 `item: T`，双绑定为 `item: T, idx: usize`；没有隐式 `.iter()` 或隐式数组索引；索引绑定由编译器独立计数，从 0 开始递增。
+- **动态语义**：对源表达式求值一次；数组/切片/字符串按长度 `len` 逐索引遍历，第 `i` 次迭代绑定 `source[i]` 与（若有）索引 `i`（`i = 0, 1, ..., len-1`）；整数范围从 `a` 递增到 `b - 1`（每步 +1；`a >= b` 时零次迭代）；`break`/`continue` 与 `defer` 按 R-CTRL-001/R-CTRL-003 执行；自定义迭代必须改用 `while` 显式循环消费元素（例如索引循环或 R-STD-006 的标准库迭代器 `next()`）。
+- **ABI/降级**：数组/切片/字符串降级为长度与索引 `i64` 的索引循环，按元素类型 GEP/加载/存储；整数范围降级为当前值与终值的比较递增循环；不生成任何 `iterate`/`next`、vtable 或方法调用。
 - **诊断**：
+  - `type '<T>' is not a builtin iterable`：`for` 源不是数组/切片/字符串/整数范围（包括用户类型、接口值与 `std.iter.Iterator(T)`）。
   - `for item binding '<name>' requires an explicit type`：元素绑定缺类型或写 `_`。
   - `for index binding '<name>' requires an explicit type`：索引绑定缺类型或写 `_`。
-  - `type '<T>' is not iterable`：源无 `iterate`/`next` 协议。
-  - `iterator next must return Optional(T)`：`next` 返回类型不符。
+  - `range bounds must have the same integer type`：范围两端类型不同或非整数。
 - **验收**：
-  - 正向：`e2e: run builtin and custom iterator protocols`（待新增）。
-  - 负向：`e2e: declarations and for bindings require explicit types`（既有断言）。
-- **实现**：`src/sema.zig`、`src/codegen.zig`
-- **状态**：冻结
+  - 正向：`e2e: for over array slice string and integer range`（待新增）。
+  - 负向：`e2e: reject for over custom type interface and std.iter iterator`（待新增）。
+- **实现**：`src/parser.zig`、`src/sema.zig`、`src/codegen.zig`（当前实现仍允许自定义 `iterate`/`next` 源并对组合子结果做 `for` 展开，需移除）
+- **状态**：实现中
 
 ### R-CTRL-003 `defer`
 
@@ -802,7 +802,7 @@
 
 - **级别**：必须
 - **语法**：无
-- **静态语义**：动态接口值运行时表示固定为 `{data: *anyopaque, vtable: *const VTable}`，两个字段均为指针宽度；接口值按值传递与赋值只复制这两个指针；`Interface.from(T, &value)` 共享原值，调用方必须保证具体值生命周期覆盖所有接口值使用；`Interface.from(T, value)` 产生堆副本，接口值使用期间独立于原值；v1.1 不提供接口值的自动析构或释放接口，值参数构造的堆副本由实现分配并保持到进程结束（生命周期由运行时管理，不要求用户释放）。
+- **静态语义**：动态接口值运行时表示固定为 `{data: *anyopaque, vtable: *const VTable}`，两个字段均为指针宽度；接口值按值传递与赋值只复制这两个指针；`Interface.from(T, &value)` 共享原值，调用方必须保证具体值生命周期覆盖所有接口值使用；`Interface.from(T, value)` 产生堆副本，接口值使用期间独立于原值；v0.1 不提供接口值的自动析构或释放接口，值参数构造的堆副本由实现分配并保持到进程结束（生命周期由运行时管理，不要求用户释放）。
 - **动态语义**：通过接口值调用方法时读取 `data` 与 `vtable` 两个字段；空 `data` 或非法 `vtable` 触发 R-IFACE-007 的运行时校验。
 - **ABI/降级**：接口值降级为 `%klang.iface.<Name> = type { ptr, ptr }`；字段 0 为 `data`、字段 1 为 `vtable`；跨模块一致。
 - **诊断**：
@@ -1530,13 +1530,13 @@
 - **实现**：`src/parser.zig`、`src/sema.zig`、`src/codegen.zig`
 - **状态**：冻结
 
-### R-LOWER-001 控制流、`defer` 与迭代协议降级
+### R-LOWER-001 控制流、`defer` 与内建 `for` 降级
 
 - **级别**：必须
 - **语法**：无
-- **静态语义**：前端产出语义检查完成的 AST 与类型信息后，由 `src/codegen.zig` 生成 LLVM IR：`return .{ .err = e }`/`.ok = v` 构造对应标记联合值；`switch` 降级为 tag/取值条件分支并提取载荷；`defer` 在所有退出路径（`ret`、`break`、`continue`、错误返回、块末尾、`switch` 分支退出）前插入 cleanup 基本块，嵌套作用域按逆序链式清理；`for` 展开为 `iterate()` 与 `next()` 调用（或内建源循环），检查 `.some`/`.none` 标签并绑定元素与索引；`if`/`while`/`switch` 表达式按控制流合并生成值；`std.task`/`std.async` 等标准库原语通过对应运行时辅助与 @klang.* 内建降级，语言层不暴露协程关键字。
+- **静态语义**：前端产出语义检查完成的 AST 与类型信息后，由 `src/codegen.zig` 生成 LLVM IR：`return .{ .err = e }`/`.ok = v` 构造对应标记联合值；`switch` 降级为 tag/取值条件分支并提取载荷；`defer` 在所有退出路径（`ret`、`break`、`continue`、错误返回、块末尾、`switch` 分支退出）前插入 cleanup 基本块，嵌套作用域按逆序链式清理；`for` 仅降级为内建源（数组/切片/字符串/整数范围）的索引循环，不生成 `iterate()`/`next()` 调用或协议分发；`if`/`while`/`switch` 表达式按控制流合并生成值；`std.task`/`std.async` 等标准库原语通过对应运行时辅助与 @klang.* 内建降级，语言层不暴露协程关键字。
 - **动态语义**：生成的 IR 必须保持源语义求值顺序与 `defer` 清理；错误标签分支与载荷提取结果与前端类型一致。
-- **ABI/降级**：Result/Optional 按 R-ABI-003 构造与解包；switch 整数范围降级为比较链，标签分支读取偏移 0 的 `i8` tag；defer 清理块终结后跳转原目标基本块；for 循环变量与索引使用独立 SSA 值。
+- **ABI/降级**：Result/Optional 按 R-ABI-003 构造与解包；switch 整数范围降级为比较链，标签分支读取偏移 0 的 `i8` tag；defer 清理块终结后跳转原目标基本块；for 索引循环变量与绑定使用独立 SSA 值，按源长度边界检查。
 - **诊断**：
   - `codegen failed for function '<name>'`：IR 生成内部失败。
   - `unreachable codegen state`：类型/标签与 AST 不一致。
@@ -1690,28 +1690,29 @@
 - **实现**：`src/sema.zig`、`src/codegen.zig`
 - **状态**：冻结
 
-### R-STD-006 `std.iter`
+### R-STD-006 `std.iter` 组合子、标准库迭代器与物化
 
 - **级别**：必须
 - **语法**：无
-- **静态语义**：提供组合子：`std.iter.zip(a, b)` 返回 `(A, B)` 元组迭代器（长度取较短者）；`std.iter.enumerate(src)` 返回 `(usize, T)` 元组迭代器；`std.iter.filter(src, pred: fn(T) bool)`、`std.iter.map(src, f: fn(T) U 且 U 非 struct {})`、`std.iter.take(src, n)`/`std.iter.skip(src, n)` 返回元素迭代器；归约：`std.iter.fold(src, init, f: fn(Acc, T) Acc)`（初始值不得为 `struct {}`）、`std.iter.any(src, pred)`/`all(src, pred)` 短路返回 `bool`、`count(src)` 返回 `usize`；查找：`find(src, pred)` 返回首个满足谓词的 `Optional(T)`、`position(src, pred)` 返回下标 `Optional(usize)`、`last(src)` 返回末尾元素 `Optional(T)`、`nth(src, n)` 返回第 `n` 个元素 `Optional(T)`（负索引或越界返回 `.none`）；源支持数组（自动退化为切片）、切片、字符串、整数范围 `a..b`（左闭右开）及带 `iterate`/`next` 协议的自定义类型；组合子结果可直接用于 `for` 或存入 `std.iter.iterator` 变量后迭代；迭代器抽象类型 `std.iter.iterator` 可作变量类型标注，初始化值必须是具体迭代器；`zip`/`enumerate`/`filter`/`map`/`take`/`skip` 结果惰性、流式缓冲源元素。
-- **动态语义**：所有组合子按源顺序单遍消费元素；`take` 取前 `n` 个后停止；`skip` 跳过前 `n` 个；`filter` 仅产出谓词为 `true` 的元素；`map` 每次 `next` 调用一次函数；`fold` 从左到右以 `acc = f(acc, elem)` 归约；`any`/`all` 遇短路条件提前结束；`nth` 对 `n < 0` 或越界返回 `.none`；迭代器保存源状态（数组/切片/字符串引用源视图，范围保存当前值/结束值，组合子保存内部迭代器）。
-- **ABI/降级**：组合子为单态化结构体迭代器，字段包含状态与内部迭代器；`for` 循环降级为 `next` 调用与 `Optional` 标签检查；无隐式堆分配（除用户源自身）。
+- **静态语义**：`std.iter` 不实现也不要求任何语言级迭代协议或接口，组合子结果不是 `for` 的可迭代源；组合子返回标准库迭代器类型 `std.iter.Iterator(T)`（具体结构体类型，可用于变量类型标注），由调用方使用 `while` 显式调用 `it.next() Optional(T)` 消费：`.some(v)` 得到下一个元素，`.none` 表示耗尽；`next()` 是标准库类型的普通实例方法，不是 `for` 协议；源仅支持内建源：数组（自动退化为切片）、切片、字符串、整数范围 `a..b`（左闭右开）以及其它 `std.iter.Iterator(...)` 结果（可串联）；提供组合子：`std.iter.zip(a, b)` 返回 `std.iter.Iterator((A, B))`（长度取较短者）、`std.iter.enumerate(src)` 返回 `std.iter.Iterator((usize, T))`、`std.iter.filter(src, pred: fn(T) bool)`/`std.iter.map(src, f: fn(T) U 且 U 非 struct {})`/`std.iter.take(src, n)`/`std.iter.skip(src, n)` 返回 `std.iter.Iterator(T)`；归约：`std.iter.fold(src, init, f: fn(Acc, T) Acc)`（初始值不得为 `struct {}`）、`std.iter.any(src, pred)`/`all(src, pred)` 短路返回 `bool`、`count(src)` 返回 `usize`；查找：`std.iter.find(src, pred) Optional(T)`、`position(src, pred) Optional(usize)`、`last(src) Optional(T)`、`nth(src, n) Optional(T)`（负索引或越界返回 `.none`）；上述归约/查找函数接受内建源或 `std.iter.Iterator(T)` 并内部单遍消费；物化：`std.iter.toSlice(allocator, it) Result([]T, AllocError)` 将有限迭代器消费并复制为调用方拥有的切片（耗尽后迭代器再调用 `next()` 返回 `.none`；分配失败返回 `.err = .OutOfMemory` 并清理已分配内存）；物化后的切片/数组可用 `for` 遍历；`std.iter` 不提供 `for` 特化、不要求用户类型实现协议。
+- **动态语义**：组合子按源顺序单遍消费元素并惰性产出；`zip` 在任一源耗尽时结束；`enumerate` 索引从 0 递增；`take` 产出前 `n` 个后结束（`n` 为负按 0 处理并结束）；`skip` 跳过前 `n` 个（`n` 为负按 0 处理）；`filter` 仅产出谓词为 `true` 的元素；`map` 每次 `next` 调用一次函数；`fold` 从左到右以 `acc = f(acc, elem)` 归约；`any`/`all` 遇短路条件提前结束；`toSlice` 分配 `[]T` 并复制全部元素，调用方负责用 allocator 释放；`while` 消费循环由调用方显式写 `it.next()` 与 `Optional` 分支。
+- **ABI/降级**：组合子为单态化标准库结构体类型，字段保存源视图/当前状态/内部迭代器；`std.iter.Iterator(T).next()` 返回 `Optional(T)`，布局遵循 R-OPT-001；`toSlice` 使用传入 `Allocator` 分配并经 `memcpy` 复制；无任何 `for` 循环特化降级，标准库不生成 vtable 或协议 thunk。
 - **诊断**：
   - `std.iter.map function must not return struct {}`：`map` 回调返回空结构体。
   - `std.iter.fold initial value cannot be struct {}`：`fold` 初始值非法。
-  - `iterator next must return Optional(T)`：迭代器协议返回类型非法。
+  - `std.iter combinator requires builtin source or std.iter.Iterator`：源不是内建源或标准库迭代器。
+  - `std.iter.toSlice requires an allocator argument`：缺少分配器。
 - **验收**：
-  - 正向：`e2e: std.iter map take and skip`（既有断言）。
-  - 负向：`e2e: reject invalid std.iter combinator signature`（待新增）。
-- **实现**：`src/sema.zig`、`src/codegen.zig`
-- **状态**：冻结
+  - 正向：`e2e: std.iter while consumption and toSlice materialization`（待新增）。
+  - 负向：`e2e: reject for over std.iter iterator and custom protocol`（待新增）。
+- **实现**：`src/sema.zig`、`src/codegen.zig`（当前实现仍支持自定义 `iterate`/`next` 源及组合子结果直接 `for`，需改为仅内建源 + `while` 消费 + `toSlice`）
+- **状态**：实现中
 
 ### R-STD-007 内建类型名与类型标注校验
 
 - **级别**：必须
 - **语法**：无
-- **静态语义**：以下类型名可用于显式类型标注：`Thread`/`std.thread.Thread`、`Task`/`std.task.Task`（泛型实参可写 `Task(T)`）、`Coroutine`/`std.coroutine.Coroutine`、`std.iter.iterator`、`std.async.Future(T)`、`std.sync.Atomic(T)`、`std.sync.Channel(T)`、`std.sync.Mutex`、`std.sync.RwLock`、`std.sync.Condvar`、`std.ArrayList(T)`、`std.ArrayListUnmanaged(T)`、`std.mem.Allocator`、`std.Build.Target`、`std.Build.Artifact`；变量声明的注解若为抽象类型（`Task`、`Result(Task, ...)`、`std.iter.iterator`、`Future`）必须按初始化值校验为对应具体类型；`undefined` 不允许用于上述抽象类型注解；类型名不可用时的未定义名称报错。
+- **静态语义**：以下类型名可用于显式类型标注：`Thread`/`std.thread.Thread`、`Task`/`std.task.Task`（泛型实参可写 `Task(T)`）、`Coroutine`/`std.coroutine.Coroutine`、`std.iter.Iterator(T)`、`std.async.Future(T)`、`std.sync.Atomic(T)`、`std.sync.Channel(T)`、`std.sync.Mutex`、`std.sync.RwLock`、`std.sync.Condvar`、`std.ArrayList(T)`、`std.ArrayListUnmanaged(T)`、`std.mem.Allocator`、`std.Build.Target`、`std.Build.Artifact`；变量声明的注解若为抽象类型（`Task`、`Result(Task, ...)`、`std.iter.Iterator(T)`、`Future`）必须按初始化值校验为对应具体类型；`undefined` 不允许用于上述抽象类型注解；`std.iter.Iterator(T)` 不可作为 `for` 的迭代源（见 R-CTRL-002）；类型名不可用时的未定义名称报错。
 - **动态语义**：无
 - **ABI/降级**：内置类型名在单态化后替换为具体结构体/迭代器/任务布局；`std.Build.Target`/`Artifact` 仅构建宿主程序可用。
 - **诊断**：
@@ -1736,6 +1737,8 @@
 | R-BUILD-002 | `build.klang` 当前使用 stdout 指令协议（`name`/`optimize`/`target`/`extra-exe`/`link-lib`） | 提供 `std.Build` 宿主模块并替换指令协议 |
 | R-CLI-001 | `klang mod download` 当前仅离线校验缓存 | 支持配置 `KLANG_REGISTRY` 时联网预下载 |
 | R-FMT-001 | `klang fmt` 未实现 100 列确定性折行 | 实现折行规则并补 100 列用例 |
+| R-CTRL-002 | `for` 当前支持自定义 `iterate`/`next` 源及 `std.iter` 组合子直接迭代 | 移除自定义源支持，仅保留数组/切片/字符串/整数范围，非内建源报 `is not a builtin iterable` |
+| R-STD-006 | `std.iter` 当前返回可被 `for` 展开的迭代器并支持自定义协议源 | 改为 `std.iter.Iterator(T)` + `while` 显式 `next()` 消费，新增 `toSlice(allocator, it)` 物化，禁止 `for` 直接迭代 |
 
 ### 15.2 验收总清单
 
