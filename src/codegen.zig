@@ -93,6 +93,7 @@ const Gen = struct {
     uses_bounds_check: bool = false,
     uses_iface_check: bool = false,
     uses_union_check: bool = false,
+    uses_shift_check: bool = false,
     uses_allocator_init: bool = false,
     emitted_err_tags: std.AutoHashMapUnmanaged(i32, void) = .empty,
     last_switch_diverged: bool = false,
@@ -1336,18 +1337,8 @@ const Gen = struct {
                             } else {
                                 const old = try self.newTemp();
                                 try self.emit("  {s} = load {s}, ptr {s}\n", .{ old, flt, pptr });
-                                const res = try self.newTemp();
-                                const signed = if (fty == .int) fty.int.signed else false;
-                                const opcode: []const u8 = switch (a.op) {
-                                    .add => "add",
-                                    .sub => "sub",
-                                    .mul => "mul",
-                                    .div => if (signed) "sdiv" else "udiv",
-                                    .mod => if (signed) "srem" else "urem",
-                                    .assign => unreachable,
-                                };
-                                try self.emit("  {s} = {s} {s} {s}, {s}\n", .{ res, opcode, flt, old, val.repr });
-                                try self.emit("  store {s} {s}, ptr {s}\n", .{ flt, res, pptr });
+                                const res = try self.emitCompoundResult(a.op, fty, old, val);
+                                try self.emit("  store {s} {s}, ptr {s}\n", .{ flt, res.repr, pptr });
                             }
                             const tag_lt = try self.llvmTypeAlloc(.{ .int = ui.backing });
                             const tag_ptr = try self.newTemp();
@@ -1369,17 +1360,8 @@ const Gen = struct {
                 } else {
                     const old = try self.newTemp();
                     try self.emit("  {s} = load {s}, ptr {s}\n", .{ old, lt, lv.ptr });
-                    const res = try self.newTemp();
-                    const opcode: []const u8 = switch (a.op) {
-                        .add => "add",
-                        .sub => "sub",
-                        .mul => "mul",
-                        .div => if (lv.ty.int.signed) "sdiv" else "udiv",
-                        .mod => if (lv.ty.int.signed) "srem" else "urem",
-                        .assign => unreachable,
-                    };
-                    try self.emit("  {s} = {s} {s} {s}, {s}\n", .{ res, opcode, lt, old, val.repr });
-                    try self.emit("  store {s} {s}, ptr {s}\n", .{ lt, res, lv.ptr });
+                    const res = try self.emitCompoundResult(a.op, lv.ty, old, val);
+                    try self.emit("  store {s} {s}, ptr {s}\n", .{ lt, res.repr, lv.ptr });
                 }
                 return false;
             },
@@ -2595,7 +2577,7 @@ const Gen = struct {
                         const lv = try self.genLVal(expr);
                         return self.loadVal(lv);
                     },
-                    .neg, .not => return self.genUnary(expr, u.op, u.operand),
+                    .neg, .not, .bit_not => return self.genUnary(expr, u.op, u.operand),
                 }
             },
             .binary => |bin| return self.genBinary(expr, bin.op, bin.lhs, bin.rhs),
@@ -3220,8 +3202,75 @@ const Gen = struct {
                 try self.emit("  {s} = xor i1 {s}, true\n", .{ t, val.repr });
                 return .{ .repr = t, .ty = .bool_t };
             },
+            .bit_not => {
+                const ty = self.checked.exprType(expr);
+                const val = try self.genExpr(operand);
+                const lt = try self.llvmTypeAlloc(ty);
+                const t = try self.newTemp();
+                try self.emit("  {s} = xor {s} {s}, -1\n", .{ t, lt, val.repr });
+                return .{ .repr = t, .ty = ty };
+            },
             .addr_of, .deref => unreachable,
         }
+    }
+
+    fn emitShiftAmountCheck(self: *Gen, lhs_ty: Type, amount: Val) ![]const u8 {
+        self.uses_shift_check = true;
+        const amount_bits = amount.ty.int.bits;
+        var wide = amount.repr;
+        if (amount_bits < 128) {
+            const t = try self.newTemp();
+            try self.emit("  {s} = zext i{d} {s} to i128\n", .{ t, amount_bits, wide });
+            wide = t;
+        }
+        const ok = try self.newTemp();
+        try self.emit("  {s} = icmp ult i128 {s}, {d}\n", .{ ok, wide, lhs_ty.int.bits });
+        const fail_lbl = try self.newLabel();
+        const ok_lbl = try self.newLabel();
+        try self.emit("  br i1 {s}, label %{s}, label %{s}\n", .{ ok, ok_lbl, fail_lbl });
+        self.startBlock(fail_lbl);
+        try self.emit("  call void @klang.shift_fail()\n  unreachable\n", .{});
+        self.startBlock(ok_lbl);
+        if (lhs_ty.int.bits < 128) {
+            const t = try self.newTemp();
+            try self.emit("  {s} = trunc i128 {s} to i{d}\n", .{ t, wide, lhs_ty.int.bits });
+            return t;
+        }
+        return wide;
+    }
+
+    fn emitCompoundResult(self: *Gen, op: ast.AssignOp, ty: Type, old: []const u8, rhs: Val) !Val {
+        const lt = try self.llvmTypeAlloc(ty);
+        const res = try self.newTemp();
+        switch (op) {
+            .add, .sub, .mul, .div, .mod => {
+                const opcode: []const u8 = switch (op) {
+                    .add => "add",
+                    .sub => "sub",
+                    .mul => "mul",
+                    .div => if (ty.int.signed) "sdiv" else "udiv",
+                    .mod => if (ty.int.signed) "srem" else "urem",
+                    else => unreachable,
+                };
+                try self.emit("  {s} = {s} {s} {s}, {s}\n", .{ res, opcode, lt, old, rhs.repr });
+            },
+            .bit_and, .bit_or, .bit_xor => {
+                const opcode: []const u8 = switch (op) {
+                    .bit_and => "and",
+                    .bit_or => "or",
+                    .bit_xor => "xor",
+                    else => unreachable,
+                };
+                try self.emit("  {s} = {s} {s} {s}, {s}\n", .{ res, opcode, lt, old, rhs.repr });
+            },
+            .shl, .shr => {
+                const amount = try self.emitShiftAmountCheck(ty, rhs);
+                const opcode: []const u8 = if (op == .shl) "shl" else if (ty.int.signed) "ashr" else "lshr";
+                try self.emit("  {s} = {s} {s} {s}, {s}\n", .{ res, opcode, lt, old, amount });
+            },
+            .assign => unreachable,
+        }
+        return .{ .repr = res, .ty = ty };
     }
 
     fn genBinary(self: *Gen, expr: *const ast.Expr, op: ast.BinaryOp, lhs: *const ast.Expr, rhs: *const ast.Expr) anyerror!Val {
@@ -3270,6 +3319,32 @@ const Gen = struct {
                 };
                 const t = try self.newTemp();
                 try self.emit("  {s} = {s} {s} {s}, {s}\n", .{ t, opcode, lt, l.repr, r.repr });
+                return .{ .repr = t, .ty = ty };
+            },
+            .bit_and, .bit_or, .bit_xor => {
+                const ty = self.checked.exprType(expr);
+                const l = try self.genExpr(lhs);
+                const r = try self.genExpr(rhs);
+                const lt = try self.llvmTypeAlloc(ty);
+                const opcode: []const u8 = switch (op) {
+                    .bit_and => "and",
+                    .bit_or => "or",
+                    .bit_xor => "xor",
+                    else => unreachable,
+                };
+                const t = try self.newTemp();
+                try self.emit("  {s} = {s} {s} {s}, {s}\n", .{ t, opcode, lt, l.repr, r.repr });
+                return .{ .repr = t, .ty = ty };
+            },
+            .shl, .shr => {
+                const ty = self.checked.exprType(expr);
+                const l = try self.genExpr(lhs);
+                const r = try self.genExpr(rhs);
+                const amount = try self.emitShiftAmountCheck(ty, r);
+                const lt = try self.llvmTypeAlloc(ty);
+                const opcode: []const u8 = if (op == .shl) "shl" else if (ty.int.signed) "ashr" else "lshr";
+                const t = try self.newTemp();
+                try self.emit("  {s} = {s} {s} {s}, {s}\n", .{ t, opcode, lt, l.repr, amount });
                 return .{ .repr = t, .ty = ty };
             },
             .eq, .ne, .lt, .le, .gt, .ge => {
@@ -9142,6 +9217,20 @@ pub fn emit(allocator: std.mem.Allocator, checked: *const sema.Checked, program:
             \\define void @klang.union_fail() {
             \\entry:
             \\  %r = call i32 @puts(ptr @.union.msg)
+            \\  call void @exit(i32 1)
+            \\  unreachable
+            \\}
+            \\
+            \\
+        );
+    }
+
+    if (gen.uses_shift_check) {
+        try gen.globals.appendSlice(allocator, "@.shift.msg = private unnamed_addr constant [33 x i8] c\"error: shift amount out of range\\00\", align 1\n");
+        try gen.funcs.appendSlice(allocator,
+            \\define void @klang.shift_fail() {
+            \\entry:
+            \\  %r = call i32 @puts(ptr @.shift.msg)
             \\  call void @exit(i32 1)
             \\  unreachable
             \\}

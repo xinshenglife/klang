@@ -812,6 +812,28 @@ fn parseComptimeIntText(raw_in: []const u8) !i128 {
     return @intCast(v);
 }
 
+fn binaryOpText(op: ast.BinaryOp) []const u8 {
+    return switch (op) {
+        .bit_and => "&",
+        .bit_or => "|",
+        .bit_xor => "^",
+        .shl => "<<",
+        .shr => ">>",
+        else => unreachable,
+    };
+}
+
+fn compoundAssignOpText(op: ast.AssignOp) []const u8 {
+    return switch (op) {
+        .bit_and => "&=",
+        .bit_or => "|=",
+        .bit_xor => "^=",
+        .shl => "<<=",
+        .shr => ">>=",
+        else => unreachable,
+    };
+}
+
 fn comptimeIntFits(v: i128, it: IntType) bool {
     if (it.signed) {
         if (it.bits >= 128) return true;
@@ -2770,6 +2792,11 @@ pub const Sema = struct {
             .mul => .mul,
             .div => .div,
             .mod => .mod,
+            .bit_and => .bit_and,
+            .bit_or => .bit_or,
+            .bit_xor => .bit_xor,
+            .shl => .shl,
+            .shr => .shr,
             .assign => unreachable,
         };
         const saved_diag = self.diagnostic;
@@ -3074,7 +3101,31 @@ pub const Sema = struct {
                     const d = try self.typeDesc(lv.ty);
                     return self.fail(stmt.loc, "compound assignment requires an integer target, found '{s}'", .{d});
                 }
-                _ = try self.checkExprWith(a.value, lv.ty);
+                if (a.op == .shl or a.op == .shr) {
+                    const lit = try self.checkShiftLiteral(a.value, lv.ty.int.bits, stmt.loc);
+                    if (lit) {
+                        _ = try self.checkExprWith(a.value, lv.ty);
+                    } else {
+                        const rt = try self.checkExpr(a.value, null);
+                        if (rt != .int) {
+                            return self.fail(stmt.loc, "operator '{s}' requires integer operands", .{compoundAssignOpText(a.op)});
+                        }
+                    }
+                } else if (a.op == .bit_and or a.op == .bit_or or a.op == .bit_xor) {
+                    if (a.value.kind == .int_lit) {
+                        _ = try self.checkExprWith(a.value, lv.ty);
+                    } else {
+                        const rt = try self.checkExpr(a.value, null);
+                        if (rt != .int) {
+                            return self.fail(stmt.loc, "operator '{s}' requires integer operands", .{compoundAssignOpText(a.op)});
+                        }
+                        if (!rt.eql(lv.ty)) {
+                            return self.fail(stmt.loc, "bitwise operands must have the same integer type", .{});
+                        }
+                    }
+                } else {
+                    _ = try self.checkExprWith(a.value, lv.ty);
+                }
                 self.markLValueInitialized(a.target);
                 if (a.op == .assign) {
                     self.updateAssignedConst(a.target, a.value);
@@ -4256,6 +4307,19 @@ pub const Sema = struct {
                 _ = try self.checkExprWith(operand, .bool_t);
                 return .bool_t;
             },
+            .bit_not => {
+                if (operand.kind == .int_lit) {
+                    const target = if (expected) |e| (if (e == .int) e else Type{ .int = .{ .signed = true, .bits = 64 } }) else Type{ .int = .{ .signed = true, .bits = 64 } };
+                    _ = try self.checkExprWith(operand, target);
+                    return target;
+                }
+                const exp: ?Type = if (expected) |e| (if (e == .int) e else null) else null;
+                const t = try self.checkExpr(operand, exp);
+                if (t != .int) {
+                    return self.fail(loc, "operator '~' requires integer operands", .{});
+                }
+                return t;
+            },
             .addr_of => {
                 if (!isLValueExpr(operand)) {
                     return self.fail(loc, "cannot take address of non-lvalue", .{});
@@ -4337,6 +4401,77 @@ pub const Sema = struct {
         return lt;
     }
 
+    fn checkShiftLiteral(self: *Sema, rhs: *const ast.Expr, bits: u16, loc: ast.Loc) error{ Semantic, OutOfMemory }!bool {
+        switch (rhs.kind) {
+            .int_lit => |raw| {
+                const v = lexer.parseIntLiteral(raw) catch return self.fail(rhs.loc, "invalid integer literal", .{});
+                if (v >= bits) return self.fail(loc, "shift amount out of range", .{});
+                return true;
+            },
+            .unary => |u| {
+                if (u.op == .neg and u.operand.kind == .int_lit) {
+                    return self.fail(loc, "shift amount out of range", .{});
+                }
+                return false;
+            },
+            else => return false,
+        }
+    }
+
+    fn checkBitwisePair(self: *Sema, loc: ast.Loc, op: ast.BinaryOp, lhs: *const ast.Expr, rhs: *const ast.Expr, expected: ?Type) error{ Semantic, OutOfMemory }!Type {
+        const op_text = binaryOpText(op);
+        const exp: ?Type = if (expected) |e| (if (e == .int) e else null) else null;
+        const default_ty = Type{ .int = .{ .signed = true, .bits = 64 } };
+        const lhs_is_lit = lhs.kind == .int_lit;
+        const rhs_is_lit = rhs.kind == .int_lit;
+        if (lhs_is_lit and rhs_is_lit) {
+            const t = exp orelse default_ty;
+            _ = try self.checkExprWith(lhs, t);
+            _ = try self.checkExprWith(rhs, t);
+            return t;
+        }
+        if (lhs_is_lit) {
+            const rt = try self.checkExpr(rhs, exp);
+            if (rt != .int) return self.fail(loc, "operator '{s}' requires integer operands", .{op_text});
+            _ = try self.checkExprWith(lhs, rt);
+            return rt;
+        }
+        if (rhs_is_lit) {
+            const lt = try self.checkExpr(lhs, exp);
+            if (lt != .int) return self.fail(loc, "operator '{s}' requires integer operands", .{op_text});
+            _ = try self.checkExprWith(rhs, lt);
+            return lt;
+        }
+        const lt = try self.checkExpr(lhs, exp);
+        if (lt != .int) return self.fail(loc, "operator '{s}' requires integer operands", .{op_text});
+        const rt = try self.checkExpr(rhs, exp);
+        if (rt != .int) return self.fail(loc, "operator '{s}' requires integer operands", .{op_text});
+        if (!lt.eql(rt)) return self.fail(loc, "bitwise operands must have the same integer type", .{});
+        return lt;
+    }
+
+    fn checkShiftPair(self: *Sema, loc: ast.Loc, op: ast.BinaryOp, lhs: *const ast.Expr, rhs: *const ast.Expr, expected: ?Type) error{ Semantic, OutOfMemory }!Type {
+        const op_text = binaryOpText(op);
+        const exp: ?Type = if (expected) |e| (if (e == .int) e else null) else null;
+        var target: Type = undefined;
+        if (lhs.kind == .int_lit) {
+            target = exp orelse Type{ .int = .{ .signed = true, .bits = 64 } };
+            _ = try self.checkExprWith(lhs, target);
+        } else {
+            const lt = try self.checkExpr(lhs, exp);
+            if (lt != .int) return self.fail(loc, "operator '{s}' requires integer operands", .{op_text});
+            target = lt;
+        }
+        const lit = try self.checkShiftLiteral(rhs, target.int.bits, loc);
+        if (lit) {
+            _ = try self.checkExprWith(rhs, target);
+        } else {
+            const rt = try self.checkExpr(rhs, null);
+            if (rt != .int) return self.fail(loc, "operator '{s}' requires integer operands", .{op_text});
+        }
+        return target;
+    }
+
     fn checkBinary(self: *Sema, loc: ast.Loc, op: ast.BinaryOp, lhs: *const ast.Expr, rhs: *const ast.Expr, expected: ?Type) error{ Semantic, OutOfMemory }!Type {
         switch (op) {
             .and_op, .or_op => {
@@ -4403,6 +4538,8 @@ pub const Sema = struct {
                 }
                 return t;
             },
+            .bit_and, .bit_or, .bit_xor => return self.checkBitwisePair(loc, op, lhs, rhs, expected),
+            .shl, .shr => return self.checkShiftPair(loc, op, lhs, rhs, expected),
         }
     }
 
@@ -5073,6 +5210,10 @@ pub const Sema = struct {
                         .bool_t => |b| return .{ .bool_t = !b },
                         else => return self.fail(expr.loc, "comptime unary '!' requires a bool operand", .{}),
                     },
+                    .bit_not => switch (v) {
+                        .int => |x| return .{ .int = ~x },
+                        else => return self.fail(expr.loc, "comptime unary '~' requires an integer operand", .{}),
+                    },
                     else => return self.fail(expr.loc, "unsupported unary operator in comptime expression", .{}),
                 }
             },
@@ -5408,6 +5549,20 @@ pub const Sema = struct {
                     .le => return .{ .bool_t = a <= b },
                     .gt => return .{ .bool_t = a > b },
                     .ge => return .{ .bool_t = a >= b },
+                    .bit_and => return .{ .int = a & b },
+                    .bit_or => return .{ .int = a | b },
+                    .bit_xor => return .{ .int = a ^ b },
+                    .shl => {
+                        if (b < 0 or b >= 128) return self.fail(loc, "shift amount out of range", .{});
+                        const sh: u7 = @intCast(b);
+                        const ua: u128 = @bitCast(a);
+                        return .{ .int = @bitCast(ua << sh) };
+                    },
+                    .shr => {
+                        if (b < 0 or b >= 128) return self.fail(loc, "shift amount out of range", .{});
+                        const sh: u7 = @intCast(b);
+                        return .{ .int = a >> sh };
+                    },
                     else => return self.fail(loc, "unsupported binary operator in comptime expression", .{}),
                 }
             }
@@ -5604,6 +5759,11 @@ pub const Sema = struct {
                         .mul => .mul,
                         .div => .div,
                         .mod => .mod,
+                        .bit_and => .bit_and,
+                        .bit_or => .bit_or,
+                        .bit_xor => .bit_xor,
+                        .shl => .shl,
+                        .shr => .shr,
                         .assign => unreachable,
                     };
                     new_val = try self.applyComptimeBinary(var_ptr.value, rhs, bop, stmt.loc);

@@ -702,6 +702,230 @@ test "e2e: run unsigned and small ints" {
     , "200\n-5\n1234567890123\n42\n4000000000\n");
 }
 
+test "e2e: run bitwise and shift operators with compound assignments" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try expectRunOutput(arena, &tmp,
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    const a: u32 = 0b1010
+        \\    const b: u32 = 0b0110
+        \\    std.io.println(a & b)
+        \\    std.io.println(a | b)
+        \\    std.io.println(a ^ b)
+        \\    std.io.println(~a)
+        \\    const c: i32 = 0b1010
+        \\    const d: i32 = 0b0110
+        \\    std.io.println(c & 6)
+        \\    std.io.println(c | d)
+        \\    std.io.println(c ^ d)
+        \\    std.io.println(~d)
+        \\    std.io.println(c << 2)
+        \\    std.io.println(c >> 1)
+        \\    const neg: i32 = -16
+        \\    std.io.println(neg >> 2)
+        \\    const u: u32 = 32
+        \\    std.io.println(u >> 2)
+        \\    var x: i32 = 0b1010
+        \\    x &= 0b0110
+        \\    std.io.println(x)
+        \\    x |= 0b1000
+        \\    std.io.println(x)
+        \\    x ^= 0b0011
+        \\    std.io.println(x)
+        \\    x <<= 2
+        \\    std.io.println(x)
+        \\    x >>= 1
+        \\    std.io.println(x)
+        \\    var w: u8 = 5
+        \\    w &= 3
+        \\    std.io.println(w)
+        \\    w |= 6
+        \\    std.io.println(w)
+        \\    w ^= 2
+        \\    std.io.println(w)
+        \\    w <<= 2
+        \\    std.io.println(w)
+        \\    w >>= 1
+        \\    std.io.println(w)
+        \\    std.io.println(a << 2 | 1)
+        \\    std.io.println(1 << 2 + 1)
+        \\    std.io.println(c & d == 2)
+        \\    return .{ .ok = .{} }
+        \\}
+        \\
+    , "2\n14\n12\n4294967285\n2\n14\n12\n-7\n40\n5\n-4\n8\n2\n10\n9\n36\n18\n1\n7\n5\n20\n10\n41\n8\ntrue\n");
+}
+
+test "e2e: reject bitwise shift on float bool and out of range shift" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const compile_cases = [_]struct { src: []const u8, needle: []const u8 }{
+        .{
+            .src =
+            \\fn main() Result(struct {}, ProcessError) {
+            \\    const a: f64 = 1.5
+            \\    const b: i32 = 1
+            \\    const c: i32 = b & a
+            \\    std.io.println(c)
+            \\    return .{ .ok = .{} }
+            \\}
+            \\
+            ,
+            .needle = "operator '&' requires integer operands",
+        },
+        .{
+            .src =
+            \\fn main() Result(struct {}, ProcessError) {
+            \\    const b: i32 = 1
+            \\    const a: f64 = 1.5
+            \\    const c: f64 = a << b
+            \\    std.io.println(c)
+            \\    return .{ .ok = .{} }
+            \\}
+            \\
+            ,
+            .needle = "operator '<<' requires integer operands",
+        },
+        .{
+            .src =
+            \\fn main() Result(struct {}, ProcessError) {
+            \\    const b: bool = true
+            \\    const a: i32 = 1
+            \\    const c: i32 = a >> b
+            \\    std.io.println(c)
+            \\    return .{ .ok = .{} }
+            \\}
+            \\
+            ,
+            .needle = "operator '>>' requires integer operands",
+        },
+        .{
+            .src =
+            \\fn main() Result(struct {}, ProcessError) {
+            \\    var a: i32 = 1
+            \\    const p: *i32 = &a
+            \\    const c: i32 = p & p
+            \\    std.io.println(c)
+            \\    return .{ .ok = .{} }
+            \\}
+            \\
+            ,
+            .needle = "operator '&' requires integer operands",
+        },
+        .{
+            .src =
+            \\fn main() Result(struct {}, ProcessError) {
+            \\    const a: i32 = 1
+            \\    const b: bool = false
+            \\    const c: bool = ~b
+            \\    std.io.println(c)
+            \\    return .{ .ok = .{} }
+            \\}
+            \\
+            ,
+            .needle = "operator '~' requires integer operands",
+        },
+        .{
+            .src =
+            \\fn main() Result(struct {}, ProcessError) {
+            \\    const a: i32 = 1
+            \\    const b: i64 = 2
+            \\    const c: i32 = a & b
+            \\    std.io.println(c)
+            \\    return .{ .ok = .{} }
+            \\}
+            \\
+            ,
+            .needle = "bitwise operands must have the same integer type",
+        },
+        .{
+            .src =
+            \\fn main() Result(struct {}, ProcessError) {
+            \\    const a: i32 = 1
+            \\    const c: i32 = a << 32
+            \\    std.io.println(c)
+            \\    return .{ .ok = .{} }
+            \\}
+            \\
+            ,
+            .needle = "shift amount out of range",
+        },
+        .{
+            .src =
+            \\fn main() Result(struct {}, ProcessError) {
+            \\    const a: i32 = 1
+            \\    const c: i32 = a >> -1
+            \\    std.io.println(c)
+            \\    return .{ .ok = .{} }
+            \\}
+            \\
+            ,
+            .needle = "shift amount out of range",
+        },
+        .{
+            .src =
+            \\fn main() Result(struct {}, ProcessError) {
+            \\    const a: i32 = 1
+            \\    a &= 1
+            \\    std.io.println(a)
+            \\    return .{ .ok = .{} }
+            \\}
+            \\
+            ,
+            .needle = "cannot assign to immutable variable 'a'",
+        },
+    };
+    for (compile_cases) |c| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try expectBuildError(arena, &tmp, c.src, c.needle);
+    }
+
+    const runtime_cases = [_][]const u8{
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    const a: i32 = 1
+        \\    const n: i32 = 32
+        \\    std.io.println(a << n)
+        \\    return .{ .ok = .{} }
+        \\}
+        \\
+        ,
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    const a: i32 = 1
+        \\    const n: i32 = -1
+        \\    std.io.println(a >> n)
+        \\    return .{ .ok = .{} }
+        \\}
+        \\
+        ,
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    var a: u8 = 1
+        \\    const n: u8 = 8
+        \\    a <<= n
+        \\    std.io.println(a)
+        \\    return .{ .ok = .{} }
+        \\}
+        \\
+        ,
+    };
+    for (runtime_cases) |src| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try writeProject(&tmp, src);
+        const res = try runKlang(arena, tmp.dir, &.{"run"});
+        defer gpa.free(res.stdout);
+        defer gpa.free(res.stderr);
+        try expectExit(res, 1);
+        try expectContains(try normalizeNewlines(arena, res.stdout), "error: shift amount out of range");
+    }
+}
+
 test "e2e: run bool and short circuit logic" {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();

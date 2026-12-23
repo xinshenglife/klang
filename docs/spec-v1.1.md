@@ -41,7 +41,7 @@
 | 多版本与依赖 | `klang.mod` 支持精确版本与语义化版本范围、`git/ref`；锁文件与签名校验为规范行为 | 补齐原规范缺失语法 |
 | 后端降级 | §21 改为具体 ABI 与目标矩阵；`thread_local` 定义为顶层存储限定符 | 消除“需要确定”等非规范措辞 |
 | 字符串与字面量 | 字符串字面量类型为 `[]const u8`；无期望类型整数字面量默认 `i64`，浮点默认 `f64` | 与已冻结实现约定一致 |
-| 位运算与移位 | 支持位运算 `& | ^ ~`、移位 `<< >>` 及复合赋值 `&= |= ^= <<= >>=`；当前实现缺失，标记为 `实现中` | 见 R-EXPR-002 |
+| 位运算与移位 | 支持位运算 `& | ^ ~`、移位 `<< >>` 及复合赋值 `&= |= ^= <<= >>=`；已实现并通过 e2e 验收 | 见 R-EXPR-002 |
 | `if` 形态 | `if` 只能作语句，禁止作表达式；需要值时先在分支里赋值或改用 `switch` 表达式 | 减少表达式类型合并与求值顺序歧义，见 R-CTRL-004 |
 | `enum` / `union` / `union(enum)` | 参照 Zig 语义新增枚举值、无标签联合与带标签联合；已实现并通过 e2e 验收 | 见 R-TYPE-009～R-TYPE-011 |
 
@@ -246,8 +246,8 @@
 - **验收**：
   - 正向：`e2e: run bitwise and shift operators with compound assignments`（待新增）。
   - 负向：`e2e: reject bitwise shift on float bool and out of range shift`（待新增）。
-- **实现**：`src/lexer.zig`、`src/parser.zig`、`src/sema.zig`、`src/codegen.zig`（当前缺少 `~ ^ << >> &= |= ^= <<= >>=` 的词法/语法/语义/代码生成，需补齐）
-- **状态**：实现中
+- **实现**：`src/lexer.zig`、`src/parser.zig`、`src/sema.zig`、`src/codegen.zig`
+- **状态**：冻结
 
 ## 2. 类型系统
 
@@ -1865,7 +1865,6 @@
 | R-CLI-001 | `klang mod download` 当前仅离线校验缓存 | 支持配置 `KLANG_REGISTRY` 时联网预下载 |
 | R-FMT-001 | `klang fmt` 未实现 100 列确定性折行 | 实现折行规则并补 100 列用例 |
 | R-STD-006 | `std.iter` 当前返回可被 `for` 展开的迭代器并支持自定义协议源 | 改为 `std.iter.Iterator(T)` + `while` 显式 `next()` 消费，新增 `toSlice(allocator, it)` 物化，禁止 `for` 直接迭代 |
-| R-EXPR-002 | 当前词法/解析/语义/代码生成不支持 `~`、`^`、`<<`、`>>`、`&=`、`|=`、`^=`、`<<=`、`>>=` 与位运算/移位语义 | 按 R-EXPR-002 补齐词法最长匹配、优先级、整数类型检查、LLVM 位运算/移位降级、移位量范围检查与验收用例 |
 | R-LEX-001 | 当前 `enum`/`union` 仍作为普通标识符而非保留字 | 词法器将 `enum`/`union` 识别为关键字并补充词法用例 |
 | R-TYPE-009～R-TYPE-011 | 当前未实现 `enum`、`union`、`union(enum)` 类型 | 按规则补齐词法/语法/语义/ABI 降级/打印/switch 穷尽/诊断与验收用例 |
 

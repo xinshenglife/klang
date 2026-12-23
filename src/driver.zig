@@ -1654,7 +1654,14 @@ fn appendDocExpr(out: *std.ArrayList(u8), arena: std.mem.Allocator, e: ast.Expr)
         .string_lit => |s| try out.appendSlice(arena, s),
         .comptime_const => |c| try out.appendSlice(arena, c.text),
         .unary => |u| {
-            try out.appendSlice(arena, if (u.op == .neg) "-" else "!");
+            const unary_text: []const u8 = switch (u.op) {
+                .neg => "-",
+                .not => "!",
+                .bit_not => "~",
+                .addr_of => "&",
+                .deref => "*",
+            };
+            try out.appendSlice(arena, unary_text);
             try appendDocExpr(out, arena, u.operand.*);
         },
         .binary => |b| {
@@ -1675,6 +1682,11 @@ fn appendDocExpr(out: *std.ArrayList(u8), arena: std.mem.Allocator, e: ast.Expr)
                 .ge => ">=",
                 .and_op => "&&",
                 .or_op => "||",
+                .bit_and => "&",
+                .bit_or => "|",
+                .bit_xor => "^",
+                .shl => "<<",
+                .shr => ">>",
             };
             try out.appendSlice(arena, op_text);
             try out.appendSlice(arena, " ");

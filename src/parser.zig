@@ -1338,25 +1338,83 @@ pub const Parser = struct {
     }
 
     fn parseAnd(self: *Parser) error{ Syntax, OutOfMemory }!*ast.Expr {
-        var lhs = try self.parseCmp();
+        var lhs = try self.parseEquality();
         while (self.peek().kind == .amp_amp and self.canContinue()) {
             const op_tok = self.nextToken();
-            const rhs = try self.parseCmp();
+            const rhs = try self.parseEquality();
             lhs = try self.makeExpr(locOf(op_tok), .{ .binary = .{ .op = .and_op, .lhs = lhs, .rhs = rhs } });
         }
         return lhs;
     }
 
-    fn parseCmp(self: *Parser) error{ Syntax, OutOfMemory }!*ast.Expr {
-        var lhs = try self.parseAdd();
+    fn parseEquality(self: *Parser) error{ Syntax, OutOfMemory }!*ast.Expr {
+        var lhs = try self.parseComparison();
         while (self.canContinue()) {
             const op: ast.BinaryOp = switch (self.peek().kind) {
                 .eq_eq => .eq,
                 .not_eq => .ne,
+                else => break,
+            };
+            const op_tok = self.nextToken();
+            const rhs = try self.parseComparison();
+            lhs = try self.makeExpr(locOf(op_tok), .{ .binary = .{ .op = op, .lhs = lhs, .rhs = rhs } });
+        }
+        return lhs;
+    }
+
+    fn parseComparison(self: *Parser) error{ Syntax, OutOfMemory }!*ast.Expr {
+        var lhs = try self.parseBitOr();
+        while (self.canContinue()) {
+            const op: ast.BinaryOp = switch (self.peek().kind) {
                 .lt => .lt,
                 .le => .le,
                 .gt => .gt,
                 .ge => .ge,
+                else => break,
+            };
+            const op_tok = self.nextToken();
+            const rhs = try self.parseBitOr();
+            lhs = try self.makeExpr(locOf(op_tok), .{ .binary = .{ .op = op, .lhs = lhs, .rhs = rhs } });
+        }
+        return lhs;
+    }
+
+    fn parseBitOr(self: *Parser) error{ Syntax, OutOfMemory }!*ast.Expr {
+        var lhs = try self.parseBitXor();
+        while (self.peek().kind == .pipe and self.canContinue()) {
+            const op_tok = self.nextToken();
+            const rhs = try self.parseBitXor();
+            lhs = try self.makeExpr(locOf(op_tok), .{ .binary = .{ .op = .bit_or, .lhs = lhs, .rhs = rhs } });
+        }
+        return lhs;
+    }
+
+    fn parseBitXor(self: *Parser) error{ Syntax, OutOfMemory }!*ast.Expr {
+        var lhs = try self.parseBitAnd();
+        while (self.peek().kind == .caret and self.canContinue()) {
+            const op_tok = self.nextToken();
+            const rhs = try self.parseBitAnd();
+            lhs = try self.makeExpr(locOf(op_tok), .{ .binary = .{ .op = .bit_xor, .lhs = lhs, .rhs = rhs } });
+        }
+        return lhs;
+    }
+
+    fn parseBitAnd(self: *Parser) error{ Syntax, OutOfMemory }!*ast.Expr {
+        var lhs = try self.parseShift();
+        while (self.peek().kind == .amp and self.canContinue()) {
+            const op_tok = self.nextToken();
+            const rhs = try self.parseShift();
+            lhs = try self.makeExpr(locOf(op_tok), .{ .binary = .{ .op = .bit_and, .lhs = lhs, .rhs = rhs } });
+        }
+        return lhs;
+    }
+
+    fn parseShift(self: *Parser) error{ Syntax, OutOfMemory }!*ast.Expr {
+        var lhs = try self.parseAdd();
+        while (self.canContinue()) {
+            const op: ast.BinaryOp = switch (self.peek().kind) {
+                .shl => .shl,
+                .shr => .shr,
                 else => break,
             };
             const op_tok = self.nextToken();
@@ -1399,12 +1457,13 @@ pub const Parser = struct {
 
     fn parseUnary(self: *Parser) error{ Syntax, OutOfMemory }!*ast.Expr {
         const tok = self.peek();
-        if (tok.kind == .minus or tok.kind == .bang or tok.kind == .amp or tok.kind == .star) {
+        if (tok.kind == .minus or tok.kind == .bang or tok.kind == .tilde or tok.kind == .amp or tok.kind == .star) {
             _ = self.nextToken();
             const operand = try self.parseUnary();
             const op: ast.UnaryOp = switch (tok.kind) {
                 .minus => .neg,
                 .bang => .not,
+                .tilde => .bit_not,
                 .amp => .addr_of,
                 .star => .deref,
                 else => unreachable,
@@ -1819,7 +1878,7 @@ pub const Parser = struct {
 
 fn isAssignOp(kind: lexer.TokenKind) bool {
     return switch (kind) {
-        .eq, .plus_eq, .minus_eq, .star_eq, .slash_eq, .percent_eq => true,
+        .eq, .plus_eq, .minus_eq, .star_eq, .slash_eq, .percent_eq, .amp_eq, .pipe_eq, .caret_eq, .shl_eq, .shr_eq => true,
         else => false,
     };
 }
@@ -1832,6 +1891,11 @@ fn assignOpFromToken(kind: lexer.TokenKind) ?ast.AssignOp {
         .star_eq => .mul,
         .slash_eq => .div,
         .percent_eq => .mod,
+        .amp_eq => .bit_and,
+        .pipe_eq => .bit_or,
+        .caret_eq => .bit_xor,
+        .shl_eq => .shl,
+        .shr_eq => .shr,
         else => null,
     };
 }

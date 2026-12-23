@@ -9,8 +9,8 @@ pub const FormatResult = union(enum) {
 fn isUnaryContext(prev: ?lexer.TokenKind) bool {
     const p = prev orelse return true;
     return switch (p) {
-        .l_paren, .l_bracket, .l_brace, .comma, .colon, .eq, .fat_arrow, .plus_eq, .minus_eq, .star_eq, .slash_eq, .percent_eq => true,
-        .plus, .minus, .star, .slash, .percent, .eq_eq, .not_eq, .lt, .le, .gt, .ge, .amp_amp, .pipe_pipe, .bang, .amp => true,
+        .l_paren, .l_bracket, .l_brace, .comma, .colon, .eq, .fat_arrow, .plus_eq, .minus_eq, .star_eq, .slash_eq, .percent_eq, .amp_eq, .pipe_eq, .caret_eq, .shl_eq, .shr_eq => true,
+        .plus, .minus, .star, .slash, .percent, .eq_eq, .not_eq, .lt, .le, .gt, .ge, .amp_amp, .pipe_pipe, .bang, .amp, .pipe, .caret, .tilde, .shl, .shr => true,
         .keyword_return, .keyword_if, .keyword_while, .keyword_for, .keyword_defer, .keyword_const, .keyword_var, .keyword_else, .keyword_as => true,
         else => false,
     };
@@ -303,7 +303,7 @@ pub fn format(allocator: std.mem.Allocator, source: []const u8) error{OutOfMemor
                     try buf.append(allocator, ' ');
                 }
                 try buf.appendSlice(allocator, tok.lexeme);
-                const unary = (tok.kind == .minus or tok.kind == .bang or tok.kind == .star or tok.kind == .amp) and (started_line or isUnaryContext(prev));
+                const unary = (tok.kind == .minus or tok.kind == .bang or tok.kind == .tilde or tok.kind == .star or tok.kind == .amp) and (started_line or isUnaryContext(prev));
                 if (tok.kind == .keyword_fn or tok.kind == .keyword_for or tok.kind == .keyword_interface) fn_header = true;
                 prev = tok.kind;
                 prev_unary = unary;

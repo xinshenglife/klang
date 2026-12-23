@@ -56,8 +56,17 @@ pub const TokenKind = enum {
     ge,
     amp_amp,
     amp,
+    amp_eq,
     pipe_pipe,
     pipe,
+    pipe_eq,
+    caret,
+    caret_eq,
+    tilde,
+    shl,
+    shl_eq,
+    shr,
+    shr_eq,
     bang,
     eq,
     fat_arrow,
@@ -454,6 +463,14 @@ pub const Lexer = struct {
             },
             '<' => {
                 self.advance();
+                if (next_c == '<') {
+                    self.advance();
+                    if (self.pos < self.source.len and self.source[self.pos] == '=') {
+                        self.advance();
+                        return self.single(.shl_eq, start_pos, start_line, start_col);
+                    }
+                    return self.single(.shl, start_pos, start_line, start_col);
+                }
                 if (next_c == '=') {
                     self.advance();
                     return self.single(.le, start_pos, start_line, start_col);
@@ -462,6 +479,14 @@ pub const Lexer = struct {
             },
             '>' => {
                 self.advance();
+                if (next_c == '>') {
+                    self.advance();
+                    if (self.pos < self.source.len and self.source[self.pos] == '=') {
+                        self.advance();
+                        return self.single(.shr_eq, start_pos, start_line, start_col);
+                    }
+                    return self.single(.shr, start_pos, start_line, start_col);
+                }
                 if (next_c == '=') {
                     self.advance();
                     return self.single(.ge, start_pos, start_line, start_col);
@@ -474,6 +499,10 @@ pub const Lexer = struct {
                     self.advance();
                     return self.single(.amp_amp, start_pos, start_line, start_col);
                 }
+                if (next_c == '=') {
+                    self.advance();
+                    return self.single(.amp_eq, start_pos, start_line, start_col);
+                }
                 return self.single(.amp, start_pos, start_line, start_col);
             },
             '|' => {
@@ -482,7 +511,23 @@ pub const Lexer = struct {
                     self.advance();
                     return self.single(.pipe_pipe, start_pos, start_line, start_col);
                 }
+                if (next_c == '=') {
+                    self.advance();
+                    return self.single(.pipe_eq, start_pos, start_line, start_col);
+                }
                 return self.single(.pipe, start_pos, start_line, start_col);
+            },
+            '^' => {
+                self.advance();
+                if (next_c == '=') {
+                    self.advance();
+                    return self.single(.caret_eq, start_pos, start_line, start_col);
+                }
+                return self.single(.caret, start_pos, start_line, start_col);
+            },
+            '~' => {
+                self.advance();
+                return self.single(.tilde, start_pos, start_line, start_col);
             },
             '"' => return self.scanString(start_pos, start_line, start_col),
             else => {
@@ -605,6 +650,35 @@ test "lex operators keywords and numbers" {
             .token => |tok| try std.testing.expectEqual(kind, tok.kind),
             .diagnostic => return error.TestUnexpectedResult,
         }
+    }
+}
+
+test "lex bitwise shift and compound operators" {
+    var lex = Lexer.init("~ ^ << >> <<= >>= &= |= ^= & | < >");
+    const expected = [_]TokenKind{
+        .tilde,
+        .caret,
+        .shl,
+        .shr,
+        .shl_eq,
+        .shr_eq,
+        .amp_eq,
+        .pipe_eq,
+        .caret_eq,
+        .amp,
+        .pipe,
+        .lt,
+        .gt,
+    };
+    for (expected) |kind| {
+        switch (lex.next()) {
+            .token => |tok| try std.testing.expectEqual(kind, tok.kind),
+            .diagnostic => return error.TestUnexpectedResult,
+        }
+    }
+    switch (lex.next()) {
+        .token => |tok| try std.testing.expectEqual(TokenKind.eof, tok.kind),
+        .diagnostic => return error.TestUnexpectedResult,
     }
 }
 

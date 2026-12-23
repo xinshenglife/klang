@@ -86,11 +86,16 @@ pub const BinaryOp = enum {
     ge,
     and_op,
     or_op,
+    bit_and,
+    bit_or,
+    bit_xor,
+    shl,
+    shr,
 };
 
-pub const UnaryOp = enum { neg, not, addr_of, deref };
+pub const UnaryOp = enum { neg, not, bit_not, addr_of, deref };
 
-pub const AssignOp = enum { assign, add, sub, mul, div, mod };
+pub const AssignOp = enum { assign, add, sub, mul, div, mod, bit_and, bit_or, bit_xor, shl, shr };
 
 pub const CompositeEntry = struct {
     name: ?[]const u8,
