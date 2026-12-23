@@ -117,6 +117,7 @@ klang 是一门底层系统语言：显式优先，隐式付费。完整语言�
 | 96 | comptime 捕获可变变量只读常量传播 | 闭包捕获外层可变局部变量时保留当前常量值用于只读 comptime 求值；外层或闭包内赋值后常量失效并报 `not a compile-time constant` | `e2e: comptime captured mutable read propagation` | 已完成 |
 | 97 | 协程多实例交替调度与嵌套恢复 | 多个独立协程可交错 `resume`/`yield` 且 `isDone` 状态互不干扰；协程内启动并恢复嵌套协程后能正确回到外层调度 | `e2e: coroutine multi-instance and nested resume` | 已完成 |
 | 98 | comptime 取址后变量只读常量传播 | 取可变地址时保留当前常量值供只读 comptime 求值；通过指针赋值、变量赋值或运行时调用后 escaped 变量常量失效并报 `not a compile-time constant` | `e2e: comptime address-taken read propagation` | 已完成 |
+| 99 | comptime 取址后赋值传播 | 变量取可变地址后，对变量自身的编译期可求值简单/复合赋值仍更新常量值；指针写入或运行时调用后常量失效并报 `not a compile-time constant` | `e2e: comptime address-taken assignment propagation` | 已完成 |
 
 ## 怎么跑
 

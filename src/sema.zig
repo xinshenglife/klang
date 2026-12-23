@@ -2063,7 +2063,7 @@ pub const Sema = struct {
         var steps: std.ArrayList(ConstPathStep) = .empty;
         const root = (try self.collectConstPath(target, &steps)) orelse return false;
         const vp = self.findVarPtr(root) orelse return false;
-        if (vp.escaped or vp.captured) return false;
+        if (vp.captured) return false;
         const old_root = vp.const_val orelse return false;
         const updated = (try self.replaceConstAt(old_root, steps.items, new_val)) orelse return false;
         vp.const_val = updated;

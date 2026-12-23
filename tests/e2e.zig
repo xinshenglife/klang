@@ -9537,6 +9537,42 @@ test "e2e: comptime immutable capture evaluation" {
     , "not a compile-time constant");
 }
 
+test "e2e: comptime address-taken assignment propagation" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\fn main() void {
+        \\    var x = 3
+        \\    const p = &x
+        \\    const a = comptime x + 1
+        \\    x = 4
+        \\    const b = comptime x + 1
+        \\    x += 2
+        \\    const c = comptime x + 1
+        \\    std.io.println(a)
+        \\    std.io.println(b)
+        \\    std.io.println(c)
+        \\}
+        \\
+    ;
+    try expectRunOutput(arena, &tmp, src, "4\n5\n7\n");
+
+    try expectBuildError(arena, &tmp,
+        \\fn main() void {
+        \\    var x = 3
+        \\    const p = &x
+        \\    x = 4
+        \\    *p = 5
+        \\    const y = comptime x + 1
+        \\}
+        \\
+    , "not a compile-time constant");
+}
+
 test "e2e: comptime address-taken read propagation" {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
@@ -9723,7 +9759,7 @@ test "e2e: comptime assignment propagation" {
         \\fn main() void {
         \\    var x = 3
         \\    const p = &x
-        \\    x = 4
+        \\    *p = 4
         \\    const y = comptime x + 1
         \\}
         \\
