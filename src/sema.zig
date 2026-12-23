@@ -4358,6 +4358,23 @@ pub const Sema = struct {
                     if (rf.base.kind == .ident and std.mem.eql(u8, rf.base.kind.ident, "std") and std.mem.eql(u8, rf.name, "iter")) {
                         if (std.mem.eql(u8, mc.name, "count")) {
                             if (mc.args.len != 1) return self.fail(expr.loc, "'std.iter.count' expects 1 argument, found {d}", .{mc.args.len});
+                            if (mc.args[0].kind == .range) {
+                                const r = mc.args[0].kind.range;
+                                const se = r.start orelse return self.fail(mc.args[0].loc, "comptime range requires start", .{});
+                                const ee = r.end orelse return self.fail(mc.args[0].loc, "comptime range requires end", .{});
+                                const sv = try self.evalComptimeExpr(ctx, se);
+                                const ev = try self.evalComptimeExpr(ctx, ee);
+                                const s = switch (sv) {
+                                    .int => |x| x,
+                                    else => return self.fail(se.loc, "comptime range bounds must be integers", .{}),
+                                };
+                                const e = switch (ev) {
+                                    .int => |x| x,
+                                    else => return self.fail(ee.loc, "comptime range bounds must be integers", .{}),
+                                };
+                                const len: i128 = if (e > s) e - s else 0;
+                                return .{ .int = len };
+                            }
                             const v = try self.evalComptimeExpr(ctx, mc.args[0]);
                             const len: usize = switch (v) {
                                 .str => |x| x.len,
@@ -4370,16 +4387,37 @@ pub const Sema = struct {
                             const is_fold = std.mem.eql(u8, mc.name, "fold");
                             const need: usize = if (is_fold) 3 else 2;
                             if (mc.args.len != need) return self.fail(expr.loc, "'std.iter.{s}' expects {d} arguments, found {d}", .{ mc.name, need, mc.args.len });
-                            const srcv = try self.evalComptimeExpr(ctx, mc.args[0]);
                             var elems: []const ConstVal = &.{};
                             var str_elems: std.ArrayList(ConstVal) = .empty;
-                            switch (srcv) {
-                                .array => |x| elems = x,
-                                .str => |x| {
-                                    for (x) |ch| try str_elems.append(self.allocator, .{ .int = ch });
-                                    elems = str_elems.items;
-                                },
-                                else => return self.fail(mc.args[0].loc, "'std.iter.{s}' expects string or array argument in comptime expression", .{mc.name}),
+                            if (mc.args[0].kind == .range) {
+                                const r = mc.args[0].kind.range;
+                                const se = r.start orelse return self.fail(mc.args[0].loc, "comptime range requires start", .{});
+                                const ee = r.end orelse return self.fail(mc.args[0].loc, "comptime range requires end", .{});
+                                const sv = try self.evalComptimeExpr(ctx, se);
+                                const ev = try self.evalComptimeExpr(ctx, ee);
+                                const s = switch (sv) {
+                                    .int => |x| x,
+                                    else => return self.fail(se.loc, "comptime range bounds must be integers", .{}),
+                                };
+                                const e = switch (ev) {
+                                    .int => |x| x,
+                                    else => return self.fail(ee.loc, "comptime range bounds must be integers", .{}),
+                                };
+                                var i = s;
+                                while (i < e) : (i += 1) {
+                                    try str_elems.append(self.allocator, .{ .int = i });
+                                }
+                                elems = str_elems.items;
+                            } else {
+                                const srcv = try self.evalComptimeExpr(ctx, mc.args[0]);
+                                switch (srcv) {
+                                    .array => |x| elems = x,
+                                    .str => |x| {
+                                        for (x) |ch| try str_elems.append(self.allocator, .{ .int = ch });
+                                        elems = str_elems.items;
+                                    },
+                                    else => return self.fail(mc.args[0].loc, "'std.iter.{s}' expects string or array argument in comptime expression", .{mc.name}),
+                                }
                             }
                             var acc: ConstVal = .void_val;
                             if (is_fold) acc = try self.evalComptimeExpr(ctx, mc.args[1]);

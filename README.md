@@ -122,6 +122,7 @@ klang 是一门底层系统语言：显式优先，隐式付费。完整语言�
 | 101 | comptime 字符串标准库求值 | comptime 解释器支持 `std.string.eql`/`startsWith`/`endsWith`/`contains`/`trim`，字符串常量可用于 comptime 表达式与数组长度；非法参数报错 | `e2e: comptime std string functions` | 已完成 |
 | 102 | comptime `std.iter.count` 求值 | comptime 解释器支持对字符串与数组常量调用 `std.iter.count`，结果可用于 comptime 表达式与数组长度；非法参数报错 | `e2e: comptime std iter count` | 已完成 |
 | 103 | comptime `std.iter` 归约组合子求值 | comptime 解释器支持对数组/字符串常量与命名纯函数调用 `std.iter.any`/`all`/`fold`（短路与归约），结果可用于 comptime 表达式与数组长度；非法参数报错 | `e2e: comptime std iter reductions` | 已完成 |
+| 104 | comptime `std.iter` 整数范围源 | comptime `std.iter.count`/`any`/`all`/`fold` 支持整数范围 `a..b`（左闭右开）源，结果可用于 comptime 表达式与数组长度；非整数边界报错 | `e2e: comptime std iter range source` | 已完成 |
 
 ## 怎么跑
 

@@ -9570,6 +9570,44 @@ test "e2e: comptime immutable capture evaluation" {
     , "not a compile-time constant");
 }
 
+test "e2e: comptime std iter range source" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\fn isEven(x: i64) bool {
+        \\    return x % 2 == 0
+        \\}
+        \\fn add(acc: i64, x: i64) i64 {
+        \\    return acc + x
+        \\}
+        \\fn main() void {
+        \\    const n = comptime std.iter.count(1..5)
+        \\    const a = comptime std.iter.any(1..5, isEven)
+        \\    const b = comptime std.iter.all(2..5, isEven)
+        \\    const c = comptime std.iter.fold(1..4, 0, add)
+        \\    const buf: [n]i32 = .{ 1, 2, 3, 4 }
+        \\    std.io.println(n)
+        \\    std.io.println(a)
+        \\    std.io.println(b)
+        \\    std.io.println(c)
+        \\    std.io.println(buf.len)
+        \\}
+        \\
+    ;
+    try expectRunOutput(arena, &tmp, src, "4\ntrue\nfalse\n6\n4\n");
+
+    try expectBuildError(arena, &tmp,
+        \\fn main() void {
+        \\    const x = comptime std.iter.count(1..true)
+        \\}
+        \\
+    , "range bounds must be integers");
+}
+
 test "e2e: comptime std iter reductions" {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
