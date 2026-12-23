@@ -125,6 +125,7 @@ klang 是一门底层系统语言：显式优先，隐式付费。完整语言�
 | 104 | comptime `std.iter` 整数范围源 | comptime `std.iter.count`/`any`/`all`/`fold` 支持整数范围 `a..b`（左闭右开）源，结果可用于 comptime 表达式与数组长度；非整数边界报错 | `e2e: comptime std iter range source` | 已完成 |
 | 105 | `x86_64-linux-musl` 协程汇编后端 | `-Dtarget=x86_64-linux-musl` 下 `std.coroutine` 使用内嵌 x86_64 汇编上下文切换（`klang_ctx_switch`/`klang_ctx_entry`），不再引用 `getcontext`/`makecontext`/`swapcontext`；支持多协程交替与嵌套恢复，已通过交叉构建与 WSL 运行验证 | `e2e: musl coroutine backend cross build` | 已完成 |
 | 106 | `aarch64-linux-musl` 协程汇编后端 | `-Dtarget=aarch64-linux-musl` 下 `std.coroutine` 使用内嵌 aarch64 汇编上下文切换（保存/恢复 `x19`-`x30`/`sp`/`d8`-`d15`，`klang_ctx_entry` 经 `x19` 状态与 `x20` trampoline 进入协程），不再引用 ucontext 符号；已通过交叉构建与 IR 断言验证 | `e2e: aarch64 musl coroutine backend cross build` | 已完成 |
+| 107 | `riscv64-linux-musl` 协程汇编后端 | `-Dtarget=riscv64-linux-musl` 下 `std.coroutine` 使用内嵌 riscv64 汇编上下文切换（保存/恢复 `s0`-`s11`/`ra`/`sp`/`fs0`-`fs11`，`klang_ctx_entry` 经 `s0` 状态与 `s1` trampoline 进入协程），LLVM 目标机配置 `generic-rv64` + `+m,+a,+f,+d,+c` 匹配 zig cc 的 lp64d ABI，不再引用 ucontext 符号；已通过交叉构建与 IR 断言验证 | `e2e: riscv64 musl coroutine backend cross build` | 已完成 |
 
 ## 怎么跑
 
@@ -274,13 +275,13 @@ fn main() void {
 ## 架构
 
 - 前端：`src/lexer.zig` → `src/parser.zig`（AST 见 `src/ast.zig`）→ `src/packages.zig`（多模块子包与 `import` 解析、循环检测、限定名解析与改写）→ `src/sema.zig`（结构体/错误集/接口/`Result`/`Optional` 类型、跨文件 `pub` 可见性、穷尽性检查、泛型约束与单态化）。
-- 后端：`src/codegen.zig` 生成 LLVM IR 文本（结构体命名类型、切片 `{ptr, i64}`、`Result`/`Optional` 标签结构、接口值/vtable/thunk、泛型特化函数、`switch`/`for`/`if` 表达式控制流、自定义迭代器循环、整数转换）；`src/llvm_c.zig` 经 LLVM-C API 解析、验证、运行 `mem2reg,instcombine<no-verify-fixpoint>,simplifycfg` 并输出目标文件；`src/driver.zig` 合并解析同模块多文件、子包与外部依赖并调用 `zig cc` 链接。
+- 后端：`src/codegen.zig` 生成 LLVM IR 文本（结构体命名类型、切片 `{ptr, i64}`、`Result`/`Optional` 标签结构、接口值/vtable/thunk、泛型特化函数、`switch`/`for`/`if` 表达式控制流、自定义迭代器循环、整数转换、协程后端）；`src/llvm_c.zig` 经 LLVM-C API 解析、验证、运行 `mem2reg,instcombine<no-verify-fixpoint>,simplifycfg` 并输出目标文件（riscv64 目标机配置 `generic-rv64` 与 `+m,+a,+f,+d,+c` 匹配 zig cc lp64d ABI）；`src/driver.zig` 合并解析同模块多文件、子包与外部依赖并调用 `zig cc` 链接。
 - 工具链：`src/main.zig`（CLI、`KLANG_PATH`）、`src/driver.zig`（build/run/test/get/fmt、依赖加载与锁文件校验、按文件诊断）、`src/mod.zig`（klang.mod 解析与校验）、`src/lock.zig`（klang.lock 与哈希）、`src/fmt.zig`（格式化与 diff）。
 - 测试：各模块内单元测试 + `tests/e2e.zig`（黑盒调用已安装的 `klang` 可执行文件）。
 
 ## 已知限制
 
-- 尚未支持对运行时赋值后的变量进行 comptime 求值；用户态协程提供 Windows Fiber、POSIX ucontext（`x86_64-linux-gnu`）与 `x86_64-linux-musl`/`aarch64-linux-musl` 汇编上下文切换后端，其他非 Windows 目标协程后端未验证（`aarch64-linux-musl` 仅交叉构建与 IR 断言验证）。
+- 尚未支持对运行时赋值后的变量进行 comptime 求值；用户态协程提供 Windows Fiber、POSIX ucontext（`x86_64-linux-gnu`）与 `x86_64-linux-musl`/`aarch64-linux-musl`/`riscv64-linux-musl` 汇编上下文切换后端，其他非 Windows 目标协程后端未验证（`aarch64-linux-musl`/`riscv64-linux-musl` 仅交叉构建与 IR 断言验证）。
 - 自定义迭代器协议支持结构性检查以及泛型接口/关联类型动态分发的 `iterate`/`next` 协议检查；`std.iter.zip`/`enumerate`/`filter` 已支持数组、切片、字符串、范围、自定义迭代器与组合子串联源；元组声明、赋值与函数参数位置均支持解构（嵌套、`_` 忽略、声明可选类型注解）；支持嵌套元组链式数字字段访问（如 `nested.0.1`）；`std.thread` 支持 `spawn`/`join`/`detach`，`std.task` 仅支持 `spawn`/`join` 且使用固定 4 工作线程池与每任务条件变量实现，未提供用户态栈切换协程；`std.thread`/`std.task`/`std.async`/`std.sync` 支持 `x86_64-linux`/`aarch64-linux`/`x86-linux`/`x86_64-windows` 等目标构建并在 Linux 目标运行；`wasm32`/`freestanding` 目标使用线程/任务/异步/同步/通道原语在构建期报错。`std.iter` 支持 `map`/`filter`/`zip`/`enumerate`/`take`/`skip`、归约组合子 `fold`/`any`/`all`/`count` 与查找组合子 `find`/`position`/`last`/`nth`；`std.string` 支持 `eql`/`startsWith`/`endsWith`/`indexOf`/`contains`/`trim`；`std.time` 支持 `timestamp`/`sleep`/`nanoTimestamp`/`millis`；`Task` 支持 `isDone`。显式分配器支持 `std.mem.Allocator`/`std.heap.page_allocator` 的 `alloc`/`dupe`/`realloc`/`free` 与 `std.mem.Allocator.init` 自定义回调，内置 `std.ArrayList(T)`/`std.ArrayListUnmanaged(T)` 支持 `init`/`append`/`appendSlice`/`insert`/`pop`/`get`/`set`/`first`/`last`/`indexOf`/`contains`/`reverse`/`orderedRemove`/`swapRemove`/`ensureTotalCapacity`/`ensureUnusedCapacity`/`resize`/`shrinkRetainingCapacity`/`clearRetainingCapacity`/`deinit`/`toOwnedSlice`/`.items`。
 - 泛型函数调用与泛型结构体复合字面量支持省略类型实参并按实参/字段推断，泛型结构体/接口类型标注仍显式写出类型实参；`Interface.from` 第二参数支持指向具体值的指针或具体值本身；关联类型接口动态构造按具体类型绑定 `Self.Item`，未绑定关联类型的接口值动态调用关联类型方法报错；`T.from` 等转换覆盖整数与浮点。
 - 闭包按引用捕获外层局部变量（被捕获变量分配在堆单元上共享），支持逃逸闭包共享状态、捕获变量赋值写回外层变量，捕获常量赋值报错 `cannot assign to captured constant`；匿名函数递归通过变量自身名捕获闭包值实现；泛型函数值需显式写出类型实参 `f(T)` 且要求函数有运行时参数；`Allocator.init` 支持捕获型闭包回调（内部经 `%klang.alloc_ctx` 状态与适配函数传递各回调 env，分配器值保持 4 指针布局）。

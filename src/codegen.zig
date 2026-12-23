@@ -6208,7 +6208,7 @@ const Gen = struct {
                     try self.emit("  br label %{s}\n", .{have_lbl});
                 } else if (self.coro_asm != 0) {
                     const new_main = try self.newTemp();
-                    const main_bytes: i64 = if (self.coro_asm == 2) 256 else 64;
+                    const main_bytes: i64 = if (self.coro_asm >= 2) 256 else 64;
                     try self.emit("  {s} = call ptr @calloc(i64 1, i64 {d})\n", .{ new_main, main_bytes });
                     const main_ok = try self.newTemp();
                     try self.emit("  {s} = icmp ne ptr {s}, null\n", .{ main_ok, new_main });
@@ -6240,7 +6240,7 @@ const Gen = struct {
                 if (self.windows) {
                     try self.emit("  {s} = call ptr @CreateFiber(i64 65536, ptr @{s}, ptr {s})\n", .{ fiber, tramp_name, state });
                 } else if (self.coro_asm != 0) {
-                    const ctx_bytes: i64 = if (self.coro_asm == 2) 256 else 64;
+                    const ctx_bytes: i64 = if (self.coro_asm >= 2) 256 else 64;
                     try self.emit("  {s} = call ptr @calloc(i64 1, i64 {d})\n", .{ fiber, ctx_bytes });
                     const ctx_ok = try self.newTemp();
                     try self.emit("  {s} = icmp ne ptr {s}, null\n", .{ ctx_ok, fiber });
@@ -6283,6 +6283,19 @@ const Gen = struct {
                         const x20_ptr = try self.newTemp();
                         try self.emit("  {s} = getelementptr i8, ptr {s}, i64 8\n", .{ x20_ptr, fiber });
                         try self.emit("  store i64 {s}, ptr {s}\n", .{ tr_i, x20_ptr });
+                    } else if (self.coro_asm == 3) {
+                        const sp_ptr = try self.newTemp();
+                        try self.emit("  {s} = getelementptr i8, ptr {s}, i64 104\n", .{ sp_ptr, fiber });
+                        try self.emit("  store i64 {s}, ptr {s}\n", .{ top_i, sp_ptr });
+                        const ra_ptr = try self.newTemp();
+                        try self.emit("  {s} = getelementptr i8, ptr {s}, i64 96\n", .{ ra_ptr, fiber });
+                        try self.emit("  store i64 {s}, ptr {s}\n", .{ entry_i, ra_ptr });
+                        const s0_ptr = try self.newTemp();
+                        try self.emit("  {s} = getelementptr i8, ptr {s}, i64 0\n", .{ s0_ptr, fiber });
+                        try self.emit("  store i64 {s}, ptr {s}\n", .{ st_i, s0_ptr });
+                        const s1_ptr = try self.newTemp();
+                        try self.emit("  {s} = getelementptr i8, ptr {s}, i64 8\n", .{ s1_ptr, fiber });
+                        try self.emit("  store i64 {s}, ptr {s}\n", .{ tr_i, s1_ptr });
                     } else {
                         const rsp_ptr = try self.newTemp();
                         try self.emit("  {s} = getelementptr i8, ptr {s}, i64 48\n", .{ rsp_ptr, fiber });
@@ -8950,6 +8963,71 @@ pub fn emit(allocator: std.mem.Allocator, checked: *const sema.Checked, program:
                 \\module asm "mov x0, x19\0A"
                 \\module asm "blr x20\0A"
                 \\module asm "brk #0\0A"
+                \\
+            );
+        } else if (gen.coro_asm == 3) {
+            try out.appendSlice(allocator,
+                \\module asm ".text\0A"
+                \\module asm ".globl klang_ctx_switch\0A"
+                \\module asm "klang_ctx_switch:\0A"
+                \\module asm "sd s0, 0(a0)\0A"
+                \\module asm "sd s1, 8(a0)\0A"
+                \\module asm "sd s2, 16(a0)\0A"
+                \\module asm "sd s3, 24(a0)\0A"
+                \\module asm "sd s4, 32(a0)\0A"
+                \\module asm "sd s5, 40(a0)\0A"
+                \\module asm "sd s6, 48(a0)\0A"
+                \\module asm "sd s7, 56(a0)\0A"
+                \\module asm "sd s8, 64(a0)\0A"
+                \\module asm "sd s9, 72(a0)\0A"
+                \\module asm "sd s10, 80(a0)\0A"
+                \\module asm "sd s11, 88(a0)\0A"
+                \\module asm "sd ra, 96(a0)\0A"
+                \\module asm "sd sp, 104(a0)\0A"
+                \\module asm "fsd fs0, 112(a0)\0A"
+                \\module asm "fsd fs1, 120(a0)\0A"
+                \\module asm "fsd fs2, 128(a0)\0A"
+                \\module asm "fsd fs3, 136(a0)\0A"
+                \\module asm "fsd fs4, 144(a0)\0A"
+                \\module asm "fsd fs5, 152(a0)\0A"
+                \\module asm "fsd fs6, 160(a0)\0A"
+                \\module asm "fsd fs7, 168(a0)\0A"
+                \\module asm "fsd fs8, 176(a0)\0A"
+                \\module asm "fsd fs9, 184(a0)\0A"
+                \\module asm "fsd fs10, 192(a0)\0A"
+                \\module asm "fsd fs11, 200(a0)\0A"
+                \\module asm "ld s0, 0(a1)\0A"
+                \\module asm "ld s1, 8(a1)\0A"
+                \\module asm "ld s2, 16(a1)\0A"
+                \\module asm "ld s3, 24(a1)\0A"
+                \\module asm "ld s4, 32(a1)\0A"
+                \\module asm "ld s5, 40(a1)\0A"
+                \\module asm "ld s6, 48(a1)\0A"
+                \\module asm "ld s7, 56(a1)\0A"
+                \\module asm "ld s8, 64(a1)\0A"
+                \\module asm "ld s9, 72(a1)\0A"
+                \\module asm "ld s10, 80(a1)\0A"
+                \\module asm "ld s11, 88(a1)\0A"
+                \\module asm "ld ra, 96(a1)\0A"
+                \\module asm "ld sp, 104(a1)\0A"
+                \\module asm "fld fs0, 112(a1)\0A"
+                \\module asm "fld fs1, 120(a1)\0A"
+                \\module asm "fld fs2, 128(a1)\0A"
+                \\module asm "fld fs3, 136(a1)\0A"
+                \\module asm "fld fs4, 144(a1)\0A"
+                \\module asm "fld fs5, 152(a1)\0A"
+                \\module asm "fld fs6, 160(a1)\0A"
+                \\module asm "fld fs7, 168(a1)\0A"
+                \\module asm "fld fs8, 176(a1)\0A"
+                \\module asm "fld fs9, 184(a1)\0A"
+                \\module asm "fld fs10, 192(a1)\0A"
+                \\module asm "fld fs11, 200(a1)\0A"
+                \\module asm "ret\0A"
+                \\module asm ".globl klang_ctx_entry\0A"
+                \\module asm "klang_ctx_entry:\0A"
+                \\module asm "mv a0, s0\0A"
+                \\module asm "jalr ra, 0(s1)\0A"
+                \\module asm "ebreak\0A"
                 \\
             );
         } else {

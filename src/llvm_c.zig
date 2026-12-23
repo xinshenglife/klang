@@ -160,7 +160,9 @@ fn emitWithKind(
         return ok;
     }
 
-    const tm = LLVMCreateTargetMachine(target, triple, "", "", opt_level, 0, 0) orelse {
+    const cpu: [*:0]const u8 = if (std.mem.startsWith(u8, std.mem.span(triple), "riscv64")) "generic-rv64" else "";
+    const features: [*:0]const u8 = if (std.mem.startsWith(u8, std.mem.span(triple), "riscv64")) "+m,+a,+f,+d,+c" else "";
+    const tm = LLVMCreateTargetMachine(target, triple, cpu, features, opt_level, 0, 0) orelse {
         return setErr(allocator, err_out, "failed to create LLVM target machine", .{});
     };
     defer LLVMDisposeTargetMachine(tm);
