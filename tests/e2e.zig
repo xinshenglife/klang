@@ -3926,6 +3926,7 @@ test "e2e: external dependency cache import and lock" {
     defer gpa.free(bad.stderr);
     try expectExit(bad, 1);
     try expectContains(bad.stderr, "hash mismatch for package 'github.com/user1/http@v1.2.3' in klang.lock");
+    try expectContains(bad.stderr, "run 'klang get' to refresh klang.lock and the cache (legacy 'src/' cache layout must be refetched)");
 
     const got = try runKlangEnv(arena, tmp.dir, &.{"get"}, cache_path);
     defer gpa.free(got.stdout);
@@ -5344,6 +5345,8 @@ test "e2e: doc command prints declarations" {
     defer gpa.free(res.stderr);
     try expectExit(res, 0);
     try expectContains(res.stdout, "package myapp");
+    try expectContains(res.stdout, "file main.klang");
+    try expectContains(res.stdout, "file lib/math.klang");
     try expectContains(res.stdout, "pub fn add(a: i32, b: i32) i32");
     try expectContains(res.stdout, "pub const Point = struct {");
     try expectContains(res.stdout, "    x: i32");
@@ -5351,11 +5354,11 @@ test "e2e: doc command prints declarations" {
     try expectContains(res.stdout, "pub interface Shape {");
     try expectContains(res.stdout, "    fn area(self: *Self) i32");
 
-    const sub = try runKlang(arena, tmp.dir, &.{ "doc", "lib" });
+    const sub = try runKlang(arena, tmp.dir, &.{ "doc", "lib/math" });
     defer gpa.free(sub.stdout);
     defer gpa.free(sub.stderr);
     try expectExit(sub, 0);
-    try expectContains(sub.stdout, "package lib");
+    try expectContains(sub.stdout, "file lib/math.klang");
     try expectContains(sub.stdout, "pub fn twice(x: i32) i32");
     try std.testing.expect(std.mem.indexOf(u8, sub.stdout, "fn add") == null);
 
@@ -5363,7 +5366,7 @@ test "e2e: doc command prints declarations" {
     defer gpa.free(missing.stdout);
     defer gpa.free(missing.stderr);
     try expectExit(missing, 1);
-    try expectContains(missing.stderr, "package 'nope' not found");
+    try expectContains(missing.stderr, "package or file 'nope' not found");
 
     const extra = try runKlang(arena, tmp.dir, &.{ "doc", "a", "b" });
     defer gpa.free(extra.stdout);
@@ -15010,4 +15013,479 @@ test "e2e: fmt formats test blocks" {
             "}\n",
         try normalizeNewlines(arena, res.stdout),
     );
+}
+
+test "e2e: from-import path and alias validation" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeNested(tmp.dir, "klang.mod", hello_mod);
+    try writeNested(tmp.dir, "as.klang", "pub fn value() i32 {\n    return 10\n}\n");
+    try writeNested(tmp.dir, "import.klang", "pub fn value() i32 {\n    return 20\n}\n");
+    try writeNested(tmp.dir, "net/http.klang", "pub fn answer() i32 {\n    return 42\n}\n");
+    try writeNested(tmp.dir, "main.klang",
+        \\from self import as as as_mod
+        \\from self import import as imp_mod
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    std.io.println(as_mod.value() + imp_mod.value())
+        \\    return .{ .ok = .{} }
+        \\}
+        \\
+    );
+    const res = try runKlang(arena, tmp.dir, &.{"run"});
+    defer gpa.free(res.stdout);
+    defer gpa.free(res.stderr);
+    try expectExit(res, 0);
+    try std.testing.expectEqualStrings("", res.stderr);
+    try std.testing.expectEqualStrings("30\n", try normalizeNewlines(arena, res.stdout));
+
+    const bad_cases = [_]struct { src: []const u8, msg: []const u8 }{
+        .{ .src = "from se lf import net/http as http\n", .msg = "expected 'import' in from-import declaration" },
+        .{ .src = "from self import net /http as http\n", .msg = "expected 'as <alias>' in from-import declaration" },
+        .{ .src = "from self import util as from\n", .msg = "import alias cannot be 'from'" },
+        .{ .src = "from self import ./net/http as http\n", .msg = "invalid import file path" },
+        .{ .src = "from self import ../net/http as http\n", .msg = "invalid import file path" },
+        .{ .src = "from self import /net/http as http\n", .msg = "invalid import file path" },
+        .{ .src = "from self import net/http/ as http\n", .msg = "invalid import file path" },
+        .{ .src = "from self import net//http as http\n", .msg = "expected 'as <alias>' in from-import declaration" },
+        .{ .src = "from self import net/http as http extra\n", .msg = "unexpected tokens after from-import declaration" },
+    };
+    for (bad_cases) |case| {
+        try expectBuildError(arena, &tmp, case.src, case.msg);
+    }
+}
+
+test "e2e: same-module files may share pub declaration names" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeNested(tmp.dir, "klang.mod", hello_mod);
+    try writeNested(tmp.dir, "a.klang", "pub fn value() i32 {\n    return 1\n}\n");
+    try writeNested(tmp.dir, "b.klang", "pub fn value() i32 {\n    return 2\n}\n");
+    try writeNested(tmp.dir, "main.klang",
+        \\from self import a as a1
+        \\from self import b as b1
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    std.io.println(a1.value() + b1.value())
+        \\    return .{ .ok = .{} }
+        \\}
+        \\
+    );
+    const res = try runKlang(arena, tmp.dir, &.{"run"});
+    defer gpa.free(res.stdout);
+    defer gpa.free(res.stderr);
+    try expectExit(res, 0);
+    try std.testing.expectEqualStrings("", res.stderr);
+    try std.testing.expectEqualStrings("3\n", try normalizeNewlines(arena, res.stdout));
+
+    try writeNested(tmp.dir, "a.klang",
+        \\pub fn value() i32 {
+        \\    return 1
+        \\}
+        \\pub fn value() i32 {
+        \\    return 2
+        \\}
+        \\
+    );
+    try expectProjectBuildError(arena, &tmp, "duplicate function 'value'");
+}
+
+test "e2e: pub extern fn participates in module pub declaration conflicts" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeNested(tmp.dir, "klang.mod", hello_mod);
+    try writeNested(tmp.dir, "ext.klang",
+        \\pub extern fn ext_fn(x: i32) i32 {
+        \\    return x
+        \\}
+        \\
+    );
+    try writeNested(tmp.dir, "main.klang",
+        \\from self import main as ext_fn
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    return .{ .ok = .{} }
+        \\}
+        \\
+    );
+    try expectProjectBuildError(arena, &tmp, "import alias 'ext_fn' conflicts with pub declaration in ext.klang");
+}
+
+test "e2e: module alias cannot access members directly" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var cache = std.testing.tmpDir(.{});
+    defer cache.cleanup();
+    var path_buf: [4096]u8 = undefined;
+    const cache_len = try cache.dir.realPath(io, &path_buf);
+    const cache_path = try arena.dupe(u8, path_buf[0..cache_len]);
+
+    try writeNested(cache.dir, "pkg/mod/github.com/user1/http/v1.2.3/klang.mod", "module github.com/user1/http\nversion v1.2.3\n");
+    try writeNested(cache.dir, "pkg/mod/github.com/user1/http/v1.2.3/client.klang", "pub fn twice(x: i32) i32 {\n    return x * 2\n}\n");
+    try writeNested(cache.dir, "pkg/mod/github.com/user1/http/v2.0.0/klang.mod", "module github.com/user1/http\nversion v2.0.0\n");
+    try writeNested(cache.dir, "pkg/mod/github.com/user1/http/v2.0.0/client.klang", "pub fn twice(x: i32) i32 {\n    return x * 2\n}\n");
+    try writeNested(tmp.dir, "klang.mod",
+        \\module github.com/user1/app
+        \\version v1.0.0
+        \\require (
+        \\    github.com/user1/http v1.2.3
+        \\    github.com/user1/http v2.0.0 as http2
+        \\)
+        \\
+    );
+    try writeNested(tmp.dir, "main.klang",
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    std.io.println(http2.twice(21))
+        \\    return .{ .ok = .{} }
+        \\}
+        \\
+    );
+    const res = try runKlangEnv(arena, tmp.dir, &.{"build"}, cache_path);
+    defer gpa.free(res.stdout);
+    defer gpa.free(res.stderr);
+    try expectExit(res, 1);
+    try expectContains(res.stderr, "module alias 'http2' cannot access members directly; import a file with 'from http2 import <file> as <alias>'");
+}
+
+test "e2e: dependency modules cannot see root module aliases" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var cache = std.testing.tmpDir(.{});
+    defer cache.cleanup();
+    var path_buf: [4096]u8 = undefined;
+    const cache_len = try cache.dir.realPath(io, &path_buf);
+    const cache_path = try arena.dupe(u8, path_buf[0..cache_len]);
+
+    try writeNested(cache.dir, "pkg/mod/github.com/user1/b/v1.0.0/klang.mod", "module github.com/user1/b\nversion v1.0.0\n");
+    try writeNested(cache.dir, "pkg/mod/github.com/user1/b/v1.0.0/b.klang",
+        \\from c2 import c as c
+        \\pub fn b() i32 {
+        \\    return c.c()
+        \\}
+        \\
+    );
+    try writeNested(cache.dir, "pkg/mod/github.com/user1/c/v1.0.0/klang.mod", "module github.com/user1/c\nversion v1.0.0\n");
+    try writeNested(cache.dir, "pkg/mod/github.com/user1/c/v1.0.0/c.klang", "pub fn c() i32 {\n    return 1\n}\n");
+    try writeNested(cache.dir, "pkg/mod/github.com/user1/c/v2.0.0/klang.mod", "module github.com/user1/c\nversion v2.0.0\n");
+    try writeNested(cache.dir, "pkg/mod/github.com/user1/c/v2.0.0/c.klang", "pub fn c() i32 {\n    return 2\n}\n");
+    try writeNested(tmp.dir, "klang.mod",
+        \\module github.com/user1/app
+        \\version v1.0.0
+        \\require (
+        \\    github.com/user1/b v1.0.0
+        \\    github.com/user1/c v1.0.0
+        \\    github.com/user1/c v2.0.0 as c2
+        \\)
+        \\
+    );
+    try writeNested(tmp.dir, "main.klang", "fn main() Result(struct {}, ProcessError) {\n    return .{ .ok = .{} }\n}\n");
+    const res = try runKlangEnv(arena, tmp.dir, &.{"build"}, cache_path);
+    defer gpa.free(res.stdout);
+    defer gpa.free(res.stderr);
+    try expectExit(res, 1);
+    try expectContains(res.stderr, "unknown module 'c2'");
+}
+
+test "e2e: versioned module cycle diagnostic" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var cache = std.testing.tmpDir(.{});
+    defer cache.cleanup();
+    var path_buf: [4096]u8 = undefined;
+    const cache_len = try cache.dir.realPath(io, &path_buf);
+    const cache_path = try arena.dupe(u8, path_buf[0..cache_len]);
+
+    try writeNested(cache.dir, "pkg/mod/github.com/user1/a/v1.0.0/klang.mod",
+        \\module github.com/user1/a
+        \\version v1.0.0
+        \\require (
+        \\    github.com/user1/b v1.0.0
+        \\)
+        \\
+    );
+    try writeNested(cache.dir, "pkg/mod/github.com/user1/a/v1.0.0/a.klang",
+        \\from github.com/user1/b import b as b
+        \\pub fn a() i32 {
+        \\    return b.b()
+        \\}
+        \\
+    );
+    try writeNested(cache.dir, "pkg/mod/github.com/user1/a/v2.0.0/klang.mod",
+        \\module github.com/user1/a
+        \\version v2.0.0
+        \\require (
+        \\    github.com/user1/b v1.0.0
+        \\)
+        \\
+    );
+    try writeNested(cache.dir, "pkg/mod/github.com/user1/a/v2.0.0/a.klang",
+        \\from github.com/user1/b import b as b
+        \\pub fn a() i32 {
+        \\    return b.b()
+        \\}
+        \\
+    );
+    try writeNested(cache.dir, "pkg/mod/github.com/user1/b/v1.0.0/klang.mod",
+        \\module github.com/user1/b
+        \\version v1.0.0
+        \\require (
+        \\    github.com/user1/a v1.0.0
+        \\)
+        \\
+    );
+    try writeNested(cache.dir, "pkg/mod/github.com/user1/b/v1.0.0/b.klang",
+        \\from github.com/user1/a import a as a
+        \\pub fn b() i32 {
+        \\    return a.a()
+        \\}
+        \\
+    );
+    try writeNested(tmp.dir, "klang.mod",
+        \\module github.com/user1/app
+        \\version v1.0.0
+        \\require (
+        \\    github.com/user1/a v1.0.0
+        \\    github.com/user1/a v2.0.0 as a2
+        \\)
+        \\
+    );
+    try writeNested(tmp.dir, "main.klang", "fn main() Result(struct {}, ProcessError) {\n    return .{ .ok = .{} }\n}\n");
+    const res = try runKlangEnv(arena, tmp.dir, &.{"build"}, cache_path);
+    defer gpa.free(res.stdout);
+    defer gpa.free(res.stderr);
+    try expectExit(res, 1);
+    try expectContains(res.stderr, "circular module dependency: github.com/user1/a@v1.0.0 -> github.com/user1/b -> github.com/user1/a@v1.0.0");
+}
+
+test "e2e: legacy src cache layout migration hint" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var cache = std.testing.tmpDir(.{});
+    defer cache.cleanup();
+    var path_buf: [4096]u8 = undefined;
+    const cache_len = try cache.dir.realPath(io, &path_buf);
+    const cache_path = try arena.dupe(u8, path_buf[0..cache_len]);
+
+    try writeNested(cache.dir, "pkg/mod/github.com/user1/http/v1.2.3/klang.mod", "module github.com/user1/http\nversion v1.2.3\n");
+    try writeNested(cache.dir, "pkg/mod/github.com/user1/http/v1.2.3/src/client.klang", "pub fn twice(x: i32) i32 {\n    return x * 2\n}\n");
+    try writeNested(tmp.dir, "klang.mod",
+        \\module github.com/user1/app
+        \\version v1.0.0
+        \\require (
+        \\    github.com/user1/http v1.2.3
+        \\)
+        \\
+    );
+    try writeNested(tmp.dir, "main.klang",
+        \\from github.com/user1/http import client as http
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    std.io.println(http.twice(21))
+        \\    return .{ .ok = .{} }
+        \\}
+        \\
+    );
+    const res = try runKlangEnv(arena, tmp.dir, &.{"build"}, cache_path);
+    defer gpa.free(res.stdout);
+    defer gpa.free(res.stderr);
+    try expectExit(res, 1);
+    try expectContains(res.stderr, "removed 'src/' layout, re-fetch it with 'klang get'");
+}
+
+test "e2e: get first require alias hint" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var cache = std.testing.tmpDir(.{});
+    defer cache.cleanup();
+    var path_buf: [4096]u8 = undefined;
+    const cache_len = try cache.dir.realPath(io, &path_buf);
+    const cache_path = try arena.dupe(u8, path_buf[0..cache_len]);
+
+    try writeNested(cache.dir, "pkg/mod/github.com/user1/http/v1.2.3/klang.mod", "module github.com/user1/http\nversion v1.2.3\n");
+    try writeNested(tmp.dir, "klang.mod", hello_mod);
+    try writeNested(tmp.dir, "main.klang", "fn main() Result(struct {}, ProcessError) {\n    return .{ .ok = .{} }\n}\n");
+    const res = try runKlangEnv(arena, tmp.dir, &.{ "get", "github.com/user1/http@v1.2.3", "as", "h" }, cache_path);
+    defer gpa.free(res.stdout);
+    defer gpa.free(res.stderr);
+    try expectExit(res, 1);
+    try expectContains(res.stderr, "first require for module 'github.com/user1/http' must not use 'as alias'; add the first version without 'as', then add additional versions with 'as <alias>'");
+}
+
+test "e2e: doc lists files and resolves dependencies only by full name or alias" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var cache = std.testing.tmpDir(.{});
+    defer cache.cleanup();
+    var path_buf: [4096]u8 = undefined;
+    const cache_len = try cache.dir.realPath(io, &path_buf);
+    const cache_path = try arena.dupe(u8, path_buf[0..cache_len]);
+
+    try writeNested(cache.dir, "pkg/mod/github.com/user1/http/v1.2.3/klang.mod", "module github.com/user1/http\nversion v1.2.3\n");
+    try writeNested(cache.dir, "pkg/mod/github.com/user1/http/v1.2.3/client.klang",
+        \\pub fn twice(x: i32) i32 {
+        \\    return x * 2
+        \\}
+        \\
+    );
+    try writeNested(cache.dir, "pkg/mod/github.com/user1/http/v2.0.0/klang.mod", "module github.com/user1/http\nversion v2.0.0\n");
+    try writeNested(cache.dir, "pkg/mod/github.com/user1/http/v2.0.0/client.klang",
+        \\pub fn tripled(x: i32) i32 {
+        \\    return x * 3
+        \\}
+        \\
+    );
+    try writeNested(tmp.dir, "klang.mod",
+        \\module github.com/user1/app
+        \\version v1.0.0
+        \\require (
+        \\    github.com/user1/http v1.2.3
+        \\    github.com/user1/http v2.0.0 as h2
+        \\)
+        \\
+    );
+    try writeNested(tmp.dir, "main.klang",
+        \\pub fn local() i32 {
+        \\    return 1
+        \\}
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    return .{ .ok = .{} }
+        \\}
+        \\
+    );
+
+    const by_alias = try runKlangEnv(arena, tmp.dir, &.{ "doc", "h2" }, cache_path);
+    defer gpa.free(by_alias.stdout);
+    defer gpa.free(by_alias.stderr);
+    try expectExit(by_alias, 0);
+    try expectContains(by_alias.stdout, "package h2");
+    try expectContains(by_alias.stdout, "file client.klang");
+    try expectContains(by_alias.stdout, "pub fn tripled(x: i32) i32");
+    try std.testing.expect(std.mem.indexOf(u8, by_alias.stdout, "fn twice") == null);
+
+    const by_full = try runKlangEnv(arena, tmp.dir, &.{ "doc", "github.com/user1/http" }, cache_path);
+    defer gpa.free(by_full.stdout);
+    defer gpa.free(by_full.stderr);
+    try expectExit(by_full, 0);
+    try expectContains(by_full.stdout, "package github.com/user1/http");
+    try expectContains(by_full.stdout, "pub fn twice(x: i32) i32");
+    try std.testing.expect(std.mem.indexOf(u8, by_full.stdout, "fn tripled") == null);
+
+    const shorthand = try runKlangEnv(arena, tmp.dir, &.{ "doc", "http" }, cache_path);
+    defer gpa.free(shorthand.stdout);
+    defer gpa.free(shorthand.stderr);
+    try expectExit(shorthand, 1);
+    try expectContains(shorthand.stderr, "package or file 'http' not found");
+
+    const local_file = try runKlangEnv(arena, tmp.dir, &.{ "doc", "main" }, cache_path);
+    defer gpa.free(local_file.stdout);
+    defer gpa.free(local_file.stderr);
+    try expectExit(local_file, 0);
+    try expectContains(local_file.stdout, "file main.klang");
+    try expectContains(local_file.stdout, "pub fn local() i32");
+}
+
+test "e2e: list expands dependency tree with aliases and deduplicates cycles" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var cache = std.testing.tmpDir(.{});
+    defer cache.cleanup();
+    var path_buf: [4096]u8 = undefined;
+    const cache_len = try cache.dir.realPath(io, &path_buf);
+    const cache_path = try arena.dupe(u8, path_buf[0..cache_len]);
+
+    try writeNested(cache.dir, "pkg/mod/github.com/user1/b/v1.0.0/klang.mod",
+        \\module github.com/user1/b
+        \\version v1.0.0
+        \\require (
+        \\    github.com/user1/c v1.0.0
+        \\    github.com/user1/d v1.0.0
+        \\    github.com/user1/d v2.0.0 as d2
+        \\)
+        \\
+    );
+    try writeNested(cache.dir, "pkg/mod/github.com/user1/b/v2.0.0/klang.mod", "module github.com/user1/b\nversion v2.0.0\n");
+    try writeNested(cache.dir, "pkg/mod/github.com/user1/c/v1.0.0/klang.mod", "module github.com/user1/c\nversion v1.0.0\n");
+    try writeNested(cache.dir, "pkg/mod/github.com/user1/d/v1.0.0/klang.mod",
+        \\module github.com/user1/d
+        \\version v1.0.0
+        \\require (
+        \\    github.com/user1/b v1.0.0
+        \\    github.com/user1/e v1.0.0
+        \\)
+        \\
+    );
+    try writeNested(cache.dir, "pkg/mod/github.com/user1/d/v2.0.0/klang.mod", "module github.com/user1/d\nversion v2.0.0\n");
+    try writeNested(tmp.dir, "klang.mod",
+        \\module github.com/user1/app
+        \\version v1.0.0
+        \\require (
+        \\    github.com/user1/b v1.0.0
+        \\    github.com/user1/b v2.0.0 as b2
+        \\)
+        \\
+    );
+
+    const listed = try runKlangEnv(arena, tmp.dir, &.{"list"}, cache_path);
+    defer gpa.free(listed.stdout);
+    defer gpa.free(listed.stderr);
+    try expectExit(listed, 0);
+    try std.testing.expectEqualStrings("", listed.stderr);
+    try std.testing.expectEqualStrings(
+        "module github.com/user1/app v1.0.0\n" ++
+            "require github.com/user1/b v1.0.0\n" ++
+            "  require github.com/user1/c v1.0.0\n" ++
+            "  require github.com/user1/d v1.0.0\n" ++
+            "    require github.com/user1/b v1.0.0\n" ++
+            "    require github.com/user1/e v1.0.0\n" ++
+            "  require github.com/user1/d v2.0.0 as d2\n" ++
+            "require github.com/user1/b v2.0.0 as b2\n",
+        try normalizeNewlines(arena, listed.stdout),
+    );
+}
+
+test "e2e: fmt diagnoses malformed from-import lines" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeNested(tmp.dir, "main.klang",
+        \\from self import util
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    return .{ .ok = .{} }
+        \\}
+        \\
+    );
+    const res = try runKlang(arena, tmp.dir, &.{ "fmt", "main.klang" });
+    defer gpa.free(res.stdout);
+    defer gpa.free(res.stderr);
+    try expectExit(res, 1);
+    try std.testing.expectEqualStrings("", res.stdout);
+    try expectContains(res.stderr, "invalid from-import declaration; expected 'from <module> import <file> as <alias>'");
 }

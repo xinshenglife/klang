@@ -1026,6 +1026,7 @@ fn resolveManifestRanges(
             .alias = req.alias,
             .git_url = req.git_url,
             .git_ref = req.git_ref,
+            .line = req.line,
         });
     }
     if (!changed) return manifest;
@@ -1213,7 +1214,7 @@ fn prepareDependenciesInner(
                 return null;
             }
             if (!std.mem.eql(u8, lr.hash, req.hash)) {
-                try stderr.print("error: hash mismatch for package '{s}@{s}' in klang.lock\n", .{ req.module, req.version });
+                try stderr.print("error: hash mismatch for package '{s}@{s}' in klang.lock; run 'klang get' to refresh klang.lock and the cache (legacy 'src/' cache layout must be refetched)\n", .{ req.module, req.version });
                 return null;
             }
         }
@@ -1557,21 +1558,48 @@ pub fn vet(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, stderr: *Io.Wri
     return 0;
 }
 
+fn printDependencyTree(
+    arena: std.mem.Allocator,
+    io: Io,
+    cwd_dir: Io.Dir,
+    stdout: *Io.Writer,
+    klang_path: []const u8,
+    requires: []const mod.Require,
+    depth: usize,
+    seen: *std.StringHashMapUnmanaged(void),
+) !void {
+    for (requires) |req| {
+        for (0..depth) |_| try stdout.writeAll("  ");
+        if (req.alias) |a| {
+            try stdout.print("require {s} {s} as {s}\n", .{ req.module, req.version, a });
+        } else {
+            try stdout.print("require {s} {s}\n", .{ req.module, req.version });
+        }
+        const key = try std.fmt.allocPrint(arena, "{s}@{s}", .{ req.module, req.version });
+        if (seen.contains(key)) continue;
+        try seen.put(arena, key, {});
+        const manifest_path = try std.fs.path.join(arena, &.{ klang_path, "pkg", "mod", req.module, req.version, "klang.mod" });
+        const source = readFile(io, cwd_dir, manifest_path, arena) catch continue;
+        const text = source orelse continue;
+        var p = mod.Parser{ .allocator = arena };
+        const dep_manifest = p.parse(text) catch continue;
+        if (dep_manifest.requires.len > 0) {
+            try printDependencyTree(arena, io, cwd_dir, stdout, klang_path, dep_manifest.requires, depth + 1, seen);
+        }
+    }
+}
+
 pub fn listDependencies(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, stderr: *Io.Writer, klang_path: []const u8) !u8 {
-    _ = klang_path;
     const cwd_dir = Io.Dir.cwd();
     const manifest = loadManifest(arena, io, cwd_dir, stderr) catch |err| switch (err) {
         error.Reported => return 1,
         else => return err,
     };
     try stdout.print("module {s} {s}\n", .{ manifest.module_path, manifest.version });
-    for (manifest.requires) |req| {
-        if (req.alias) |a| {
-            try stdout.print("require {s} {s} as {s}\n", .{ req.module, req.version, a });
-        } else {
-            try stdout.print("require {s} {s}\n", .{ req.module, req.version });
-        }
-    }
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    const root_key = try std.fmt.allocPrint(arena, "{s}@{s}", .{ manifest.module_path, manifest.version });
+    try seen.put(arena, root_key, {});
+    try printDependencyTree(arena, io, cwd_dir, stdout, klang_path, manifest.requires, 0, &seen);
     return 0;
 }
 
@@ -1868,7 +1896,7 @@ pub fn doc(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, stderr: *Io.Wri
                     break;
                 }
             }
-            if (std.mem.eql(u8, req.module, name) or std.mem.eql(u8, mod.artifactName(req.module), name)) {
+            if (std.mem.eql(u8, req.module, name)) {
                 matched_req = req;
                 break;
             }
@@ -1896,45 +1924,49 @@ pub fn doc(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, stderr: *Io.Wri
                 try files.append(arena, try arena.dupe(u8, entry.path));
             }
             sortStrings(files.items);
-            try stdout.print("package {s}\n\n", .{name});
+            try stdout.print("package {s}\n", .{name});
             for (files.items) |rel| {
                 const source = dir.readFileAlloc(io, rel, arena, .limited(max_file_bytes)) catch |err| {
                     try stderr.print("error: cannot read package '{s}@{s}' file '{s}': {s}\n", .{ req.module, req.version, rel, @errorName(err) });
                     return 1;
                 };
+                try stdout.print("\nfile {s}\n", .{rel});
                 const program = (try parseDocSource(arena, rel, source, stderr)) orelse return 1;
                 try writeDocProgram(arena, stdout, program);
             }
             return 0;
         }
         const all_paths = (try collectRootModuleFiles(arena, io, cwd_dir, stderr)) orelse return 1;
-        var filtered: std.ArrayList([]const u8) = .empty;
-        const prefix = try std.fmt.allocPrint(arena, "{s}/", .{name});
+        var matched_path: ?[]const u8 = null;
         for (all_paths.items) |path| {
-            if (std.mem.startsWith(u8, path, prefix)) try filtered.append(arena, path);
+            const key = if (std.mem.endsWith(u8, path, ".klang")) path[0 .. path.len - ".klang".len] else path;
+            if (std.mem.eql(u8, path, name) or std.mem.eql(u8, key, name)) {
+                matched_path = path;
+                break;
+            }
         }
-        if (filtered.items.len == 0) {
-            try stderr.print("error: package '{s}' not found\n", .{name});
+        if (matched_path == null) {
+            try stderr.print("error: package or file '{s}' not found\n", .{name});
             return 1;
         }
-        try stdout.print("package {s}\n\n", .{name});
-        for (filtered.items) |path| {
-            const source = (try readFile(io, cwd_dir, path, arena)) orelse {
-                try stderr.print("error: cannot read '{s}': file not found\n", .{path});
-                return 1;
-            };
-            const program = (try parseDocSource(arena, path, source, stderr)) orelse return 1;
-            try writeDocProgram(arena, stdout, program);
-        }
+        const path = matched_path.?;
+        const source = (try readFile(io, cwd_dir, path, arena)) orelse {
+            try stderr.print("error: cannot read '{s}': file not found\n", .{path});
+            return 1;
+        };
+        try stdout.print("file {s}\n", .{path});
+        const program = (try parseDocSource(arena, path, source, stderr)) orelse return 1;
+        try writeDocProgram(arena, stdout, program);
         return 0;
     }
     const paths = (try collectRootModuleFiles(arena, io, cwd_dir, stderr)) orelse return 1;
-    try stdout.print("package {s}\n\n", .{mod.artifactName(manifest.module_path)});
+    try stdout.print("package {s}\n", .{mod.artifactName(manifest.module_path)});
     for (paths.items) |path| {
         const source = (try readFile(io, cwd_dir, path, arena)) orelse {
             try stderr.print("error: cannot read '{s}': file not found\n", .{path});
             return 1;
         };
+        try stdout.print("\nfile {s}\n", .{path});
         const program = (try parseDocSource(arena, path, source, stderr)) orelse return 1;
         try writeDocProgram(arena, stdout, program);
     }
@@ -2148,7 +2180,7 @@ pub fn getPackage(
         }
         if (alias) |a| {
             if (!module_seen) {
-                try stderr.print("error: first require for module '{s}' must not use 'as alias'\n", .{module});
+                try stderr.print("error: first require for module '{s}' must not use 'as alias'; add the first version without 'as', then add additional versions with 'as <alias>'\n", .{module});
                 return 1;
             }
             for (manifest.requires) |req| {

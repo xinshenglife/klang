@@ -1396,17 +1396,19 @@
 - **语法**：无
 - **静态语义**：项目根目录即模块根，全部非测试 `.klang` 文件（含子目录文件）属于同一模块；导入单位为文件而非目录，子目录仅作为文件路径的一部分，不再单独构成子包；同模块内也必须在文件顶部显式写 `from self import <file> as <alias>`；`pub` 顶层声明仅对显式 import 了该文件的文件可见，非 `pub` 声明仅定义文件内可见，import 后仍不可见；每个文件拥有独立顶层命名空间，不同文件允许同名 `pub` 声明（通过文件别名区分），同一文件内重名报错；文件别名必须显式书写且作用域为当前文件；文件路径相对模块根、可含 `/` 子目录、不含 `.klang` 扩展名；同模块内与跨模块均检测循环引用；根目录 `test/` 目录、构建产物目录与 `*_test.klang` 仍按 R-MOD-001 处理。
 - **动态语义**：无
-- **ABI/降级**：多文件模块中声明符号按文件身份改写内部名称避免冲突，`main` 保留原名；单文件编译保持原符号名；同模块多文件合并后统一生成模块化 IR。
+- **ABI/降级**：多文件模块中声明符号按文件身份改写内部名称 `__f<file_id>$<name>` 避免冲突，`main` 保留原名；单文件编译保持原符号名；静态归属方法/接收者方法保持原有命名，`extern` 函数符号保持原名；同模块多文件合并后统一生成模块化 IR。因此源码级跨文件调用必须经 `from self import ... as ...` 由编译器改写，不能依赖多文件模块的未改写 `pub fn` 符号名；库需要稳定 C ABI 导出时应使用 `pub extern fn` 或单文件模块。
 - **诊断**：
   - `file '<file>.klang' not found in module '<module>'`：目标文件不存在。
+  - `file '<file>.klang' not found in module '<module>'; dependency cache uses the removed 'src/' layout, re-fetch it with 'klang get' or move files to the version root`：目标文件仅存在于旧版 `src/` 缓存布局。
   - `file '<file>' cannot import itself`：文件导入自身。
   - `import alias '<alias>' is already used`：同一文件重复文件别名。
-  - `import alias '<alias>' conflicts with pub declaration in <file>`：文件别名与同模块 `pub` 声明同名。
+  - `import alias '<alias>' conflicts with pub declaration in <file>`：文件别名与同模块 `pub` 声明同名（`pub extern fn` 也计入）。
+  - `module alias '<alias>' cannot access members directly; import a file with 'from <alias> import <file> as <alias>'`：用模块别名直接访问成员。
   - `unknown declaration '<alias>.<name>'`：导入文件中不存在该声明。
   - `circular import dependency: a.klang -> b.klang -> a.klang`：同模块文件循环。
 - **验收**：
-  - 正向：`e2e: same-module explicit from-import and alias constraints`、`e2e: run subpackage imports and pub declarations`。
-  - 负向：`e2e: build errors for subpackage private declarations`、`e2e: same-module explicit from-import and alias constraints`。
+  - 正向：`e2e: same-module explicit from-import and alias constraints`、`e2e: run subpackage imports and pub declarations`、`e2e: same-module files may share pub declaration names`、`e2e: pub extern fn participates in module pub declaration conflicts`。
+  - 负向：`e2e: build errors for subpackage private declarations`、`e2e: same-module explicit from-import and alias constraints`、`e2e: module alias cannot access members directly`、`e2e: legacy src cache layout migration hint`。
 - **实现**：`src/packages.zig`、`src/driver.zig`
 - **状态**：冻结
 
@@ -1424,7 +1426,7 @@
   version_range = "^" version | "~" version | ( ">=" | ">" | "<=" | "<" ) version
                 | version "." "x" | version "." version "." "x" | "*" | version ;
   ```
-- **静态语义**：`klang.mod` 只有 `module`、`version`、`require` 三种指令，无 `alias` 块（出现 `alias` 即报错）；`module` 是模块逻辑名，全局唯一，必须与仓库地址一致；`version` 是本模块版本；`require` 列出直接依赖；模块别名只在 `require` 行的 `as <alias>` 中定义，单一来源；同一模块第一次出现为默认版本且不得写 `as`，第二次及以后必须写 `as <alias>`，否则报错；模块别名在项目内唯一、不得与目标模块逻辑名最后一段冲突、不得是语言关键字或 `self`、只对当前项目有效不传播给依赖方；行注释仅识别行首或空白后的 `//`，保留 URL 中的 `://`；未知指令、重复 `module`/`version`、非法模块路径/别名/版本格式均报错；`require` 支持单行与块形式；`git <url> [ref <ref>]` 指定 Git 源。
+- **静态语义**：`klang.mod` 只有 `module`、`version`、`require` 三种指令，无 `alias` 块（出现 `alias` 即报错）；`module` 是模块逻辑名，全局唯一，必须与仓库地址一致，路径不得含空段或 `.`/`..` 段；`version` 是本模块版本；`require` 列出直接依赖；模块别名只在 `require` 行的 `as <alias>` 中定义，单一来源；同一模块第一次出现为默认版本且不得写 `as`，第二次及以后必须写 `as <alias>`，否则报错；模块别名在项目内唯一、不得与目标模块逻辑名最后一段冲突、不得是语言关键字（含词法关键字 `test` 与上下文关键字 `from`）或 `self`、只对当前项目有效不传播给依赖方；require 条目记录行号，别名规则/重复条目/条目内语法诊断使用对应 `require` 行号；行注释仅识别行首或空白后的 `//`，保留 URL 中的 `://`；未知指令、重复 `module`/`version`、非法模块路径/别名/版本格式均报错；`require` 支持单行与块形式；`git <url> [ref <ref>]` 指定 Git 源。
 - **动态语义**：无
 - **ABI/降级**：无
 - **诊断**：
@@ -1433,7 +1435,7 @@
   - `second require for a module must use 'as alias'`：同模块后续 require 未写 as。
   - `alias must differ from module path last segment`：模块别名与最后一段冲突。
   - `duplicate alias name`：模块别名重复。
-  - `module alias cannot be a keyword` / `module alias cannot be 'self'`：非法模块别名。
+  - `module alias cannot be a keyword` / `module alias cannot be 'self'`：非法模块别名（`from`/`test` 也按关键字拒绝）。
   - `unsupported klang.mod directive (supported: module, version, require)`：未知指令。
 - **验收**：
   - 正向：`parse klang.mod require module aliases`、`render klang.mod roundtrip`。
@@ -1453,11 +1455,11 @@
 - **动态语义**：构建/运行时读取锁文件选择精确版本；哈希不符报告校验失败并终止；缓存缺失且离线时报 `missing package '<module>@<version>' in klang_path`。
 - **ABI/降级**：哈希计算覆盖依赖版本目录内全部文件（相对路径与内容，按确定性顺序），具体清单格式由 `src/lock.zig` 定义并在所有平台一致。
 - **诊断**：
-  - `lock hash mismatch for '<module>@<version>'`：锁文件哈希与缓存内容不符。
+  - `hash mismatch for package '<module>@<version>' in klang.lock; run 'klang get' to refresh klang.lock and the cache (legacy 'src/' cache layout must be refetched)`：锁文件哈希与缓存内容不符，同时提示升级旧缓存布局。
   - `missing package '<module>@<version>' in klang_path`：离线缓存缺失。
 - **验收**：
-  - 正向：`e2e: klang.lock generated and validated`（待新增）。
-  - 负向：`e2e: reject modified cached dependency hash`（待新增）。
+  - 正向：`e2e: external dependency cache import and lock`、`e2e: list expands dependency tree with aliases and deduplicates cycles`。
+  - 负向：`e2e: external dependency cache import and lock`（哈希失配）、`e2e: legacy src cache layout migration hint`（旧 `src/` 布局）。
 - **实现**：`src/lock.zig`、`src/driver.zig`
 - **状态**：冻结
 
@@ -1487,22 +1489,25 @@
   module_ref  = "self" | module_alias | module_path ;
   file_path   = segment { "/" segment } ;
   ```
-- **静态语义**：import 语法唯一为 `from <模块> import <文件> as <文件别名>`，每行一条、不支持分组、旧 `import "path"` 与 `import (...)` 语法彻底移除并报错；`from` 与 `self` 是上下文关键字（仅在语句开头的 from-import 上下文识别，`T.from`/`Interface.from` 与 `self` 参数不受影响），`as`、`import` 为词法关键字；`<模块>` 三选一：`self` 表示当前模块；`klang.mod` `require ... as` 定义的模块别名解析为「模块逻辑名 + 版本」；否则视为完整模块逻辑名并取 `require` 默认版本；`<文件>` 是相对模块根/缓存版本目录根的文件路径，可含 `/` 子目录，不含 `.klang` 扩展名，支持关键字段与数字开头段；`as <文件别名>` 必写，作为文件内本地访问名；访问成员统一写 `文件别名.<pub声明>`（模块别名不直接访问成员，无 `别名.文件stem.声明` 形式）；文件别名不能重复、不能与同模块任一声明为 `pub` 的顶层声明同名、不能是关键字、不能是 `self`；跨模块解析位置为 `$KLANG_PATH/pkg/mod/<模块逻辑名>/<版本>/<文件路径>.klang`；缓存缺失触发 `klang get` 并校验 `klang.lock` 哈希；不同版本类型不互通（类型系统带版本身份），跨版本传递值必须显式转换或通过适配接口。
+- **静态语义**：import 语法唯一为 `from <模块> import <文件> as <文件别名>`，每行一条、不支持分组、旧 `import "path"` 与 `import (...)` 语法彻底移除并报错；`from` 与 `self` 是上下文关键字（仅在语句开头的 from-import 上下文识别，`T.from`/`Interface.from` 与 `self` 参数不受影响），`as`、`import` 为词法关键字；`<模块>` 三选一：`self` 表示当前模块；`klang.mod` `require ... as` 定义的模块别名解析为「模块逻辑名 + 版本」；否则视为完整模块逻辑名并取 `require` 默认版本；`<文件>` 是相对模块根/缓存版本目录根的文件路径，可含 `/` 子目录，不含 `.klang` 扩展名，支持关键字段（含独立路径段 `as`、`import`）与数字开头段；模块/文件路径内的 token 必须无空白相邻，`github . com`、`net /http` 等含空白路径报错；路径只允许 ASCII 字母/数字/`_`/`-`/`.`/`/`，且各段不得为空、不得为 `.` 或 `..`（`./`、`../`、`//`、首尾 `/` 均拒绝）；`as <文件别名>` 必写，作为文件内本地访问名；访问成员统一写 `文件别名.<pub声明>`（模块别名不直接访问成员，无 `别名.文件stem.声明` 形式）；文件别名不能重复、不能与同模块任一声明为 `pub` 的顶层声明（含 `pub extern fn`）同名、不能是关键字或 `self`、也不能是上下文关键字 `from`；跨模块解析位置为 `$KLANG_PATH/pkg/mod/<模块逻辑名>/<版本>/<文件路径>.klang`；缓存缺失触发 `klang get` 并校验 `klang.lock` 哈希；不同版本类型不互通（类型系统带版本身份），跨版本传递值必须显式转换或通过适配接口。
 - **动态语义**：无
 - **ABI/降级**：多文件模块内声明按文件身份改写内部名称（不同版本天然隔离），单文件编译保留原名；import 仅改写引用，不改变被导入文件的 `pub`/非 `pub` 可见性。
 - **诊断**：
   - `'import' declarations were replaced by 'from <module> import <file> as <alias>'`：旧 import 语法。
-  - `expected 'import' in from-import declaration` / `expected 'as <alias>' in from-import declaration`：缺少 `import`/`as`。
+  - `expected 'import' in from-import declaration` / `expected 'as <alias>' in from-import declaration`：缺少 `import`/`as`（也覆盖路径内出现空白或 `//` 被当作行注释的情形）。
   - `import file path must not include the '.klang' extension`：文件路径含扩展名。
-  - `import alias cannot be 'self'`：文件别名为 `self`。
+  - `invalid module path '<path>' in from-import declaration` / `invalid import file path '<path>'; use a clean relative path without '.', '..' or empty segments`：路径字符或路径段非法。
+  - `unexpected tokens after from-import declaration (one import per line)`：同一行 import 后有多余 token 或第二个 import。
+  - `import alias cannot be 'self'` / `import alias cannot be 'from'`：文件别名为保留/上下文关键字。
   - `unknown module '<m>'`：模块既非 `self`、非模块别名、也非已要求的完整逻辑名。
   - `module '<m>' has no default version; import it via its alias`：只有别名版本。
-  - `file '<file>.klang' not found in module '<module>'`：文件不存在。
+  - `file '<file>.klang' not found in module '<module>'`：文件不存在；旧 `src/` 布局缓存额外提示 `dependency cache uses the removed 'src/' layout, re-fetch it with 'klang get' or move files to the version root`。
+  - `module alias '<alias>' cannot access members directly; import a file with 'from <alias> import <file> as <alias>'`：用模块别名访问成员或类型。
   - `unknown declaration '<alias>.<name>'`：声明不存在。
   - `function '<name>' is private to its file` / `type '<name>' is private to its file`：导入文件私有声明。
 - **验收**：
-  - 正向：`e2e: import paths allow keyword and digit segments`、`e2e: multi-version imports isolate types at compile time`、`e2e: external dependency aliases multi-version and transitive`。
-  - 负向：`parse import paths with keyword and digit segments`、`e2e: build errors for subpackage import resolution`。
+  - 正向：`e2e: import paths allow keyword and digit segments`、`e2e: multi-version imports isolate types at compile time`、`e2e: external dependency aliases multi-version and transitive`、`e2e: from-import path and alias validation`、`e2e: dependency modules cannot see root module aliases`。
+  - 负向：`parse import paths with keyword and digit segments`、`e2e: build errors for subpackage import resolution`、`e2e: module alias cannot access members directly`、`e2e: fmt diagnoses malformed from-import lines`。
 - **实现**：`src/lexer.zig`、`src/parser.zig`、`src/packages.zig`、`src/driver.zig`
 - **状态**：冻结
 
@@ -1510,7 +1515,7 @@
 
 - **级别**：禁止
 - **语法**：无
-- **静态语义**：同模块内文件通过 `from self import ...` 显式依赖，文件级依赖图不得出现直接或间接环，否则报 `circular import dependency` 并给出 `a.klang -> b.klang -> a.klang` 路径；跨模块依赖图（A 依赖 B）不得出现直接或间接环，否则报 `circular module dependency` 并给出 `A -> B -> A` 路径；检测在编译期进行，不等到运行时。
+- **静态语义**：同模块内文件通过 `from self import ...` 显式依赖，文件级依赖图不得出现直接或间接环，否则报 `circular import dependency` 并给出 `a.klang -> b.klang -> a.klang` 路径；跨模块依赖图（A 依赖 B）不得出现直接或间接环，否则报 `circular module dependency` 并给出 `A -> B -> A` 路径；当同一模块逻辑名在依赖图中加载了多个版本时，循环路径标签带 `@<version>`（如 `A@v1.0.0 -> B -> A@v1.0.0`），唯一版本时保持 `A -> B -> A`；检测在编译期进行，不等到运行时。
 - **动态语义**：无
 - **ABI/降级**：无
 - **诊断**：
@@ -1518,7 +1523,7 @@
   - `circular module dependency: <module> -> <module> -> <module>`：跨模块循环。
 - **验收**：
   - 正向：`e2e: build errors for subpackage import resolution`（同模块文件循环断言）。
-  - 负向：`e2e: cross-module circular dependency diagnostic`。
+  - 负向：`e2e: cross-module circular dependency diagnostic`、`e2e: versioned module cycle diagnostic`（多版本 `@version` 标签）。
 - **实现**：`src/packages.zig`
 - **状态**：冻结
 
@@ -1580,17 +1585,19 @@
   cli = "klang" ( "build" | "run" | "test" | "fmt" | "vet" | "get" | "mod"
                 | "doc" | "version" | "list" ) { arg } ;
   ```
-- **静态语义**：`klang build` 构建当前项目并输出 `.klang/out/` 产物；`klang run` 构建并运行可执行文件；`klang test` 发现并运行全部 `test` 块，支持 `--filter <text>`（名称包含子串）、`--run <name>`（精确名称）、`--list`（仅列出不编译运行）、`--verbose`（每个测试前打印开始行）与构建参数 `-Doptimize`/`-Dtarget`/`--release`；`klang fmt` 格式化，`-d` 显示差异、`-w` 写回；`klang vet` 对当前项目（含依赖）执行解析与语义检查但不写产物；`klang get` 无参数校验本地缓存并重写锁文件，`klang get <module>@<version> [as <alias>]` 拉取/校验指定版本并更新 `klang.mod` 与 `klang.lock`；`klang mod tidy` 清理未使用 `require`/`alias`，补齐缺失依赖并规范化重写 `klang.mod` 与 `klang.lock`；`klang mod download` 预下载 `klang.mod`/`klang.lock` 中全部依赖到缓存（配置 `KLANG_REGISTRY` 时可联网，未配置时仅校验本地缓存并报缺失）；`klang doc [pkg]` 输出当前项目、子包或依赖包声明签名；`klang version` 输出版本信息；`klang list` 列出依赖树与别名映射；未知命令报 `unknown command '<cmd>'`；`klang.mod` 缺失报 `error: klang.mod not found in current directory`；CLI 错误输出到 stderr 并以非零退出。
-- **动态语义**：命令按上述行为执行并以退出码 0 表示成功、非零表示失败；`klang vet` 不修改磁盘；`klang fmt` 无 `-w` 时不修改文件，`-d` 输出 unified diff 风格差异，`-w` 原子写回；`klang get <module>@<version>` 在本地缓存基本命中时不联网，缺失时按 R-PKG-003 拉取；`klang doc` 输出声明签名（函数、结构体、接口、错误集、常量）。
+- **静态语义**：`klang build` 构建当前项目并输出 `.klang/out/` 产物；`klang run` 构建并运行可执行文件；`klang test` 发现并运行全部 `test` 块，支持 `--filter <text>`（名称包含子串）、`--run <name>`（精确名称）、`--list`（仅列出不编译运行）、`--verbose`（每个测试前打印开始行）与构建参数 `-Doptimize`/`-Dtarget`/`--release`；`klang fmt` 格式化，`-d` 显示差异、`-w` 写回；`klang vet` 对当前项目（含依赖）执行解析与语义检查但不写产物；`klang get` 无参数校验本地缓存并重写锁文件，`klang get <module>@<version> [as <alias>]` 拉取/校验指定版本并更新 `klang.mod` 与 `klang.lock`（新模块首次 require 不得直接写 `as`，报错附带先默认版本再 `as <alias>` 的帮助提示）；`klang mod tidy` 清理未使用 `require`，规范化重写 `klang.mod`，解析版本范围并刷新现有依赖缓存与 `klang.lock`，不自动添加源码中缺失的 `require`（缺失依赖由 `klang get` 添加）；`klang mod download` 预下载 `klang.mod`/`klang.lock` 中全部依赖到缓存（配置 `KLANG_REGISTRY` 时可联网，未配置时仅校验本地缓存并报缺失）；`klang doc [pkg]` 无参数时按 `file <相对路径>` 分组输出当前项目全部文件的声明签名；带参数时依赖包只接受根 `klang.mod` 的完整模块逻辑名或 `require ... as` 模块别名（不再接受逻辑名最后一段简写），同模块按文件路径（相对模块根、不含 `.klang`，如 `net/tcp`）输出该文件声明，输出按文件分组；`klang version` 输出版本信息；`klang list` 输出模块版本与递归依赖树，逐层缩进并保留 `require ... as` 别名映射，已展开的 `module@version` 与循环依赖只打印不重复展开，缓存缺少依赖 `klang.mod` 时停止该分支展开；未知命令报 `unknown command '<cmd>'`；`klang.mod` 缺失报 `error: klang.mod not found in current directory`；CLI 错误输出到 stderr 并以非零退出。
+- **动态语义**：命令按上述行为执行并以退出码 0 表示成功、非零表示失败；`klang vet` 不修改磁盘；`klang fmt` 无 `-w` 时不修改文件，`-d` 输出 unified diff 风格差异，`-w` 原子写回；`klang get <module>@<version>` 在本地缓存基本命中时不联网，缺失时按 R-PKG-003 拉取；`klang doc` 输出声明签名（函数、结构体、接口、错误集、常量）；`klang list` 递归读取 `$KLANG_PATH/pkg/mod/<module>/<version>/klang.mod` 展开依赖树。
 - **ABI/降级**：无
 - **诊断**：
   - `unknown command '<cmd>'`：未知子命令。
   - `klang.mod not found in current directory`：缺少清单。
+  - `first require for module '<module>' must not use 'as alias'; add the first version without 'as', then add additional versions with 'as <alias>'`：`klang get ... as` 首次引入模块时给出帮助提示。
+  - `package or file '<name>' not found`：`klang doc` 未匹配依赖完整逻辑名/别名或同模块文件路径（逻辑名最后一段简写不再匹配）。
   - `unknown test flag '<arg>'` / `--filter requires a value` / `--run requires a value` / `duplicate flag '--filter'` / `duplicate flag '--run'` / `--filter and --run cannot be used together`：`klang test` 参数错误（退出码 2）。
   - `test '<name>' not found`：`--run` 未匹配任何测试（退出码 1）。
   - `duplicate test name '<name>'`：跨项目重复测试名（附文件、行、列）。
 - **验收**：
-  - 正向：`e2e: vet doc list and version commands`（待新增）。
+  - 正向：`e2e: vet doc list and version commands`、`e2e: doc command prints declarations`、`e2e: doc lists files and resolves dependencies only by full name or alias`、`e2e: list expands dependency tree with aliases and deduplicates cycles`、`e2e: get first require alias hint`、`e2e: mod tidy removes unused dependencies`。
   - 负向：`e2e: unknown command exits nonzero`（既有断言 `error: unknown command 'nope'`）。
 - **实现**：`src/main.zig`、`src/driver.zig`（`klang mod download` 联网预下载行为待补齐）
 - **状态**：实现中
@@ -1604,9 +1611,10 @@
 - **ABI/降级**：无
 - **诊断**：
   - `format diff requires canonical form`：内部格式化失败。
+  - `invalid from-import declaration; expected 'from <module> import <file> as <alias>'`：看似 from-import 但不完整/非法的行（缺 `as`/别名、路径内空白、非法路径段、文件别名 `self`/`from` 等）返回格式化诊断，不再按普通 token 排版。
 - **验收**：
-  - 正向：`format from-import lines idempotent`（既有单元测试）、`e2e: fmt subpackage imports idempotent and runnable`。
-  - 负向：`e2e: fmt -d reports diff for unformatted file`（既有断言）。
+  - 正向：`format from-import lines idempotent`（既有单元测试，含 `as`/`import`/数字开头路径段）、`e2e: fmt subpackage imports idempotent and runnable`。
+  - 负向：`e2e: fmt -d reports diff for unformatted file`（既有断言）、`e2e: fmt diagnoses malformed from-import lines`。
 - **实现**：`src/fmt.zig`（100 列折行待实现）
 - **状态**：实现中
 
@@ -1682,7 +1690,7 @@
   ```
 - **静态语义**：`extern fn name(params) Ret` 声明外部 C ABI 函数（无隐藏 env 参数，LLVM `declare` 外部符号，支持 `pub`、基础类型、指针、命名结构体、末尾 `...` 可变参数按 C 默认提升）；`extern fn name(params) Ret { ... }` 导出 C ABI 函数（无隐藏 env，符号为原名，供跨模块/外部调用）；`extern fn` 不可为 comptime/泛型，可作函数值（经内部 `internal` 包装 `@klang.extern_wrap.<symbol>(ptr %env, ...)` 适配隐藏 env）与接收者方法 `extern fn (self: T) name(...)`；`extern klang fn name(params) Ret` 声明内部 klang ABI 库函数（隐藏首参 `ptr %env`、不可变参、不可带函数体，直接调用传 `ptr null`，可作函数值）；内部非 `main` klang 函数带隐藏首参 `ptr %env`；`link-lib <path>` 静态库由 `build.klang` 或链接步骤消费。
 - **动态语义**：`extern fn` 调用按目标平台 C ABI 传递参数与返回值；内部 klang 函数调用按隐藏 env + 普通参数；跨模块库/消费项目通过上述符号互操作。
-- **ABI/降级**：C ABI 遵循目标平台调用约定；`extern fn` 出口无 env 参数；内部 klang ABI 符号为函数名，隐藏首参 `ptr %env`；可变参数按 C 默认提升（整数/浮点/指针）；结构体参数/返回按 R-ABI-002 的 C 兼容布局传递。
+- **ABI/降级**：C ABI 遵循目标平台调用约定；`extern fn` 出口无 env 参数且保持原名导出；内部 klang ABI 符号为函数名，隐藏首参 `ptr %env`，多文件模块内部符号按 R-MOD-002 改写为 `__f<file_id>$<name>`（`main` 保留原名，单文件模块保留原名），因此外部通过 `extern klang fn` 链接多文件模块 `pub fn` 时不能假设原符号名，稳定导出使用 `pub extern fn` 或单文件模块；可变参数按 C 默认提升（整数/浮点/指针）；结构体参数/返回按 R-ABI-002 的 C 兼容布局传递。
 - **诊断**：
   - `extern function cannot be comptime or generic`：限制被违反。
   - `extern variable arguments require at least one named parameter`：非法可变参数声明。

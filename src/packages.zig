@@ -100,6 +100,7 @@ fn resolveImport(
     module_infos: []const ModuleInfo,
     module_lookup: *const std.StringHashMapUnmanaged(u32),
     file_lookup: *const std.StringHashMapUnmanaged(u32),
+    file_infos: []const FileInfo,
     from_info: FileInfo,
     imp: ast.ImportDecl,
 ) !ImportLookup {
@@ -129,7 +130,16 @@ fn resolveImport(
     }
     const key = try fileKey(arena, target_mod_id, imp.file);
     const target_file_id = file_lookup.get(key) orelse {
-        return .{ .err = try std.fmt.allocPrint(arena, "file '{s}.klang' not found in module '{s}'", .{ imp.file, module_infos[target_mod_id].spec.path }) };
+        const target_path = module_infos[target_mod_id].spec.path;
+        if (target_mod_id != from_info.module_id) {
+            const legacy_key = try std.fmt.allocPrint(arena, "src/{s}", .{imp.file});
+            for (file_infos) |fi| {
+                if (fi.module_id == target_mod_id and std.mem.eql(u8, fi.import_key, legacy_key)) {
+                    return .{ .err = try std.fmt.allocPrint(arena, "file '{s}.klang' not found in module '{s}'; dependency cache uses the removed 'src/' layout, re-fetch it with 'klang get' or move files to the version root", .{ imp.file, target_path }) };
+                }
+            }
+        }
+        return .{ .err = try std.fmt.allocPrint(arena, "file '{s}.klang' not found in module '{s}'", .{ imp.file, target_path }) };
     };
     if (target_file_id == from_info.file_id) {
         return .{ .err = try std.fmt.allocPrint(arena, "file '{s}' cannot import itself", .{from_info.rel_path}) };
@@ -264,7 +274,16 @@ pub fn prepare(
         const funcs = @constCast(program.funcs);
         for (funcs) |*func| {
             if (func.static_owner != null) continue;
-            if (func.is_extern) continue;
+            if (func.is_extern) {
+                const extern_method_like = func.is_method or (func.params.len > 0 and std.mem.eql(u8, func.params[0].name, "self"));
+                if (func.is_pub and !extern_method_like) {
+                    const mod_info = &module_infos[file_infos[fid].module_id];
+                    if (!mod_info.pub_decls.contains(func.name)) {
+                        try mod_info.pub_decls.put(arena, func.name, .{ .file_rel = file_infos[fid].rel_path });
+                    }
+                }
+                continue;
+            }
             const method_like = func.is_method or (func.params.len > 0 and std.mem.eql(u8, func.params[0].name, "self"));
             if (method_like) continue;
             const orig = func.name;
@@ -289,7 +308,7 @@ pub fn prepare(
                 try printDiag(stderr, files, @intCast(i), imp.loc, msg);
                 return null;
             }
-            const lookup = try resolveImport(arena, module_infos, &module_lookup, &file_lookup, fi, imp);
+            const lookup = try resolveImport(arena, module_infos, &module_lookup, &file_lookup, file_infos, fi, imp);
             const res = switch (lookup) {
                 .ok => |r| r,
                 .err => |msg| {
@@ -342,6 +361,7 @@ pub fn prepare(
             .file_infos = file_infos,
             .file_decls = file_decls,
             .file_imports = file_imports,
+            .module_aliases = &module_infos[file_infos[i].module_id].alias_map,
             .file_idx = i,
         };
         rw.rewriteProgram(program) catch |err| switch (err) {
@@ -421,6 +441,18 @@ fn checkFileCycle(
     return true;
 }
 
+fn moduleCycleLabel(arena: std.mem.Allocator, module_infos: []const ModuleInfo, module_id: u32) ![]const u8 {
+    const path = module_infos[module_id].spec.path;
+    var same_path: usize = 0;
+    for (module_infos) |mi| {
+        if (std.mem.eql(u8, mi.spec.path, path)) same_path += 1;
+    }
+    if (same_path > 1) {
+        return std.fmt.allocPrint(arena, "{s}@{s}", .{ path, module_infos[module_id].spec.version });
+    }
+    return path;
+}
+
 fn checkModuleCycle(
     arena: std.mem.Allocator,
     stderr: anytype,
@@ -448,10 +480,10 @@ fn checkModuleCycle(
             }
             for (path.items[start_idx..], 0..) |p, idx| {
                 if (idx > 0) try buf.appendSlice(arena, " -> ");
-                try buf.appendSlice(arena, module_infos[p].spec.path);
+                try buf.appendSlice(arena, try moduleCycleLabel(arena, module_infos, p));
             }
             try buf.appendSlice(arena, " -> ");
-            try buf.appendSlice(arena, module_infos[edge.to].spec.path);
+            try buf.appendSlice(arena, try moduleCycleLabel(arena, module_infos, edge.to));
             const msg = try std.fmt.allocPrint(arena, "circular module dependency: {s}", .{buf.items});
             try printDiag(stderr, files, edge.file_id, edge.loc, msg);
             return false;
@@ -497,6 +529,7 @@ const Rewriter = struct {
     file_infos: []const FileInfo,
     file_decls: []const std.StringHashMapUnmanaged(DeclInfo),
     file_imports: []const FileImports,
+    module_aliases: *const std.StringHashMapUnmanaged(AliasTarget),
     file_idx: usize,
     scopes: ScopeStack = .{ .allocator = undefined },
 
@@ -529,6 +562,10 @@ const Rewriter = struct {
         return self.file_decls[target_file_id].get(name);
     }
 
+    fn moduleAliasMemberError(self: *Rewriter, alias: []const u8, loc: ast.Loc) anyerror {
+        return self.fail(loc, "module alias '{s}' cannot access members directly; import a file with 'from {s} import <file> as <alias>'", .{ alias, alias });
+    }
+
     fn resolveTypeNameString(self: *Rewriter, name: []const u8, loc: ast.Loc) anyerror![]const u8 {
         if (std.mem.indexOfScalar(u8, name, '.') == null) {
             if (self.ownDecl(name)) |d| return d.mangled;
@@ -536,7 +573,12 @@ const Rewriter = struct {
         }
         const segs = try self.splitDotted(name);
         if (segs.len == 0) return name;
-        if (!self.imports().aliases.contains(segs[0])) return name;
+        if (!self.imports().aliases.contains(segs[0])) {
+            if (self.ownDecl(segs[0]) == null and self.module_aliases.contains(segs[0])) {
+                return self.moduleAliasMemberError(segs[0], loc);
+            }
+            return name;
+        }
         if (segs.len != 2) return self.fail(loc, "unknown type '{s}'", .{name});
         const d = self.lookupImportDecl(segs[0], segs[1]) orelse return self.fail(loc, "unknown type '{s}'", .{name});
         try self.checkQualifiedVisible(d, loc, "type");
@@ -550,7 +592,12 @@ const Rewriter = struct {
         }
         const segs = try self.splitDotted(name);
         if (segs.len == 0) return name;
-        if (!self.imports().aliases.contains(segs[0])) return name;
+        if (!self.imports().aliases.contains(segs[0])) {
+            if (self.ownDecl(segs[0]) == null and self.module_aliases.contains(segs[0])) {
+                return self.moduleAliasMemberError(segs[0], loc);
+            }
+            return name;
+        }
         if (segs.len != 2) return self.fail(loc, "unknown interface '{s}' in where constraint", .{name});
         const d = self.lookupImportDecl(segs[0], segs[1]) orelse return self.fail(loc, "unknown interface '{s}' in where constraint", .{name});
         try self.checkQualifiedVisible(d, loc, "interface");
@@ -788,6 +835,8 @@ const Rewriter = struct {
                 if (!self.scopes.isLocal(id.*)) {
                     if (self.ownDecl(id.*)) |d| {
                         id.* = d.mangled;
+                    } else if (self.module_aliases.contains(id.*)) {
+                        return self.moduleAliasMemberError(id.*, expr.loc);
                     }
                 }
             },
@@ -816,9 +865,14 @@ const Rewriter = struct {
             .method_call => {
                 const mc = &expr.kind.method_call;
                 if (try self.pathSegments(mc.receiver)) |segs| {
-                    if (segs.len >= 1 and !self.scopes.isLocal(segs[0]) and self.imports().aliases.contains(segs[0])) {
-                        try self.rewriteQualifiedMethodCall(expr, segs, mc.name, mc.args);
-                        return;
+                    if (segs.len >= 1 and !self.scopes.isLocal(segs[0])) {
+                        if (self.imports().aliases.contains(segs[0])) {
+                            try self.rewriteQualifiedMethodCall(expr, segs, mc.name, mc.args);
+                            return;
+                        }
+                        if (self.ownDecl(segs[0]) == null and self.module_aliases.contains(segs[0])) {
+                            return self.moduleAliasMemberError(segs[0], expr.loc);
+                        }
                     }
                 }
                 try self.rewriteExpr(@constCast(mc.receiver));
@@ -827,6 +881,11 @@ const Rewriter = struct {
             .field => {
                 const f = &expr.kind.field;
                 if (try self.pathSegments(expr)) |segs| {
+                    if (segs.len >= 2 and !self.scopes.isLocal(segs[0]) and !self.imports().aliases.contains(segs[0])) {
+                        if (self.ownDecl(segs[0]) == null and self.module_aliases.contains(segs[0])) {
+                            return self.moduleAliasMemberError(segs[0], expr.loc);
+                        }
+                    }
                     if (segs.len >= 2 and !self.scopes.isLocal(segs[0]) and self.imports().aliases.contains(segs[0])) {
                         const target_file_id = self.imports().aliases.get(segs[0]).?;
                         if (segs.len == 2) {

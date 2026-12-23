@@ -2176,11 +2176,13 @@ from http2 import client as client2
 ```
 
 - `<模块>` 三选一：`self`（当前模块）、模块别名（`klang.mod` 的 `require ... as` 定义）、完整模块逻辑名（取 `require` 默认版本）。
-- `<文件>` 是相对模块根（跨模块时为缓存版本目录根）的路径，可含 `/` 子目录，不含 `.klang` 扩展名。
+- `<文件>` 是相对模块根（跨模块时为缓存版本目录根）的路径，可含 `/` 子目录，不含 `.klang` 扩展名；支持关键字段段（含独立 `as`/`import` 段）和数字开头段（如 `from self import as as as_mod`、`from self import import as imp_mod`）。
+- 模块/文件路径内不能有空格（`github . com`、`net /http` 报错），各路径段不能为空或 `.`/`..`（`./`、`../`、`//`、首尾 `/` 均拒绝）。
 - `<文件别名>` 必写，是本地访问名；成员访问写 `文件别名.<pub声明>`，例如 `util.helper(21)`、`client1.Client.init()`。
-- 模块别名只用于 import 的 `from`，不能直接访问成员。
-- 文件别名不能重复、不能与同模块任一 `pub` 声明同名、不能是关键字或 `self`。
-- 重复导入、旧 `import "path"` 与 `import (...)` 语法都会报错。
+- 模块别名只用于 import 的 `from`，不能直接访问成员（如 `http2.twice(1)` 报 `module alias 'http2' cannot access members directly; import a file with 'from http2 import <file> as <alias>'`）。
+- 文件别名不能重复、不能与同模块任一 `pub` 声明（含 `pub extern fn`）同名、不能是关键字、`self` 或上下文关键字 `from`。
+- 每个文件可声明同名 `pub` 声明，通过不同文件别名访问；同一文件内重名报错。
+- 重复导入、旧 `import "path"` 与 `import (...)` 语法都会报错；看似 import 但不完整/非法的行在 `klang fmt` 中报 `invalid from-import declaration; expected 'from <module> import <file> as <alias>'`。
 
 `util.klang`：
 
@@ -2205,8 +2207,10 @@ fn main() Result(struct {}, ProcessError) {
 ### 循环引用与多版本
 
 - 同模块文件循环 import 报 `circular import dependency: a.klang -> b.klang -> a.klang`。
-- 跨模块循环依赖报 `circular module dependency: A -> B -> A`。
+- 跨模块循环依赖报 `circular module dependency: A -> B -> A`；同一模块逻辑名加载了多个版本时路径标签带 `@<version>`，例如 `circular module dependency: github.com/user1/a@v1.0.0 -> github.com/user1/b -> github.com/user1/a@v1.0.0`。
+- 模块别名只对定义它的项目生效，依赖方源码看不到根项目的 `require ... as` 别名（按未知模块报错）。
 - 不同版本的类型不互通，如 `client1.Client` 与 `client2.Client` 是不同类型；跨版本传递需显式转换/适配。
+- 多文件模块的顶层声明内部按文件改写为 `__f<file_id>$<name>`（`main` 保留原名）；单文件模块与 `extern` 符号保持原名。因此跨文件调用应写 import 由编译器改写，库对外稳定 C ABI 导出请用 `pub extern fn` 或单文件模块，不要依赖多文件模块中 `pub fn` 的未改写符号名。
 
 ### klang.mod
 
@@ -2221,11 +2225,11 @@ require (
 ```
 
 - 只有 `module`、`version`、`require` 三种指令，没有 `alias` 块。
-- 同一模块第一次出现是默认版本，不写 `as`；第二次及以后必须写 `as <模块别名>`。
-- 模块别名只在 `require ... as` 定义：项目内唯一、不得与模块逻辑名最后一段冲突、非关键字、非 `self`、只对当前项目有效。
+- 同一模块第一次出现是默认版本，不写 `as`；第二次及以后必须写 `as <模块别名>`。`klang get <module>@<version> as <alias>` 若首次引入模块会报错并提示先无 `as` 添加默认版本，再为额外版本加 `as`。
+- 模块别名只在 `require ... as` 定义：项目内唯一、不得与模块逻辑名最后一段冲突、非关键字（含上下文关键字 `from` 与词法关键字 `test`）、非 `self`、只对当前项目有效；校验错误使用对应 `require` 行号。
 - `require` 支持精确版本与版本范围（`^1.2.3`、`~1.2.3`、`>=1.0.0`、`1.x`、`*` 等），也支持 Git 源 `git <url> [ref <ref>]`。
-- `klang.lock` 记录模块逻辑名、版本与 `h1:` 哈希，不记录模块别名；缓存被改过会报 `lock hash mismatch`。
-- 依赖缓存布局为 `$KLANG_PATH/pkg/mod/<module>/<version>/<文件路径>.klang`（默认 `KLANG_PATH=~/.klang`）。
+- `klang.lock` 记录模块逻辑名、版本与 `h1:` 哈希，不记录模块别名；缓存被改过或锁哈希失配会提示运行 `klang get` 刷新锁文件与缓存（旧 `src/` 布局需重新获取）。旧缓存若只有 `src/` 目录布局，import 对应文件会报文件不存在并提示 `dependency cache uses the removed 'src/' layout, re-fetch it with 'klang get' or move files to the version root`。
+- 依赖缓存布局为 `$KLANG_PATH/pkg/mod/<module>/<version>/<文件路径>.klang`（默认 `KLANG_PATH=~/.klang`），文件位于版本目录根，不再有 `src/` 优先。
 - 需要拉远程依赖时设置 `KLANG_REGISTRY` 与 `KLANG_REGISTRY_PUBKEY`（Ed25519 公钥校验签名）。
 
 ---
@@ -2263,12 +2267,12 @@ klang build -Dlto                           # 启用 LTO
 | `klang fmt` / `klang fmt -d` / `klang fmt -w` | 格式化 / 显示差异 / 写回 |
 | `klang vet` | 只做解析和语义检查，不写产物 |
 | `klang get` | 校验本地缓存并重写锁文件 |
-| `klang get <module>@<version> [as <alias>]` | 拉取/校验指定版本并更新清单与锁文件 |
-| `klang mod tidy` | 清理未使用依赖、补齐缺失依赖、规范化清单 |
+| `klang get <module>@<version> [as <alias>]` | 拉取/校验指定版本并更新清单与锁文件；新模块首次不能直接带 `as`（报错并给出提示） |
+| `klang mod tidy` | 清理未使用 `require`、规范化清单、解析版本范围并刷新现有依赖缓存与锁文件；不会自动补齐源码中缺失的 `require`（用 `klang get` 添加） |
 | `klang mod download` | 预下载全部依赖（实现中：当前离线校验缓存） |
-| `klang doc [pkg]` | 输出声明签名 |
+| `klang doc [pkg]` | 无参数按 `file <相对路径>` 分组输出当前项目声明；带参数时匹配依赖完整逻辑名/模块别名（不接受最后一段简写）或同模块文件路径（如 `net/tcp`） |
 | `klang version` | 输出版本信息 |
-| `klang list` | 列出依赖树与别名映射 |
+| `klang list` | 递归展开依赖树与 `as` 别名映射（逐层缩进；已展开 `module@version` 与循环去重，缓存缺失清单停止展开） |
 
 ### 编译错误怎么看
 

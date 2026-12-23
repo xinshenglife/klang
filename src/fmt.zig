@@ -43,6 +43,41 @@ fn appendIndent(allocator: std.mem.Allocator, buf: *std.ArrayList(u8), depth: us
     }
 }
 
+fn validImportPathChars(text: []const u8) bool {
+    if (text.len == 0) return false;
+    for (text) |c| {
+        if (c >= 'a' and c <= 'z') continue;
+        if (c >= 'A' and c <= 'Z') continue;
+        if (c >= '0' and c <= '9') continue;
+        if (c == '_' or c == '-' or c == '.' or c == '/') continue;
+        return false;
+    }
+    return true;
+}
+
+fn validImportPathSegments(text: []const u8) bool {
+    if (text.len == 0) return false;
+    var it = std.mem.splitScalar(u8, text, '/');
+    while (it.next()) |seg| {
+        if (seg.len == 0) return false;
+        if (std.mem.eql(u8, seg, ".") or std.mem.eql(u8, seg, "..")) return false;
+    }
+    return true;
+}
+
+fn tokensAdjacent(a: lexer.Token, b: lexer.Token) bool {
+    return a.line == b.line and b.col == a.col + @as(u32, @intCast(a.lexeme.len));
+}
+
+fn validImportTokenRun(tokens: []const lexer.Token, start: usize, end: usize) bool {
+    if (start >= end) return false;
+    var j = start + 1;
+    while (j < end) : (j += 1) {
+        if (!tokensAdjacent(tokens[j - 1], tokens[j])) return false;
+    }
+    return true;
+}
+
 pub fn format(allocator: std.mem.Allocator, source: []const u8) error{OutOfMemory}!FormatResult {
     var tokens: std.ArrayList(lexer.Token) = .empty;
     defer tokens.deinit(allocator);
@@ -74,32 +109,73 @@ pub fn format(allocator: std.mem.Allocator, source: []const u8) error{OutOfMemor
     while (i < tokens.items.len) : (i += 1) {
         const tok = tokens.items[i];
         if (tok.kind == .identifier and std.mem.eql(u8, tok.lexeme, "from") and (at_line_start or tok.line > prev_line)) {
-            var import_idx: ?usize = null;
-            var as_idx: ?usize = null;
-            var end_idx: usize = i;
+            var code_end: usize = i;
+            var has_import = false;
+            var has_as = false;
             var j = i + 1;
             while (j < tokens.items.len and tokens.items[j].line == tok.line) : (j += 1) {
                 const inner = tokens.items[j];
                 if (inner.kind == .line_comment) break;
-                if (inner.kind == .keyword_import and import_idx == null) import_idx = j;
-                if (inner.kind == .keyword_as and import_idx != null and as_idx == null) as_idx = j;
-                end_idx = j;
+                if (inner.kind == .keyword_import) has_import = true;
+                if (inner.kind == .keyword_as) has_as = true;
+                code_end = j;
             }
-            if (import_idx != null and as_idx != null and as_idx.? + 1 <= end_idx and tokens.items[as_idx.? + 1].kind == .identifier) {
+            if (has_import or has_as) {
+                var valid = i + 1 <= code_end;
+                var mod_end: usize = i + 1;
+                if (valid) {
+                    mod_end = i + 2;
+                    while (mod_end <= code_end and tokensAdjacent(tokens.items[mod_end - 1], tokens.items[mod_end])) : (mod_end += 1) {}
+                }
+                const mi = mod_end;
+                valid = valid and mi <= code_end and tokens.items[mi].kind == .keyword_import;
+                var file_start: usize = 0;
+                var ai: usize = 0;
+                if (valid) {
+                    file_start = mi + 1;
+                    valid = file_start <= code_end;
+                }
+                if (valid) {
+                    ai = file_start + 1;
+                    while (ai <= code_end and tokensAdjacent(tokens.items[ai - 1], tokens.items[ai])) : (ai += 1) {}
+                    valid = ai <= code_end and tokens.items[ai].kind == .keyword_as and ai + 1 == code_end;
+                }
+                if (valid) {
+                    const alias_tok = tokens.items[ai + 1];
+                    valid = alias_tok.kind == .identifier and
+                        !std.mem.eql(u8, alias_tok.lexeme, "self") and
+                        !std.mem.eql(u8, alias_tok.lexeme, "from");
+                }
+                if (valid) {
+                    var module_buf: std.ArrayList(u8) = .empty;
+                    var file_buf: std.ArrayList(u8) = .empty;
+                    for (tokens.items[i + 1 .. mi]) |t| try module_buf.appendSlice(allocator, t.lexeme);
+                    for (tokens.items[file_start..ai]) |t| try file_buf.appendSlice(allocator, t.lexeme);
+                    valid = validImportPathChars(module_buf.items) and validImportPathSegments(module_buf.items) and
+                        validImportPathChars(file_buf.items) and validImportPathSegments(file_buf.items) and
+                        !std.mem.endsWith(u8, file_buf.items, ".klang");
+                }
+                if (!valid) {
+                    return .{ .diagnostic = .{
+                        .line = tok.line,
+                        .col = tok.col,
+                        .message = "invalid from-import declaration; expected 'from <module> import <file> as <alias>'",
+                    } };
+                }
                 if (!at_line_start) try buf.append(allocator, '\n');
                 if (prev_line != 0 and tok.line > prev_line + 1) try buf.append(allocator, '\n');
                 try appendIndent(allocator, &buf, depth);
                 try buf.appendSlice(allocator, "from ");
-                for (tokens.items[i + 1 .. import_idx.?]) |mt| try buf.appendSlice(allocator, mt.lexeme);
+                for (tokens.items[i + 1 .. mi]) |mt| try buf.appendSlice(allocator, mt.lexeme);
                 try buf.appendSlice(allocator, " import ");
-                for (tokens.items[import_idx.? + 1 .. as_idx.?]) |ft| try buf.appendSlice(allocator, ft.lexeme);
+                for (tokens.items[file_start..ai]) |ft| try buf.appendSlice(allocator, ft.lexeme);
                 try buf.appendSlice(allocator, " as ");
-                for (tokens.items[as_idx.? + 1 .. end_idx + 1]) |at| try buf.appendSlice(allocator, at.lexeme);
+                try buf.appendSlice(allocator, tokens.items[ai + 1].lexeme);
                 prev = .identifier;
                 prev_unary = false;
                 prev_line = tok.line;
                 at_line_start = false;
-                i = end_idx;
+                i = code_end;
                 continue;
             }
         }
@@ -416,6 +492,52 @@ test "format from-import lines idempotent" {
     const second = try format(a, text);
     switch (second) {
         .formatted => |out| try std.testing.expectEqualStrings(text, out),
+        .diagnostic => return error.TestUnexpectedResult,
+    }
+
+    const keyword_paths =
+        \\from   self   import   as   as   as_mod
+        \\from self import import as imp_mod
+        \\from self import for/1net as f
+        \\from github.com/user1/as/import import as as as_mod
+        \\
+    ;
+    const keyword_first = try format(a, keyword_paths);
+    const keyword_text = switch (keyword_first) {
+        .formatted => |out| out,
+        .diagnostic => return error.TestUnexpectedResult,
+    };
+    try std.testing.expectEqualStrings(
+        \\from self import as as as_mod
+        \\from self import import as imp_mod
+        \\from self import for/1net as f
+        \\from github.com/user1/as/import import as as as_mod
+        \\
+    , keyword_text);
+    const keyword_second = try format(a, keyword_text);
+    switch (keyword_second) {
+        .formatted => |out| try std.testing.expectEqualStrings(keyword_text, out),
+        .diagnostic => return error.TestUnexpectedResult,
+    }
+
+    const malformed = try format(a, "from self import util\n");
+    switch (malformed) {
+        .formatted => return error.TestUnexpectedResult,
+        .diagnostic => |d| try std.testing.expectEqualStrings("invalid from-import declaration; expected 'from <module> import <file> as <alias>'", d.message),
+    }
+    const malformed_as = try format(a, "from self import util as\n");
+    switch (malformed_as) {
+        .formatted => return error.TestUnexpectedResult,
+        .diagnostic => |d| try std.testing.expectEqualStrings("invalid from-import declaration; expected 'from <module> import <file> as <alias>'", d.message),
+    }
+    const spaced_path = try format(a, "from self import net /http as http\n");
+    switch (spaced_path) {
+        .formatted => return error.TestUnexpectedResult,
+        .diagnostic => |d| try std.testing.expectEqualStrings("invalid from-import declaration; expected 'from <module> import <file> as <alias>'", d.message),
+    }
+    const normal_from_ident = try format(a, "fn main() void {\n    from = 1\n}\n");
+    switch (normal_from_ident) {
+        .formatted => |out| try std.testing.expectEqualStrings("fn main() void {\n    from = 1\n}\n", out),
         .diagnostic => return error.TestUnexpectedResult,
     }
 }

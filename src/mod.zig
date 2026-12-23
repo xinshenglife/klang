@@ -12,6 +12,7 @@ pub const Require = struct {
     alias: ?[]const u8 = null,
     git_url: ?[]const u8 = null,
     git_ref: ?[]const u8 = null,
+    line: u32 = 0,
 };
 
 pub const Manifest = struct {
@@ -34,6 +35,10 @@ fn validModulePath(value: []const u8) bool {
     if (value.len == 0) return false;
     if (value[0] == '/' or value[value.len - 1] == '/') return false;
     if (std.mem.indexOf(u8, value, "//") != null) return false;
+    var it = std.mem.splitScalar(u8, value, '/');
+    while (it.next()) |seg| {
+        if (std.mem.eql(u8, seg, ".") or std.mem.eql(u8, seg, "..")) return false;
+    }
     return true;
 }
 
@@ -52,7 +57,7 @@ pub fn isKlangKeyword(value: []const u8) bool {
         "while",    "defer",        "true",        "false",  "struct",   "error",
         "switch",   "for",          "as",          "break",  "continue", "interface",
         "comptime", "where",        "pub",         "extern", "import",   "enum",
-        "union",    "thread_local", "unreachable",
+        "union",    "thread_local", "unreachable", "test",   "from",
     };
     for (keywords) |kw| {
         if (std.mem.eql(u8, value, kw)) return true;
@@ -106,7 +111,7 @@ pub const Parser = struct {
                 return self.fail(line_no, 1, "unexpected tokens in require entry");
             }
         }
-        try requires.append(self.allocator, .{ .module = module, .version = version, .alias = alias, .git_url = git_url, .git_ref = git_ref });
+        try requires.append(self.allocator, .{ .module = module, .version = version, .alias = alias, .git_url = git_url, .git_ref = git_ref, .line = line_no });
     }
 
     pub fn parse(self: *Parser, source: []const u8) error{ Invalid, OutOfMemory }!Manifest {
@@ -173,24 +178,24 @@ pub const Parser = struct {
         for (requires.items, 0..) |req, ri| {
             const prev_count = module_counts.get(req.module) orelse 0;
             if (prev_count > 0 and req.alias == null) {
-                return self.fail(1, 1, "second require for a module must use 'as alias'");
+                return self.fail(req.line, 1, "second require for a module must use 'as alias'");
             }
             if (prev_count == 0 and req.alias != null) {
-                return self.fail(1, 1, "first require for a module must not use 'as alias'");
+                return self.fail(req.line, 1, "first require for a module must not use 'as alias'");
             }
             try module_counts.put(self.allocator, req.module, prev_count + 1);
             for (requires.items[0..ri]) |prev| {
                 if (std.mem.eql(u8, prev.module, req.module) and std.mem.eql(u8, prev.version, req.version)) {
-                    return self.fail(1, 1, "duplicate require entry for module and version");
+                    return self.fail(req.line, 1, "duplicate require entry for module and version");
                 }
             }
             if (req.alias) |a| {
                 if (std.mem.eql(u8, a, artifactName(req.module))) {
-                    return self.fail(1, 1, "alias must differ from module path last segment");
+                    return self.fail(req.line, 1, "alias must differ from module path last segment");
                 }
                 for (requires.items[0..ri]) |prev| {
                     if (prev.alias) |pa| {
-                        if (std.mem.eql(u8, pa, a)) return self.fail(1, 1, "duplicate alias name");
+                        if (std.mem.eql(u8, pa, a)) return self.fail(req.line, 1, "duplicate alias name");
                     }
                 }
             }
@@ -263,6 +268,8 @@ test "parse klang.mod require module aliases" {
     try std.testing.expectEqualStrings("github.com/user1/http", manifest.requires[0].module);
     try std.testing.expectEqualStrings("v1.2.3", manifest.requires[0].version);
     try std.testing.expect(manifest.requires[0].alias == null);
+    try std.testing.expectEqual(@as(u32, 4), manifest.requires[0].line);
+    try std.testing.expectEqual(@as(u32, 5), manifest.requires[1].line);
     try std.testing.expectEqualStrings("http2", manifest.requires[1].alias.?);
 }
 
@@ -278,6 +285,7 @@ test "reject invalid klang.mod dependency declarations" {
         \\
     ));
     try std.testing.expectEqualStrings("second require for a module must use 'as alias'", p.diagnostic.?.message);
+    try std.testing.expectEqual(@as(u32, 5), p.diagnostic.?.line);
 
     var p_first = Parser{};
     try std.testing.expectError(error.Invalid, p_first.parse(
@@ -289,6 +297,7 @@ test "reject invalid klang.mod dependency declarations" {
         \\
     ));
     try std.testing.expectEqualStrings("first require for a module must not use 'as alias'", p_first.diagnostic.?.message);
+    try std.testing.expectEqual(@as(u32, 4), p_first.diagnostic.?.line);
 
     var p2 = Parser{};
     try std.testing.expectError(error.Invalid, p2.parse(
@@ -301,6 +310,7 @@ test "reject invalid klang.mod dependency declarations" {
         \\
     ));
     try std.testing.expectEqualStrings("alias must differ from module path last segment", p2.diagnostic.?.message);
+    try std.testing.expectEqual(@as(u32, 5), p2.diagnostic.?.line);
 
     var p3 = Parser{};
     try std.testing.expectError(error.Invalid, p3.parse(
@@ -314,6 +324,7 @@ test "reject invalid klang.mod dependency declarations" {
         \\
     ));
     try std.testing.expectEqualStrings("duplicate alias name", p3.diagnostic.?.message);
+    try std.testing.expectEqual(@as(u32, 6), p3.diagnostic.?.line);
 
     var p4 = Parser{};
     try std.testing.expectError(error.Invalid, p4.parse(
@@ -340,6 +351,20 @@ test "reject invalid klang.mod dependency declarations" {
         \\
     ));
     try std.testing.expectEqualStrings("module alias cannot be 'self'", p5.diagnostic.?.message);
+    try std.testing.expectEqual(@as(u32, 5), p5.diagnostic.?.line);
+
+    var p_from_alias = Parser{};
+    try std.testing.expectError(error.Invalid, p_from_alias.parse(
+        \\module a/b
+        \\version v1.0.0
+        \\require (
+        \\    github.com/x/y v1.0.0
+        \\    github.com/x/y v2.0.0 as from
+        \\)
+        \\
+    ));
+    try std.testing.expectEqualStrings("module alias cannot be a keyword", p_from_alias.diagnostic.?.message);
+    try std.testing.expectEqual(@as(u32, 5), p_from_alias.diagnostic.?.line);
 
     var p6 = Parser{};
     try std.testing.expectError(error.Invalid, p6.parse(

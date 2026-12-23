@@ -2,3 +2,4 @@
 zig-out/
 .klang/
 dist/
+examples/*/klang.lock
