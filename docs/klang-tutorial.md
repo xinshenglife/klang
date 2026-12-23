@@ -160,7 +160,7 @@ const total2: i32 = (a
 
 保留字：
 
-`fn`、`const`、`var`、`return`、`if`、`else`、`while`、`defer`、`true`、`false`、`struct`、`error`、`switch`、`for`、`as`、`break`、`continue`、`interface`、`comptime`、`where`、`pub`、`import`、`extern`、`enum`、`union`，以及（实现中）`thread_local`。
+`fn`、`const`、`var`、`return`、`if`、`else`、`while`、`defer`、`true`、`false`、`struct`、`error`、`switch`、`for`、`as`、`break`、`continue`、`interface`、`comptime`、`where`、`pub`、`import`、`extern`、`enum`、`union`、`thread_local`。
 
 ### 字面量
 
@@ -1951,7 +1951,7 @@ true
 - `std.sync.Atomic(T)`：`load`、`store`、`fetchAdd`、`fetchSub`、`swap`、`fetchAnd`、`fetchOr`、`fetchXor`、`cmpxchg`，所有操作 `seq_cst`。
 - `std.sync.Channel(T)`：无界或带容量，`send`、`trySend`、`receive`、`tryReceive`、`close`、`len`、`isEmpty`、`isClosed`。
 - `std.async.Future(T)`：`start`、`map`、`andThen`、`join`、`race`、`run`。
-- `thread_local var name: T = init`：每个线程独立副本（实现中）。
+- `thread_local var name: T = init`：每个线程独立副本，首次访问时初始化。
 
 ---
 
@@ -2181,13 +2181,10 @@ klang fmt -d
 
 | 功能 | 当前状态 |
 |---|---|
-| 位运算与移位 `& \| ^ ~ << >>` 及复合赋值 | 规范已定义，编译器尚未实现 |
 | `std.iter.Iterator(T)` 新消费模型 | 规范已定义，当前编译器使用 `std.iter.iterator` |
-| `thread_local` | 规范已定义，编译器尚未实现 |
 | 统一调度器 `std.runtime` 与栈式 `std.task` | 规范已定义，当前仍是固定线程池/独立 OS 线程实现 |
 | `build.klang` 的 `std.Build` API | 规范已定义，当前仍是旧 stdout 指令协议 |
 | `klang mod download` 联网预下载 | 实现中，当前离线校验缓存 |
 | `klang fmt` 100 列折行 | 实现中 |
-| 错误标签哈希 ID（32 位 FNV-1a） | 实现中，当前按注册顺序编号 |
 
 > 本文与正式规范冲突时，以 [spec-v1.1.md](spec-v1.1.md) 为准。

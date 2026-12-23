@@ -125,6 +125,7 @@ pub const Parser = struct {
         var error_sets: std.ArrayList(ast.ErrorSetDecl) = .empty;
         var interfaces: std.ArrayList(ast.InterfaceDecl) = .empty;
         var funcs: std.ArrayList(ast.Func) = .empty;
+        var thread_locals: std.ArrayList(ast.ThreadLocalDecl) = .empty;
         var imports: std.ArrayList(ast.ImportDecl) = .empty;
         errdefer {
             structs.deinit(self.allocator);
@@ -133,6 +134,7 @@ pub const Parser = struct {
             error_sets.deinit(self.allocator);
             interfaces.deinit(self.allocator);
             funcs.deinit(self.allocator);
+            thread_locals.deinit(self.allocator);
             imports.deinit(self.allocator);
         }
         while (true) {
@@ -215,6 +217,10 @@ pub const Parser = struct {
                 try interfaces.append(self.allocator, try self.parseInterfaceDecl(is_pub));
                 continue;
             }
+            if (decl_tok.kind == .keyword_thread_local) {
+                try thread_locals.append(self.allocator, try self.parseThreadLocalDecl(is_pub));
+                continue;
+            }
             if (decl_tok.kind == .keyword_const) {
                 _ = self.nextToken();
                 const name_tok = try self.expect(.identifier, "expected type name");
@@ -243,7 +249,31 @@ pub const Parser = struct {
             .error_sets = try error_sets.toOwnedSlice(self.allocator),
             .interfaces = try interfaces.toOwnedSlice(self.allocator),
             .funcs = try funcs.toOwnedSlice(self.allocator),
+            .thread_locals = try thread_locals.toOwnedSlice(self.allocator),
             .imports = try imports.toOwnedSlice(self.allocator),
+        };
+    }
+
+    fn parseThreadLocalDecl(self: *Parser, is_pub: bool) error{ Syntax, OutOfMemory }!ast.ThreadLocalDecl {
+        const loc = locOf(try self.expect(.keyword_thread_local, "expected 'thread_local'"));
+        const next = self.peek();
+        if (next.kind != .keyword_var) {
+            return self.fail(locOf(next), "thread_local requires a var declaration");
+        }
+        _ = self.nextToken();
+        const name_tok = try self.expect(.identifier, "expected variable name");
+        _ = try self.expect(.colon, "expected ':' after thread_local variable name");
+        const ty = try self.parseType();
+        _ = try self.expect(.eq, "expected '=' in thread_local declaration");
+        const init_expr = try self.parseExpr();
+        try self.checkNoSemicolon();
+        return .{
+            .name = name_tok.lexeme,
+            .ty = ty,
+            .init = init_expr,
+            .loc = loc,
+            .is_pub = is_pub,
+            .file_id = self.file_id,
         };
     }
 
@@ -1171,6 +1201,7 @@ pub const Parser = struct {
         const loc = locOf(tok);
         switch (tok.kind) {
             .semicolon => return self.fail(loc, "semicolons are not allowed in klang"),
+            .keyword_thread_local => return self.fail(loc, "thread_local is only allowed at top level"),
             .keyword_var, .keyword_const => {
                 const is_const = tok.kind == .keyword_const;
                 _ = self.nextToken();

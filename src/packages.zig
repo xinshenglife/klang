@@ -16,7 +16,7 @@ pub const ModuleSpec = struct {
     aliases: []const mod.Alias = &.{},
 };
 
-const DeclKind = enum { struct_decl, enum_decl, union_decl, error_set, interface, function };
+const DeclKind = enum { struct_decl, enum_decl, union_decl, error_set, interface, function, thread_local };
 
 const DeclInfo = struct {
     name: []const u8,
@@ -356,6 +356,21 @@ pub fn prepare(
             try pkg.decls.put(arena, orig, info);
             try pkg.file_decls.put(arena, try declKey(arena, stem, orig), info);
         }
+        const thread_locals = @constCast(program.thread_locals);
+        for (thread_locals) |*tl| {
+            const orig = tl.name;
+            const mangled = try mangledName(arena, pkg.id, orig);
+            tl.name = mangled;
+            const info: DeclInfo = .{
+                .name = orig,
+                .mangled = mangled,
+                .kind = .thread_local,
+                .file_id = @intCast(i),
+                .is_pub = tl.is_pub,
+            };
+            try pkg.decls.put(arena, orig, info);
+            try pkg.file_decls.put(arena, try declKey(arena, stem, orig), info);
+        }
         const funcs = @constCast(program.funcs);
         for (funcs) |*func| {
             if (func.static_owner != null) continue;
@@ -446,6 +461,7 @@ pub fn prepare(
     var error_sets: std.ArrayList(ast.ErrorSetDecl) = .empty;
     var interfaces: std.ArrayList(ast.InterfaceDecl) = .empty;
     var funcs: std.ArrayList(ast.Func) = .empty;
+    var thread_locals: std.ArrayList(ast.ThreadLocalDecl) = .empty;
     for (programs) |program| {
         try structs.appendSlice(arena, program.structs);
         try enums.appendSlice(arena, program.enums);
@@ -453,6 +469,7 @@ pub fn prepare(
         try error_sets.appendSlice(arena, program.error_sets);
         try interfaces.appendSlice(arena, program.interfaces);
         try funcs.appendSlice(arena, program.funcs);
+        try thread_locals.appendSlice(arena, program.thread_locals);
     }
     return .{
         .structs = try structs.toOwnedSlice(arena),
@@ -461,6 +478,7 @@ pub fn prepare(
         .error_sets = try error_sets.toOwnedSlice(arena),
         .interfaces = try interfaces.toOwnedSlice(arena),
         .funcs = try funcs.toOwnedSlice(arena),
+        .thread_locals = try thread_locals.toOwnedSlice(arena),
     };
 }
 
@@ -663,6 +681,12 @@ const Rewriter = struct {
                 try self.rewriteType(&m.return_type);
             }
         }
+        const thread_locals = @constCast(program.thread_locals);
+        for (thread_locals) |*tl| {
+            self.initScopes();
+            try self.rewriteType(&tl.ty);
+            try self.rewriteExpr(tl.init);
+        }
         const funcs = @constCast(program.funcs);
         for (funcs) |*func| {
             if (func.static_owner) |owner| {
@@ -858,7 +882,12 @@ const Rewriter = struct {
                 if (try self.pathSegments(expr)) |segs| {
                     if (segs.len >= 2 and !self.scopes.isLocal(segs[0]) and self.imports().aliases.contains(segs[0])) {
                         if (self.lookupQualified(segs)) |d| {
-                            try self.checkQualifiedVisible(d, expr.loc, if (d.kind == .function) "function" else "type");
+                            const kind_label: []const u8 = switch (d.kind) {
+                                .function => "function",
+                                .thread_local => "thread_local",
+                                else => "type",
+                            };
+                            try self.checkQualifiedVisible(d, expr.loc, kind_label);
                             expr.kind = .{ .ident = d.mangled };
                             return;
                         }

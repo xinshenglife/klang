@@ -254,6 +254,15 @@ pub const ImportDecl = struct {
     file_id: u32 = 0,
 };
 
+pub const ThreadLocalDecl = struct {
+    name: []const u8,
+    ty: TypeExpr,
+    init: *Expr,
+    loc: Loc,
+    is_pub: bool = false,
+    file_id: u32 = 0,
+};
+
 pub const Program = struct {
     structs: []const StructDecl = &.{},
     enums: []const EnumDecl = &.{},
@@ -261,6 +270,7 @@ pub const Program = struct {
     error_sets: []const ErrorSetDecl = &.{},
     interfaces: []const InterfaceDecl = &.{},
     funcs: []const Func = &.{},
+    thread_locals: []const ThreadLocalDecl = &.{},
     imports: []const ImportDecl = &.{},
 };
 

@@ -38,6 +38,7 @@ const LVal = struct {
 const VarSlot = struct {
     alloca: []const u8,
     ty: Type,
+    init_fn: ?[]const u8 = null,
 };
 
 const Scope = struct {
@@ -59,6 +60,7 @@ const Gen = struct {
     body: std.ArrayList(u8) = .empty,
     allocas: std.ArrayList(u8) = .empty,
     scopes: std.ArrayList(Scope) = .empty,
+    tls_slots: std.StringHashMapUnmanaged(VarSlot) = .empty,
     loops: std.ArrayList(LoopCtx) = .empty,
     val_counter: usize = 0,
     label_counter: usize = 0,
@@ -710,7 +712,65 @@ const Gen = struct {
             i -= 1;
             if (self.scopes.items[i].vars.get(name)) |slot| return slot;
         }
-        return null;
+        return self.tls_slots.get(name);
+    }
+
+    fn emitThreadLocals(self: *Gen) !void {
+        for (self.checked.thread_locals) |tl| {
+            const sym = try std.fmt.allocPrint(self.allocator, "__klang.tls.{s}", .{tl.name});
+            const data_ptr = try std.fmt.allocPrint(self.allocator, "@{s}", .{sym});
+            const ready_ptr = try std.fmt.allocPrint(self.allocator, "@{s}.ready", .{sym});
+            const init_fn = try std.fmt.allocPrint(self.allocator, "@{s}.init", .{sym});
+            const lt = try self.llvmTypeAlloc(tl.ty);
+            try self.emitGlobal("{s} = thread_local global {s} zeroinitializer\n", .{ data_ptr, lt });
+            try self.emitGlobal("{s} = thread_local global i8 0\n", .{ready_ptr});
+            try self.tls_slots.put(self.allocator, tl.name, .{ .alloca = data_ptr, .ty = tl.ty, .init_fn = init_fn });
+        }
+    }
+
+    fn genThreadLocalInits(self: *Gen) !void {
+        for (self.checked.thread_locals) |tl| {
+            const sym = try std.fmt.allocPrint(self.allocator, "__klang.tls.{s}", .{tl.name});
+            const data_ptr = try std.fmt.allocPrint(self.allocator, "@{s}", .{sym});
+            const ready_ptr = try std.fmt.allocPrint(self.allocator, "@{s}.ready", .{sym});
+            self.body = .empty;
+            self.allocas = .empty;
+            self.scopes.clearRetainingCapacity();
+            self.loops.clearRetainingCapacity();
+            self.val_counter = 0;
+            self.label_counter = 0;
+            self.current_label = "entry";
+            self.dbg_id = 0;
+            self.is_main = false;
+            self.current_ret = .void;
+            self.last_switch_diverged = false;
+            self.cur_file_id = tl.file_id;
+            self.dbg_declares.clearRetainingCapacity();
+            try self.pushScope();
+            const ready = try self.newTemp();
+            try self.emit("  {s} = load i8, ptr {s}\n", .{ ready, ready_ptr });
+            const cond = try self.newTemp();
+            try self.emit("  {s} = icmp ne i8 {s}, 0\n", .{ cond, ready });
+            const init_l = try self.newLabel();
+            const done_l = try self.newLabel();
+            try self.emit("  br i1 {s}, label %{s}, label %{s}\n", .{ cond, done_l, init_l });
+            self.startBlock(init_l);
+            if (tl.init.kind == .composite and !(tl.ty == .slice or tl.ty == .str)) {
+                try self.genCompositeInto(tl.init, data_ptr);
+            } else {
+                const val = try self.genArgVal(tl.init, tl.ty);
+                const lt = try self.llvmTypeAlloc(tl.ty);
+                try self.emit("  store {s} {s}, ptr {s}\n", .{ lt, val.repr, data_ptr });
+            }
+            try self.emit("  store i8 1, ptr {s}\n  br label %{s}\n", .{ ready_ptr, done_l });
+            self.startBlock(done_l);
+            try self.emit("  ret void\n", .{});
+            self.popScope();
+            try self.funcs.print(self.allocator, "define internal void @{s}.init() {{\nentry:\n", .{sym});
+            try self.funcs.appendSlice(self.allocator, self.allocas.items);
+            try self.funcs.appendSlice(self.allocator, self.body.items);
+            try self.funcs.appendSlice(self.allocator, "}\n\n");
+        }
     }
 
     fn emitDefersFrom(self: *Gen, depth: usize) anyerror!void {
@@ -1056,6 +1116,9 @@ const Gen = struct {
         switch (expr.kind) {
             .ident => |name| {
                 const slot = self.lookupVar(name).?;
+                if (slot.init_fn) |init_fn| {
+                    try self.emit("  call void {s}()\n", .{init_fn});
+                }
                 return .{ .ptr = slot.alloca, .ty = slot.ty };
             },
             .unary => |u| {
@@ -2505,6 +2568,9 @@ const Gen = struct {
             },
             .ident => |name| {
                 if (self.lookupVar(name)) |slot| {
+                    if (slot.init_fn) |init_fn| {
+                        try self.emit("  call void {s}()\n", .{init_fn});
+                    }
                     if (slot.ty == .void) return .{ .repr = "", .ty = .void };
                     const lt = try self.llvmTypeAlloc(slot.ty);
                     const t = try self.newTemp();
@@ -8949,6 +9015,7 @@ pub fn emit(allocator: std.mem.Allocator, checked: *const sema.Checked, program:
     }
     var gen = Gen{ .allocator = allocator, .checked = checked, .lto = lto, .windows = windows, .ptr_bits = ptr_bits, .file_names = file_names, .restricted = restricted, .coro_asm = coro_asm };
     try gen.emitStructDefs();
+    try gen.emitThreadLocals();
     try gen.emitInterfaceSupport();
     for (checked.funcs) |f| {
         if (f.is_extern and !f.is_extern_export and !isBuiltinRuntimeSymbol(f.symbol)) {
@@ -8981,6 +9048,7 @@ pub fn emit(allocator: std.mem.Allocator, checked: *const sema.Checked, program:
         gen.dbg_id = 10 + i;
         try gen.genFunc(func, &checked.funcs[i]);
     }
+    try gen.genThreadLocalInits();
 
     if (gen.uses_print_i128) {
         try gen.funcs.appendSlice(allocator,

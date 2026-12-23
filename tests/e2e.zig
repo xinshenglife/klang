@@ -7517,6 +7517,94 @@ test "e2e: cross-target feature matrix" {
     }
 }
 
+test "e2e: thread_local values are per thread" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\fn init_value() i32 {
+        \\    return 7
+        \\}
+        \\thread_local var counter: i32 = 10
+        \\thread_local var base: i32 = init_value()
+        \\fn worker(id: i32) Result(struct {}, ThreadError) {
+        \\    std.io.println(id)
+        \\    std.io.println(counter)
+        \\    counter = counter + 1
+        \\    std.io.println(counter)
+        \\    std.io.println(base)
+        \\    return .{ .ok = .{} }
+        \\}
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    counter = 20
+        \\    std.io.println(counter)
+        \\    std.io.println(base)
+        \\    const t : Result(std.thread.Thread, ThreadError) = std.thread.spawn(worker, .{ 9 })
+        \\    const handle : std.thread.Thread = switch (t) {
+        \\        .ok as h => h,
+        \\        .err as e => return .{ .ok = .{} },
+        \\    }
+        \\    const r : Result(struct {}, ThreadError) = handle.join()
+        \\    switch (r) {
+        \\        .ok => std.io.println("joined"),
+        \\        .err as e => std.io.println("failed"),
+        \\    }
+        \\    std.io.println(counter)
+        \\    return .{ .ok = .{} }
+        \\}
+        \\
+    ;
+    try expectRunOutput(arena, &tmp, src, "20\n7\n9\n10\n11\n7\njoined\n20\n");
+}
+
+test "e2e: reject thread_local in function scope" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try expectBuildError(arena, &tmp,
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    thread_local var x: i32 = 0
+        \\    return .{ .ok = .{} }
+        \\}
+        \\
+    , "thread_local is only allowed at top level");
+}
+
+test "e2e: reject invalid thread_local declarations" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try expectBuildError(arena, &tmp,
+            \\thread_local const x: i32 = 0
+            \\fn main() Result(struct {}, ProcessError) {
+            \\    return .{ .ok = .{} }
+            \\}
+            \\
+        , "thread_local requires a var declaration");
+    }
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try expectBuildError(arena, &tmp,
+            \\thread_local var x: struct {} = .{}
+            \\fn main() Result(struct {}, ProcessError) {
+            \\    return .{ .ok = .{} }
+            \\}
+            \\
+        , "thread_local variable cannot be struct {}");
+    }
+}
+
 test "e2e: run std.thread spawn and join" {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();

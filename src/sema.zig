@@ -541,6 +541,15 @@ pub const FuncInfo = struct {
     is_varargs: bool = false,
 };
 
+pub const ThreadLocalInfo = struct {
+    name: []const u8,
+    ty: Type,
+    init: *const ast.Expr,
+    loc: ast.Loc,
+    file_id: u32,
+    is_pub: bool,
+};
+
 pub const Capture = struct {
     name: []const u8,
     ty: Type,
@@ -559,6 +568,7 @@ pub const Checked = struct {
     error_tag_id_names: std.AutoHashMapUnmanaged(i32, []const u8) = .empty,
     funcs: []const FuncInfo = &.{},
     func_asts: []const *const ast.Func = &.{},
+    thread_locals: []const ThreadLocalInfo = &.{},
     structs: []const *StructInfo = &.{},
     enums: []const *EnumInfo = &.{},
     unions: []const *UnionInfo = &.{},
@@ -578,6 +588,13 @@ pub const Checked = struct {
     pub fn lookupFuncBySymbol(self: *const Checked, symbol: []const u8) ?*const FuncInfo {
         for (self.funcs) |*f| {
             if (std.mem.eql(u8, f.symbol, symbol)) return f;
+        }
+        return null;
+    }
+
+    pub fn lookupThreadLocal(self: *const Checked, name: []const u8) ?*const ThreadLocalInfo {
+        for (self.thread_locals) |*tl| {
+            if (std.mem.eql(u8, tl.name, name)) return tl;
         }
         return null;
     }
@@ -745,6 +762,7 @@ const VarInfo = struct {
     escaped: bool = false,
     initialized: bool = true,
     const_val: ?ConstVal = null,
+    thread_local: bool = false,
 };
 
 const Scope = struct {
@@ -2492,6 +2510,48 @@ pub const Sema = struct {
             f.symbol = if (count == 1) f.name else try std.fmt.allocPrint(self.allocator, "{s}__{d}", .{ f.name, i });
         }
 
+        // Pass 3.5: register top-level thread_local variables and check initializers.
+        var tls: std.ArrayList(ThreadLocalInfo) = .empty;
+        for (program.thread_locals) |*tl| {
+            self.current_file_id = tl.file_id;
+            if (self.typeNameTaken(tl.name)) {
+                return self.fail(tl.loc, "duplicate top-level declaration '{s}'", .{tl.name});
+            }
+            for (self.funcs.items) |f| {
+                if (std.mem.eql(u8, f.name, tl.name)) {
+                    return self.fail(tl.loc, "duplicate top-level declaration '{s}'", .{tl.name});
+                }
+            }
+            for (tls.items) |existing| {
+                if (std.mem.eql(u8, existing.name, tl.name)) {
+                    return self.fail(tl.loc, "duplicate top-level declaration '{s}'", .{tl.name});
+                }
+            }
+            const ty = try self.resolveType(tl.ty);
+            if (ty == .void) {
+                return self.fail(tl.loc, "thread_local variable cannot be struct {{}}", .{});
+            }
+            switch (ty) {
+                .optional_t, .interface_t, .assoc_t, .self_t => {
+                    return self.fail(tl.loc, "thread_local variable cannot have optional, abstract, or interface type", .{});
+                },
+                else => {},
+            }
+            try tls.append(self.allocator, .{
+                .name = tl.name,
+                .ty = ty,
+                .init = tl.init,
+                .loc = tl.loc,
+                .file_id = tl.file_id,
+                .is_pub = tl.is_pub,
+            });
+        }
+        self.checked.thread_locals = try tls.toOwnedSlice(self.allocator);
+        for (self.checked.thread_locals) |tl| {
+            self.current_file_id = tl.file_id;
+            _ = try self.checkExprWith(tl.init, tl.ty);
+        }
+
         // Pass 4: validate main.
         var main_func: ?*const ast.Func = null;
         for (program.funcs) |*func| {
@@ -2892,7 +2952,19 @@ pub const Sema = struct {
                 return v;
             }
         }
+        if (self.checked.lookupThreadLocal(name)) |tl| {
+            return .{ .ty = tl.ty, .mutable = true, .initialized = true, .thread_local = true };
+        }
         return null;
+    }
+
+    fn isThreadLocalRoot(self: *const Sema, expr: *const ast.Expr) bool {
+        return switch (expr.kind) {
+            .ident => |name| self.checked.lookupThreadLocal(name) != null,
+            .field => |f| self.isThreadLocalRoot(f.base),
+            .index => |ix| self.isThreadLocalRoot(ix.base),
+            else => false,
+        };
     }
 
     fn lookupFuncInfo(self: *Sema, name: []const u8) ?*const FuncInfo {
@@ -4347,6 +4419,9 @@ pub const Sema = struct {
                 _ = try self.checkExpr(operand, null);
                 self.lvalue_mode = prev_lvalue;
                 const lv = try self.lvalueInfo(operand);
+                if (self.isThreadLocalRoot(operand)) {
+                    return self.fail(loc, "cannot take address of thread_local variable", .{});
+                }
                 if (lv.mutable) {
                     self.escapeLValueRoot(operand);
                     self.markLValueInitialized(operand);

@@ -1252,8 +1252,8 @@
 - **验收**：
   - 正向：`e2e: thread_local values are per thread`（待新增）。
   - 负向：`e2e: reject thread_local in function scope`（待新增）。
-- **实现**：`src/lexer.zig`、`src/parser.zig`、`src/sema.zig`、`src/codegen.zig`（尚未实现，需补齐）
-- **状态**：实现中
+- **实现**：`src/lexer.zig`、`src/parser.zig`、`src/sema.zig`、`src/codegen.zig`、`src/packages.zig`
+- **状态**：冻结
 
 ### R-TASK-001 `std.task` 与统一调度器 `std.runtime`
 
@@ -1857,7 +1857,6 @@
 
 | 规则 | 当前实现差异 | 后续动作 |
 |---|---|---|
-| R-THREAD-002 | 未实现 `thread_local` 顶层声明与 TLS 降级 | 词法/解析/sema/codegen 增加 `thread_local` 支持与验收 e2e |
 | R-TASK-001 | `std.task` 当前为固定 4 工作线程池，无 `std.runtime` 统一调度器 | 实现统一调度器与栈式任务、`Task(T)` 泛型句柄 |
 | R-ASYNC-001 | `std.async` 当前独立 OS 线程执行，未接入 `std.runtime` | 接入统一调度器并保持 Future 组合子语义 |
 | R-BUILD-002 | `build.klang` 当前使用 stdout 指令协议（`name`/`optimize`/`target`/`extra-exe`/`link-lib`） | 提供 `std.Build` 宿主模块并替换指令协议 |

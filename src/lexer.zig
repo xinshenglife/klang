@@ -26,6 +26,7 @@ pub const TokenKind = enum {
     keyword_extern,
     keyword_enum,
     keyword_union,
+    keyword_thread_local,
     identifier,
     int_literal,
     float_literal,
@@ -123,6 +124,7 @@ fn keywordKind(lexeme: []const u8) ?TokenKind {
         .{ "import", TokenKind.keyword_import },
         .{ "enum", TokenKind.keyword_enum },
         .{ "union", TokenKind.keyword_union },
+        .{ "thread_local", TokenKind.keyword_thread_local },
     };
     inline for (table) |entry| {
         if (std.mem.eql(u8, lexeme, entry[0])) return entry[1];
@@ -678,6 +680,18 @@ test "lex bitwise shift and compound operators" {
     }
     switch (lex.next()) {
         .token => |tok| try std.testing.expectEqual(TokenKind.eof, tok.kind),
+        .diagnostic => return error.TestUnexpectedResult,
+    }
+}
+
+test "lex thread_local keyword" {
+    var lex = Lexer.init("thread_local identifier");
+    switch (lex.next()) {
+        .token => |tok| try std.testing.expectEqual(TokenKind.keyword_thread_local, tok.kind),
+        .diagnostic => return error.TestUnexpectedResult,
+    }
+    switch (lex.next()) {
+        .token => |tok| try std.testing.expectEqual(TokenKind.identifier, tok.kind),
         .diagnostic => return error.TestUnexpectedResult,
     }
 }
