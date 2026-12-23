@@ -517,9 +517,9 @@ test "format sorts grouped imports idempotent" {
 
     const source =
         \\import (
-        \\    github.com/user1/pkg/tcp
-        \\    github.com/user1/pkg/http
-        \\    github.com/user1/pkg/net
+        \\    "github.com/user1/pkg/tcp"
+        \\    "github.com/user1/pkg/http"
+        \\    "github.com/user1/pkg/net"
         \\)
         \\fn main() void {
         \\}
@@ -532,9 +532,9 @@ test "format sorts grouped imports idempotent" {
     };
     try std.testing.expectEqualStrings(
         \\import (
-        \\    github.com/user1/pkg/http
-        \\    github.com/user1/pkg/net
-        \\    github.com/user1/pkg/tcp
+        \\    "github.com/user1/pkg/http"
+        \\    "github.com/user1/pkg/net"
+        \\    "github.com/user1/pkg/tcp"
         \\)
         \\fn main() void {
         \\}

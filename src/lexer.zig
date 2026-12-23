@@ -750,8 +750,8 @@ test "lex pub keyword" {
 }
 
 test "lex import keyword" {
-    var lex = Lexer.init("import github.com/user1/app/net");
-    const expected = [_]TokenKind{ .keyword_import, .identifier, .dot, .identifier, .slash, .identifier, .slash, .identifier, .slash, .identifier };
+    var lex = Lexer.init("import \"github.com/user1/app/net\"");
+    const expected = [_]TokenKind{ .keyword_import, .string_literal };
     for (expected) |kind| {
         switch (lex.next()) {
             .token => |tok| try std.testing.expectEqual(kind, tok.kind),

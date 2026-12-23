@@ -6,8 +6,8 @@ const gpa = std.testing.allocator;
 const io = std.testing.io;
 
 const hello_mod = "module github.com/klang-lang/examples/myapp\nversion v1.0.0\n";
-const hello_src = "fn main() struct {} {\n    std.io.println(\"Hello, klang!\")\n}\n";
-const canonical_hello = "fn main() struct {} {\n    std.io.println(\"Hello, klang!\")\n}\n";
+const hello_src = "fn main() Result(struct {}, ProcessError) {\n    std.io.println(\"Hello, klang!\")\n    return .{ .ok = .{} }\n}\n";
+const canonical_hello = "fn main() Result(struct {}, ProcessError) {\n    std.io.println(\"Hello, klang!\")\n    return .{\n        .ok = .{\n        }\n    }\n}\n";
 
 fn klangPath(arena: std.mem.Allocator) ![]const u8 {
     const cwd_path = try std.process.currentPathAlloc(io, arena);
@@ -345,7 +345,7 @@ test "e2e: run multiple println in order" {
     try tmp.dir.writeFile(io, .{ .sub_path = "klang.mod", .data = hello_mod });
     try tmp.dir.writeFile(io, .{
         .sub_path = "main.klang",
-        .data = "fn main() struct {} {\n    std.io.println(\"first\")\n    std.io.println(\"second\")\n    std.io.println(\"third\")\n}\n",
+        .data = "fn main() Result(struct {}, ProcessError) {\n    std.io.println(\"first\")\n    std.io.println(\"second\")\n    std.io.println(\"third\")\n    return .{ .ok = .{} }\n}\n",
     });
 
     const res = try runKlang(arena, tmp.dir, &.{"run"});
@@ -364,7 +364,7 @@ test "e2e: run string escapes" {
     try tmp.dir.writeFile(io, .{ .sub_path = "klang.mod", .data = hello_mod });
     try tmp.dir.writeFile(io, .{
         .sub_path = "main.klang",
-        .data = "fn main() struct {} {\n    std.io.println(\"a\\nb\\t\\\"q\\\"\\\\\")\n}\n",
+        .data = "fn main() Result(struct {}, ProcessError) {\n    std.io.println(\"a\\nb\\t\\\"q\\\"\\\\\")\n    return .{ .ok = .{} }\n}\n",
     });
 
     const res = try runKlang(arena, tmp.dir, &.{"run"});
@@ -415,7 +415,7 @@ test "e2e: semicolon rejected" {
     try tmp.dir.writeFile(io, .{ .sub_path = "klang.mod", .data = hello_mod });
     try tmp.dir.writeFile(io, .{
         .sub_path = "main.klang",
-        .data = "fn main() struct {} {\n    std.io.println(\"x\");\n}\n",
+        .data = "fn main() Result(struct {}, ProcessError) {\n    std.io.println(\"x\");\n    return .{ .ok = .{} }\n}\n",
     });
 
     const res = try runKlang(arena, tmp.dir, &.{"build"});
@@ -434,7 +434,7 @@ test "e2e: unsupported call rejected" {
     try tmp.dir.writeFile(io, .{ .sub_path = "klang.mod", .data = hello_mod });
     try tmp.dir.writeFile(io, .{
         .sub_path = "main.klang",
-        .data = "fn main() struct {} {\n    std.io.eprintln(\"x\")\n}\n",
+        .data = "fn main() Result(struct {}, ProcessError) {\n    std.io.eprintln(\"x\")\n    return .{ .ok = .{} }\n}\n",
     });
 
     const res = try runKlang(arena, tmp.dir, &.{"build"});
@@ -460,7 +460,7 @@ test "e2e: missing main rejected" {
     try expectContains(res.stderr, "main.klang:1:1: error: missing main function");
 }
 
-const unformatted = "fn   main(  )  struct {}{\nstd.io.println( \"Hello, klang!\" );\n}";
+const unformatted = "fn   main(  )  Result(struct {}, ProcessError) {\nstd.io.println( \"Hello, klang!\" );\n    return .{ .ok = .{} }\n}";
 
 test "e2e: fmt diff mode" {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
@@ -476,8 +476,8 @@ test "e2e: fmt diff mode" {
     try expectExit(res, 1);
     try expectContains(res.stdout, "--- a/hello.klang");
     try expectContains(res.stdout, "+++ b/hello.klang");
-    try expectContains(res.stdout, "-fn   main(  )  struct {}{");
-    try expectContains(res.stdout, "+fn main() struct {} {");
+    try expectContains(res.stdout, "-fn   main(  )  Result(struct {}, ProcessError) {");
+    try expectContains(res.stdout, "+fn main() Result(struct {}, ProcessError) {");
     try expectContains(res.stdout, "+    std.io.println(\"Hello, klang!\")");
     try std.testing.expectEqualStrings("", res.stderr);
 
@@ -537,14 +537,14 @@ test "e2e: fmt removes semicolons" {
     defer tmp.cleanup();
     try tmp.dir.writeFile(io, .{
         .sub_path = "semi.klang",
-        .data = "fn main() struct {} {\n    std.io.println(\"a\");\n}\n",
+        .data = "fn main() Result(struct {}, ProcessError) {\n    std.io.println(\"a\");\n    return .{ .ok = .{} }\n}\n",
     });
 
     const res = try runKlang(arena, tmp.dir, &.{ "fmt", "semi.klang" });
     defer gpa.free(res.stdout);
     defer gpa.free(res.stderr);
     try expectExit(res, 0);
-    try std.testing.expectEqualStrings("fn main() struct {} {\n    std.io.println(\"a\")\n}\n", res.stdout);
+    try std.testing.expectEqualStrings("fn main() Result(struct {}, ProcessError) {\n    std.io.println(\"a\")\n    return .{\n        .ok = .{\n        }\n    }\n}\n", res.stdout);
 }
 
 test "e2e: fmt directory recursion" {
@@ -583,16 +583,16 @@ test "e2e: test discovery and pass" {
     try tmp.dir.writeFile(io, .{ .sub_path = "main.klang", .data = hello_src });
     try tmp.dir.writeFile(io, .{
         .sub_path = "a_test.klang",
-        .data = "fn main() struct {} {\n    std.io.println(\"from a\")\n}\n",
+        .data = "fn main() Result(struct {}, ProcessError) {\n    std.io.println(\"from a\")\n    return .{ .ok = .{} }\n}\n",
     });
     try tmp.dir.createDirPath(io, "test");
     try tmp.dir.writeFile(io, .{
         .sub_path = "test/b.klang",
-        .data = "fn main() struct {} {\n    std.io.println(\"from b\")\n}\n",
+        .data = "fn main() Result(struct {}, ProcessError) {\n    std.io.println(\"from b\")\n    return .{ .ok = .{} }\n}\n",
     });
     try tmp.dir.writeFile(io, .{
         .sub_path = "ignored.klang",
-        .data = "fn main() struct {} {\n    std.io.println(\"ignored\")\n}\n",
+        .data = "fn main() Result(struct {}, ProcessError) {\n    std.io.println(\"ignored\")\n    return .{ .ok = .{} }\n}\n",
     });
 
     const res = try runKlang(arena, tmp.dir, &.{"test"});
@@ -629,7 +629,7 @@ test "e2e: test failure" {
     try tmp.dir.writeFile(io, .{ .sub_path = "klang.mod", .data = hello_mod });
     try tmp.dir.writeFile(io, .{
         .sub_path = "bad_test.klang",
-        .data = "fn main() struct {} {\n    std.io.eprintln(\"x\")\n}\n",
+        .data = "fn main() Result(struct {}, ProcessError) {\n    std.io.eprintln(\"x\")\n    return .{ .ok = .{} }\n}\n",
     });
 
     const res = try runKlang(arena, tmp.dir, &.{"test"});
@@ -663,7 +663,7 @@ test "e2e: run arithmetic and println" {
     defer tmp.cleanup();
 
     try expectRunOutput(arena, &tmp,
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const a: i32 = 6
         \\    const b: i32 = 7
         \\    std.io.println(a * b)
@@ -671,6 +671,7 @@ test "e2e: run arithmetic and println" {
         \\    std.io.println(b - a)
         \\    std.io.println(b / a)
         \\    std.io.println(b % a)
+        \\    return .{ .ok = .{} }
         \\}
         \\
     , "42\n13\n1\n1\n1\n");
@@ -684,7 +685,7 @@ test "e2e: run unsigned and small ints" {
     defer tmp.cleanup();
 
     try expectRunOutput(arena, &tmp,
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const a: u8 = 200
         \\    const b: i8 = -5
         \\    const c: u64 = 1234567890123
@@ -695,6 +696,7 @@ test "e2e: run unsigned and small ints" {
         \\    std.io.println(c)
         \\    std.io.println(d)
         \\    std.io.println(e)
+        \\    return .{ .ok = .{} }
         \\}
         \\
     , "200\n-5\n1234567890123\n42\n4000000000\n");
@@ -712,13 +714,14 @@ test "e2e: run bool and short circuit logic" {
         \\    std.io.println("boom")
         \\    return true
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const x: i32 = 5
         \\    std.io.println(x > 3)
         \\    std.io.println(x < 3)
         \\    std.io.println(false && boom())
         \\    std.io.println(true || boom())
         \\    std.io.println(!(x == 5))
+        \\    return .{ .ok = .{} }
         \\}
         \\
     , "true\nfalse\nfalse\ntrue\nfalse\n");
@@ -738,8 +741,9 @@ test "e2e: run functions recursion" {
         \\    }
         \\    return n * fact(n - 1)
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    std.io.println(fact(10))
+        \\    return .{ .ok = .{} }
         \\}
         \\
     , "3628800\n");
@@ -753,7 +757,7 @@ test "e2e: run while loop sum" {
     defer tmp.cleanup();
 
     try expectRunOutput(arena, &tmp,
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    var i: i32 = 1
         \\    var sum: i32 = 0
         \\    while (i <= 100) {
@@ -761,6 +765,7 @@ test "e2e: run while loop sum" {
         \\        i += 1
         \\    }
         \\    std.io.println(sum)
+        \\    return .{ .ok = .{} }
         \\}
         \\
     , "5050\n");
@@ -783,10 +788,11 @@ test "e2e: run if else chain" {
         \\        return 1
         \\    }
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    std.io.println(classify(-5))
         \\    std.io.println(classify(0))
         \\    std.io.println(classify(9))
+        \\    return .{ .ok = .{} }
         \\}
         \\
     , "-1\n0\n1\n");
@@ -803,9 +809,10 @@ test "e2e: run method sugar" {
         \\fn add(a: i32, b: i32) i32 {
         \\    return a + b
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const x: i32 = 40
         \\    std.io.println(x.add(2))
+        \\    return .{ .ok = .{} }
         \\}
         \\
     , "42\n");
@@ -827,9 +834,10 @@ test "e2e: run defer order on return" {
         \\    defer log("second")
         \\    return 7
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const v: i32 = work()
         \\    std.io.println(v)
+        \\    return .{ .ok = .{} }
         \\}
         \\
     , "second\nfirst\n7\n");
@@ -846,7 +854,7 @@ test "e2e: run defer in nested block and while" {
         \\fn tick(s: []const u8) struct {} {
         \\    std.io.println(s)
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    var i: i32 = 0
         \\    while (i < 2) {
         \\        defer tick("body")
@@ -856,6 +864,7 @@ test "e2e: run defer in nested block and while" {
         \\        i += 1
         \\    }
         \\    defer tick("end")
+        \\    return .{ .ok = .{} }
         \\}
         \\
     , "inner\nbody\nbody\nend\n");
@@ -869,8 +878,9 @@ test "e2e: type error reports location" {
     defer tmp.cleanup();
 
     try expectBuildError(arena, &tmp,
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const x: i32 = true
+        \\    return .{ .ok = .{} }
         \\}
         \\
     , "main.klang:2:20: error: expected type 'i32', found 'bool'");
@@ -884,8 +894,9 @@ test "e2e: undefined identifier error" {
     defer tmp.cleanup();
 
     try expectBuildError(arena, &tmp,
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const x: i32 = y
+        \\    return .{ .ok = .{} }
         \\}
         \\
     , "main.klang:2:20: error: undefined identifier 'y'");
@@ -899,8 +910,9 @@ test "e2e: out of range literal error" {
     defer tmp.cleanup();
 
     try expectBuildError(arena, &tmp,
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const x: u8 = 300
+        \\    return .{ .ok = .{} }
         \\}
         \\
     , "main.klang:2:19: error: integer literal 300 is out of range for type 'u8'");
@@ -917,7 +929,8 @@ test "e2e: missing return error" {
         \\fn f() i32 {
         \\    const x: i32 = 1
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    return .{ .ok = .{} }
         \\}
         \\
     , "main.klang:1:1: error: missing return in function 'f'");
@@ -931,9 +944,10 @@ test "e2e: assign to const error" {
     defer tmp.cleanup();
 
     try expectBuildError(arena, &tmp,
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const x: i32 = 1
         \\    x = 2
+        \\    return .{ .ok = .{} }
         \\}
         \\
     , "main.klang:3:5: error: cannot assign to immutable variable 'x'");
@@ -946,7 +960,7 @@ test "e2e: fmt formats expressions and control flow" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const src =
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\var x:i32=1+2*3
         \\if(x>4){
         \\std.io.println(-x)
@@ -955,6 +969,7 @@ test "e2e: fmt formats expressions and control flow" {
         \\}else{
         \\std.io.println("no")
         \\}
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -965,7 +980,7 @@ test "e2e: fmt formats expressions and control flow" {
     defer gpa.free(res.stderr);
     try expectExit(res, 0);
     const expected =
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    var x: i32 = 1 + 2 * 3
         \\    if (x > 4) {
         \\        std.io.println(-x)
@@ -973,6 +988,10 @@ test "e2e: fmt formats expressions and control flow" {
         \\        x += 1
         \\    } else {
         \\        std.io.println("no")
+        \\    }
+        \\    return .{
+        \\        .ok = .{
+        \\        }
         \\    }
         \\}
         \\
@@ -1004,7 +1023,7 @@ test "e2e: run struct fields methods and value semantics" {
         \\    w.x += 10
         \\    return w
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    var p: Point = .{ .x = 1, .y = 2 }
         \\    p.shift(3, 4)
         \\    const q: Point = bump(p)
@@ -1016,6 +1035,7 @@ test "e2e: run struct fields methods and value semantics" {
         \\    ptr.x = 100
         \\    std.io.println(p.x)
         \\    std.io.println(ptr.sum())
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -1038,7 +1058,7 @@ test "e2e: run arrays slices indexing and slicing" {
     defer tmp.cleanup();
 
     const src =
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const arr: [4]i32 = .{ 1, 2, 3, 4 }
         \\    var s: []i32 = arr[1..]
         \\    std.io.println(arr.len)
@@ -1057,6 +1077,7 @@ test "e2e: run arrays slices indexing and slicing" {
         \\    const bytes: [3]u8 = .{ 65, 66, 67 }
         \\    const bstr: []const u8 = bytes[0..]
         \\    std.io.println(bstr)
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -1085,7 +1106,7 @@ test "e2e: run pointers and auto deref fields" {
         \\const Box = struct {
         \\    value: i32,
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    var x: i32 = 5
         \\    var p: *i32 = &x
         \\    *p = 7
@@ -1103,6 +1124,7 @@ test "e2e: run pointers and auto deref fields" {
         \\    var pa: *[3]i32 = &arr
         \\    pa[2] = 30
         \\    std.io.println(arr[2])
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -1138,7 +1160,7 @@ test "e2e: run switch integers ranges and expression" {
         \\        else => return 20,
         \\    }
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    std.io.println(classify(0))
         \\    std.io.println(classify(2))
         \\    std.io.println(classify(9))
@@ -1150,6 +1172,7 @@ test "e2e: run switch integers ranges and expression" {
         \\        2...4 => std.io.println("range"),
         \\        else => std.io.println("other"),
         \\    }
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -1213,7 +1236,7 @@ test "e2e: run error sets result optional propagation" {
         \\    }
         \\    return .{ .tag = .InvalidChar, .pos = 3 }
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const a: Result(i32, ParseError | IoError) = forward(4)
         \\    switch (a) {
         \\        .ok => |v| std.io.println(v),
@@ -1256,6 +1279,7 @@ test "e2e: run error sets result optional propagation" {
         \\        .some => |v| std.io.println(v),
         \\        .none => std.io.println("none"),
         \\    }
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -1279,7 +1303,7 @@ test "e2e: run for loops over array slice string range" {
     defer tmp.cleanup();
 
     const src =
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const arr: [4]i32 = .{ 10, 20, 30, 40 }
         \\    var total: i32 = 0
         \\    for arr as item: i32, idx: usize {
@@ -1325,6 +1349,7 @@ test "e2e: run for loops over array slice string range" {
         \\        }
         \\    }
         \\    std.io.println(grid)
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -1366,7 +1391,7 @@ test "e2e: run defer with switch return and loop break" {
         \\    defer log(2)
         \\    return x + 1
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    std.io.println(run(5))
         \\    std.io.println(run(0))
         \\    for 0..3 as i: usize {
@@ -1376,6 +1401,7 @@ test "e2e: run defer with switch return and loop break" {
         \\        }
         \\        std.io.println(i)
         \\    }
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -1403,9 +1429,10 @@ test "e2e: build errors for milestone 3 semantics" {
         \\const Point = struct {
         \\    x: i32,
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const p: Point = .{ .x = 1 }
         \\    const v: i32 = p.y
+        \\    return .{ .ok = .{} }
         \\}
         \\
     , "type 'Point' has no field 'y'");
@@ -1417,14 +1444,16 @@ test "e2e: build errors for milestone 3 semantics" {
         \\        .A => 1,
         \\    }
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    return .{ .ok = .{} }
         \\}
         \\
     , "non-exhaustive switch: missing '.B'");
 
     try expectBuildError(arena, &tmp,
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    break
+        \\    return .{ .ok = .{} }
         \\}
         \\
     , "break outside loop");
@@ -1433,9 +1462,10 @@ test "e2e: build errors for milestone 3 semantics" {
         \\const Point = struct {
         \\    x: i32,
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const p: Point = .{ .x = 1 }
         \\    p.x = 2
+        \\    return .{ .ok = .{} }
         \\}
         \\
     , "cannot assign to immutable target");
@@ -1447,9 +1477,10 @@ test "e2e: build errors for milestone 3 semantics" {
         \\fn (self: *Point) bump() struct {} {
         \\    self.x += 1
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const p: Point = .{ .x = 1 }
         \\    p.bump()
+        \\    return .{ .ok = .{} }
         \\}
         \\
     , "cannot take mutable reference to immutable value for receiver of type '*Point'");
@@ -1458,12 +1489,13 @@ test "e2e: build errors for milestone 3 semantics" {
         \\const Point = struct {
         \\    x: i32,
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const p: Point = .{ .x = 1 }
         \\    const arr: [2]i32 = .{ 1, 2 }
         \\    for arr as item: u8 {
         \\        std.io.println(item)
         \\    }
+        \\    return .{ .ok = .{} }
         \\}
         \\
     , "for binding type 'u8' does not match element type 'i32'");
@@ -1480,14 +1512,16 @@ test "e2e: build errors for milestone 3 types and switch" {
         \\const Node = struct {
         \\    next: Node,
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    return .{ .ok = .{} }
         \\}
         \\
     , "recursive struct 'Node' must contain a pointer");
 
     try expectBuildError(arena, &tmp,
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const arr: [2]i32 = .{ 1, 2, 3 }
+        \\    return .{ .ok = .{} }
         \\}
         \\
     , "array literal expects 2 element(s), found 3");
@@ -1497,35 +1531,39 @@ test "e2e: build errors for milestone 3 types and switch" {
         \\    x: i32,
         \\    y: i32,
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const p: Point = .{ .x = 1 }
+        \\    return .{ .ok = .{} }
         \\}
         \\
     , "struct 'Point' expects 2 field(s), found 1");
 
     try expectBuildError(arena, &tmp,
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const b: bool = true
         \\    switch (b) {
         \\        else => std.io.println("x"),
         \\    }
+        \\    return .{ .ok = .{} }
         \\}
         \\
     , "switch is not supported on type 'bool'");
 
     try expectBuildError(arena, &tmp,
         \\const E = error{A}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const e: E = .Nope
+        \\    return .{ .ok = .{} }
         \\}
         \\
     , "error set has no tag 'Nope'");
 
     try expectBuildError(arena, &tmp,
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const x: i32 = 1
         \\    const p: *const i32 = &x
         \\    *p = 2
+        \\    return .{ .ok = .{} }
         \\}
         \\
     , "cannot assign to immutable target");
@@ -1542,7 +1580,7 @@ test "e2e: fmt milestone 3 syntax idempotent and runnable" {
         \\const Point=struct{x:i32,y:i32}
         \\const E=error{A,B}
         \\fn(self:*Point)shift(dx:i32)struct {}{self.x+=dx}
-        \\fn main()struct {}{
+        \\fn main()Result(struct {}, ProcessError) {
         \\var p:Point=.{.x=1,.y=2}
         \\p.shift(3)
         \\const arr:[2]i32=.{1,2}
@@ -1553,6 +1591,7 @@ test "e2e: fmt milestone 3 syntax idempotent and runnable" {
         \\const v:i32=switch(r){.ok=>|x|x,.err=>|e|switch(e){.A=>0,.B=>1}}
         \\for arr as item:i32,idx:usize{if(item==1){continue}}
         \\for 0..3 as i:usize{std.io.println(i)}
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -1595,7 +1634,7 @@ test "e2e: build emits struct slice and result IR" {
         \\fn make() Result(Point, E) {
         \\    return .{ .ok = .{ .x = 1, .y = 2 } }
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const p: Point = .{ .x = 1, .y = 2 }
         \\    const arr: [2]i32 = .{ p.x, p.y }
         \\    const s: []i32 = arr[0..]
@@ -1605,6 +1644,7 @@ test "e2e: build emits struct slice and result IR" {
         \\        .ok => |pt| std.io.println(pt.x),
         \\        .err => |e| std.io.println("bad"),
         \\    }
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -1650,7 +1690,7 @@ test "e2e: run struct with slice field optional pointer and struct payload" {
         \\    }
         \\    return .{ .ok = .{ .x = v, .y = v + 1 } }
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    var tail: Node = .{ .value = 2, .next = .{ .none } }
         \\    var head: Node = .{ .value = 1, .next = .{ .some = &tail } }
         \\    const nv: i32 = switch (head.next) {
@@ -1675,6 +1715,7 @@ test "e2e: run struct with slice field optional pointer and struct payload" {
         \\            .Bad => std.io.println("bad"),
         \\        },
         \\    }
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -1760,7 +1801,7 @@ test "e2e: run interfaces vtable and dynamic dispatch" {
         \\    }
         \\    return 0
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    var f: File = .{ .fd = 3, .closed = false }
         \\    const r1: Reader = Reader.from(File, &f)
         \\    std.io.println(readOne(r1))
@@ -1777,6 +1818,7 @@ test "e2e: run interfaces vtable and dynamic dispatch" {
         \\    const b: Box = .{ .x = 9 }
         \\    const cr: ConstReader = ConstReader.from(Box, &b)
         \\    std.io.println(cr.peek())
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -1804,7 +1846,7 @@ test "e2e: run integer conversions" {
     defer tmp.cleanup();
 
     const src =
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const a: Result(i64, CastError) = i64.from(42)
         \\    const av: i64 = switch (a) {
         \\        .ok => |v| v,
@@ -1863,6 +1905,7 @@ test "e2e: run integer conversions" {
         \\        .err => |e5| -7,
         \\    }
         \\    std.io.println(s8v)
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -1896,9 +1939,10 @@ test "e2e: build errors for milestone 4 interfaces and conversions" {
         \\const NotAReader = struct {
         \\    x: i32,
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    var v: NotAReader = .{ .x = 1 }
         \\    const r: Reader = Reader.from(NotAReader, &v)
+        \\    return .{ .ok = .{} }
         \\}
         \\
     , "does not satisfy interface 'Reader'");
@@ -1910,9 +1954,10 @@ test "e2e: build errors for milestone 4 interfaces and conversions" {
         \\fn (self: i32) gt(other: i64) bool {
         \\    return true
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    var a: i32 = 1
         \\    const o: Ordered = Ordered.from(i32, &a)
+        \\    return .{ .ok = .{} }
         \\}
         \\
     , "does not satisfy interface 'Ordered'");
@@ -1927,32 +1972,36 @@ test "e2e: build errors for milestone 4 interfaces and conversions" {
         \\fn (self: *File) read() i32 {
         \\    return self.x
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const f: File = .{ .x = 1 }
         \\    const r: Reader = Reader.from(File, &f)
+        \\    return .{ .ok = .{} }
         \\}
         \\
     , "requires a mutable pointer to 'File'");
 
     try expectBuildError(arena, &tmp,
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const x: i16 = 1
         \\    const y: i64 = i64.truncate(x)
+        \\    return .{ .ok = .{} }
         \\}
         \\
     , "'truncate' target type is wider than source type");
 
     try expectBuildError(arena, &tmp,
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const x: i32 = 1
         \\    const y: i64 = i64.bitCast(x)
+        \\    return .{ .ok = .{} }
         \\}
         \\
     , "'bitCast' requires source and target to have the same bit width");
 
     try expectBuildError(arena, &tmp,
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const y: i64 = i64.truncate(true)
+        \\    return .{ .ok = .{} }
         \\}
         \\
     , "type conversion requires an integer argument, found 'bool'");
@@ -1967,7 +2016,8 @@ test "e2e: build errors for milestone 4 interfaces and conversions" {
         \\fn (self: *A) f() i32 {
         \\    return 2
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    return .{ .ok = .{} }
         \\}
         \\
     , "duplicate function 'f' for the same receiver type");
@@ -1984,13 +2034,14 @@ test "e2e: fmt milestone 4 interface and conversions idempotent and runnable" {
         \\interface Getter{fn get(self:Self)i32}
         \\const Point=struct{x:i32}
         \\fn(self:Point)get()i32{return self.x}
-        \\fn main()struct {}{
+        \\fn main()Result(struct {}, ProcessError) {
         \\var p:Point=.{.x=7}
         \\const g:Getter=Getter.from(Point,&p)
         \\const r:Result(u8,CastError)=u8.from(300)
         \\const v:u8=switch(r){.ok=>|x|x,.err=>|e|u8.wrap(9)}
         \\std.io.println(g.get())
         \\std.io.println(v)
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -2043,7 +2094,7 @@ test "e2e: run generic functions static dispatch and if expressions" {
         \\fn max3(comptime T: type where T: Ordered, a: T, b: T, c: T) T {
         \\    return max(T, max(T, a, b), c)
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    std.io.println(max(i32, 3, 7))
         \\    std.io.println(max(i32, 9, 2))
         \\    const p1: Point = .{ .x = 1 }
@@ -2051,6 +2102,7 @@ test "e2e: run generic functions static dispatch and if expressions" {
         \\    const m: Point = max(Point, p1, p2)
         \\    std.io.println(m.x)
         \\    std.io.println(max3(i32, 4, 8, 2))
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -2084,9 +2136,10 @@ test "e2e: build errors for milestone 5 generics and if expressions" {
         \\fn max(comptime T: type where T: Ordered, a: T, b: T) T {
         \\    return if (a.gt(b)) a else b
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const a: Plain = .{ .x = 1 }
         \\    const m: Plain = max(Plain, a, a)
+        \\    return .{ .ok = .{} }
         \\}
         \\
     , "type 'Plain' does not satisfy interface 'Ordered': missing or mismatched method 'gt'");
@@ -2095,8 +2148,9 @@ test "e2e: build errors for milestone 5 generics and if expressions" {
         \\fn identity(comptime T: type, a: T) T {
         \\    return a
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const x: i32 = identity(Missing, 1)
+        \\    return .{ .ok = .{} }
         \\}
         \\
     , "unknown type 'Missing'");
@@ -2105,15 +2159,17 @@ test "e2e: build errors for milestone 5 generics and if expressions" {
         \\fn max(comptime T: type, a: T, b: T) T {
         \\    return if (a > b) a else b
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const x: i32 = max(i32, 1)
+        \\    return .{ .ok = .{} }
         \\}
         \\
     , "generic function 'max' expects 2 argument(s), found 1");
 
     try expectBuildError(arena, &tmp,
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const x: i32 = if (true) 1 else "no"
+        \\    return .{ .ok = .{} }
         \\}
         \\
     , "expected type 'i32', found '[]const u8'");
@@ -2136,9 +2192,10 @@ test "e2e: fmt milestone 5 generics and if expression idempotent and runnable" {
         \\interface Ordered{fn gt(self:Self,other:Self)bool}
         \\fn(self:i32)gt(other:i32)bool{return self>other}
         \\fn max(comptime T:type where T:Ordered,a:T,b:T)T{return if(a.gt(b))a else b}
-        \\fn main()struct {}{
+        \\fn main()Result(struct {}, ProcessError) {
         \\std.io.println(max(i32,3,7))
         \\std.io.println(max(i32,9,2))
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -2207,7 +2264,7 @@ test "e2e: run multi-file module with pub visibility" {
         \\
     ;
     const main_src =
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    std.io.println(helper(21))
         \\    std.io.println(callPrivate(41))
         \\    var p: Point = .{ .x = 1 }
@@ -2216,6 +2273,7 @@ test "e2e: run multi-file module with pub visibility" {
         \\    const a: Adder = Adder.from(Point, &p)
         \\    std.io.println(a.add(5))
         \\    std.io.println(max(i32, 3, 7))
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -2257,23 +2315,26 @@ test "e2e: build errors for private cross-file declarations" {
     try tmp.dir.writeFile(io, .{ .sub_path = "util.klang", .data = util_src });
 
     try expectBuildError(arena, &tmp,
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    std.io.println(secret())
+        \\    return .{ .ok = .{} }
         \\}
         \\
     , "function 'secret' is private to its file");
 
     try expectBuildError(arena, &tmp,
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const s: Secret = .{ .x = 1 }
+        \\    return .{ .ok = .{} }
         \\}
         \\
     , "type 'Secret' is private to its file");
 
     try expectBuildError(arena, &tmp,
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    var b: Box = .{ .x = 1 }
         \\    std.io.println(b.hidden())
+        \\    return .{ .ok = .{} }
         \\}
         \\
     , "function 'hidden' is private to its file");
@@ -2282,8 +2343,9 @@ test "e2e: build errors for private cross-file declarations" {
         \\fn helper() i32 {
         \\    return 2
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    std.io.println(helper())
+        \\    return .{ .ok = .{} }
         \\}
         \\
     , "duplicate function 'helper'");
@@ -2303,17 +2365,19 @@ test "e2e: test command includes module pub declarations" {
         \\
     ;
     const main_src =
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    std.io.println(twice(21))
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
     const test_src =
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const v: i32 = twice(21)
         \\    if (v != 42) {
         \\        std.io.println("bad")
         \\    }
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -2355,7 +2419,7 @@ test "e2e: run custom iterator protocol" {
         \\    self.cur += 1
         \\    return .{ .some = v }
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    var c: Counter = .{ .limit = 3 }
         \\    for c as item: i32, idx: usize {
         \\        std.io.println(item)
@@ -2370,6 +2434,7 @@ test "e2e: run custom iterator protocol" {
         \\        }
         \\        std.io.println(item)
         \\    }
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -2387,10 +2452,11 @@ test "e2e: build errors for custom iterator protocol" {
         \\const X = struct {
         \\    a: i32,
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    var x: X = .{ .a = 1 }
         \\    for x as item: i32 {
         \\    }
+        \\    return .{ .ok = .{} }
         \\}
         \\
     , "type 'X' is not iterable: missing method 'iterate'");
@@ -2405,10 +2471,11 @@ test "e2e: build errors for custom iterator protocol" {
         \\fn (self: *X) iterate() I {
         \\    return .{ .b = 0 }
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    var x: X = .{ .a = 1 }
         \\    for x as item: i32 {
         \\    }
+        \\    return .{ .ok = .{} }
         \\}
         \\
     , "iterator type 'I' is missing method 'next'");
@@ -2426,10 +2493,11 @@ test "e2e: build errors for custom iterator protocol" {
         \\fn (self: *I) next() i32 {
         \\    return 1
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    var x: X = .{ .a = 1 }
         \\    for x as item: i32 {
         \\    }
+        \\    return .{ .ok = .{} }
         \\}
         \\
     , "iterator method 'next' must return Optional(T), found 'i32' on type 'I'");
@@ -2447,10 +2515,11 @@ test "e2e: build errors for custom iterator protocol" {
         \\fn (self: *I) next() Optional(i32) {
         \\    return .{ .none }
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    var x: X = .{ .a = 1 }
         \\    for x as item: u8 {
         \\    }
+        \\    return .{ .ok = .{} }
         \\}
         \\
     , "for binding type 'u8' does not match element type 'i32'");
@@ -2474,7 +2543,7 @@ test "e2e: run subpackage imports and pub declarations" {
     ;
     const http_src =
         \\import (
-        \\    github.com/user1/pkgrun/tcp
+        \\    "github.com/user1/pkgrun/tcp"
         \\)
         \\pub fn helper(x: i32) i32 {
         \\    return double(x)
@@ -2513,9 +2582,9 @@ test "e2e: run subpackage imports and pub declarations" {
         \\
     ;
     const main_src =
-        \\import github.com/user1/pkgrun/net
-        \\import github.com/user1/pkgrun/tcp
-        \\fn main() struct {} {
+        \\import "github.com/user1/pkgrun/net"
+        \\import "github.com/user1/pkgrun/tcp"
+        \\fn main() Result(struct {}, ProcessError) {
         \\    std.io.println(net.http.helper(21))
         \\    std.io.println(net.http.combined(4))
         \\    std.io.println(tcp.calc.triple(3))
@@ -2525,6 +2594,7 @@ test "e2e: run subpackage imports and pub declarations" {
         \\    const g: net.http.Adder = net.http.Adder.from(net.http.Point, &p)
         \\    std.io.println(g.add(5))
         \\    std.io.println(net.http.max(i32, 3, 7))
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -2540,6 +2610,52 @@ test "e2e: run subpackage imports and pub declarations" {
     try expectExit(res, 0);
     try std.testing.expectEqualStrings("", res.stderr);
     try std.testing.expectEqualStrings("42\n20\n9\n5\n10\n7\n", try normalizeNewlines(arena, res.stdout));
+}
+
+test "e2e: quoted import paths allow keyword and digit segments" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "net");
+
+    const mod_src = "module github.com/1user/for\nversion v1.0.0\n";
+    const http_src =
+        \\pub fn answer() i32 {
+        \\    return 42
+        \\}
+        \\
+    ;
+    const main_src =
+        \\import "github.com/1user/for/net"
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    std.io.println(net.http.answer())
+        \\    return .{ .ok = .{} }
+        \\}
+        \\
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "klang.mod", .data = mod_src });
+    try tmp.dir.writeFile(io, .{ .sub_path = "net/http.klang", .data = http_src });
+    try tmp.dir.writeFile(io, .{ .sub_path = "main.klang", .data = main_src });
+
+    const res = try runKlang(arena, tmp.dir, &.{"run"});
+    defer gpa.free(res.stdout);
+    defer gpa.free(res.stderr);
+    try expectExit(res, 0);
+    try std.testing.expectEqualStrings("", res.stderr);
+    try std.testing.expectEqualStrings("42\n", try normalizeNewlines(arena, res.stdout));
+
+    var neg_tmp = std.testing.tmpDir(.{});
+    defer neg_tmp.cleanup();
+    try expectBuildError(arena, &neg_tmp,
+        \\import github.com/user1/http
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    std.io.println(net.http.answer())
+        \\    return .{ .ok = .{} }
+        \\}
+        \\
+    , "expected import path string literal");
 }
 
 test "e2e: build errors for subpackage private declarations" {
@@ -2570,34 +2686,38 @@ test "e2e: build errors for subpackage private declarations" {
     try tmp.dir.writeFile(io, .{ .sub_path = "net/http.klang", .data = http_src });
 
     try expectBuildError(arena, &tmp,
-        \\import github.com/klang-lang/examples/myapp/net
-        \\fn main() struct {} {
+        \\import "github.com/klang-lang/examples/myapp/net"
+        \\fn main() Result(struct {}, ProcessError) {
         \\    std.io.println(net.http.secret())
+        \\    return .{ .ok = .{} }
         \\}
         \\
     , "function 'secret' is private to its file");
 
     try expectBuildError(arena, &tmp,
-        \\import github.com/klang-lang/examples/myapp/net
-        \\fn main() struct {} {
+        \\import "github.com/klang-lang/examples/myapp/net"
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const h: net.http.Hidden = .{ .x = 1 }
+        \\    return .{ .ok = .{} }
         \\}
         \\
     , "type 'Hidden' is private to its file");
 
     try expectBuildError(arena, &tmp,
-        \\import github.com/klang-lang/examples/myapp/net
-        \\fn main() struct {} {
+        \\import "github.com/klang-lang/examples/myapp/net"
+        \\fn main() Result(struct {}, ProcessError) {
         \\    var b: net.http.Box = .{ .x = 1 }
         \\    std.io.println(b.hidden())
+        \\    return .{ .ok = .{} }
         \\}
         \\
     , "function 'hidden' is private to its file");
 
     try expectBuildError(arena, &tmp,
-        \\import github.com/klang-lang/examples/myapp/net
-        \\fn main() struct {} {
+        \\import "github.com/klang-lang/examples/myapp/net"
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const x: i32 = net.http.missing
+        \\    return .{ .ok = .{} }
         \\}
         \\
     , "unknown declaration 'net.http.missing'");
@@ -2612,8 +2732,9 @@ test "e2e: build errors for subpackage import resolution" {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         try writeProject(&tmp,
-            \\import github.com/klang-lang/examples/myapp/missing
-            \\fn main() struct {} {
+            \\import "github.com/klang-lang/examples/myapp/missing"
+            \\fn main() Result(struct {}, ProcessError) {
+            \\    return .{ .ok = .{} }
             \\}
             \\
         );
@@ -2630,9 +2751,10 @@ test "e2e: build errors for subpackage import resolution" {
         try tmp.dir.createDirPath(io, "net");
         try tmp.dir.writeFile(io, .{ .sub_path = "net/http.klang", .data = "pub fn a() i32 {\n    return 1\n}\n" });
         try writeProject(&tmp,
-            \\import github.com/klang-lang/examples/myapp/net
-            \\import github.com/klang-lang/examples/myapp/net
-            \\fn main() struct {} {
+            \\import "github.com/klang-lang/examples/myapp/net"
+            \\import "github.com/klang-lang/examples/myapp/net"
+            \\fn main() Result(struct {}, ProcessError) {
+            \\    return .{ .ok = .{} }
             \\}
             \\
         );
@@ -2647,8 +2769,9 @@ test "e2e: build errors for subpackage import resolution" {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         try writeProject(&tmp,
-            \\import github.com/klang-lang/examples/myapp
-            \\fn main() struct {} {
+            \\import "github.com/klang-lang/examples/myapp"
+            \\fn main() Result(struct {}, ProcessError) {
+            \\    return .{ .ok = .{} }
             \\}
             \\
         );
@@ -2665,9 +2788,9 @@ test "e2e: build errors for subpackage import resolution" {
         try tmp.dir.createDirPath(io, "net");
         try tmp.dir.createDirPath(io, "tcp");
         try tmp.dir.writeFile(io, .{ .sub_path = "klang.mod", .data = "module github.com/user1/cyclepkg\nversion v1.0.0\n" });
-        try tmp.dir.writeFile(io, .{ .sub_path = "net/http.klang", .data = "import github.com/user1/cyclepkg/tcp\npub fn a() i32 {\n    return 1\n}\n" });
-        try tmp.dir.writeFile(io, .{ .sub_path = "tcp/tcp.klang", .data = "import github.com/user1/cyclepkg/net\npub fn b() i32 {\n    return 2\n}\n" });
-        try tmp.dir.writeFile(io, .{ .sub_path = "main.klang", .data = "fn main() struct {} {\n}\n" });
+        try tmp.dir.writeFile(io, .{ .sub_path = "net/http.klang", .data = "import \"github.com/user1/cyclepkg/tcp\"\npub fn a() i32 {\n    return 1\n}\n" });
+        try tmp.dir.writeFile(io, .{ .sub_path = "tcp/tcp.klang", .data = "import \"github.com/user1/cyclepkg/net\"\npub fn b() i32 {\n    return 2\n}\n" });
+        try tmp.dir.writeFile(io, .{ .sub_path = "main.klang", .data = "fn main() Result(struct {}, ProcessError) {\n    return .{ .ok = .{} }\n}\n" });
         const res = try runKlang(arena, tmp.dir, &.{"build"});
         defer gpa.free(res.stdout);
         defer gpa.free(res.stderr);
@@ -2692,19 +2815,21 @@ test "e2e: test command includes subpackage pub declarations" {
         \\
     ;
     const main_src =
-        \\import github.com/user1/testpkg/net
-        \\fn main() struct {} {
+        \\import "github.com/user1/testpkg/net"
+        \\fn main() Result(struct {}, ProcessError) {
         \\    std.io.println(net.http.twice(21))
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
     const test_src =
-        \\import github.com/user1/testpkg/net
-        \\fn main() struct {} {
+        \\import "github.com/user1/testpkg/net"
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const v: i32 = net.http.twice(21)
         \\    if (v != 42) {
         \\        std.io.println("bad")
         \\    }
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -2744,12 +2869,13 @@ test "e2e: fmt subpackage imports idempotent and runnable" {
         \\
     ;
     const main_src =
-        \\import github.com/user1/fmtpkg/tcp
+        \\import "github.com/user1/fmtpkg/tcp"
         \\import (
-        \\    github.com/user1/fmtpkg/net
+        \\    "github.com/user1/fmtpkg/net"
         \\)
-        \\fn main()struct {}{
+        \\fn main()Result(struct {}, ProcessError) {
         \\std.io.println(net.http.answer()+tcp.t.two())
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -2765,7 +2891,7 @@ test "e2e: fmt subpackage imports idempotent and runnable" {
     try std.testing.expectEqualStrings("", w.stderr);
 
     const formatted = try tmp.dir.readFileAlloc(io, "main.klang", arena, .limited(1 << 20));
-    try expectContains(formatted, "import github.com/user1/fmtpkg/tcp\nimport (\n    github.com/user1/fmtpkg/net\n)\n");
+    try expectContains(formatted, "import \"github.com/user1/fmtpkg/tcp\"\nimport (\n    \"github.com/user1/fmtpkg/net\"\n)\n");
 
     const d = try runKlang(arena, tmp.dir, &.{ "fmt", "-d", "main.klang" });
     defer gpa.free(d.stdout);
@@ -2827,13 +2953,14 @@ test "e2e: external dependency cache import and lock" {
         \\
     );
     try writeNested(tmp.dir, "main.klang",
-        \\import github.com/user1/http
-        \\import github.com/user1/http/net
-        \\fn main() struct {} {
+        \\import "github.com/user1/http"
+        \\import "github.com/user1/http/net"
+        \\fn main() Result(struct {}, ProcessError) {
         \\    std.io.println(http.get())
         \\    var c: http.Client = http.Client{ .id = 10 }
         \\    std.io.println(c.inc())
         \\    std.io.println(net.nested())
+        \\    return .{ .ok = .{} }
         \\}
         \\
     );
@@ -2915,7 +3042,7 @@ test "e2e: external dependency aliases multi-version and transitive" {
         \\
     );
     try writeNested(cache.dir, "pkg/mod/github.com/user1/http/v1.2.3/src/client.klang",
-        \\import github.com/user1/core
+        \\import "github.com/user1/core"
         \\pub fn get() i32 {
         \\    return core.base() + 2
         \\}
@@ -2945,13 +3072,14 @@ test "e2e: external dependency aliases multi-version and transitive" {
         \\
     );
     try writeNested(tmp.dir, "main.klang",
-        \\import github.com/user1/http
-        \\import http2
-        \\import h1
-        \\fn main() struct {} {
+        \\import "github.com/user1/http"
+        \\import "http2"
+        \\import "h1"
+        \\fn main() Result(struct {}, ProcessError) {
         \\    std.io.println(http.get())
         \\    std.io.println(http2.get())
         \\    std.io.println(h1.get())
+        \\    return .{ .ok = .{} }
         \\}
         \\
     );
@@ -2993,7 +3121,7 @@ test "e2e: external dependency errors and test command" {
             \\)
             \\
         );
-        try writeNested(tmp.dir, "main.klang", "fn main() struct {} {\n}\n");
+        try writeNested(tmp.dir, "main.klang", "fn main() Result(struct {}, ProcessError) {\n    return .{ .ok = .{} }\n}\n");
         const res = try runKlangEnv(arena, tmp.dir, &.{"build"}, cache_path);
         defer gpa.free(res.stdout);
         defer gpa.free(res.stderr);
@@ -3013,7 +3141,7 @@ test "e2e: external dependency errors and test command" {
             \\)
             \\
         );
-        try writeNested(tmp.dir, "main.klang", "fn main() struct {} {\n}\n");
+        try writeNested(tmp.dir, "main.klang", "fn main() Result(struct {}, ProcessError) {\n    return .{ .ok = .{} }\n}\n");
         const res = try runKlangEnv(arena, tmp.dir, &.{"build"}, ".");
         defer gpa.free(res.stdout);
         defer gpa.free(res.stderr);
@@ -3049,19 +3177,21 @@ test "e2e: external dependency errors and test command" {
             \\
         );
         try writeNested(tmp.dir, "main.klang",
-            \\import github.com/user1/http
-            \\fn main() struct {} {
+            \\import "github.com/user1/http"
+            \\fn main() Result(struct {}, ProcessError) {
             \\    std.io.println(http.twice(21))
+            \\    return .{ .ok = .{} }
             \\}
             \\
         );
         try writeNested(tmp.dir, "app_test.klang",
-            \\import github.com/user1/http
-            \\fn main() struct {} {
+            \\import "github.com/user1/http"
+            \\fn main() Result(struct {}, ProcessError) {
             \\    const v: i32 = http.twice(21)
             \\    if (v != 42) {
             \\        std.io.println("bad")
             \\    }
+            \\    return .{ .ok = .{} }
             \\}
             \\
         );
@@ -3106,7 +3236,7 @@ test "e2e: run float arithmetic comparisons and println" {
         \\fn dot(a: Vec, b: Vec) f64 {
         \\    return a.x * b.x + a.y * b.y
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const a: f64 = 1.5
         \\    const b: f64 = -2.25
         \\    const c: f32 = 3.5
@@ -3125,6 +3255,7 @@ test "e2e: run float arithmetic comparisons and println" {
         \\    if (b < 0.0) {
         \\        std.io.println(true)
         \\    }
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -3153,7 +3284,7 @@ test "e2e: run float conversions" {
     defer tmp.cleanup();
 
     const src =
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const a: Result(f64, CastError) = f64.from(42)
         \\    std.io.println(switch (a) {
         \\        .ok => |v| v,
@@ -3213,6 +3344,7 @@ test "e2e: run float conversions" {
         \\        .ok => |v| v,
         \\        .err => |e6| -1,
         \\    })
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -3243,7 +3375,7 @@ test "e2e: build optimize modes and cross target" {
     for (modes) |mode| {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
-        try writeProject(&tmp, "fn main() struct {} {\n    std.io.println(42)\n}\n");
+        try writeProject(&tmp, "fn main() Result(struct {}, ProcessError) {\n    std.io.println(42)\n    return .{ .ok = .{} }\n}\n");
         const flag = try std.fmt.allocPrint(arena, "-Doptimize={s}", .{mode});
         const res = try runKlang(arena, tmp.dir, &.{ "run", flag });
         defer gpa.free(res.stdout);
@@ -3256,7 +3388,7 @@ test "e2e: build optimize modes and cross target" {
     {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
-        try writeProject(&tmp, "fn main() struct {} {\n    std.io.println(42)\n}\n");
+        try writeProject(&tmp, "fn main() Result(struct {}, ProcessError) {\n    std.io.println(42)\n    return .{ .ok = .{} }\n}\n");
         const res = try runKlang(arena, tmp.dir, &.{ "build", "-Dtarget=aarch64-linux" });
         defer gpa.free(res.stdout);
         defer gpa.free(res.stderr);
@@ -3272,7 +3404,7 @@ test "e2e: build optimize modes and cross target" {
     {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
-        try writeProject(&tmp, "fn main() struct {} {\n    std.io.println(42)\n}\n");
+        try writeProject(&tmp, "fn main() Result(struct {}, ProcessError) {\n    std.io.println(42)\n    return .{ .ok = .{} }\n}\n");
         const bad_opt = try runKlang(arena, tmp.dir, &.{ "build", "-Doptimize=Nope" });
         defer gpa.free(bad_opt.stdout);
         defer gpa.free(bad_opt.stderr);
@@ -3340,7 +3472,7 @@ test "e2e: run 128-bit integer println" {
     defer tmp.cleanup();
 
     const src =
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const a: i128 = 123456789012345678901234567890
         \\    std.io.println(a)
         \\    const b: i128 = -123456789012345678901234567890
@@ -3351,6 +3483,7 @@ test "e2e: run 128-bit integer println" {
         \\    std.io.println(d)
         \\    const z: u128 = 0
         \\    std.io.println(z)
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -3396,9 +3529,10 @@ test "e2e: list vet and mod download commands" {
         \\
     );
     try writeNested(tmp.dir, "main.klang",
-        \\import github.com/user1/http
-        \\fn main() struct {} {
+        \\import "github.com/user1/http"
+        \\fn main() Result(struct {}, ProcessError) {
         \\    std.io.println(http.twice(21))
+        \\    return .{ .ok = .{} }
         \\}
         \\
     );
@@ -3428,7 +3562,7 @@ test "e2e: list vet and mod download commands" {
     const lock = try tmp.dir.readFileAlloc(io, "klang.lock", arena, .limited(1 << 20));
     try expectContains(lock, "github.com/user1/http v1.2.3 h1:");
 
-    try writeNested(tmp.dir, "main.klang", "fn main() struct {} {\n    const x: i32 = true\n}\n");
+    try writeNested(tmp.dir, "main.klang", "fn main() Result(struct {}, ProcessError) {\n    const x: i32 = true\n    return .{ .ok = .{} }\n}\n");
     const bad_vet = try runKlangEnv(arena, tmp.dir, &.{"vet"}, cache_path);
     defer gpa.free(bad_vet.stdout);
     defer gpa.free(bad_vet.stderr);
@@ -3457,7 +3591,7 @@ test "e2e: run error set println" {
 
     const src =
         \\const E = error{FileNotFound, BadInput}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const e: E = .FileNotFound
         \\    std.io.println(e)
         \\    const r: Result(i32, E) = .{ .err = .BadInput }
@@ -3465,6 +3599,7 @@ test "e2e: run error set println" {
         \\        .ok => |v| std.io.println(v),
         \\        .err => |err| std.io.println(err),
         \\    }
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -3481,32 +3616,36 @@ test "e2e: runtime array and slice bounds checks" {
     const arena = arena_state.allocator();
 
     const cases = [_][]const u8{
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const a: [2]i32 = .{ 1, 2 }
         \\    const i: usize = 2
         \\    std.io.println(a[i])
+        \\    return .{ .ok = .{} }
         \\}
         \\
         ,
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    var a: [3]i32 = .{ 1, 2, 3 }
         \\    const s : []i32 = a[0..2]
         \\    const i: usize = 2
         \\    std.io.println(s[i])
+        \\    return .{ .ok = .{} }
         \\}
         \\
         ,
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    var a: [3]i32 = .{ 1, 2, 3 }
         \\    const s : []i32 = a[0..4]
         \\    std.io.println(s.len)
+        \\    return .{ .ok = .{} }
         \\}
         \\
         ,
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    var a: [3]i32 = .{ 1, 2, 3 }
         \\    const s : []i32 = a[2..1]
         \\    std.io.println(s.len)
+        \\    return .{ .ok = .{} }
         \\}
         \\
         ,
@@ -3547,7 +3686,7 @@ test "e2e: run allocator alloc and free" {
         \\        .err => |e| std.io.println(e),
         \\    }
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const allocator : std.mem.Allocator = std.heap.page_allocator
         \\    fill(allocator)
         \\    const r : Result([]Point, AllocError) = allocator.alloc(Point, 2)
@@ -3570,6 +3709,7 @@ test "e2e: run allocator alloc and free" {
         \\        },
         \\        .err => |e| std.io.println(e),
         \\    }
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -3609,7 +3749,7 @@ test "e2e: custom allocator callbacks" {
         \\        .err => return .{ .none },
         \\    }
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    var counter: u8 = 0
         \\    const a : std.mem.Allocator = std.mem.Allocator.init(&counter, trackAlloc, trackFree, trackRealloc)
         \\    const r : Result([]u8, AllocError) = a.alloc(u8, 4)
@@ -3638,6 +3778,7 @@ test "e2e: custom allocator callbacks" {
         \\        .err => |e| std.io.println(e),
         \\    }
         \\    std.io.println(counter)
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -3678,7 +3819,7 @@ test "e2e: custom allocator with ArrayList" {
         \\        .err => return .{ .none },
         \\    }
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    var counter: u8 = 0
         \\    const a : std.mem.Allocator = std.mem.Allocator.init(&counter, trackAlloc, trackFree, trackRealloc)
         \\    var list : std.ArrayList(i32) = std.ArrayList(i32).init(a)
@@ -3698,6 +3839,7 @@ test "e2e: custom allocator with ArrayList" {
         \\    std.io.println(ul.get(0))
         \\    ul.deinit(a)
         \\    std.io.println(counter)
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -3722,10 +3864,11 @@ test "e2e: build errors for Allocator.init" {
         \\fn trackAlloc(ctx: *u8, n: usize) Optional(*u8) {
         \\    return .{ .none }
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    var counter: u8 = 0
         \\    const a: std.mem.Allocator = std.mem.Allocator.init(&counter, trackAlloc)
         \\    std.io.println(a)
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -3740,7 +3883,7 @@ test "e2e: run undefined initializer" {
     defer tmp.cleanup();
 
     const src =
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    var buf: [4]u8 = undefined
         \\    buf[0] = 65
         \\    buf[1] = 66
@@ -3748,6 +3891,7 @@ test "e2e: run undefined initializer" {
         \\    var x: i32 = undefined
         \\    x = 7
         \\    std.io.println(x)
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -3758,6 +3902,42 @@ test "e2e: run undefined initializer" {
     );
 }
 
+test "e2e: reassignment is allowed but inner redeclaration rejected" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    var x: i32 = 1
+        \\    if (true) {
+        \\        x = 2
+        \\    }
+        \\    {
+        \\        x = x + 1
+        \\    }
+        \\    std.io.println(x)
+        \\    return .{ .ok = .{} }
+        \\}
+        \\
+    ;
+    try expectRunOutput(arena, &tmp, src, "3\n");
+    try expectBuildError(arena, &tmp,
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    var x: i32 = 1
+        \\    {
+        \\        const x: i32 = 2
+        \\        std.io.println(x)
+        \\    }
+        \\    std.io.println(x)
+        \\    return .{ .ok = .{} }
+        \\}
+        \\
+    , "redeclaration of 'x' in inner scope is not allowed");
+}
+
 test "e2e: run empty struct value and reject void and undefined misuse" {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
@@ -3766,11 +3946,12 @@ test "e2e: run empty struct value and reject void and undefined misuse" {
     defer tmp.cleanup();
 
     const src =
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const v: struct {} = .{}
         \\    var w: struct {} = .{}
         \\    w = v
         \\    std.io.println("ok")
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -3781,8 +3962,9 @@ test "e2e: run empty struct value and reject void and undefined misuse" {
         \\
     , "unknown type 'void'");
     try expectBuildError(arena, &tmp,
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const x: i32 = undefined
+        \\    return .{ .ok = .{} }
         \\}
         \\
     , "'undefined' is only allowed as uninitialized placeholder of a 'var' declaration");
@@ -3824,9 +4006,10 @@ test "e2e: mod tidy removes unused dependencies" {
         \\
     );
     try writeNested(tmp.dir, "main.klang",
-        \\import github.com/user1/http
-        \\fn main() struct {} {
+        \\import "github.com/user1/http"
+        \\fn main() Result(struct {}, ProcessError) {
         \\    std.io.println(http.twice(21))
+        \\    return .{ .ok = .{} }
         \\}
         \\
     );
@@ -3866,13 +4049,14 @@ test "e2e: run f128 println" {
     defer tmp.cleanup();
 
     const src =
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const a: f128 = 1.5
         \\    std.io.println(a)
         \\    const b: f128 = -2.25
         \\    std.io.println(b)
         \\    const c: f128 = 0.0
         \\    std.io.println(c)
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -3892,9 +4076,10 @@ test "e2e: run f128 println precision beyond double" {
     defer tmp.cleanup();
 
     const src =
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const d: f128 = 1.0000000000000000001
         \\    std.io.println(d)
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -3912,7 +4097,7 @@ test "e2e: run allocator dupe and realloc" {
     defer tmp.cleanup();
 
     const src =
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const a : std.mem.Allocator = std.heap.page_allocator
         \\    const r : Result([]u8, AllocError) = a.alloc(u8, 3)
         \\    switch (r) {
@@ -3946,6 +4131,7 @@ test "e2e: run allocator dupe and realloc" {
         \\        },
         \\        .err => |e| std.io.println(e),
         \\    }
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -3976,8 +4162,9 @@ test "e2e: doc command prints declarations" {
         \\pub fn add(a: i32, b: i32) i32 {
         \\    return a + b
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    std.io.println(add(1, 2))
+        \\    return .{ .ok = .{} }
         \\}
         \\
     );
@@ -4034,7 +4221,7 @@ test "e2e: run implicit array decay" {
         \\    }
         \\    return s
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const nums: [3]i32 = .{ 1, 2, 3 }
         \\    std.io.println(total(nums))
         \\    const msg: [3]u8 = .{ 65, 66, 67 }
@@ -4044,6 +4231,7 @@ test "e2e: run implicit array decay" {
         \\    const two: [2]i32 = .{ 4, 5 }
         \\    const sl: []const i32 = two
         \\    std.io.println(sl.len)
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -4064,7 +4252,7 @@ test "e2e: run ArrayList append and toOwnedSlice" {
     defer tmp.cleanup();
 
     const src =
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const a : std.mem.Allocator = std.heap.page_allocator
         \\    var list : std.ArrayList(u8) = std.ArrayList(u8).init(a)
         \\    defer list.deinit()
@@ -4082,6 +4270,7 @@ test "e2e: run ArrayList append and toOwnedSlice" {
         \\        },
         \\        .err => |e| std.io.println(e),
         \\    }
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -4101,7 +4290,7 @@ test "e2e: run ArrayList insert remove and pop" {
     defer tmp.cleanup();
 
     const src =
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const a : std.mem.Allocator = std.heap.page_allocator
         \\    var list : std.ArrayList(u8) = std.ArrayList(u8).init(a)
         \\    defer list.deinit()
@@ -4126,6 +4315,7 @@ test "e2e: run ArrayList insert remove and pop" {
         \\        .some => |v| std.io.println(v),
         \\        .none => std.io.println("none"),
         \\    }
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -4147,7 +4337,7 @@ test "e2e: run ArrayList swapRemove and ensureTotalCapacity" {
     defer tmp.cleanup();
 
     const src =
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const a : std.mem.Allocator = std.heap.page_allocator
         \\    var list : std.ArrayList(u8) = std.ArrayList(u8).init(a)
         \\    defer list.deinit()
@@ -4164,6 +4354,7 @@ test "e2e: run ArrayList swapRemove and ensureTotalCapacity" {
         \\    }
         \\    list.append(68)
         \\    std.io.println(list.items)
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -4184,7 +4375,7 @@ test "e2e: run ArrayList resize and capacity helpers" {
     defer tmp.cleanup();
 
     const src =
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const a : std.mem.Allocator = std.heap.page_allocator
         \\    var list : std.ArrayList(u8) = std.ArrayList(u8).init(a)
         \\    defer list.deinit()
@@ -4203,6 +4394,7 @@ test "e2e: run ArrayList resize and capacity helpers" {
         \\    std.io.println(list.items)
         \\    list.append(67)
         \\    std.io.println(list.items)
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -4234,7 +4426,7 @@ test "e2e: capturing closures recursion and generic function values" {
         \\        return base + x
         \\    }
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const x: i32 = 10
         \\    const f : fn(i32) i32 = fn(y: i32) i32 {
         \\        return x + y
@@ -4269,6 +4461,7 @@ test "e2e: capturing closures recursion and generic function values" {
         \\    const opt: Optional(i32) = .{ .some = 4 }
         \\    const mapped : Optional(i32) = Optional.map(opt, id(i32))
         \\    std.io.println(mapped)
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -4301,7 +4494,7 @@ test "e2e: run function values and Optional Result combinators" {
         \\fn makeAdder() fn(i32) i32 {
         \\    return fn(x: i32) i32 { return x + 1 }
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const f : fn(i32) i32 = fn(x: i32) i32 { return x * 2 }
         \\    std.io.println(f(21))
         \\    std.io.println(apply(5, fn(v: i32) i32 { return v + 1 }))
@@ -4340,6 +4533,7 @@ test "e2e: run function values and Optional Result combinators" {
         \\            .Plain => std.io.println("plain"),
         \\        },
         \\    }
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -4365,7 +4559,7 @@ test "e2e: run std.iter zip enumerate and filter" {
     defer tmp.cleanup();
 
     const src =
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const a: [3]i32 = .{ 1, 2, 3 }
         \\    const b: [2]i32 = .{ 10, 20 }
         \\    const zipped : std.iter.iterator = std.iter.zip(a, b)
@@ -4385,6 +4579,7 @@ test "e2e: run std.iter zip enumerate and filter" {
         \\    for std.iter.filter(nums, fn(x: i32) bool { return x > 2 }) as v: i32 {
         \\        std.io.println(v)
         \\    }
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -4434,7 +4629,7 @@ test "e2e: run std.iter with range and custom iterator sources" {
         \\fn isOdd(v: i32) bool {
         \\    return v % 2 != 0
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const lo: i32 = 1
         \\    const hi: i32 = 5
         \\    for std.iter.enumerate(lo..hi) as pair: (usize, i32) {
@@ -4459,6 +4654,7 @@ test "e2e: run std.iter with range and custom iterator sources" {
         \\    for std.iter.enumerate(std.iter.filter(c, isOdd)) as pair: (usize, i32) {
         \\        std.io.println(pair)
         \\    }
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -4502,7 +4698,7 @@ test "e2e: run tuple literals" {
         \\fn sum(p: (i32, i32)) i32 {
         \\    return p.0 + p.1
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const p : (i32, i32) = makePair(3, 4)
         \\    std.io.println(p.0)
         \\    std.io.println(p.1)
@@ -4515,6 +4711,7 @@ test "e2e: run tuple literals" {
         \\    const arr: [2]i32 = .{ 10, 20 }
         \\    const r: ([]const i32, i32) = (arr, 5)
         \\    std.io.println(r.0[1] + r.1)
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -4541,7 +4738,7 @@ test "e2e: tuple destructuring and chained field access" {
         \\fn pair() (i32, i32) {
         \\    return (7, 9)
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const t: ((i32, i32), i32) = ((1, 2), 3)
         \\    std.io.println(t.0.1)
         \\    std.io.println(t.1)
@@ -4561,6 +4758,7 @@ test "e2e: tuple destructuring and chained field access" {
         \\    std.io.println(keep)
         \\    const (p, q): (i32, i32) = .{ 11, 12 }
         \\    std.io.println(p * q)
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -4588,10 +4786,11 @@ test "e2e: build errors for tuple destructuring" {
     defer tmp.cleanup();
 
     const src =
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const (a, b) = 5
         \\    std.io.println(a)
         \\    std.io.println(b)
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -4658,7 +4857,7 @@ test "e2e: generic structs, generic interfaces, and associated types" {
         \\    }
         \\    return sum
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const b: Box(i32) = .{ .value = 5 }
         \\    std.io.println(b.value)
         \\    std.io.println(b.get())
@@ -4677,6 +4876,7 @@ test "e2e: generic structs, generic interfaces, and associated types" {
         \\    const nd : Node(i32) = Node(i32){ .value = 1, .next = .{ .none } }
         \\    std.io.println(nd.value)
         \\    std.io.println(b)
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -4706,9 +4906,10 @@ test "e2e: build errors for generic types and associated types" {
         \\const Box = struct(comptime T: type) {
         \\    value: T,
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const b: Box = .{ .value = 1 }
         \\    std.io.println(b.value)
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -4719,9 +4920,10 @@ test "e2e: build errors for generic types and associated types" {
         \\    first: A,
         \\    second: B,
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const p: Pair(i32) = .{ .first = 1, .second = 2 }
         \\    std.io.println(p.first)
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -4737,9 +4939,10 @@ test "e2e: build errors for generic types and associated types" {
         \\const Plain = struct {
         \\    n: i32,
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const w: Wrap(Plain) = .{ .value = .{ .n = 1 } }
         \\    std.io.println(w.value.n)
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -4756,10 +4959,11 @@ test "e2e: build errors for generic types and associated types" {
         \\fn (self: *Counter) next() i32 {
         \\    return self.n
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    var c : Counter = Counter{ .n = 1 }
         \\    const s: Source = Source.from(Counter, &c)
         \\    std.io.println(s.next())
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -4783,9 +4987,10 @@ test "e2e: build errors for generic types and associated types" {
         \\fn take(comptime S: type where S: Source, s: *S) struct {} {
         \\    std.io.println(s.n)
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    var b : Bad = Bad{ .n = 0 }
         \\    take(Bad, &b)
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -4851,7 +5056,7 @@ test "e2e: comptime functions, value parameters, and compile-time evaluation" {
         \\    }
         \\    return a
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const f : i64 = comptime fact(5)
         \\    std.io.println(f)
         \\    const a: i32 = comptime add(2, 3)
@@ -4870,6 +5075,7 @@ test "e2e: comptime functions, value parameters, and compile-time evaluation" {
         \\    std.io.println(mixed)
         \\    const fl: f64 = comptime 1.5 + 2.25
         \\    std.io.println(fl)
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -4902,8 +5108,9 @@ test "e2e: build errors for comptime evaluation" {
         \\comptime fn add(a: i32, b: i32) i32 {
         \\    return a + b
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    std.io.println(add(1, 2))
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -4916,26 +5123,29 @@ test "e2e: build errors for comptime evaluation" {
         \\fn show(k: i32) struct {} {
         \\    std.io.println(addN(k, 1))
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    show(2)
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
     try expectBuildError(arena, &tmp, non_const_arg, "identifier 'k' is not a compile-time constant");
 
     const div_zero =
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const x: i64 = comptime 1 / 0
         \\    std.io.println(x)
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
     try expectBuildError(arena, &tmp, div_zero, "division by zero in comptime expression");
 
     const type_mismatch =
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const x: bool = comptime 1 + 2
         \\    std.io.println(x)
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -4947,17 +5157,19 @@ test "e2e: build errors for comptime evaluation" {
         \\    x = 3
         \\    return x
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    std.io.println(comptime bad(1))
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
     try expectBuildError(arena, &tmp, const_assign, "cannot assign to immutable variable 'x' in comptime expression");
 
     const range_fail =
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const x: i8 = comptime 200
         \\    std.io.println(x)
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -4986,10 +5198,11 @@ test "e2e: pub struct fields and private field enforcement" {
         \\
     );
     try writeNested(tmp.dir, "main.klang",
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const p: Point = makePoint(3)
         \\    std.io.println(p.x)
         \\    std.io.println(sumPoint(p))
+        \\    return .{ .ok = .{} }
         \\}
         \\
     );
@@ -5000,28 +5213,31 @@ test "e2e: pub struct fields and private field enforcement" {
     try std.testing.expectEqualStrings("3\n7\n", try normalizeNewlines(arena, res.stdout));
 
     try writeNested(tmp.dir, "main.klang",
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const p: Point = makePoint(3)
         \\    std.io.println(p.y)
+        \\    return .{ .ok = .{} }
         \\}
         \\
     );
     try expectProjectBuildError(arena, &tmp, "field 'y' of struct 'Point' is private to its file");
 
     try writeNested(tmp.dir, "main.klang",
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const p: Point = .{ .x = 1, .y = 2 }
         \\    std.io.println(p.x)
+        \\    return .{ .ok = .{} }
         \\}
         \\
     );
     try expectProjectBuildError(arena, &tmp, "field 'y' of struct 'Point' is private to its file");
 
     try writeNested(tmp.dir, "main.klang",
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    var p: Point = makePoint(3)
         \\    p.y = 9
         \\    std.io.println(p.x)
+        \\    return .{ .ok = .{} }
         \\}
         \\
     );
@@ -5059,14 +5275,15 @@ test "e2e: cross-package static struct methods" {
         \\
     );
     try writeNested(tmp.dir, "main.klang",
-        \\import github.com/user1/staticpkg/net
-        \\fn main() struct {} {
+        \\import "github.com/user1/staticpkg/net"
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const p: net.http.Point = net.http.Point.origin()
         \\    std.io.println(p.x)
         \\    var q: net.http.Point = net.http.Point.withX(5)
         \\    q.bump(2)
         \\    std.io.println(q.x)
         \\    std.io.println(net.http.sumPoint(q))
+        \\    return .{ .ok = .{} }
         \\}
         \\
     );
@@ -5077,20 +5294,22 @@ test "e2e: cross-package static struct methods" {
     try std.testing.expectEqualStrings("0\n7\n13\n", try normalizeNewlines(arena, res.stdout));
 
     try writeNested(tmp.dir, "main.klang",
-        \\import github.com/user1/staticpkg/net
-        \\fn main() struct {} {
+        \\import "github.com/user1/staticpkg/net"
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const p: net.http.Point = net.http.Point.secret()
         \\    std.io.println(p.x)
+        \\    return .{ .ok = .{} }
         \\}
         \\
     );
     try expectProjectBuildError(arena, &tmp, "method 'secret' is private to its file");
 
     try writeNested(tmp.dir, "main.klang",
-        \\import github.com/user1/staticpkg/net
-        \\fn main() struct {} {
+        \\import "github.com/user1/staticpkg/net"
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const p: net.http.Point = net.http.Point.origin()
         \\    std.io.println(p.y)
+        \\    return .{ .ok = .{} }
         \\}
         \\
     );
@@ -5115,16 +5334,17 @@ test "e2e: subpackage imports root package" {
         \\
     );
     try writeNested(tmp.dir, "net/http.klang",
-        \\import github.com/user1/rootimp
+        \\import "github.com/user1/rootimp"
         \\pub fn value() i32 {
         \\    return rootimp.base() + 2
         \\}
         \\
     );
     try writeNested(tmp.dir, "main.klang",
-        \\import github.com/user1/rootimp/net
-        \\fn main() struct {} {
+        \\import "github.com/user1/rootimp/net"
+        \\fn main() Result(struct {}, ProcessError) {
         \\    std.io.println(net.http.value())
+        \\    return .{ .ok = .{} }
         \\}
         \\
     );
@@ -5135,7 +5355,7 @@ test "e2e: subpackage imports root package" {
     try std.testing.expectEqualStrings("42\n", try normalizeNewlines(arena, res.stdout));
 
     try writeNested(tmp.dir, "net/http.klang",
-        \\import github.com/user1/rootimp
+        \\import "github.com/user1/rootimp"
         \\pub fn value() i32 {
         \\    return rootimp.hidden()
         \\}
@@ -5187,7 +5407,7 @@ test "e2e: interface value construction and dynamic Self dispatch" {
         \\fn (self: i32) gt(other: i32) bool {
         \\    return self > other
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const a: Val = Val.from(Box, Box{ .v = 3 })
         \\    const b: Val = Val.from(Box, .{ .v = 4 })
         \\    const c: Val = a.add(b)
@@ -5203,6 +5423,7 @@ test "e2e: interface value construction and dynamic Self dispatch" {
         \\    const q: Ordered = Ordered.from(i32, 8)
         \\    std.io.println(p.gt(q))
         \\    std.io.println(q.gt(p))
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -5228,9 +5449,10 @@ test "e2e: interface value construction and dynamic Self dispatch" {
         \\    var items: [1]X = .{ X{ .v = 1 } }
         \\    return items[0..1]
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const n: Nested = Nested.from(X, X{ .v = 1 })
         \\    std.io.println(1)
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -5246,22 +5468,25 @@ test "e2e: build.klang directives and extra executables" {
 
     try writeNested(tmp.dir, "klang.mod", "module github.com/user1/build65\nversion v1.0.0\n");
     try writeNested(tmp.dir, "main.klang",
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    std.io.println("main")
+        \\    return .{ .ok = .{} }
         \\}
         \\
     );
     try writeNested(tmp.dir, "tool.klang",
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    std.io.println("tool")
+        \\    return .{ .ok = .{} }
         \\}
         \\
     );
     try writeNested(tmp.dir, "build.klang",
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    std.io.println("name custom")
         \\    std.io.println("optimize ReleaseFast")
         \\    std.io.println("extra-exe tool tool.klang")
+        \\    return .{ .ok = .{} }
         \\}
         \\
     );
@@ -5284,41 +5509,46 @@ test "e2e: build.klang directives and extra executables" {
     try std.testing.expectEqualStrings("main\n", try normalizeNewlines(arena, run_res.stdout));
 
     try writeNested(tmp.dir, "build.klang",
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    std.io.println("bogus x")
+        \\    return .{ .ok = .{} }
         \\}
         \\
     );
     try expectProjectBuildError(arena, &tmp, "unknown build directive 'bogus'");
 
     try writeNested(tmp.dir, "build.klang",
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    std.io.println("optimize Fast")
+        \\    return .{ .ok = .{} }
         \\}
         \\
     );
     try expectProjectBuildError(arena, &tmp, "invalid optimize mode 'Fast'");
 
     try writeNested(tmp.dir, "build.klang",
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    std.io.println("extra-exe tool missing.klang")
+        \\    return .{ .ok = .{} }
         \\}
         \\
     );
     try expectProjectBuildError(arena, &tmp, "extra-exe main file 'missing.klang' not found");
 
     try writeNested(tmp.dir, "build.klang",
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    std.io.println("name bad/name")
+        \\    return .{ .ok = .{} }
         \\}
         \\
     );
     try expectProjectBuildError(arena, &tmp, "invalid artifact name 'bad/name'");
 
     try writeNested(tmp.dir, "build.klang",
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const x: i64 = nope
         \\    std.io.println(x)
+        \\    return .{ .ok = .{} }
         \\}
         \\
     );
@@ -5336,13 +5566,14 @@ test "e2e: extern functions, inline asm, and static library consumption" {
     try writeNested(tmp.dir, "main.klang",
         \\extern fn abs(x: i32) i32
         \\extern fn puts(s: *const u8) i32
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    std.io.println(abs(-5))
         \\    const s: []const u8 = "hello"
         \\    const p: *const u8 = &s[0]
         \\    puts(p)
         \\    asm("nop")
         \\    std.io.println("done")
+        \\    return .{ .ok = .{} }
         \\}
         \\
     );
@@ -5380,17 +5611,19 @@ test "e2e: extern functions, inline asm, and static library consumption" {
     tmp.dir.deleteFile(io, "klang.lock") catch {};
     try writeNested(tmp.dir, "klang.mod", "module github.com/user1/app66\nversion v1.0.0\n");
     try writeNested(tmp.dir, "build.klang", try std.fmt.allocPrint(arena,
-        \\fn main() struct {{}} {{
+        \\fn main() Result(struct {{}}, ProcessError) {{
         \\    std.io.println("link-lib .klang/out/liba{s}")
+        \\    return .{{ .ok = .{{}} }}
         \\}}
         \\
     , .{lib_suffix}));
     try writeNested(tmp.dir, "main.klang",
         \\extern fn lib_add(a: i32, b: i32) i32
         \\extern fn lib_mul(a: i32, b: i32) i32
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    std.io.println(lib_add(3, 4))
         \\    std.io.println(lib_mul(6, 7))
+        \\    return .{ .ok = .{} }
         \\}
         \\
     );
@@ -5402,9 +5635,10 @@ test "e2e: extern functions, inline asm, and static library consumption" {
 
     try writeNested(tmp.dir, "main.klang",
         \\extern fn abs(x: i32) i32
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const f : fn(i32) i32 = abs
         \\    std.io.println(f(-1))
+        \\    return .{ .ok = .{} }
         \\}
         \\
     );
@@ -5415,8 +5649,9 @@ test "e2e: extern functions, inline asm, and static library consumption" {
     try std.testing.expectEqualStrings("1\n", try normalizeNewlines(arena, fv_res.stdout));
 
     try writeNested(tmp.dir, "main.klang",
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    asm(1)
+        \\    return .{ .ok = .{} }
         \\}
         \\
     );
@@ -5435,9 +5670,10 @@ test "e2e: DWARF debug info generation" {
         \\    const sum: i32 = a + b
         \\    return sum
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const result: i32 = add(2, 3)
         \\    std.io.println(result)
+        \\    return .{ .ok = .{} }
         \\}
         \\
     );
@@ -5480,8 +5716,9 @@ test "e2e: incremental compilation and LTO" {
         \\fn dead_helper() i32 {
         \\    return 99
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    std.io.println(1)
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -5508,8 +5745,9 @@ test "e2e: incremental compilation and LTO" {
         \\fn dead_helper() i32 {
         \\    return 99
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    std.io.println(2)
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -5620,11 +5858,12 @@ test "e2e: registry downloads with semver ranges, signatures, and concurrency" {
         \\
     );
     try writeNested(tmp.dir, "main.klang",
-        \\import github.com/user1/alpha
-        \\import github.com/user1/beta
-        \\fn main() struct {} {
+        \\import "github.com/user1/alpha"
+        \\import "github.com/user1/beta"
+        \\fn main() Result(struct {}, ProcessError) {
         \\    std.io.println(alpha.value())
         \\    std.io.println(beta.value())
+        \\    return .{ .ok = .{} }
         \\}
         \\
     );
@@ -5668,9 +5907,10 @@ test "e2e: registry downloads with semver ranges, signatures, and concurrency" {
         \\
     );
     try writeNested(tmp.dir, "main.klang",
-        \\import github.com/user1/gamma
-        \\fn main() struct {} {
+        \\import "github.com/user1/gamma"
+        \\fn main() Result(struct {}, ProcessError) {
         \\    std.io.println(gamma.value())
+        \\    return .{ .ok = .{} }
         \\}
         \\
     );
@@ -5768,7 +6008,7 @@ test "e2e: transitive dependency version ranges" {
 
     const alpha_bundle = try makeBundle(arena, &.{
         .{ .path = "klang.mod", .content = "module github.com/user1/alpha\nversion v1.0.0\nrequire (\n    github.com/user1/beta ^1.0.0\n)\n" },
-        .{ .path = "src/lib.klang", .content = "import github.com/user1/beta\npub fn value() i32 {\n    return beta.value() + 1\n}\n" },
+        .{ .path = "src/lib.klang", .content = "import \"github.com/user1/beta\"\npub fn value() i32 {\n    return beta.value() + 1\n}\n" },
     });
     const alpha_sig = try hexLower(arena, &(try kp.sign(alpha_bundle, null)).toBytes());
     const beta_bundle = try makeBundle(arena, &.{
@@ -5797,9 +6037,10 @@ test "e2e: transitive dependency version ranges" {
         \\
     );
     try writeNested(tmp.dir, "main.klang",
-        \\import github.com/user1/alpha
-        \\fn main() struct {} {
+        \\import "github.com/user1/alpha"
+        \\fn main() Result(struct {}, ProcessError) {
         \\    std.io.println(alpha.value())
+        \\    return .{ .ok = .{} }
         \\}
         \\
     );
@@ -5864,10 +6105,11 @@ test "e2e: transitive dependency version conflict" {
         \\
     );
     try writeNested(tmp.dir, "main.klang",
-        \\import github.com/user1/alpha
-        \\import github.com/user1/gamma
-        \\fn main() struct {} {
+        \\import "github.com/user1/alpha"
+        \\import "github.com/user1/gamma"
+        \\fn main() Result(struct {}, ProcessError) {
         \\    std.io.println(alpha.value() + gamma.value())
+        \\    return .{ .ok = .{} }
         \\}
         \\
     );
@@ -5898,12 +6140,12 @@ test "e2e: dependency conflict resolution minimal version" {
 
     const alpha_bundle = try makeBundle(arena, &.{
         .{ .path = "klang.mod", .content = "module github.com/user1/alpha\nversion v1.0.0\nrequire (\n    github.com/user1/beta ^1.0.0\n)\n" },
-        .{ .path = "src/lib.klang", .content = "import github.com/user1/beta\npub fn value() i32 {\n    return beta.value() + 1\n}\n" },
+        .{ .path = "src/lib.klang", .content = "import \"github.com/user1/beta\"\npub fn value() i32 {\n    return beta.value() + 1\n}\n" },
     });
     const alpha_sig = try hexLower(arena, &(try kp.sign(alpha_bundle, null)).toBytes());
     const gamma_bundle = try makeBundle(arena, &.{
         .{ .path = "klang.mod", .content = "module github.com/user1/gamma\nversion v1.0.0\nrequire (\n    github.com/user1/beta >=1.1.0\n)\n" },
-        .{ .path = "src/lib.klang", .content = "import github.com/user1/beta\npub fn value() i32 {\n    return beta.value() + 2\n}\n" },
+        .{ .path = "src/lib.klang", .content = "import \"github.com/user1/beta\"\npub fn value() i32 {\n    return beta.value() + 2\n}\n" },
     });
     const gamma_sig = try hexLower(arena, &(try kp.sign(gamma_bundle, null)).toBytes());
     const beta_versions = "v1.1.0\nv1.2.5\nv1.3.0\n";
@@ -5935,10 +6177,11 @@ test "e2e: dependency conflict resolution minimal version" {
         \\
     );
     try writeNested(tmp.dir, "main.klang",
-        \\import github.com/user1/alpha
-        \\import github.com/user1/gamma
-        \\fn main() struct {} {
+        \\import "github.com/user1/alpha"
+        \\import "github.com/user1/gamma"
+        \\fn main() Result(struct {}, ProcessError) {
         \\    std.io.println(alpha.value() + gamma.value())
+        \\    return .{ .ok = .{} }
         \\}
         \\
     );
@@ -6005,9 +6248,10 @@ test "e2e: git dependency fetch via klang get" {
     , .{ repo_path, commit });
     try writeNested(tmp.dir, "klang.mod", manifest);
     try writeNested(tmp.dir, "main.klang",
-        \\import github.com/user1/gitlib
-        \\fn main() struct {} {
+        \\import "github.com/user1/gitlib"
+        \\fn main() Result(struct {}, ProcessError) {
         \\    std.io.println(gitlib.answer())
+        \\    return .{ .ok = .{} }
         \\}
         \\
     );
@@ -6089,9 +6333,10 @@ test "e2e: git shallow clone with submodules" {
     , .{ repo_url, first_commit });
     try writeNested(tmp.dir, "klang.mod", manifest);
     try writeNested(tmp.dir, "main.klang",
-        \\import github.com/user1/gitsub
-        \\fn main() struct {} {
+        \\import "github.com/user1/gitsub"
+        \\fn main() Result(struct {}, ProcessError) {
         \\    std.io.println(gitsub.answer())
+        \\    return .{ .ok = .{} }
         \\}
         \\
     );
@@ -6131,38 +6376,39 @@ test "e2e: cross-target threads/tasks and Windows newline normalization" {
         \\fn compute(x: i32) Result(i32, WorkerError) {
         \\    return .{ .ok = x + 1 }
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const t : Result(std.thread.Thread, ThreadError) = std.thread.spawn(worker, .{ 7 })
         \\    switch (t) {
         \\        .ok => |h| {
         \\            const jr : Result(struct {}, ThreadError) = h.join()
         \\            switch (jr) {
         \\                .ok => std.io.println(7),
-        \\                .err => return,
+        \\                .err => return .{ .ok = .{} },
         \\            }
         \\        },
-        \\        .err => return,
+        \\        .err => return .{ .ok = .{} },
         \\    }
         \\    const task : Result(std.task.Task, TaskError) = std.task.spawn(compute, .{ 41 })
         \\    switch (task) {
         \\        .ok => |h| {
         \\            switch (h.join()) {
         \\                .ok => |v| std.io.println(v),
-        \\                .err => return,
+        \\                .err => return .{ .ok = .{} },
         \\            }
         \\        },
-        \\        .err => return,
+        \\        .err => return .{ .ok = .{} },
         \\    }
         \\    const fut : std.async.Future(i32) = std.async.start(compute, .{ 99 })
         \\    switch (std.async.run(fut)) {
         \\        .ok => |v| std.io.println(v),
-        \\        .err => return,
+        \\        .err => return .{ .ok = .{} },
         \\    }
         \\    const m : std.sync.Mutex = std.sync.Mutex.init()
         \\    m.lock()
         \\    m.unlock()
         \\    m.deinit()
         \\    std.io.println("done")
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -6273,7 +6519,7 @@ test "e2e: cross-target feature matrix" {
         \\fn isEven(n: i64) bool {
         \\    return n % 2 == 0
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const b : Box(i32) = Box(i32){ .value = add(i32, 2, 3) }
         \\    std.io.println(b.value)
         \\    switch (calc(b.value)) {
@@ -6288,6 +6534,7 @@ test "e2e: cross-target feature matrix" {
         \\        total += n
         \\    }
         \\    std.io.println(total)
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -6333,11 +6580,11 @@ test "e2e: run std.thread spawn and join" {
         \\    std.io.println(tag)
         \\    return .{ .ok = .{} }
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const t : Result(std.thread.Thread, ThreadError) = std.thread.spawn(worker, .{ 7, 42 })
         \\    const handle : std.thread.Thread = switch (t) {
         \\        .ok => |h| h,
-        \\        .err => |e| return,
+        \\        .err => |e| return .{ .ok = .{} },
         \\    }
         \\    const r : Result(struct {}, ThreadError) = handle.join()
         \\    switch (r) {
@@ -6346,6 +6593,7 @@ test "e2e: run std.thread spawn and join" {
         \\            .SpawnFailed => std.io.println("spawn failed"),
         \\        },
         \\    }
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -6371,11 +6619,11 @@ test "e2e: run std.task spawn and join" {
         \\    std.io.println(tag)
         \\    return .{ .ok = .{} }
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const t : Result(std.task.Task, TaskError) = std.task.spawn(worker, .{ 5, 9 })
         \\    const handle : std.task.Task = switch (t) {
         \\        .ok => |h| h,
-        \\        .err => |e| return,
+        \\        .err => |e| return .{ .ok = .{} },
         \\    }
         \\    const r : Result(struct {}, TaskError) = handle.join()
         \\    switch (r) {
@@ -6384,6 +6632,7 @@ test "e2e: run std.task spawn and join" {
         \\            .SpawnFailed => std.io.println("spawn failed"),
         \\        },
         \\    }
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -6410,11 +6659,11 @@ test "e2e: task join propagates worker result" {
         \\fn fail(x: i32) Result(i32, WorkerError) {
         \\    return .{ .err = .Failed }
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const t : Result(std.task.Task, TaskError) = std.task.spawn(compute, .{ 21 })
         \\    const h : std.task.Task = switch (t) {
         \\        .ok => |h| h,
-        \\        .err => |e| return,
+        \\        .err => |e| return .{ .ok = .{} },
         \\    }
         \\    const r : Result(i32, TaskError) = h.join()
         \\    switch (r) {
@@ -6425,8 +6674,8 @@ test "e2e: task join propagates worker result" {
         \\    }
         \\    const t2 : Result(std.task.Task, TaskError) = std.task.spawn(fail, .{ 1 })
         \\    const h2 : std.task.Task = switch (t2) {
-        \\        .ok => |h| h,
-        \\        .err => |e| return,
+        \\        .ok => |h2v| h2v,
+        \\        .err => |e| return .{ .ok = .{} },
         \\    }
         \\    const r2 : Result(i32, TaskError) = h2.join()
         \\    switch (r2) {
@@ -6435,6 +6684,7 @@ test "e2e: task join propagates worker result" {
         \\            .SpawnFailed => std.io.println("worker failed"),
         \\        },
         \\    }
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -6457,19 +6707,19 @@ test "e2e: task thread pool runs queued tasks" {
         \\fn compute(x: i32) Result(i32, WorkerError) {
         \\    return .{ .ok = x * 2 }
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const t1 : Result(std.task.Task, TaskError) = std.task.spawn(compute, .{ 1 })
         \\    const t2 : Result(std.task.Task, TaskError) = std.task.spawn(compute, .{ 2 })
         \\    const t3 : Result(std.task.Task, TaskError) = std.task.spawn(compute, .{ 3 })
         \\    const t4 : Result(std.task.Task, TaskError) = std.task.spawn(compute, .{ 4 })
         \\    const t5 : Result(std.task.Task, TaskError) = std.task.spawn(compute, .{ 5 })
         \\    const t6 : Result(std.task.Task, TaskError) = std.task.spawn(compute, .{ 6 })
-        \\    const h1 : std.task.Task = switch (t1) { .ok => |h| h, .err => |e| return }
-        \\    const h2 : std.task.Task = switch (t2) { .ok => |h| h, .err => |e| return }
-        \\    const h3 : std.task.Task = switch (t3) { .ok => |h| h, .err => |e| return }
-        \\    const h4 : std.task.Task = switch (t4) { .ok => |h| h, .err => |e| return }
-        \\    const h5 : std.task.Task = switch (t5) { .ok => |h| h, .err => |e| return }
-        \\    const h6 : std.task.Task = switch (t6) { .ok => |h| h, .err => |e| return }
+        \\    const h1 : std.task.Task = switch (t1) { .ok => |h| h, .err => |e| return .{ .ok = .{} } }
+        \\    const h2 : std.task.Task = switch (t2) { .ok => |h| h, .err => |e| return .{ .ok = .{} } }
+        \\    const h3 : std.task.Task = switch (t3) { .ok => |h| h, .err => |e| return .{ .ok = .{} } }
+        \\    const h4 : std.task.Task = switch (t4) { .ok => |h| h, .err => |e| return .{ .ok = .{} } }
+        \\    const h5 : std.task.Task = switch (t5) { .ok => |h| h, .err => |e| return .{ .ok = .{} } }
+        \\    const h6 : std.task.Task = switch (t6) { .ok => |h| h, .err => |e| return .{ .ok = .{} } }
         \\    var sum: i32 = 0
         \\    switch (h1.join()) {
         \\        .ok => |v| {
@@ -6520,6 +6770,7 @@ test "e2e: task thread pool runs queued tasks" {
         \\    },
         \\    }
         \\    std.io.println(sum)
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -6542,12 +6793,13 @@ test "e2e: print composites with strings arrays and allocator" {
         \\    nums: [3]i32,
         \\    alloc: std.mem.Allocator,
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const arr: [3]i32 = .{ 1, 2, 3 }
         \\    const s: []i32 = arr
         \\    const h: Holder = .{ .name = "a\nb", .nums = arr, .alloc = std.heap.page_allocator }
         \\    std.io.println(h)
         \\    std.io.println(s)
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -6567,7 +6819,7 @@ test "e2e: print interface value" {
     try tmp.dir.writeFile(io, .{ .sub_path = "klang.mod", .data = hello_mod });
     try tmp.dir.writeFile(io, .{
         .sub_path = "main.klang",
-        .data = "interface Value {\n    fn get(self: Self) i32\n}\nconst Point = struct {\n    x: i32,\n}\nfn (self: Point) get() i32 {\n    return self.x\n}\nfn main() struct {} {\n    const p: Point = .{ .x = 5 }\n    const v: Value = Value.from(Point, &p)\n    std.io.println(v)\n}\n",
+        .data = "interface Value {\n    fn get(self: Self) i32\n}\nconst Point = struct {\n    x: i32,\n}\nfn (self: Point) get() i32 {\n    return self.x\n}\nfn main() Result(struct {}, ProcessError) {\n    const p: Point = .{ .x = 5 }\n    const v: Value = Value.from(Point, &p)\n    std.io.println(v)\n    return .{ .ok = .{} }\n}\n",
     });
     const res = try runKlang(arena, tmp.dir, &.{"run"});
     defer gpa.free(res.stdout);
@@ -6585,7 +6837,7 @@ test "e2e: print pointer and function value" {
     try tmp.dir.writeFile(io, .{ .sub_path = "klang.mod", .data = hello_mod });
     try tmp.dir.writeFile(io, .{
         .sub_path = "main.klang",
-        .data = "fn f() i32 {\n    return 1\n}\nfn main() struct {} {\n    var x: i32 = 3\n    const p: *i32 = &x\n    std.io.println(f)\n    std.io.println(p)\n}\n",
+        .data = "fn f() i32 {\n    return 1\n}\nfn main() Result(struct {}, ProcessError) {\n    var x: i32 = 3\n    const p: *i32 = &x\n    std.io.println(f)\n    std.io.println(p)\n    return .{ .ok = .{} }\n}\n",
     });
     const res = try runKlang(arena, tmp.dir, &.{"run"});
     defer gpa.free(res.stdout);
@@ -6603,7 +6855,7 @@ test "e2e: ArrayListUnmanaged init append pop toOwnedSlice" {
     defer tmp.cleanup();
 
     const src =
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const a : std.mem.Allocator = std.heap.page_allocator
         \\    var list : std.ArrayListUnmanaged(i32) = std.ArrayListUnmanaged(i32).init()
         \\    list.append(a, 7)
@@ -6634,6 +6886,7 @@ test "e2e: ArrayListUnmanaged init append pop toOwnedSlice" {
         \\        .err => |e| std.io.println(e),
         \\    }
         \\    list.deinit(a)
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -6656,7 +6909,7 @@ test "e2e: ArrayListUnmanaged insert remove ensure resize shrink" {
     defer tmp.cleanup();
 
     const src =
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const a : std.mem.Allocator = std.heap.page_allocator
         \\    var list : std.ArrayListUnmanaged(i32) = std.ArrayListUnmanaged(i32).init()
         \\    list.ensureTotalCapacity(a, 4)
@@ -6674,6 +6927,7 @@ test "e2e: ArrayListUnmanaged insert remove ensure resize shrink" {
         \\    std.io.println(list.len)
         \\    std.io.println(list.get(1))
         \\    list.deinit(a)
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -6696,7 +6950,7 @@ test "e2e: ArrayList get set first last" {
     defer tmp.cleanup();
 
     const src =
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const a : std.mem.Allocator = std.heap.page_allocator
         \\    var list : std.ArrayList(i32) = std.ArrayList(i32).init(a)
         \\    defer list.deinit()
@@ -6714,6 +6968,7 @@ test "e2e: ArrayList get set first last" {
         \\        .some => |v| std.io.println(v),
         \\        .none => std.io.println(-1),
         \\    }
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -6734,7 +6989,7 @@ test "e2e: Atomic float load store fetch swap cmpxchg" {
     defer tmp.cleanup();
 
     const src =
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    var a : std.sync.Atomic(f64) = std.sync.Atomic(f64).init(1.5)
         \\    std.io.println(a.load())
         \\    a.store(2.5)
@@ -6749,6 +7004,7 @@ test "e2e: Atomic float load store fetch swap cmpxchg" {
         \\    var f : std.sync.Atomic(f32) = std.sync.Atomic(f32).init(1.0)
         \\    f.store(2.0)
         \\    std.io.println(f.load())
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -6774,12 +7030,13 @@ test "e2e: std.io.print writes without newline" {
     defer tmp.cleanup();
 
     const src =
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    std.io.print("a=")
         \\    std.io.print(42)
         \\    std.io.print(" ok=")
         \\    std.io.print(true)
         \\    std.io.println("")
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -6797,7 +7054,7 @@ test "e2e: Atomic 128-bit load store fetch swap cmpxchg" {
     defer tmp.cleanup();
 
     const src =
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    var a : std.sync.Atomic(i128) = std.sync.Atomic(i128).init(10)
         \\    std.io.println(a.load())
         \\    a.store(20)
@@ -6812,6 +7069,7 @@ test "e2e: Atomic 128-bit load store fetch swap cmpxchg" {
         \\    u.store(4)
         \\    std.io.println(u.fetchSub(1))
         \\    std.io.println(u.load())
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -6844,23 +7102,24 @@ test "e2e: run std.sync Mutex with threads" {
         \\    m.unlock()
         \\    return .{ .ok = .{} }
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    var counter: i32 = 0
         \\    var m : std.sync.Mutex = std.sync.Mutex.init()
         \\    const t1 : Result(std.thread.Thread, ThreadError) = std.thread.spawn(worker, .{ &m, &counter })
         \\    const h1 : std.thread.Thread = switch (t1) {
         \\        .ok => |h| h,
-        \\        .err => |e| return,
+        \\        .err => |e| return .{ .ok = .{} },
         \\    }
         \\    const t2 : Result(std.thread.Thread, ThreadError) = std.thread.spawn(worker, .{ &m, &counter })
         \\    const h2 : std.thread.Thread = switch (t2) {
         \\        .ok => |h| h,
-        \\        .err => |e| return,
+        \\        .err => |e| return .{ .ok = .{} },
         \\    }
         \\    const r1 : Result(struct {}, ThreadError) = h1.join()
         \\    const r2 : Result(struct {}, ThreadError) = h2.join()
         \\    std.io.println(counter)
         \\    m.deinit()
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -6883,17 +7142,17 @@ test "e2e: run std.sync Atomic with threads" {
         \\    a.fetchAdd(1)
         \\    return .{ .ok = .{} }
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    var a : std.sync.Atomic(i32) = std.sync.Atomic(i32).init(10)
         \\    const t1 : Result(std.thread.Thread, ThreadError) = std.thread.spawn(worker, .{ &a })
         \\    const h1 : std.thread.Thread = switch (t1) {
         \\        .ok => |h| h,
-        \\        .err => |e| return,
+        \\        .err => |e| return .{ .ok = .{} },
         \\    }
         \\    const t2 : Result(std.thread.Thread, ThreadError) = std.thread.spawn(worker, .{ &a })
         \\    const h2 : std.thread.Thread = switch (t2) {
         \\        .ok => |h| h,
-        \\        .err => |e| return,
+        \\        .err => |e| return .{ .ok = .{} },
         \\    }
         \\    const r1 : Result(struct {}, ThreadError) = h1.join()
         \\    const r2 : Result(struct {}, ThreadError) = h2.join()
@@ -6904,6 +7163,7 @@ test "e2e: run std.sync Atomic with threads" {
         \\    std.io.println(a.load())
         \\    std.io.println(a.fetchSub(2))
         \\    std.io.println(a.load())
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -6932,7 +7192,7 @@ test "e2e: run std.async start map run" {
         \\fn failer(x: i32) Result(i32, ComputeError) {
         \\    return .{ .err = .Invalid }
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const fut: std.async.Future(i32) = std.async.start(compute, .{ 21 })
         \\    const doubled : std.async.Future(i32) = std.async.map(fut, fn(v: i32) i32 { return v + 1 })
         \\    const result : Result(i32, AsyncError) = std.async.run(doubled)
@@ -6952,7 +7212,7 @@ test "e2e: run std.async start map run" {
         \\        },
         \\    }
         \\    const fut2 : std.async.Future(i32) = std.async.start(compute, .{ 5 })
-        \\    const mapped2 : std.async.Future(i32) = std.async.map(fut2, fn(v: i32) i32 { return v * 10 })
+        \\    const mapped2 : std.async.Future(i32) = std.async.map(fut2, fn(w: i32) i32 { return w * 10 })
         \\    const r3 : Result(i32, AsyncError) = std.async.run(mapped2)
         \\    switch (r3) {
         \\        .ok => |x| std.io.println(x),
@@ -6960,6 +7220,7 @@ test "e2e: run std.async start map run" {
         \\            .AsyncFailed => std.io.println("failed"),
         \\        },
         \\    }
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -6993,7 +7254,7 @@ test "e2e: std.async.start runs worker concurrently" {
         \\fn failer(x: i32) Result(i32, WorkerError) {
         \\    return .{ .err = .Failed }
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    var flag : std.sync.Atomic(i32) = std.sync.Atomic(i32).init(0)
         \\    const fut : std.async.Future(i32) = std.async.start(waiter, .{ &flag })
         \\    flag.store(1)
@@ -7021,6 +7282,7 @@ test "e2e: std.async.start runs worker concurrently" {
         \\            .AsyncFailed => std.io.println("map-failed"),
         \\        },
         \\    }
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -7060,7 +7322,7 @@ test "e2e: std.async combinators run without blocking caller" {
         \\fn makeFut(v: i32) std.async.Future(i32) {
         \\    return std.async.start(identity, .{ v })
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    var f1 : std.sync.Atomic(i32) = std.sync.Atomic(i32).init(0)
         \\    const s1 : std.async.Future(i32) = std.async.start(waiter, .{ &f1 })
         \\    const m1 : std.async.Future(i32) = std.async.map(s1, addOne)
@@ -7111,6 +7373,7 @@ test "e2e: std.async combinators run without blocking caller" {
         \\            .AsyncFailed => std.io.println("r-failed"),
         \\        },
         \\    }
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -7139,7 +7402,7 @@ test "e2e: run std.sync Condvar wait signal and broadcast" {
         \\    m.unlock()
         \\    return .{ .ok = .{} }
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    var m : std.sync.Mutex = std.sync.Mutex.init()
         \\    var cv : std.sync.Condvar = std.sync.Condvar.init()
         \\    var ready : std.sync.Atomic(i32) = std.sync.Atomic(i32).init(0)
@@ -7147,11 +7410,11 @@ test "e2e: run std.sync Condvar wait signal and broadcast" {
         \\    const t2 : Result(std.thread.Thread, ThreadError) = std.thread.spawn(waiter, .{ &m, &cv, &ready })
         \\    const h1 : std.thread.Thread = switch (t1) {
         \\        .ok => |h| h,
-        \\        .err => |e| return,
+        \\        .err => |e| return .{ .ok = .{} },
         \\    }
         \\    const h2 : std.thread.Thread = switch (t2) {
         \\        .ok => |h| h,
-        \\        .err => |e| return,
+        \\        .err => |e| return .{ .ok = .{} },
         \\    }
         \\    while (ready.load() < 2) {
         \\    }
@@ -7174,6 +7437,7 @@ test "e2e: run std.sync Condvar wait signal and broadcast" {
         \\    }
         \\    m.deinit()
         \\    cv.deinit()
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -7199,12 +7463,12 @@ test "e2e: run std.sync Channel with threads" {
         \\    ch.send(3)
         \\    return .{ .ok = .{} }
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    var ch : std.sync.Channel(i32) = std.sync.Channel(i32).init()
         \\    const t : Result(std.thread.Thread, ThreadError) = std.thread.spawn(producer, .{ &ch })
         \\    const h : std.thread.Thread = switch (t) {
         \\        .ok => |x| x,
-        \\        .err => |e| return,
+        \\        .err => |e| return .{ .ok = .{} },
         \\    }
         \\    const r1 : Optional(i32) = ch.receive()
         \\    const a : i32 = switch (r1) {
@@ -7231,6 +7495,7 @@ test "e2e: run std.sync Channel with threads" {
         \\        .some => |v| std.io.println(v),
         \\        .none => std.io.println("none"),
         \\    }
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -7261,7 +7526,7 @@ test "e2e: run std.async andThen join race" {
         \\fn step(v: i32) std.async.Future(i32) {
         \\    return std.async.start(compute, .{ v + 1 })
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const fut : std.async.Future(i32) = std.async.start(compute, .{ 10 })
         \\    const chained : std.async.Future(i32) = std.async.andThen(fut, step)
         \\    const r : Result(i32, AsyncError) = std.async.run(chained)
@@ -7311,6 +7576,7 @@ test "e2e: run std.async andThen join race" {
         \\            .AsyncFailed => std.io.println("race-failed"),
         \\        },
         \\    }
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -7344,7 +7610,7 @@ test "e2e: run Result or_else and context" {
         \\fn makeErr() Result(i32, MyError) {
         \\    return .{ .err = .Bad }
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const a : Result(i32, MyError) = makeOk()
         \\    const r1 : Result(i32, OtherError) = Result.or_else(a, recover)
         \\    switch (r1) {
@@ -7380,6 +7646,7 @@ test "e2e: run Result or_else and context" {
         \\            .ContextFailed => std.io.println("ctx"),
         \\        },
         \\    }
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -7420,7 +7687,7 @@ test "e2e: payload error struct printing and semantics" {
         \\    }
         \\    return .{ .ok = 42 }
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const r : Result(i32, ParseError) = parse("")
         \\    std.io.println(r)
         \\    switch (r) {
@@ -7437,6 +7704,7 @@ test "e2e: payload error struct printing and semantics" {
         \\    const ctx : ParseError = ParseError{ .tag = .InvalidChar, .pos = 3 }
         \\    std.io.println(Result.context(fail(), ctx))
         \\    std.io.println(Result.context(ok(), ctx))
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -7466,7 +7734,7 @@ test "e2e: Result.context with string context" {
         \\fn ok() Result(i32, MyError) {
         \\    return .{ .ok = 7 }
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const r1 : Result(i32, []const u8) = Result.context(fail(), "read config")
         \\    switch (r1) {
         \\        .ok => |v| std.io.println(v),
@@ -7478,6 +7746,7 @@ test "e2e: Result.context with string context" {
         \\        .err => |msg| std.io.println(msg),
         \\    }
         \\    std.io.println(r1)
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -7500,9 +7769,10 @@ test "e2e: build errors for Result.context context types" {
         \\fn ok() Result(i32, error{Bad}) {
         \\    return .{ .ok = 1 }
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const r: Result(i32, error{Bad}) = Result.context(ok(), .{})
         \\    std.io.println(r)
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -7517,7 +7787,7 @@ test "e2e: run Atomic cmpxchg" {
     defer tmp.cleanup();
 
     const src =
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    var a : std.sync.Atomic(i32) = std.sync.Atomic(i32).init(5)
         \\    const r1 : (bool, i32) = a.cmpxchg(5, 9)
         \\    std.io.println(r1.0)
@@ -7527,6 +7797,7 @@ test "e2e: run Atomic cmpxchg" {
         \\    std.io.println(r2.0)
         \\    std.io.println(r2.1)
         \\    std.io.println(a.load())
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -7556,12 +7827,12 @@ test "e2e: run std.sync Channel bounded" {
         \\    ch.send(3)
         \\    return .{ .ok = .{} }
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    var ch : std.sync.Channel(i32) = std.sync.Channel(i32).init(2)
         \\    const t : Result(std.thread.Thread, ThreadError) = std.thread.spawn(producer, .{ &ch })
         \\    const h : std.thread.Thread = switch (t) {
         \\        .ok => |x| x,
-        \\        .err => |e| return,
+        \\        .err => |e| return .{ .ok = .{} },
         \\    }
         \\    const r1 : Optional(i32) = ch.receive()
         \\    const a : i32 = switch (r1) {
@@ -7588,6 +7859,7 @@ test "e2e: run std.sync Channel bounded" {
         \\        .some => |v| std.io.println(v),
         \\        .none => std.io.println("none"),
         \\    }
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -7608,7 +7880,7 @@ test "e2e: run Channel trySend and tryReceive" {
     defer tmp.cleanup();
 
     const src =
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    var ch : std.sync.Channel(i32) = std.sync.Channel(i32).init(1)
         \\    const s1 : bool = ch.trySend(1)
         \\    std.io.println(s1)
@@ -7641,6 +7913,7 @@ test "e2e: run Channel trySend and tryReceive" {
         \\        .some => |v| std.io.println(v),
         \\        .none => std.io.println("none"),
         \\    }
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -7665,7 +7938,7 @@ test "e2e: run Atomic bitwise fetch ops" {
     defer tmp.cleanup();
 
     const src =
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    var a : std.sync.Atomic(i32) = std.sync.Atomic(i32).init(12)
         \\    std.io.println(a.fetchOr(1))
         \\    std.io.println(a.load())
@@ -7673,6 +7946,7 @@ test "e2e: run Atomic bitwise fetch ops" {
         \\    std.io.println(a.load())
         \\    std.io.println(a.fetchXor(3))
         \\    std.io.println(a.load())
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -7695,7 +7969,7 @@ test "e2e: run Mutex tryLock" {
     defer tmp.cleanup();
 
     const src =
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    var m : std.sync.Mutex = std.sync.Mutex.init()
         \\    const a : bool = m.tryLock()
         \\    std.io.println(a)
@@ -7706,6 +7980,7 @@ test "e2e: run Mutex tryLock" {
         \\    std.io.println(c)
         \\    m.unlock()
         \\    m.deinit()
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -7725,7 +8000,7 @@ test "e2e: run Channel introspection" {
     defer tmp.cleanup();
 
     const src =
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    var ch : std.sync.Channel(i32) = std.sync.Channel(i32).init(2)
         \\    std.io.println(ch.len())
         \\    std.io.println(ch.isEmpty())
@@ -7741,6 +8016,7 @@ test "e2e: run Channel introspection" {
         \\    const r2 : Optional(i32) = ch.receive()
         \\    std.io.println(ch.len())
         \\    std.io.println(ch.isEmpty())
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -7773,19 +8049,20 @@ test "e2e: run RwLock with threads" {
         \\    lock.unlockWrite()
         \\    return .{ .ok = .{} }
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    var lock : std.sync.RwLock = std.sync.RwLock.init()
         \\    var data: i32 = 0
         \\    const t : Result(std.thread.Thread, ThreadError) = std.thread.spawn(writer, .{ &lock, &data })
         \\    const h : std.thread.Thread = switch (t) {
         \\        .ok => |x| x,
-        \\        .err => |e| return,
+        \\        .err => |e| return .{ .ok = .{} },
         \\    }
         \\    const jr : Result(struct {}, ThreadError) = h.join()
         \\    lock.lockRead()
         \\    std.io.println(data)
         \\    lock.unlockRead()
         \\    lock.deinit()
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -7819,7 +8096,7 @@ test "e2e: println composites" {
         \\const Empty = struct {
         \\}
         \\const Err = error{Empty, Bad}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const p: Point = .{ .x = 1, .y = true }
         \\    std.io.println(p)
         \\    const o: Outer = .{ .inner = .{ .x = 2, .y = false }, .name = "hi", .bytes = .{ 104, 105 } }
@@ -7842,6 +8119,7 @@ test "e2e: println composites" {
         \\    std.io.println(t)
         \\    const nested: ((i32, i32), bool) = ((1, 2), true)
         \\    std.io.println(nested)
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -7869,8 +8147,9 @@ test "e2e: println rejects empty struct composite" {
     defer tmp.cleanup();
 
     const src =
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    std.io.println(.{})
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -7913,11 +8192,12 @@ test "e2e: get adds cached dependencies with alias" {
     );
     try writeNested(tmp.dir, "klang.mod", hello_mod);
     try writeNested(tmp.dir, "main.klang",
-        \\import github.com/user1/http
-        \\import net2
-        \\fn main() struct {} {
+        \\import "github.com/user1/http"
+        \\import "net2"
+        \\fn main() Result(struct {}, ProcessError) {
         \\    std.io.println(http.twice(21))
         \\    std.io.println(net2.port())
+        \\    return .{ .ok = .{} }
         \\}
         \\
     );
@@ -7993,7 +8273,7 @@ test "e2e: comptime control flow and generic calls" {
         \\fn add(comptime T: type, a: T, b: T) T {
         \\    return a + b
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const S: i32 = comptime sum(5)
         \\    const SI: i32 = comptime sum_index(5)
         \\    const P: i32 = comptime pick(2)
@@ -8004,6 +8284,7 @@ test "e2e: comptime control flow and generic calls" {
         \\    std.io.println(P)
         \\    std.io.println(Q)
         \\    std.io.println(A)
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -8030,7 +8311,7 @@ test "e2e: std.iter map take and skip" {
         \\fn even(n: i32) bool {
         \\    return n % 2 == 0
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const arr: [5]i32 = .{ 1, 2, 3, 4, 5 }
         \\    var total: i32 = 0
         \\    for std.iter.map(arr, double) as v: i32 {
@@ -8049,6 +8330,7 @@ test "e2e: std.iter map take and skip" {
         \\    for std.iter.take(std.iter.skip(arr, 1), 2) as v: i32 {
         \\        std.io.println(v)
         \\    }
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -8088,7 +8370,7 @@ test "e2e: comptime strings and value params" {
         \\fn show(comptime s: []const u8) struct {} {
         \\    std.io.println(s)
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const g: []const u8 = comptime greeting("hello")
         \\    std.io.println(g)
         \\    const ok: bool = comptime greeting("abc") == "abc"
@@ -8098,6 +8380,7 @@ test "e2e: comptime strings and value params" {
         \\    const l: i64 = comptime len_of("abcd")
         \\    std.io.println(l)
         \\    show("generic-string")
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -8119,7 +8402,7 @@ test "e2e: extern variadic functions" {
 
     const src =
         \\extern fn printf(fmt: *const u8, ...) i32
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const f1: []const u8 = "value=%d\n"
         \\    const p1: *const u8 = &f1[0]
         \\    printf(p1, 42)
@@ -8129,6 +8412,7 @@ test "e2e: extern variadic functions" {
         \\    const f3: []const u8 = "pair=%d,%d\n"
         \\    const p3: *const u8 = &f3[0]
         \\    printf(p3, 3, 4)
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -8170,13 +8454,14 @@ test "e2e: comptime arrays and structs" {
         \\    const t: (i32, i32) = (10, 20)
         \\    return t.0 + t.1
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const a: i32 = comptime arr_sum(1)
         \\    const b: i32 = comptime point_sum()
         \\    const c: i32 = comptime tuple_sum()
         \\    std.io.println(a)
         \\    std.io.println(b)
         \\    std.io.println(c)
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -8220,11 +8505,12 @@ test "e2e: generic interface constraints and associated type dispatch" {
         \\fn combine(comptime T: type where T: Seq(i32), v: *const T) i32 {
         \\    return v.first() + v.second()
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const p : Pair = Pair{ .a = 2, .b = 4, .item = 42 }
         \\    std.io.println(combine(Pair, &p))
         \\    const s : Seq(i32) = Seq(i32).from(Pair, &p)
         \\    std.io.println(s.item())
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -8244,9 +8530,10 @@ test "e2e: generic interface constraints and associated type dispatch" {
         \\fn combine(comptime T: type where T: Seq(i32), v: *const T) i32 {
         \\    return v.first() + v.second()
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const p : Plain = Plain{ .n = 1 }
         \\    std.io.println(combine(Plain, &p))
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -8270,9 +8557,10 @@ test "e2e: generic interface constraints and associated type dispatch" {
         \\fn take(comptime S: type where S: Source, s: *const S) struct {} {
         \\    std.io.println(1)
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const b : Bad = Bad{ .n = 0 }
         \\    take(Bad, &b)
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -8310,7 +8598,7 @@ test "e2e: generic iterator protocol and tuple destructuring" {
         \\fn sum((x, y): (i32, i32)) i32 {
         \\    return x + y
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const r : Range = Range{ .n = 0 }
         \\    const it: Iterable(i32) = Iterable(i32).from(Range, &r)
         \\    for it as x: i32 {
@@ -8324,6 +8612,7 @@ test "e2e: generic iterator protocol and tuple destructuring" {
         \\    std.io.println(sum((a, b)))
         \\    (a, b) = (4, 6)
         \\    std.io.println(a + b)
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -8339,12 +8628,13 @@ test "e2e: generic iterator protocol and tuple destructuring" {
         \\fn (self: *const E) ping() i32 {
         \\    return self.n
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const e : E = E{ .n = 1 }
         \\    const it : Empty(i32) = Empty(i32).from(E, &e)
         \\    for it as x: i32 {
         \\        std.io.println(x)
         \\    }
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -8363,12 +8653,13 @@ test "e2e: generic iterator protocol and tuple destructuring" {
         \\fn (self: *const Range) iterate() BadIter {
         \\    return BadIter{ .n = 0 }
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const r : Range = Range{ .n = 0 }
         \\    const it: Iterable(BadIter) = Iterable(BadIter).from(Range, &r)
         \\    for it as x: i32 {
         \\        std.io.println(x)
         \\    }
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -8390,22 +8681,24 @@ test "e2e: generic iterator protocol and tuple destructuring" {
         \\fn (self: *const Range) iterate() RangeIter {
         \\    return RangeIter{ .n = 0 }
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const r : Range = Range{ .n = 0 }
         \\    const it: Iterable(RangeIter) = Iterable(RangeIter).from(Range, &r)
         \\    for it as x: i64 {
         \\        std.io.println(x)
         \\    }
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
     try expectBuildError(arena, &tmp, item_mismatch, "does not match element type");
 
     const tuple_count =
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    var a: i32 = 0
         \\    var b: i32 = 0
         \\    (a, b) = (1, 2, 3)
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -8427,7 +8720,7 @@ test "e2e: closures by reference and mutable capture" {
         \\        return n
         \\    }
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const c : fn() i32 = makeCounter(0)
         \\    std.io.println(c())
         \\    std.io.println(c())
@@ -8470,26 +8763,28 @@ test "e2e: closures by reference and mutable capture" {
         \\        .err => |e| std.io.println(e),
         \\    }
         \\    std.io.println(counter)
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
     try expectRunOutput(arena, &tmp, src, "1\n2\n1\n2\n2\n4\n11\n");
 
     const captured_const =
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const limit: i32 = 3
         \\    const f: fn() i32 = fn() i32 {
         \\        limit += 1
         \\        return limit
         \\    }
         \\    std.io.println(f())
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
     try expectBuildError(arena, &tmp, captured_const, "cannot assign to captured constant");
 
     const bad_callback =
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    var counter: u8 = 0
         \\    const bad : fn(*u8, u64) i32 = fn(ctx: *u8, n: usize) i32 {
         \\        counter += 1
@@ -8502,6 +8797,7 @@ test "e2e: closures by reference and mutable capture" {
         \\    }
         \\    const a: std.mem.Allocator = std.mem.Allocator.init(&counter, bad, free, realloc)
         \\    const r: Result([]u8, AllocError) = a.alloc(u8, 4)
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -8550,8 +8846,9 @@ test "e2e: C ABI structs extern function values and asm operands" {
     tmp.dir.deleteFile(io, "klang.lock") catch {};
     try writeNested(tmp.dir, "klang.mod", "module example.com/ptapp\nversion v1.0.0\n");
     try writeNested(tmp.dir, "build.klang", try std.fmt.allocPrint(arena,
-        \\fn main() struct {{}} {{
+        \\fn main() Result(struct {{}}, ProcessError) {{
         \\    std.io.println("link-lib .klang/out/ptlib{s}")
+        \\    return .{{ .ok = .{{}} }}
         \\}}
         \\
     , .{lib_suffix}));
@@ -8564,7 +8861,7 @@ test "e2e: C ABI structs extern function values and asm operands" {
         \\extern fn point_make(x: i32, y: i64) Point
         \\extern fn point_scale(p: Point, k: i32) Point
         \\extern fn point_total(self: Point) i32
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const p : Point = point_make(3, 4)
         \\    std.io.println(point_sum(p))
         \\    std.io.println(p.x)
@@ -8578,6 +8875,7 @@ test "e2e: C ABI structs extern function values and asm operands" {
         \\    const a: i32 = 5
         \\    asm("movl $1, $0", "=r,r", out, a)
         \\    std.io.println(out)
+        \\    return .{ .ok = .{} }
         \\}
         \\
     );
@@ -8595,34 +8893,38 @@ test "e2e: C ABI structs extern function values and asm operands" {
         \\fn f(a: i32, ...) i32 {
         \\    return a
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    std.io.println(f(1))
+        \\    return .{ .ok = .{} }
         \\}
         \\
     );
     try expectProjectBuildError(arena, &tmp, "'...' is only allowed in extern function parameters");
 
     try writeNested(tmp.dir, "main.klang",
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    var out: i32 = 0
         \\    asm("nop", "=?", out)
+        \\    return .{ .ok = .{} }
         \\}
         \\
     );
     try expectProjectBuildError(arena, &tmp, "invalid asm constraint");
 
     try writeNested(tmp.dir, "main.klang",
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    var out: i32 = 0
         \\    asm("nop", "=r,r", out)
+        \\    return .{ .ok = .{} }
         \\}
         \\
     );
     try expectProjectBuildError(arena, &tmp, "asm operand count");
 
     try writeNested(tmp.dir, "main.klang",
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    asm("nop", "=r", 1)
+        \\    return .{ .ok = .{} }
         \\}
         \\
     );
@@ -8664,7 +8966,7 @@ test "e2e: comptime value params in generic types and array lengths" {
         \\fn use(comptime T: type where T: Fixed(3), v: *const T) i32 {
         \\    return v.size()
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const b: Box(i32, 3) = .{ .items = .{ 1, 2, 3 }, .value = 7 }
         \\    std.io.println(b.value)
         \\    std.io.println(b.items.len)
@@ -8680,18 +8982,20 @@ test "e2e: comptime value params in generic types and array lengths" {
         \\    std.io.println(f.size())
         \\    std.io.println(f.first(.{ 9, 8, 7 }))
         \\    std.io.println(use(Pair, &p))
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
     try expectRunOutput(arena, &tmp, src, "7\n3\n2\n6\n5\n4\n4\n3\n9\n3\n");
 
     const runtime_len =
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    var n: i64 = 3
         \\    n = std.time.timestamp()
         \\    var arr: [n]i32 = undefined
         \\    arr[0] = 1
         \\    std.io.println(arr[0])
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -8701,9 +9005,10 @@ test "e2e: comptime value params in generic types and array lengths" {
         \\const Box = struct(comptime T: type, comptime N: i32) {
         \\    items: [N]T,
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const b: Box(i32, true) = .{ .items = .{ 1, 2, 3 } }
         \\    std.io.println(b.items[0])
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -8724,8 +9029,9 @@ test "e2e: comptime defer cleanup" {
         \\    defer helper()
         \\    return 42
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    std.io.println(comptime value())
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -8739,8 +9045,9 @@ test "e2e: comptime defer cleanup" {
         \\    defer boom()
         \\    return 42
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    std.io.println(comptime value())
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -8825,7 +9132,7 @@ test "e2e: generic inference static methods and nested Self dispatch" {
         \\    const v : i32 = x.get()
         \\    return Nested.from(X, X{ .v = v + 10 })
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const n: Nested = Nested.from(X, X{ .v = 3 })
         \\    const o : Optional(Nested) = n.opt()
         \\    switch (o) {
@@ -8864,6 +9171,7 @@ test "e2e: generic inference static methods and nested Self dispatch" {
         \\    std.io.println(Math.twice(21))
         \\    std.io.println(comptime Math.double(21))
         \\    std.io.println(add(2, 3))
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -8873,8 +9181,9 @@ test "e2e: generic inference static methods and nested Self dispatch" {
         \\fn same(comptime T: type, a: T, b: T) T {
         \\    return a
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    std.io.println(same(1, "x"))
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -8884,9 +9193,10 @@ test "e2e: generic inference static methods and nested Self dispatch" {
         \\fn make(comptime T: type, n: i32) T {
         \\    return undefined
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const v: i32 = make(1)
         \\    std.io.println(v)
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -8899,8 +9209,9 @@ test "e2e: generic inference static methods and nested Self dispatch" {
         \\fn Box.bad(v: i32) i32 {
         \\    return v
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    std.io.println(Box.bad(1))
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -8913,8 +9224,9 @@ test "e2e: generic inference static methods and nested Self dispatch" {
         \\comptime fn Math.double(v: i32) i32 {
         \\    return v * 2
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    std.io.println(Math.double(21))
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -8934,9 +9246,10 @@ test "e2e: generic inference static methods and nested Self dispatch" {
         \\fn first(comptime S: type where S: Source, s: *const S) Self.Item {
         \\    return s.next()
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const c : Counter = Counter{ .n = 1 }
         \\    std.io.println(first(Counter, &c))
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -8969,17 +9282,19 @@ test "e2e: internal klang function ABI across modules" {
     tmp.dir.deleteFile(io, "klang.lock") catch {};
     try writeNested(tmp.dir, "klang.mod", "module example.com/kapp74\nversion v1.0.0\n");
     try writeNested(tmp.dir, "build.klang", try std.fmt.allocPrint(arena,
-        \\fn main() struct {{}} {{
+        \\fn main() Result(struct {{}}, ProcessError) {{
         \\    std.io.println("link-lib .klang/out/klib74{s}")
+        \\    return .{{ .ok = .{{}} }}
         \\}}
         \\
     , .{lib_suffix}));
     try writeNested(tmp.dir, "main.klang",
         \\extern klang fn klang_add(a: i32, b: i32) i32
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    std.io.println(klang_add(3, 4))
         \\    const f : fn(i32, i32) i32 = klang_add
         \\    std.io.println(f(5, 6))
+        \\    return .{ .ok = .{} }
         \\}
         \\
     );
@@ -8996,8 +9311,9 @@ test "e2e: internal klang function ABI across modules" {
         \\extern klang fn bad(a: i32) i32 {
         \\    return a
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    std.io.println(bad(1))
+        \\    return .{ .ok = .{} }
         \\}
         \\
     );
@@ -9026,7 +9342,7 @@ test "e2e: std.iter reductions string time containers and target restrictions" {
         \\fn worker(x: i32) Result(struct {}, E) {
         \\    return .{ .ok = .{} }
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const a: [4]i64 = .{ 1, 2, 3, 4 }
         \\    std.io.println(std.iter.fold(a, 0, add))
         \\    std.io.println(std.iter.any(a, is_even))
@@ -9067,6 +9383,7 @@ test "e2e: std.iter reductions string time containers and target restrictions" {
         \\        },
         \\    }
         \\    std.time.sleep(5)
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -9090,8 +9407,9 @@ test "e2e: std.iter reductions string time containers and target restrictions" {
     );
 
     const bad_string =
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    std.io.println(std.string.eql("a", 1))
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -9102,7 +9420,7 @@ test "e2e: std.iter reductions string time containers and target restrictions" {
         \\fn worker(x: i32) Result(struct {}, E) {
         \\    return .{ .ok = .{} }
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const t : Result(std.thread.Thread, ThreadError) = std.thread.spawn(worker, .{ 1 })
         \\    switch (t) {
         \\        .ok => |h| {
@@ -9114,6 +9432,7 @@ test "e2e: std.iter reductions string time containers and target restrictions" {
         \\        },
         \\        .err => std.io.println("spawn err"),
         \\    }
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -9139,7 +9458,7 @@ test "e2e: string search trim and list reverse" {
         \\        .none => std.io.println(-1),
         \\    }
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    showIdx(std.string.indexOf("hello", "ll"))
         \\    showIdx(std.string.indexOf("hello", "xyz"))
         \\    showIdx(std.string.indexOf("abc", ""))
@@ -9160,6 +9479,7 @@ test "e2e: string search trim and list reverse" {
         \\    ul.reverse()
         \\    std.io.println(ul.items)
         \\    ul.deinit(std.heap.page_allocator)
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -9176,7 +9496,7 @@ test "e2e: string search trim and list reverse" {
         \\
     );
 
-    try expectBuildError(arena, &tmp, "fn main() struct {} {\n    std.io.println(std.string.indexOf(\"a\", 1))\n}\n", "expects string arguments");
+    try expectBuildError(arena, &tmp, "fn main() Result(struct {}, ProcessError) {\n    std.io.println(std.string.indexOf(\"a\", 1))\n    return .{ .ok = .{} }\n}\n", "expects string arguments");
 }
 
 test "e2e: optional and result combinators" {
@@ -9197,7 +9517,7 @@ test "e2e: optional and result combinators" {
         \\        .none => std.io.println(-1),
         \\    }
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const a: Optional(i64) = .{ .some = 5 }
         \\    const b: Optional(i64) = .{ .none }
         \\    std.io.println(Optional.isSome(a))
@@ -9214,6 +9534,7 @@ test "e2e: optional and result combinators" {
         \\    std.io.println(Result.unwrapOr(errr, 42))
         \\    showOpt(Result.toOptional(okr))
         \\    showOpt(Result.toOptional(errr))
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -9236,9 +9557,10 @@ test "e2e: optional and result combinators" {
     try expectBuildError(arena, &tmp,
         \\fn bad(x: i64) struct {} {
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const a: Optional(i64) = .{ .some = 1 }
         \\    std.io.println(Optional.mapOr(a, 0, bad))
+        \\    return .{ .ok = .{} }
         \\}
         \\
     , "cannot return 'struct {}'");
@@ -9276,7 +9598,7 @@ test "e2e: std.iter find position last and nth" {
         \\        .none => std.io.println(-1),
         \\    }
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const arr: [5]i64 = .{ 1, 2, 3, 4, 5 }
         \\    showOptI64(std.iter.find(arr, even))
         \\    showOptUsize(std.iter.position(arr, even))
@@ -9292,6 +9614,7 @@ test "e2e: std.iter find position last and nth" {
         \\    const z: [1]i64 = .{ 0 }
         \\    const empty : []i64 = z[0..0]
         \\    showOptI64(std.iter.last(empty))
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -9310,9 +9633,10 @@ test "e2e: std.iter find position last and nth" {
     );
 
     try expectBuildError(arena, &tmp,
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const a: [2]i64 = .{ 1, 2 }
         \\    std.io.println(std.iter.nth(a, "x"))
+        \\    return .{ .ok = .{} }
         \\}
         \\
     , "index must be an integer");
@@ -9331,7 +9655,7 @@ test "e2e: time nanosecond timestamps and task completion" {
         \\    std.time.sleep(300)
         \\    return .{ .ok = x + 1 }
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const nano : i64 = std.time.nanoTimestamp()
         \\    const ms : i64 = std.time.millis()
         \\    const ts : i64 = std.time.timestamp()
@@ -9352,6 +9676,7 @@ test "e2e: time nanosecond timestamps and task completion" {
         \\        },
         \\        .err => std.io.println(-1),
         \\    }
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -9365,7 +9690,7 @@ test "e2e: time nanosecond timestamps and task completion" {
         \\
     );
 
-    try expectBuildError(arena, &tmp, "fn main() struct {} {\n    const x: i64 = std.time.millis(1)\n}\n", "expects 0 arguments");
+    try expectBuildError(arena, &tmp, "fn main() Result(struct {}, ProcessError) {\n    const x: i64 = std.time.millis(1)\n    return .{ .ok = .{} }\n}\n", "expects 0 arguments");
 }
 
 test "e2e: comptime local const evaluation" {
@@ -9376,7 +9701,7 @@ test "e2e: comptime local const evaluation" {
     defer tmp.cleanup();
 
     const src =
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const n : i64 = 4
         \\    const doubled : i64 = comptime n * 2
         \\    const label : []const u8 = "ok"
@@ -9387,6 +9712,7 @@ test "e2e: comptime local const evaluation" {
         \\    std.io.println(same)
         \\    std.io.println(arr.len)
         \\    std.io.println(elem)
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -9399,7 +9725,7 @@ test "e2e: comptime local const evaluation" {
     );
 
     const mutable_src =
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    var m : i64 = 5
         \\    const before : i64 = comptime m * 2
         \\    const arr: [m]i32 = .{ 1, 2, 3, 4, 5 }
@@ -9412,16 +9738,18 @@ test "e2e: comptime local const evaluation" {
         \\    std.io.println(after)
         \\    std.io.println(after2)
         \\    std.io.println(m)
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
     try expectRunOutput(arena, &tmp, mutable_src, "10\n5\n12\n14\n7\n");
 
     try expectBuildError(arena, &tmp,
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    var x: i64 = 3
         \\    x = std.time.timestamp()
         \\    const y: i64 = comptime x + 1
+        \\    return .{ .ok = .{} }
         \\}
         \\
     , "not a compile-time constant");
@@ -9441,12 +9769,13 @@ test "e2e: posix coroutine backend cross build" {
         \\    std.coroutine.yield()
         \\    return .{ .ok = .{} }
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const r : Result(std.coroutine.Coroutine, CoroutineError) = std.coroutine.start(worker, .{})
-        \\    const c : std.coroutine.Coroutine = switch (r) { .ok => |h| h, .err => |e| return }
+        \\    const c : std.coroutine.Coroutine = switch (r) { .ok => |h| h, .err => |e| return .{ .ok = .{} } }
         \\    c.resume()
         \\    c.resume()
         \\    std.io.println(c.isDone())
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -9474,12 +9803,13 @@ test "e2e: musl coroutine backend cross build" {
         \\    std.coroutine.yield()
         \\    return .{ .ok = .{} }
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const r : Result(std.coroutine.Coroutine, CoroutineError) = std.coroutine.start(worker, .{})
-        \\    const c : std.coroutine.Coroutine = switch (r) { .ok => |h| h, .err => |e| return }
+        \\    const c : std.coroutine.Coroutine = switch (r) { .ok => |h| h, .err => |e| return .{ .ok = .{} } }
         \\    c.resume()
         \\    c.resume()
         \\    std.io.println(c.isDone())
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -9498,8 +9828,9 @@ test "e2e: musl coroutine backend cross build" {
     try std.testing.expect(std.mem.indexOf(u8, ir, "@swapcontext") == null);
 
     try expectBuildError(arena, &tmp,
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const r: Result(std.coroutine.Coroutine, CoroutineError) = std.coroutine.start(1, .{ 1 })
+        \\    return .{ .ok = .{} }
         \\}
         \\
     , "'std.coroutine.start' requires a function value as first argument, found 'i64'");
@@ -9519,12 +9850,13 @@ test "e2e: aarch64 musl coroutine backend cross build" {
         \\    std.coroutine.yield()
         \\    return .{ .ok = .{} }
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const r : Result(std.coroutine.Coroutine, CoroutineError) = std.coroutine.start(worker, .{})
-        \\    const c : std.coroutine.Coroutine = switch (r) { .ok => |h| h, .err => |e| return }
+        \\    const c : std.coroutine.Coroutine = switch (r) { .ok => |h| h, .err => |e| return .{ .ok = .{} } }
         \\    c.resume()
         \\    c.resume()
         \\    std.io.println(c.isDone())
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -9546,8 +9878,9 @@ test "e2e: aarch64 musl coroutine backend cross build" {
     try std.testing.expect(std.mem.indexOf(u8, ir, "@swapcontext") == null);
 
     try expectBuildError(arena, &tmp,
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const r: Result(std.coroutine.Coroutine, CoroutineError) = std.coroutine.start(1, .{ 1 })
+        \\    return .{ .ok = .{} }
         \\}
         \\
     , "'std.coroutine.start' requires a function value as first argument, found 'i64'");
@@ -9567,12 +9900,13 @@ test "e2e: riscv64 musl coroutine backend cross build" {
         \\    std.coroutine.yield()
         \\    return .{ .ok = .{} }
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const r : Result(std.coroutine.Coroutine, CoroutineError) = std.coroutine.start(worker, .{})
-        \\    const c : std.coroutine.Coroutine = switch (r) { .ok => |h| h, .err => |e| return }
+        \\    const c : std.coroutine.Coroutine = switch (r) { .ok => |h| h, .err => |e| return .{ .ok = .{} } }
         \\    c.resume()
         \\    c.resume()
         \\    std.io.println(c.isDone())
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -9594,8 +9928,9 @@ test "e2e: riscv64 musl coroutine backend cross build" {
     try std.testing.expect(std.mem.indexOf(u8, ir, "@swapcontext") == null);
 
     try expectBuildError(arena, &tmp,
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const r: Result(std.coroutine.Coroutine, CoroutineError) = std.coroutine.start(1, .{ 1 })
+        \\    return .{ .ok = .{} }
         \\}
         \\
     , "'std.coroutine.start' requires a function value as first argument, found 'i64'");
@@ -9615,12 +9950,13 @@ test "e2e: x86 musl coroutine backend cross build" {
         \\    std.coroutine.yield()
         \\    return .{ .ok = .{} }
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const r : Result(std.coroutine.Coroutine, CoroutineError) = std.coroutine.start(worker, .{})
-        \\    const c : std.coroutine.Coroutine = switch (r) { .ok => |h| h, .err => |e| return }
+        \\    const c : std.coroutine.Coroutine = switch (r) { .ok => |h| h, .err => |e| return .{ .ok = .{} } }
         \\    c.resume()
         \\    c.resume()
         \\    std.io.println(c.isDone())
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -9643,8 +9979,9 @@ test "e2e: x86 musl coroutine backend cross build" {
     try std.testing.expect(std.mem.indexOf(u8, ir, "@swapcontext") == null);
 
     try expectBuildError(arena, &tmp,
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const r: Result(std.coroutine.Coroutine, CoroutineError) = std.coroutine.start(1, .{ 1 })
+        \\    return .{ .ok = .{} }
         \\}
         \\
     , "'std.coroutine.start' requires a function value as first argument, found 'i64'");
@@ -9664,12 +10001,13 @@ test "e2e: arm musl coroutine backend cross build" {
         \\    std.coroutine.yield()
         \\    return .{ .ok = .{} }
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const r : Result(std.coroutine.Coroutine, CoroutineError) = std.coroutine.start(worker, .{})
-        \\    const c : std.coroutine.Coroutine = switch (r) { .ok => |h| h, .err => |e| return }
+        \\    const c : std.coroutine.Coroutine = switch (r) { .ok => |h| h, .err => |e| return .{ .ok = .{} } }
         \\    c.resume()
         \\    c.resume()
         \\    std.io.println(c.isDone())
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -9692,8 +10030,9 @@ test "e2e: arm musl coroutine backend cross build" {
     try std.testing.expect(std.mem.indexOf(u8, ir, "@swapcontext") == null);
 
     try expectBuildError(arena, &tmp,
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const r: Result(std.coroutine.Coroutine, CoroutineError) = std.coroutine.start(1, .{ 1 })
+        \\    return .{ .ok = .{} }
         \\}
         \\
     , "'std.coroutine.start' requires a function value as first argument, found 'i64'");
@@ -9713,12 +10052,13 @@ test "e2e: x86_64 macos coroutine backend cross build" {
         \\    std.coroutine.yield()
         \\    return .{ .ok = .{} }
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const r : Result(std.coroutine.Coroutine, CoroutineError) = std.coroutine.start(worker, .{})
-        \\    const c : std.coroutine.Coroutine = switch (r) { .ok => |h| h, .err => |e| return }
+        \\    const c : std.coroutine.Coroutine = switch (r) { .ok => |h| h, .err => |e| return .{ .ok = .{} } }
         \\    c.resume()
         \\    c.resume()
         \\    std.io.println(c.isDone())
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -9741,8 +10081,9 @@ test "e2e: x86_64 macos coroutine backend cross build" {
     try std.testing.expect(std.mem.indexOf(u8, ir, "@getcontext") == null);
 
     try expectBuildError(arena, &tmp,
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const r: Result(std.coroutine.Coroutine, CoroutineError) = std.coroutine.start(1, .{ 1 })
+        \\    return .{ .ok = .{} }
         \\}
         \\
     , "'std.coroutine.start' requires a function value as first argument, found 'i64'");
@@ -9762,12 +10103,13 @@ test "e2e: aarch64 macos coroutine backend cross build" {
         \\    std.coroutine.yield()
         \\    return .{ .ok = .{} }
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const r : Result(std.coroutine.Coroutine, CoroutineError) = std.coroutine.start(worker, .{})
-        \\    const c : std.coroutine.Coroutine = switch (r) { .ok => |h| h, .err => |e| return }
+        \\    const c : std.coroutine.Coroutine = switch (r) { .ok => |h| h, .err => |e| return .{ .ok = .{} } }
         \\    c.resume()
         \\    c.resume()
         \\    std.io.println(c.isDone())
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -9791,8 +10133,9 @@ test "e2e: aarch64 macos coroutine backend cross build" {
     try std.testing.expect(std.mem.indexOf(u8, ir, "@getcontext") == null);
 
     try expectBuildError(arena, &tmp,
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const r: Result(std.coroutine.Coroutine, CoroutineError) = std.coroutine.start(1, .{ 1 })
+        \\    return .{ .ok = .{} }
         \\}
         \\
     , "'std.coroutine.start' requires a function value as first argument, found 'i64'");
@@ -9839,11 +10182,11 @@ test "e2e: coroutine multi-instance and nested resume" {
         \\    std.io.println(12)
         \\    return .{ .ok = .{} }
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const ra : Result(std.coroutine.Coroutine, CoroutineError) = std.coroutine.start(a, .{})
-        \\    const ca : std.coroutine.Coroutine = switch (ra) { .ok => |h| h, .err => |e| return }
+        \\    const ca : std.coroutine.Coroutine = switch (ra) { .ok => |h| h, .err => |e| return .{ .ok = .{} } }
         \\    const rb : Result(std.coroutine.Coroutine, CoroutineError) = std.coroutine.start(b, .{})
-        \\    const cb : std.coroutine.Coroutine = switch (rb) { .ok => |h| h, .err => |e| return }
+        \\    const cb : std.coroutine.Coroutine = switch (rb) { .ok => |h| h, .err => |e| return .{ .ok = .{} } }
         \\    ca.resume()
         \\    cb.resume()
         \\    ca.resume()
@@ -9851,10 +10194,11 @@ test "e2e: coroutine multi-instance and nested resume" {
         \\    std.io.println(ca.isDone())
         \\    std.io.println(cb.isDone())
         \\    const ro : Result(std.coroutine.Coroutine, CoroutineError) = std.coroutine.start(outer, .{})
-        \\    const co : std.coroutine.Coroutine = switch (ro) { .ok => |h| h, .err => |e| return }
+        \\    const co : std.coroutine.Coroutine = switch (ro) { .ok => |h| h, .err => |e| return .{ .ok = .{} } }
         \\    co.resume()
         \\    co.resume()
         \\    std.io.println(co.isDone())
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -9878,11 +10222,11 @@ test "e2e: user-space stackful coroutine" {
         \\    std.io.println(3)
         \\    return .{ .ok = .{} }
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const r : Result(std.coroutine.Coroutine, CoroutineError) = std.coroutine.start(worker, .{ 5 })
         \\    const c : std.coroutine.Coroutine = switch (r) {
         \\        .ok => |h| h,
-        \\        .err => |e| return,
+        \\        .err => |e| return .{ .ok = .{} },
         \\    }
         \\    std.io.println(0)
         \\    c.resume()
@@ -9892,14 +10236,16 @@ test "e2e: user-space stackful coroutine" {
         \\    c.resume()
         \\    std.io.println(6)
         \\    std.io.println(c.isDone())
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
     try expectRunOutput(arena, &tmp, src, "0\n1\n4\n2\n5\n3\n6\ntrue\n");
 
     try expectBuildError(arena, &tmp,
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const r: Result(std.coroutine.Coroutine, CoroutineError) = std.coroutine.start(1, .{ 1 })
+        \\    return .{ .ok = .{} }
         \\}
         \\
     , "'std.coroutine.start' requires a function value as first argument, found 'i64'");
@@ -9913,7 +10259,7 @@ test "e2e: comptime immutable capture evaluation" {
     defer tmp.cleanup();
 
     const src =
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const base : i64 = 4
         \\    const f : fn() struct {} = fn() struct {} {
         \\        const doubled : i64 = comptime base * 2
@@ -9922,18 +10268,20 @@ test "e2e: comptime immutable capture evaluation" {
         \\        std.io.println(arr.len)
         \\    }
         \\    f()
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
     try expectRunOutput(arena, &tmp, src, "8\n4\n");
 
     try expectBuildError(arena, &tmp,
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    var x : i64 = 3
         \\    const f: fn() struct {} = fn() struct {} {
         \\        x = 4
         \\        const y: i64 = comptime x + 1
         \\    }
+        \\    return .{ .ok = .{} }
         \\}
         \\
     , "not a compile-time constant");
@@ -9953,7 +10301,7 @@ test "e2e: comptime std iter range source" {
         \\fn add(acc: i64, x: i64) i64 {
         \\    return acc + x
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const n : i64 = comptime std.iter.count(1..5)
         \\    const a : bool = comptime std.iter.any(1..5, isEven)
         \\    const b : bool = comptime std.iter.all(2..5, isEven)
@@ -9964,14 +10312,16 @@ test "e2e: comptime std iter range source" {
         \\    std.io.println(b)
         \\    std.io.println(c)
         \\    std.io.println(buf.len)
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
     try expectRunOutput(arena, &tmp, src, "4\ntrue\nfalse\n6\n4\n");
 
     try expectBuildError(arena, &tmp,
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const x: i64 = comptime std.iter.count(1..true)
+        \\    return .{ .ok = .{} }
         \\}
         \\
     , "range bounds must be integers");
@@ -9991,7 +10341,7 @@ test "e2e: comptime std iter reductions" {
         \\fn add(acc: i64, x: i64) i64 {
         \\    return acc + x
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const arr: [4]i32 = .{ 1, 2, 3, 4 }
         \\    const a : bool = comptime std.iter.any(arr, isEven)
         \\    const b : bool = comptime std.iter.all(arr, isEven)
@@ -10003,6 +10353,7 @@ test "e2e: comptime std iter reductions" {
         \\    std.io.println(c)
         \\    std.io.println(d)
         \\    std.io.println(buf.len)
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -10012,9 +10363,10 @@ test "e2e: comptime std iter reductions" {
         \\fn bad(x: i64) i64 {
         \\    return x
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const arr: [2]i32 = .{ 1, 2 }
         \\    const x: bool = comptime std.iter.any(arr, bad)
+        \\    return .{ .ok = .{} }
         \\}
         \\
     , "predicate must return bool");
@@ -10028,7 +10380,7 @@ test "e2e: comptime std iter count" {
     defer tmp.cleanup();
 
     const src =
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const arr: [3]i32 = .{ 1, 2, 3 }
         \\    const n : i64 = comptime std.iter.count(arr)
         \\    const m : i64 = comptime std.iter.count("hello")
@@ -10036,14 +10388,16 @@ test "e2e: comptime std iter count" {
         \\    std.io.println(n)
         \\    std.io.println(m)
         \\    std.io.println(buf.len)
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
     try expectRunOutput(arena, &tmp, src, "3\n5\n3\n");
 
     try expectBuildError(arena, &tmp,
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const x: i64 = comptime std.iter.count(1)
+        \\    return .{ .ok = .{} }
         \\}
         \\
     , "string or array argument");
@@ -10057,7 +10411,7 @@ test "e2e: comptime std string functions" {
     defer tmp.cleanup();
 
     const src =
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const a : bool = comptime std.string.eql("abc", "abc")
         \\    const b : bool = comptime std.string.startsWith("hello", "he")
         \\    const c : bool = comptime std.string.endsWith("hello", "lo")
@@ -10071,14 +10425,16 @@ test "e2e: comptime std string functions" {
         \\    std.io.println(d)
         \\    std.io.println(e)
         \\    std.io.println(arr.len)
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
     try expectRunOutput(arena, &tmp, src, "true\ntrue\ntrue\ntrue\ntrue\n2\n");
 
     try expectBuildError(arena, &tmp,
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const x: bool = comptime std.string.eql("a", 1)
+        \\    return .{ .ok = .{} }
         \\}
         \\
     , "string arguments");
@@ -10092,7 +10448,7 @@ test "e2e: comptime address-taken assignment propagation" {
     defer tmp.cleanup();
 
     const src =
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    var x : i64 = 3
         \\    const p : *i64 = &x
         \\    const a : i64 = comptime x + 1
@@ -10103,18 +10459,20 @@ test "e2e: comptime address-taken assignment propagation" {
         \\    std.io.println(a)
         \\    std.io.println(b)
         \\    std.io.println(c)
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
     try expectRunOutput(arena, &tmp, src, "4\n5\n7\n");
 
     try expectBuildError(arena, &tmp,
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    var x : i64 = 3
         \\    const p : *i64 = &x
         \\    x = 4
         \\    *p = 5
         \\    const y: i64 = comptime x + 1
+        \\    return .{ .ok = .{} }
         \\}
         \\
     , "not a compile-time constant");
@@ -10128,25 +10486,27 @@ test "e2e: comptime address-taken read propagation" {
     defer tmp.cleanup();
 
     const src =
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    var x : i64 = 3
         \\    const p : *i64 = &x
         \\    const a : i64 = comptime x + 1
         \\    const arr: [x]i32 = .{ 1, 2, 3 }
         \\    std.io.println(a)
         \\    std.io.println(arr.len)
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
     try expectRunOutput(arena, &tmp, src, "4\n3\n");
 
     try expectBuildError(arena, &tmp,
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    var x : i64 = 3
         \\    const p : *i64 = &x
         \\    const a : i64 = comptime x + 1
         \\    *p = 5
         \\    const b: i64 = comptime x + 1
+        \\    return .{ .ok = .{} }
         \\}
         \\
     , "not a compile-time constant");
@@ -10160,7 +10520,7 @@ test "e2e: comptime captured mutable read propagation" {
     defer tmp.cleanup();
 
     const src =
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    var x : i64 = 5
         \\    const f : fn() i64 = fn() i64 {
         \\        const z : i64 = comptime x + 1
@@ -10169,18 +10529,20 @@ test "e2e: comptime captured mutable read propagation" {
         \\    const y : i64 = comptime x * 2
         \\    std.io.println(y)
         \\    std.io.println(f())
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
     try expectRunOutput(arena, &tmp, src, "10\n6\n");
 
     try expectBuildError(arena, &tmp,
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    var x : i64 = 5
         \\    const f : fn() struct {} = fn() struct {} {
         \\        x = 6
         \\    }
         \\    const y: i64 = comptime x + 1
+        \\    return .{ .ok = .{} }
         \\}
         \\
     , "not a compile-time constant");
@@ -10197,7 +10559,7 @@ test "e2e: comptime aggregate field index propagation" {
         \\const Pair = struct { x: i32, y: i32 }
         \\const Inner = struct { v: i32 }
         \\const Outer = struct { inner: Inner, arr: [2]i32 }
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    var p : Pair = Pair{ .x = 1, .y = 2 }
         \\    p.x = 5
         \\    p.x += 3
@@ -10222,6 +10584,7 @@ test "e2e: comptime aggregate field index propagation" {
         \\    std.io.println(big.len)
         \\    std.io.println(n)
         \\    std.io.println(t)
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
@@ -10229,10 +10592,11 @@ test "e2e: comptime aggregate field index propagation" {
 
     try expectBuildError(arena, &tmp,
         \\const Box = struct { v: i64 }
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    var b : Box = Box{ .v = 1 }
         \\    b.v = std.time.timestamp()
         \\    const y: i64 = comptime b.v + 1
+        \\    return .{ .ok = .{} }
         \\}
         \\
     , "not a compile-time constant");
@@ -10246,7 +10610,7 @@ test "e2e: comptime compound assignment propagation" {
     defer tmp.cleanup();
 
     const src =
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    var x : i64 = 3
         \\    x += 2
         \\    const a : i64 = comptime x * 2
@@ -10263,16 +10627,18 @@ test "e2e: comptime compound assignment propagation" {
         \\    std.io.println(c)
         \\    std.io.println(d)
         \\    std.io.println(e)
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
     try expectRunOutput(arena, &tmp, src, "10\n16\n11\n5\n2\n");
 
     try expectBuildError(arena, &tmp,
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    var x: i64 = 3
         \\    x += std.time.timestamp()
         \\    const y: i64 = comptime x + 1
+        \\    return .{ .ok = .{} }
         \\}
         \\
     , "not a compile-time constant");
@@ -10286,7 +10652,7 @@ test "e2e: comptime assignment propagation" {
     defer tmp.cleanup();
 
     const src =
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    var x : i64 = 3
         \\    x = 4
         \\    const a : i64 = comptime x * 2
@@ -10297,17 +10663,19 @@ test "e2e: comptime assignment propagation" {
         \\    std.io.println(b)
         \\    std.io.println(arr.len)
         \\    std.io.println(x)
+        \\    return .{ .ok = .{} }
         \\}
         \\
     ;
     try expectRunOutput(arena, &tmp, src, "8\n6\n5\n5\n");
 
     try expectBuildError(arena, &tmp,
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    var x : i64 = 3
         \\    const p : *i64 = &x
         \\    *p = 4
         \\    const y: i64 = comptime x + 1
+        \\    return .{ .ok = .{} }
         \\}
         \\
     , "not a compile-time constant");
@@ -10431,7 +10799,12 @@ test "e2e: main ProcessError prints stderr and maps exit code" {
         \\    return 0
         \\}
         \\
-    , "main must return struct {} or 'Result(struct {}, ProcessError)'");
+    , "main must return 'Result(struct {}, ProcessError)'");
+    try expectBuildError(arena, &tmp,
+        \\fn main() struct {} {
+        \\}
+        \\
+    , "main must return 'Result(struct {}, ProcessError)'");
     try expectBuildError(arena, &tmp,
         \\fn main() Result(i32, ProcessError) {
         \\    return .{ .ok = 1 }
@@ -10455,7 +10828,8 @@ test "e2e: main ProcessError prints stderr and maps exit code" {
         \\fn helper() Result(struct {}, ProcessError) {
         \\    std.io.println("missing")
         \\}
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    return .{ .ok = .{} }
         \\}
         \\
     , "missing return in function 'helper'");
@@ -10469,32 +10843,36 @@ test "e2e: declarations and for bindings require explicit types" {
     defer tmp.cleanup();
 
     try expectBuildError(arena, &tmp,
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const x = 1
+        \\    return .{ .ok = .{} }
         \\}
         \\
     , "variable declaration 'x' requires an explicit type annotation");
     try expectBuildError(arena, &tmp,
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    var y = 1
+        \\    return .{ .ok = .{} }
         \\}
         \\
     , "variable declaration 'y' requires an explicit type annotation");
     try expectBuildError(arena, &tmp,
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const xs: [2]i32 = .{ 1, 2 }
         \\    for xs as item: _ {
         \\        std.io.println(item)
         \\    }
+        \\    return .{ .ok = .{} }
         \\}
         \\
     , "for item binding 'item' requires an explicit type");
     try expectBuildError(arena, &tmp,
-        \\fn main() struct {} {
+        \\fn main() Result(struct {}, ProcessError) {
         \\    const xs: [2]i32 = .{ 1, 2 }
         \\    for xs as item: i32, idx: _ {
         \\        std.io.println(idx)
         \\    }
+        \\    return .{ .ok = .{} }
         \\}
         \\
     , "for index binding 'idx' requires an explicit type");

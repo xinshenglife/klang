@@ -130,9 +130,12 @@ klang 是一门底层系统语言：显式优先，隐式付费。完整语言�
 | 109 | `arm-linux-musl` 协程汇编后端 | `-Dtarget=arm-linux-musl` 映射为 `arm-linux-musleabihf`（硬浮点 ABI），`std.coroutine` 使用内嵌 ARM 汇编上下文切换（保存/恢复 `r4`-`r11`/`sp`/`lr`/`d8`-`d15`，`klang_ctx_entry` 经 `r4` 状态与 `r5` trampoline 进入协程），LLVM 目标机配置 `generic` + `+vfp3,+d16,+thumb2,+neon`，不再引用 ucontext 符号；已通过交叉构建与 IR 断言验证 | `e2e: arm musl coroutine backend cross build` | 已完成 |
 | 110 | `x86_64-macos` 协程汇编后端 | `-Dtarget=x86_64-macos` 下 `std.coroutine` 使用内嵌 x86_64 汇编上下文切换（Mach-O 符号 `_klang_ctx_switch`/`_klang_ctx_entry`，64 字节上下文，保存/恢复 `rbx`/`rbp`/`r12`-`r15`/`rsp`/`rip`，`klang_ctx_entry` 经 `r12` 状态与 `r13` trampoline 进入协程），不再引用 ucontext 符号；已通过交叉构建与 IR 断言验证 | `e2e: x86_64 macos coroutine backend cross build` | 已完成 |
 | 111 | `aarch64-macos` 协程汇编后端 | `-Dtarget=aarch64-macos` 下 `std.coroutine` 使用内嵌 aarch64 汇编上下文切换（Mach-O 符号 `_klang_ctx_switch`/`_klang_ctx_entry`，256 字节上下文，保存/恢复 `x19`-`x28`/`x29`/`x30`/`sp`/`d8`-`d15`，`klang_ctx_entry` 经 `x19` 状态与 `x20` trampoline 进入协程），不再引用 ucontext 符号；已通过交叉构建与 IR 断言验证 | `e2e: aarch64 macos coroutine backend cross build` | 已完成 |
-| 112 | `main` 返回 `Result(struct {}, ProcessError)` | 按 spec 入口规则只允许 `fn main() struct {}` 或 `fn main() Result(struct {}, ProcessError)`；内置 `ProcessError { tag: error{Usage, NotFound, Io, Failed}, code: u8, message: []const u8 }`；`Result` 入口必须显式返回 `return .{ .ok = .{} }`（退出码 0），末尾未返回与裸 `return` 均报错，`.err` 在 defers 后按 `error: <Tag>: <message>` / `error: <Tag>` 输出到 stderr，退出码取 `code`（0 归一为 1）；领域错误在入口显式映射；非法签名报错 | `e2e: main Result ok exits zero`、`e2e: main ProcessError prints stderr and maps exit code` | 已完成 |
+| 112 | `main` 返回 `Result(struct {}, ProcessError)` | 按 spec 入口规则只允许 `fn main() Result(struct {}, ProcessError)`（里程碑 115 起不再允许 `fn main() struct {}`）；内置 `ProcessError { tag: error{Usage, NotFound, Io, Failed}, code: u8, message: []const u8 }`；`Result` 入口必须显式返回 `return .{ .ok = .{} }`（退出码 0），末尾未返回与裸 `return` 均报错，`.err` 在 defers 后按 `error: <Tag>: <message>` / `error: <Tag>` 输出到 stderr，退出码取 `code`（0 归一为 1）；领域错误在入口显式映射；非法签名报错 | `e2e: main Result ok exits zero`、`e2e: main ProcessError prints stderr and maps exit code` | 已完成 |
 | 113 | 强制无类型推断 | `var`/`const` 值绑定、`for` 元素/索引绑定必须显式写类型，`_` 与省略类型报错；元组解构必须带类型注解；解析器内部模式绑定标记 `synthetic`；支持 `Thread`/`Task`/`Coroutine`/`std.iter.iterator`/`Future`/`Atomic`/`Channel`/`ArrayList` 等内置类型名标注；批量补齐测试、示例与 spec 示例的类型标注 | `e2e: declarations and for bindings require explicit types` | 已完成 |
 | 114 | 移除 `void` 特权类型与 `undefined` 限制 | 语言层删除 `void` 类型与 `void` 值，无返回值、`Result` 空载荷、`main` 签名统一用 `struct {}` 与 `.{}`（`const v: struct {} = .{}`、`return .{ .ok = .{} }`）；`undefined` 仅允许 `var name: T = undefined` 未初始化占位，其他位置报错；格式化器保持 `struct {}` 单行输出 | `sema accepts empty struct value and rejects void type and value`、`sema rejects undefined outside var uninitialized placeholder`、`e2e: run empty struct value and reject void and undefined misuse` | 已完成 |
+| 115 | 入口只允许 `fn main() Result(struct {}, ProcessError)` | 移除 `fn main() struct {}` 合法入口；非该签名统一报 `main must return 'Result(struct {}, ProcessError)'`；全部 e2e 测试、示例、格式化测试及 `build.klang` 主函数改为显式返回 `.ok = .{}`，主函数内 `.err` 裸 `return` 改为 `return .{ .ok = .{} }`；同步更新 `docs/spec-v1.1.md` | `sema validates main Result return type`、`e2e: main Result ok exits zero`、`e2e: main ProcessError prints stderr and maps exit code` | 已完成 |
+| 117 | 禁止内部作用域变量遮蔽 | 内部作用域不得声明与任何外部作用域同名的变量（含函数参数、`for` 绑定、`switch` 捕获、闭包参数），报 `redeclaration of '<name>' in inner scope is not allowed`；同作用域重复声明报 `redefinition of '<name>'`；对已声明 `var` 的重新赋值（含内部作用域赋值）合法 | `sema rejects shadowing outer variables while allowing reassignment`、`e2e: reassignment is allowed but inner redeclaration rejected` | 已完成 |
+| 116 | import 路径引号化 | `import` 路径（完整模块路径与别名）统一写成双引号字符串字面量，分组导入每项同样加引号；无引号路径报 `expected import path string literal`，空串报 `import path must not be empty`，含转义序列报 `import path must not contain escape sequences`；路径段支持关键字与数字开头；规范、解析器、格式化与全部测试示例同步更新 | `parse import requires string literal path`、`parse import statements and dotted types`、`lex import keyword`、`format sorts grouped imports idempotent`、`e2e: quoted import paths allow keyword and digit segments` | 已完成 |
 
 ## 怎么跑
 
@@ -223,7 +226,7 @@ fn parse(v: i32) Result(i32, ParseError) {
     return .{ .ok = v }
 }
 
-fn main() struct {} {
+fn main() Result(struct {}, ProcessError) {
     var p: Point = .{ .x = 1, .y = 2 }
     p.shift(3)
     const g: Greeter = Greeter.from(Point, &p)
@@ -249,9 +252,11 @@ fn main() struct {} {
     }
     std.io.println(n)
     std.io.println(max(i32, 3, 7))
+    return .{ .ok = .{} }
 }
 ```
 
+- 变量作用域：内部作用域（块、`if`/`else`、`while`、`for` 循环体、`switch` 捕获分支、闭包体）禁止声明与任何外部作用域同名的变量，函数参数/`for` 绑定/`switch` 捕获/闭包参数同样计入，报 `redeclaration of '<name>' in inner scope is not allowed`；同一作用域重复声明报 `redefinition of '<name>'`；对已声明 `var` 的重新赋值（含在内部作用域赋值）合法。
 - 类型：`struct {}`（空结构体，唯一值 `.{}`；无 `void` 特权类型）、`bool`、`i8..i128`、`u8..u128`、`usize`、`isize`、`f16/f32/f64/f128`、`[]const u8`、`[N]T`、`[]T`/`[]const T`、`*T`/`*const T`、函数类型 `fn(T1, T2) R`、元组类型 `(T1, T2)`、命名结构体、错误集 `error{...}` / `A | B`、`Result(T, E)`、`Optional(T)`、`interface` 类型。
 - 函数值：函数字面量 `fn(x: T) R { ... }` 与具名函数名可赋给变量、作为参数/返回值并通过变量或参数调用；函数字面量可按值捕获外层局部变量，支持嵌套闭包、逃逸返回与通过变量名自递归；泛型函数可用显式类型实参 `f(T)` 生成函数值；`Optional.unwrapOr`/`Optional.map`、`Result.map`/`Result.map_err`/`Result.or_else`/`Result.context` 组合子（`or_else` 接受 `fn(E) Result(T, F)`，`context` 以给定错误值替换错误）。
 - 迭代器组合：`std.iter.zip(a, b)` 产出 `(A, B)` 元组（长度取较短者），`std.iter.enumerate(src)` 产出 `(usize, T)` 元组，`std.iter.filter(src, pred)` 按 `fn(T) bool` 过滤，`std.iter.map(src, f)` 映射为 `fn(T) U`（`U` 非 `struct {}`），`std.iter.take(src, n)` 取前 `n` 个元素，`std.iter.skip(src, n)` 跳过前 `n` 个元素；源支持数组、切片、字符串、整数范围 `a..b`、带 `iterate`/`next` 协议的自定义迭代器与组合子结果，结果可存入变量或直接用于 `for`，元组用 `.0`/`.1` 访问。

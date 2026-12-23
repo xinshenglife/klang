@@ -84,6 +84,25 @@ var z: i32 = 10          // 必须显式写类型
 - 函数参数与返回值、结构体字段、`for` 绑定同样必须显式写类型；数字/字符串等字面量必须出现在有明确期望类型的位置，无期望类型的字面量表达式报错。
 - 语句无分号，使用换行分隔；`;` 是语法错误。
 
+### 变量作用域与重复声明
+
+禁止在内部作用域声明与任何外部作用域同名的变量：块、`if`/`else`、`while`、`for` 循环体、`switch` 捕获分支与闭包体都属于内部作用域；函数参数、`for` 元素/索引绑定、`switch` 捕获变量与闭包参数同样视为该作用域内的变量声明。同一作用域内重复声明也非法。
+
+```klang
+var x: i32 = 1
+{
+    x = 2                   // 合法：对已声明变量的重新赋值
+}
+{
+    const x: i32 = 3        // 非法：内部作用域重新声明同名变量
+    std.io.println(x)
+}
+```
+
+- `var` 变量的重新赋值（包括在内部作用域对可访问的外层变量赋值）合法。
+- 内部作用域重新声明同名变量（无论 `var` 还是 `const`，包括参数/`for` 绑定/`switch` 捕获/闭包参数与外部变量同名）报 `redeclaration of '<name>' in inner scope is not allowed`。
+- 同一作用域内重复声明同名变量报 `redefinition of '<name>'`；并列的兄弟作用域可各自声明同名变量。
+
 ### 未初始化占位 `undefined`
 
 ```klang
@@ -180,10 +199,10 @@ fn parse(src: []const u8) Result(i32, ParseError) {
 
 ### 入口函数 `main`
 
-可执行项目的入口只允许两种签名（无参数，不可为泛型或 comptime 函数）：
+可执行项目的入口只允许一种签名（无参数，不可为泛型或 comptime 函数）：
 
-- `fn main() struct {}`：正常返回时进程退出码为 0；
 - `fn main() Result(struct {}, ProcessError)`：必须显式返回；返回 `.ok` 时进程退出码为 0；返回 `.err` 时运行时按下述规则输出到 stderr 并按 `code` 退出。
+- `fn main() struct {}` 及其他返回类型均由编译器报错。
 
 `ProcessError` 是标准库内建的进程边界错误结构：
 
@@ -198,7 +217,7 @@ const ProcessError = struct {
 - `Result(struct {}, ProcessError)` 入口必须保证每条路径显式返回：成功必须写 `return .{ .ok = .{} }`（进程退出码 0），失败必须写 `return .{ .err = .{ .tag = ..., .code = ..., .message = ... } }`；执行到函数体末尾未返回、或使用不带值的裸 `return` 均由编译器报错。
 - `.err` 时运行时在函数内 `defer` 执行完成后刷新 stdout，并向 stderr 输出 `error: <Tag>: <message>`（`message` 为空时输出 `error: <Tag>`），随后以 `code` 作为退出码结束；`code` 为 0（越界）时归一为 1。
 - 领域错误（如 `ReadError`、`ThreadError`、`http.Error`）必须在 `main` 内显式映射为 `ProcessError`，不做隐式转换。
-- 其他返回类型由编译器报错；
+- 常见 `fn main() struct {}`、`fn main()` 无返回值声明、`fn main() i32` 等其他返回类型由编译器报错；
 
 ---
 
@@ -779,9 +798,10 @@ fn privateHelper(x: i32) i32 {   // 仅 util.klang 内可见
 
 ```klang
 // main.klang
-fn main() struct {} {
+fn main() Result(struct {}, ProcessError) {
     const v: i32 = helper(21)        // 直接用，不需要 import
     std.io.println("done")
+    return .{ .ok = .{} }
 }
 ```
 
@@ -789,11 +809,12 @@ fn main() struct {} {
 
 ```klang
 // main.klang
-import github.com/user1/myapp/net
+import "github.com/user1/myapp/net"
 
-fn main() struct {} {
+fn main() Result(struct {}, ProcessError) {
     const c: net.http.Client = net.http.Client.init()
     ...
+    return .{ .ok = .{} }
 }
 ```
 
@@ -886,28 +907,33 @@ $KLANG_PATH/
 
 ```klang
 // 默认版本：用完整模块路径
-import github.com/user1/http
-import github.com/user1/http/client
-import github.com/user2/json
+import "github.com/user1/http"
+import "github.com/user1/http/client"
+import "github.com/user2/json"
 
 // 后续版本：用别名
-import http2
-import http2/client
-import json2
+import "http2"
+import "http2/client"
+import "json2"
 
 // 分组
 import (
-    github.com/user1/http
-    github.com/user2/json
-    http2
+    "github.com/user1/http"
+    "github.com/user2/json"
+    "http2"
 )
 ```
+
+- import 路径必须写成双引号字符串字面量，上面所有完整路径与别名统一使用引号；
+- 无引号路径是语法错误（`expected import path string literal`）；
+- 路径不得为空字符串（`import path must not be empty`），不得包含转义序列（`import path must not contain escape sequences`），否则是语法错误。
 
 ### 17.2 禁止
 
 ```klang
-import github.com/user1/http/v1/client   // 错误：路径不能带版本
-import github.com/user1/http@v2/client   // 错误：不用 @ 语法
+import "github.com/user1/http/v1/client"   // 错误：路径不能带版本
+import "github.com/user1/http@v2/client"   // 错误：不用 @ 语法
+import github.com/user1/http               // 错误：路径必须加双引号
 ```
 
 ### 17.3 解析规则
@@ -926,8 +952,8 @@ import github.com/user1/http@v2/client   // 错误：不用 @ 语法
 - 编译期按版本隔离：`http v1` 和 `http v2` 的符号在类型系统里带版本身份。
 
 ```klang
-import github.com/user1/http
-import http2
+import "github.com/user1/http"
+import "http2"
 
 fn main() Result(struct {}, ProcessError) {
     const c1: http.Client = http.Client.init()       // v1

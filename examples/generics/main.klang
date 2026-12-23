@@ -6,9 +6,10 @@ fn add(comptime T: type, a: T, b: T) T {
     return a + b
 }
 
-fn main() struct {} {
+fn main() Result(struct {}, ProcessError) {
     const a: Box(i32) = Box(i32){ .value = add(i32, 2, 3) }
     const b: Box(i32) = Box(i32){ .value = 9 }
     std.io.println(a.value)
     std.io.println(add(i32, a.value, b.value))
+    return .{ .ok = .{} }
 }

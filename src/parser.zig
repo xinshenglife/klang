@@ -238,23 +238,15 @@ pub const Parser = struct {
     }
 
     fn parseImportPath(self: *Parser) error{ Syntax, OutOfMemory }![]const u8 {
-        const first = try self.expect(.identifier, "expected import path");
-        var buf: std.ArrayList(u8) = .empty;
-        errdefer buf.deinit(self.allocator);
-        try buf.appendSlice(self.allocator, first.lexeme);
-        while (true) {
-            const sep = self.peek();
-            if (sep.kind != .dot and sep.kind != .slash and sep.kind != .minus) break;
-            if (sep.line != first.line) break;
-            const next = self.peekAt(1);
-            if (next.line != first.line) break;
-            if (next.kind != .identifier and next.kind != .int_literal) break;
-            _ = self.nextToken();
-            _ = self.nextToken();
-            try buf.append(self.allocator, if (sep.kind == .dot) '.' else if (sep.kind == .slash) '/' else '-');
-            try buf.appendSlice(self.allocator, next.lexeme);
+        const tok = try self.expect(.string_literal, "expected import path string literal");
+        const inner = tok.lexeme[1 .. tok.lexeme.len - 1];
+        if (inner.len == 0) {
+            return self.fail(locOf(tok), "import path must not be empty");
         }
-        return buf.toOwnedSlice(self.allocator);
+        if (std.mem.indexOfScalar(u8, inner, '\\') != null) {
+            return self.fail(locOf(tok), "import path must not contain escape sequences");
+        }
+        return inner;
     }
 
     fn parseDottedName(self: *Parser, first: lexer.Token) error{ Syntax, OutOfMemory }![]const u8 {
@@ -1785,9 +1777,9 @@ test "parse import statements and dotted types" {
     const a = arena.allocator();
 
     const src =
-        \\import github.com/user1/app/net
+        \\import "github.com/user1/app/net"
         \\import (
-        \\    github.com/user1/app/tcp
+        \\    "github.com/user1/app/tcp"
         \\)
         \\fn main() struct {} {
         \\    var p: net.http.Point = net.http.Point{ .x = 1 }
@@ -1805,6 +1797,38 @@ test "parse import statements and dotted types" {
     const var_decl = main_fn.body.stmts[0].kind.var_decl;
     try std.testing.expectEqualStrings("net.http.Point", var_decl.ty.?.named.name);
     try std.testing.expectEqualStrings("net.http.Point", var_decl.init.kind.composite.type_name.?);
+}
+
+test "parse import requires string literal path" {
+    const allocator = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const quoted =
+        \\import "github.com/1user/for"
+        \\import (
+        \\    "http2/client"
+        \\)
+        \\
+    ;
+    var ok = Parser.init(a, quoted);
+    const program = try ok.parse();
+    try std.testing.expectEqual(@as(usize, 2), program.imports.len);
+    try std.testing.expectEqualStrings("github.com/1user/for", program.imports[0].path);
+    try std.testing.expectEqualStrings("http2/client", program.imports[1].path);
+
+    var bare = Parser.init(a, "import github.com/user1/http\n");
+    try std.testing.expectError(error.Syntax, bare.parse());
+    try std.testing.expectEqualStrings("expected import path string literal", bare.diagnostic.?.message);
+
+    var empty = Parser.init(a, "import \"\"\n");
+    try std.testing.expectError(error.Syntax, empty.parse());
+    try std.testing.expectEqualStrings("import path must not be empty", empty.diagnostic.?.message);
+
+    var escaped = Parser.init(a, "import \"github.com/user1/http\\nx\"\n");
+    try std.testing.expectError(error.Syntax, escaped.parse());
+    try std.testing.expectEqualStrings("import path must not contain escape sequences", escaped.diagnostic.?.message);
 }
 
 test "parse pub declarations and file id" {

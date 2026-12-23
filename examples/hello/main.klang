@@ -1,3 +1,4 @@
-fn main() struct {} {
+fn main() Result(struct {}, ProcessError) {
     std.io.println("Hello, klang!")
+    return .{ .ok = .{} }
 }
