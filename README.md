@@ -116,6 +116,7 @@ klang 是一门底层系统语言：显式优先，隐式付费。完整语言�
 | 95 | 用户态栈切换协程 | `std.coroutine.start(worker, args)` 返回 `Result(Coroutine, CoroutineError)`，`Coroutine.resume()`/`isDone()` 与 `std.coroutine.yield()` 基于 Windows Fiber 实现栈切换；非法 worker 参数报错 | `e2e: user-space stackful coroutine` | 已完成 |
 | 96 | comptime 捕获可变变量只读常量传播 | 闭包捕获外层可变局部变量时保留当前常量值用于只读 comptime 求值；外层或闭包内赋值后常量失效并报 `not a compile-time constant` | `e2e: comptime captured mutable read propagation` | 已完成 |
 | 97 | 协程多实例交替调度与嵌套恢复 | 多个独立协程可交错 `resume`/`yield` 且 `isDone` 状态互不干扰；协程内启动并恢复嵌套协程后能正确回到外层调度 | `e2e: coroutine multi-instance and nested resume` | 已完成 |
+| 98 | comptime 取址后变量只读常量传播 | 取可变地址时保留当前常量值供只读 comptime 求值；通过指针赋值、变量赋值或运行时调用后 escaped 变量常量失效并报 `not a compile-time constant` | `e2e: comptime address-taken read propagation` | 已完成 |
 
 ## 怎么跑
 
@@ -271,7 +272,7 @@ fn main() void {
 
 ## 已知限制
 
-- 尚未支持对运行时赋值或已取可变地址后的变量进行 comptime 求值；用户态协程当前仅提供 Windows Fiber 后端（非 Windows 目标使用时报错）。
+- 尚未支持对运行时赋值后的变量进行 comptime 求值；用户态协程当前仅提供 Windows Fiber 后端（非 Windows 目标使用时报错）。
 - 自定义迭代器协议支持结构性检查以及泛型接口/关联类型动态分发的 `iterate`/`next` 协议检查；`std.iter.zip`/`enumerate`/`filter` 已支持数组、切片、字符串、范围、自定义迭代器与组合子串联源；元组声明、赋值与函数参数位置均支持解构（嵌套、`_` 忽略、声明可选类型注解）；支持嵌套元组链式数字字段访问（如 `nested.0.1`）；`std.thread` 支持 `spawn`/`join`/`detach`，`std.task` 仅支持 `spawn`/`join` 且使用固定 4 工作线程池与每任务条件变量实现，未提供用户态栈切换协程；`std.thread`/`std.task`/`std.async`/`std.sync` 支持 `x86_64-linux`/`aarch64-linux`/`x86-linux`/`x86_64-windows` 等目标构建并在 Linux 目标运行；`wasm32`/`freestanding` 目标使用线程/任务/异步/同步/通道原语在构建期报错。`std.iter` 支持 `map`/`filter`/`zip`/`enumerate`/`take`/`skip`、归约组合子 `fold`/`any`/`all`/`count` 与查找组合子 `find`/`position`/`last`/`nth`；`std.string` 支持 `eql`/`startsWith`/`endsWith`/`indexOf`/`contains`/`trim`；`std.time` 支持 `timestamp`/`sleep`/`nanoTimestamp`/`millis`；`Task` 支持 `isDone`。显式分配器支持 `std.mem.Allocator`/`std.heap.page_allocator` 的 `alloc`/`dupe`/`realloc`/`free` 与 `std.mem.Allocator.init` 自定义回调，内置 `std.ArrayList(T)`/`std.ArrayListUnmanaged(T)` 支持 `init`/`append`/`appendSlice`/`insert`/`pop`/`get`/`set`/`first`/`last`/`indexOf`/`contains`/`reverse`/`orderedRemove`/`swapRemove`/`ensureTotalCapacity`/`ensureUnusedCapacity`/`resize`/`shrinkRetainingCapacity`/`clearRetainingCapacity`/`deinit`/`toOwnedSlice`/`.items`。
 - 泛型函数调用与泛型结构体复合字面量支持省略类型实参并按实参/字段推断，泛型结构体/接口类型标注仍显式写出类型实参；`Interface.from` 第二参数支持指向具体值的指针或具体值本身；关联类型接口动态构造按具体类型绑定 `Self.Item`，未绑定关联类型的接口值动态调用关联类型方法报错；`T.from` 等转换覆盖整数与浮点。
 - 闭包按引用捕获外层局部变量（被捕获变量分配在堆单元上共享），支持逃逸闭包共享状态、捕获变量赋值写回外层变量，捕获常量赋值报错 `cannot assign to captured constant`；匿名函数递归通过变量自身名捕获闭包值实现；泛型函数值需显式写出类型实参 `f(T)` 且要求函数有运行时参数；`Allocator.init` 支持捕获型闭包回调（内部经 `%klang.alloc_ctx` 状态与适配函数传递各回调 env，分配器值保持 4 指针布局）。

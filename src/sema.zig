@@ -1977,12 +1977,20 @@ pub const Sema = struct {
         }
     }
 
+    fn invalidateAllEscaped(self: *Sema) void {
+        for (self.scopes.items) |*scope| {
+            var it = scope.vars.valueIterator();
+            while (it.next()) |vp| {
+                if (vp.escaped) vp.const_val = null;
+            }
+        }
+    }
+
     fn escapeLValueRoot(self: *Sema, expr: *const ast.Expr) void {
         switch (expr.kind) {
             .ident => |name| {
                 if (self.findVarPtr(name)) |vp| {
                     vp.escaped = true;
-                    vp.const_val = null;
                 }
             },
             .field => |f| self.escapeLValueRoot(f.base),
@@ -2102,9 +2110,13 @@ pub const Sema = struct {
         self.deinitEvalCtx(&ectx);
         if (eval_res) |v| {
             const ok = self.applyConstTarget(target, v) catch false;
-            if (!ok) self.invalidateLValueRoot(target);
+            if (!ok) {
+                self.invalidateLValueRoot(target);
+                self.invalidateAllEscaped();
+            }
         } else |_| {
             self.invalidateLValueRoot(target);
+            self.invalidateAllEscaped();
         }
         self.diagnostic = saved_diag;
     }
@@ -2127,15 +2139,21 @@ pub const Sema = struct {
             if (rhs_res) |rv| {
                 if (self.applyComptimeBinary(old, rv, bin_op, loc)) |combined| {
                     const ok = self.applyConstTarget(target, combined) catch false;
-                    if (!ok) self.invalidateLValueRoot(target);
+                    if (!ok) {
+                        self.invalidateLValueRoot(target);
+                        self.invalidateAllEscaped();
+                    }
                 } else |_| {
                     self.invalidateLValueRoot(target);
+                    self.invalidateAllEscaped();
                 }
             } else |_| {
                 self.invalidateLValueRoot(target);
+                self.invalidateAllEscaped();
             }
         } else |_| {
             self.invalidateLValueRoot(target);
+            self.invalidateAllEscaped();
         }
         self.diagnostic = saved_diag;
     }
@@ -2827,8 +2845,14 @@ pub const Sema = struct {
             },
             .unary => |u| try self.checkUnary(expr.loc, u.op, u.operand, expected),
             .binary => |bin| try self.checkBinary(expr.loc, bin.op, bin.lhs, bin.rhs, expected),
-            .call => |c| try self.checkCall(expr, c.callee, c.args),
-            .method_call => |mc| try self.checkMethodCall(expr, mc.receiver, mc.name, mc.args),
+            .call => |c| blk: {
+                self.invalidateAllEscaped();
+                break :blk try self.checkCall(expr, c.callee, c.args);
+            },
+            .method_call => |mc| blk: {
+                self.invalidateAllEscaped();
+                break :blk try self.checkMethodCall(expr, mc.receiver, mc.name, mc.args);
+            },
             .field => |f| try self.checkField(expr, f.base, f.name),
             .index => |ix| try self.checkIndex(expr, ix.base, ix.index),
             .range => return self.fail(expr.loc, "range expression is only allowed in slicing or for loops", .{}),
