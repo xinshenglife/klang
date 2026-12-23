@@ -11117,6 +11117,12 @@ test "spec rule format is machine checkable" {
     try std.testing.expect(std.mem.indexOf(u8, spec, "std.iter.toSlice(allocator, it)") != null);
     try std.testing.expect(std.mem.indexOf(u8, spec, "std.iter.iterator") == null);
     try std.testing.expect(std.mem.indexOf(u8, spec, "### R-CTRL-002 `for` 与迭代器协议") == null);
+    try std.testing.expect(std.mem.indexOf(u8, spec, "支持位运算 `& | ^ ~`、移位 `<< >>`") != null);
+    try std.testing.expect(std.mem.indexOf(u8, spec, "bit_or      = bit_xor { \"|\" bit_xor }") != null);
+    try std.testing.expect(std.mem.indexOf(u8, spec, "shift       = additive { ( \"<<\" | \">>\" ) additive }") != null);
+    try std.testing.expect(std.mem.indexOf(u8, spec, "&= |= ^= <<= >>=") != null);
+    try std.testing.expect(std.mem.indexOf(u8, spec, "v0.1 不提供位运算与移位运算符") == null);
+    try std.testing.expect(std.mem.indexOf(u8, spec, "bitwise operators are not supported") == null);
 
     try std.testing.expectError(
         error.MissingSpecField,

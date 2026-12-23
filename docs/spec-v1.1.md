@@ -41,7 +41,7 @@
 | 多版本与依赖 | `klang.mod` 支持精确版本与语义化版本范围、`git/ref`；锁文件与签名校验为规范行为 | 补齐原规范缺失语法 |
 | 后端降级 | §21 改为具体 ABI 与目标矩阵；`thread_local` 定义为顶层存储限定符 | 消除“需要确定”等非规范措辞 |
 | 字符串与字面量 | 字符串字面量类型为 `[]const u8`；无期望类型整数字面量默认 `i64`，浮点默认 `f64` | 与已冻结实现约定一致 |
-| 位运算与移位 | v0.1 不提供位运算与移位运算符 | 列为非目标，见 R-EXPR-002 |
+| 位运算与移位 | 支持位运算 `& | ^ ~`、移位 `<< >>` 及复合赋值 `&= |= ^= <<= >>=`；当前实现缺失，标记为 `实现中` | 见 R-EXPR-002 |
 
 ### 0.3 术语
 
@@ -212,27 +212,36 @@
   logic_or    = logic_and { "||" logic_and } ;
   logic_and   = equality { "&&" equality } ;
   equality    = comparison { ( "==" | "!=" ) comparison } ;
-  comparison  = additive { ( "<" | "<=" | ">" | ">=" ) additive } ;
+  comparison  = bit_or { ( "<" | "<=" | ">" | ">=" ) bit_or } ;
+  bit_or      = bit_xor { "|" bit_xor } ;
+  bit_xor     = bit_and { "^" bit_and } ;
+  bit_and     = shift { "&" shift } ;
+  shift       = additive { ( "<<" | ">>" ) additive } ;
   additive    = multiplicative { ( "+" | "-" ) multiplicative } ;
   multiplicative = unary { ( "*" | "/" | "%" ) unary } ;
-  unary       = ( "-" | "!" ) unary | "&" unary | "*" unary | postfix ;
+  unary       = ( "-" | "!" | "~" ) unary | "&" unary | "*" unary | postfix ;
   postfix     = primary { "(" args ")" | "." IDENT | "[" expr "]" | "[" expr? ".." expr? "]" } ;
   primary     = INT | FLOAT | STRING | "true" | "false" | IDENT
               | "(" expr ")" | "(" expr { "," expr } ")" | ".{" list? "}"
               | IDENT "{" list? "}" | "switch" "(" expr ")" "{" prongs "}" ;
+  assign_op   = "=" | "+=" | "-=" | "*=" | "/=" | "%="
+              | "&=" | "|=" | "^=" | "<<=" | ">>=" ;
   ```
-- **静态语义**：运算符优先级与结合性按上面文法从左到右；`&&`、`||` 短路求值且两侧必须为 `bool`；比较运算符返回 `bool`；算术运算符两侧必须为同一数值类型（或字面量可被期望类型吸收），结果类型为操作数类型；不存在位运算与移位运算符；“&” 仅作取地址或错误集并集/接口联合语法，“|” 仅作错误集并集/接口/switch 捕获语法；浮点与整数之间不做隐式算术转换。
-- **动态语义**：整数除法向零截断，整数取余符号与被除数一致；整数除零与有符号最小整数除以 `-1` 行为未定义；无符号整数加减乘按模 `2^N` 回绕，有符号整数溢出行为未定义；浮点运算遵循 IEEE 754（`f16`/`f32`/`f64`/`f128` 对应二进制 16/32/64/128 位）。
-- **ABI/降级**：整数/浮点运算直接映射 LLVM 对应 `add/sub/mul/sdiv/udiv/srem/urem/fadd/fsub/fmul/fdiv/frem/fcmp/icmp`；短路逻辑以基本块控制流降级。
+- **静态语义**：运算符优先级与结合性按上面文法从左到右；词法按最长匹配识别 `<<=`、`>>=`、`<<`、`>>`、`&=`、`|=`、`^=`、`~` 等多字符运算符；`&&`、`||` 短路求值且两侧必须为 `bool`；比较运算符返回 `bool`；算术运算符两侧必须为同一数值类型（或字面量可被期望类型吸收），结果类型为操作数类型；位运算 `&`、`|`、`^` 与一元 `~` 仅适用于整数类型，二元运算两侧必须为同一整数类型（或整数字面量被期望类型吸收），结果类型与操作数类型相同；移位 `<<`、`>>` 左操作数必须为整数类型 `T`，右操作数必须为整数类型或整数字面量（字面量按左操作数类型吸收并检查范围），结果类型为 `T`；移位量按无符号值解释并在运行时检查 `0 <= n < bit_width(T)`，不满足时触发运行时失败；位运算符与移位运算符不适用于浮点、布尔或指针类型；一元 `&` 为取地址，二元 `&` 为按位与，按出现位置区分；`|` 在表达式中为按位或，在类型上下文中用于错误集并集，在 `switch` 捕获语法 `|name|` 中保持捕获含义；浮点与整数之间不做隐式算术转换；复合赋值 `&= |= ^= <<= >>=` 的类型与左值要求与 `= += -= *= /= %=` 相同，等价于 `lhs = lhs <op> rhs`（先读后写）。
+- **动态语义**：整数除法向零截断，整数取余符号与被除数一致；整数除零与有符号最小整数除以 `-1` 行为未定义；无符号整数加减乘按模 `2^N` 回绕，有符号整数溢出行为未定义；`&`、`|`、`^`、`~` 按二进制补码位模式逐位运算，结果按 `T` 位宽截断；`<<` 左移丢弃高位并在低位补 0，结果按 `T` 位宽取模（不检查溢出）；`>>` 对有符号 `T` 执行算术右移（复制符号位），对无符号 `T` 执行逻辑右移（高位补 0）；移位量越界或为负时运行时输出 `error: shift amount out of range` 并以退出码 1 结束；浮点运算遵循 IEEE 754（`f16`/`f32`/`f64`/`f128` 对应二进制 16/32/64/128 位）。
+- **ABI/降级**：整数/浮点算术直接映射 LLVM `add/sub/mul/sdiv/udiv/srem/urem/fadd/fsub/fmul/fdiv/frem/fcmp/icmp`；位运算降级为 LLVM `and`/`or`/`xor`，`~` 降级为与 `-1` 的 `xor`；`<<` 降级为 `shl`，`>>` 按符号降级为 `ashr`（有符号）或 `lshr`（无符号）；移位前插入移位量范围比较（`n < bit_width`）与失败路径调用（输出 `error: shift amount out of range` 并 `exit(1)`）；复合赋值降级为加载、位运算/移位与存储；短路逻辑以基本块控制流降级。
 - **诊断**：
-  - `operator '<op>' requires numeric operands`：操作数类型非数值。
+  - `operator '<op>' requires numeric operands`：算术操作数类型非数值。
   - `comparison requires operands of the same type`：比较两侧类型不一致。
-  - `bitwise operators are not supported`：出现未定义的 `~`、`^` 等字符或形式。
+  - `operator '<op>' requires integer operands`：位运算/移位操作数非整数（浮点/布尔/指针）。
+  - `bitwise operands must have the same integer type`：`& | ^` 两侧整数类型不一致。
+  - `shift amount out of range`：编译期移位量为负或 ≥ 位宽；运行时输出 `error: shift amount out of range`。
+  - `cannot assign to immutable variable '<name>'`：复合赋值左值不可变。
 - **验收**：
-  - 正向：`e2e: arithmetic comparison and short circuit`（待新增）。
-  - 负向：`sema rejects mixed numeric operands`（待新增）。
-- **实现**：`src/parser.zig`、`src/sema.zig`、`src/codegen.zig`
-- **状态**：冻结
+  - 正向：`e2e: run bitwise and shift operators with compound assignments`（待新增）。
+  - 负向：`e2e: reject bitwise shift on float bool and out of range shift`（待新增）。
+- **实现**：`src/lexer.zig`、`src/parser.zig`、`src/sema.zig`、`src/codegen.zig`（当前缺少 `~ ^ << >> &= |= ^= <<= >>=` 的词法/语法/语义/代码生成，需补齐）
+- **状态**：实现中
 
 ## 2. 类型系统
 
@@ -1001,7 +1010,7 @@
 
 - **级别**：必须
 - **语法**：无
-- **静态语义**：comptime 解释器必须支持：整型/布尔/浮点/字符串字面量；局部变量与赋值/复合赋值；`if`/`while`/`for`（整数范围与数组/字符串源）/`switch`/`return`/`break`/`continue`/`defer`；算术/比较/逻辑（短路）；数组/结构体/元组字面量、索引、字段访问、`.len` 与 `for` 迭代；comptime 函数与纯函数递归调用；comptime 泛型函数调用与值参数；`comptime` 整数范围检查、除零/溢出诊断；局部 `const`/`var` 可求值初始化、简单/复合赋值常量传播、聚合字段/索引路径（含嵌套路径）与元组解构赋值传播、取址后自身赋值传播、闭包不可变/可变捕获只读传播；循环迭代上限为 100000 次，超过报 `comptime loop iteration limit exceeded`；运行时赋值、对捕获变量赋值、指针写入、运行时调用、路径/右值不可编译期求值时使相关常量失效，后续引用报 `not a compile-time constant`。
+- **静态语义**：comptime 解释器必须支持：整型/布尔/浮点/字符串字面量；局部变量与赋值/复合赋值；`if`/`while`/`for`（整数范围与数组/字符串源）/`switch`/`return`/`break`/`continue`/`defer`；算术/位运算/移位/比较/逻辑（短路）；数组/结构体/元组字面量、索引、字段访问、`.len` 与 `for` 迭代；comptime 函数与纯函数递归调用；comptime 泛型函数调用与值参数；`comptime` 整数范围检查、除零/溢出诊断；局部 `const`/`var` 可求值初始化、简单/复合赋值常量传播、聚合字段/索引路径（含嵌套路径）与元组解构赋值传播、取址后自身赋值传播、闭包不可变/可变捕获只读传播；循环迭代上限为 100000 次，超过报 `comptime loop iteration limit exceeded`；运行时赋值、对捕获变量赋值、指针写入、运行时调用、路径/右值不可编译期求值时使相关常量失效，后续引用报 `not a compile-time constant`。
 - **动态语义**：无（均在编译期求值）。
 - **ABI/降级**：comptime 求值结果直接作为常量进入 IR；常量失效时不生成错误 IR，而是使后续 comptime 引用编译失败。
 - **诊断**：
@@ -1739,6 +1748,7 @@
 | R-FMT-001 | `klang fmt` 未实现 100 列确定性折行 | 实现折行规则并补 100 列用例 |
 | R-CTRL-002 | `for` 当前支持自定义 `iterate`/`next` 源及 `std.iter` 组合子直接迭代 | 移除自定义源支持，仅保留数组/切片/字符串/整数范围，非内建源报 `is not a builtin iterable` |
 | R-STD-006 | `std.iter` 当前返回可被 `for` 展开的迭代器并支持自定义协议源 | 改为 `std.iter.Iterator(T)` + `while` 显式 `next()` 消费，新增 `toSlice(allocator, it)` 物化，禁止 `for` 直接迭代 |
+| R-EXPR-002 | 当前词法/解析/语义/代码生成不支持 `~`、`^`、`<<`、`>>`、`&=`、`|=`、`^=`、`<<=`、`>>=` 与位运算/移位语义 | 按 R-EXPR-002 补齐词法最长匹配、优先级、整数类型检查、LLVM 位运算/移位降级、移位量范围检查与验收用例 |
 
 ### 15.2 验收总清单
 
