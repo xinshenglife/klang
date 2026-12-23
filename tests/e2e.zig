@@ -3902,6 +3902,89 @@ test "e2e: run undefined initializer" {
     );
 }
 
+test "e2e: reading uninitialized variable is rejected" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const src =
+            \\fn main() Result(struct {}, ProcessError) {
+            \\    var x: i32 = undefined
+            \\    if (true) {
+            \\        x = 3
+            \\    } else {
+            \\        x = 4
+            \\    }
+            \\    std.io.println(x)
+            \\    return .{ .ok = .{} }
+            \\}
+            \\
+        ;
+        try expectRunOutput(arena, &tmp, src, "3\n");
+    }
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const src =
+            \\fn main() Result(struct {}, ProcessError) {
+            \\    var x: i32 = undefined
+            \\    std.io.println(x)
+            \\    return .{ .ok = .{} }
+            \\}
+            \\
+        ;
+        try expectBuildError(arena, &tmp, src, "use of uninitialized variable 'x'");
+    }
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const src =
+            \\fn main() Result(struct {}, ProcessError) {
+            \\    var x: i32 = undefined
+            \\    if (true) {
+            \\        x = 1
+            \\    }
+            \\    std.io.println(x)
+            \\    return .{ .ok = .{} }
+            \\}
+            \\
+        ;
+        try expectBuildError(arena, &tmp, src, "use of uninitialized variable 'x'");
+    }
+}
+
+test "e2e: run user type function and standard library Result/Optional" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const src =
+        \\fn Wrap(comptime T: type) type {
+        \\    return union(enum) {
+        \\        ok: T,
+        \\        err: i32,
+        \\    }
+        \\}
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    const r: Wrap(i32) = .{ .ok = 7 }
+        \\    const v: i32 = switch (r) {
+        \\        .ok => |okv| okv,
+        \\        .err => |e| e,
+        \\    }
+        \\    std.io.println(v)
+        \\    const o: Optional(i32) = .{ .some = 3 }
+        \\    std.io.println(Optional.isSome(o))
+        \\    return .{ .ok = .{} }
+        \\}
+        \\
+    ;
+    try expectRunOutput(arena, &tmp, src, "7\ntrue\n");
+}
+
 test "e2e: reassignment is allowed but inner redeclaration rejected" {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();

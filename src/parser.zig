@@ -717,6 +717,9 @@ pub const Parser = struct {
                 if (std.mem.eql(u8, tok.lexeme, "type") and self.peek().kind != .l_paren) {
                     return .{ .type_kw = .{ .loc = loc } };
                 }
+                if (std.mem.eql(u8, tok.lexeme, "union") and self.peek().kind == .l_paren) {
+                    return try self.parseUnionEnumType(loc);
+                }
                 const full_name = try self.parseDottedName(tok);
                 if (self.peek().kind == .l_paren) {
                     _ = self.nextToken();
@@ -741,6 +744,45 @@ pub const Parser = struct {
             },
             else => return self.fail(loc, "expected type"),
         }
+    }
+
+    fn parseUnionEnumType(self: *Parser, loc: ast.Loc) error{ Syntax, OutOfMemory }!ast.TypeExpr {
+        _ = try self.expect(.l_paren, "expected '(' after 'union'");
+        const enum_tok = try self.expect(.identifier, "expected 'enum' in union");
+        if (!std.mem.eql(u8, enum_tok.lexeme, "enum")) {
+            return self.fail(locOf(enum_tok), "only 'union(enum)' is supported");
+        }
+        _ = try self.expect(.r_paren, "expected ')' after 'union(enum)'");
+        _ = try self.expect(.l_brace, "expected '{' after 'union(enum)'");
+        var variants: std.ArrayList(ast.UnionVariant) = .empty;
+        errdefer variants.deinit(self.allocator);
+        while (true) {
+            if (self.peek().kind == .r_brace) {
+                _ = self.nextToken();
+                break;
+            }
+            if (self.peek().kind == .eof) {
+                return self.fail(loc, "unterminated union(enum): expected '}'");
+            }
+            const name_tok = try self.expect(.identifier, "expected union variant name");
+            var ty: ?*ast.TypeExpr = null;
+            if (self.peek().kind == .colon) {
+                _ = self.nextToken();
+                const vt = try self.parseType();
+                ty = try self.allocType(vt);
+            }
+            try variants.append(self.allocator, .{ .name = name_tok.lexeme, .ty = ty, .loc = locOf(name_tok) });
+            if (self.peek().kind == .comma) {
+                _ = self.nextToken();
+                continue;
+            }
+            if (self.peek().kind == .r_brace) {
+                _ = self.nextToken();
+                break;
+            }
+            return self.fail(locOf(self.peek()), "expected ',' or '}' after union variant");
+        }
+        return .{ .union_enum = .{ .variants = try variants.toOwnedSlice(self.allocator), .loc = loc } };
     }
 
     fn parseGenericTypeArg(self: *Parser) error{ Syntax, OutOfMemory }!*ast.TypeExpr {
@@ -988,7 +1030,13 @@ pub const Parser = struct {
                 _ = self.nextToken();
                 var value: ?*ast.Expr = null;
                 if (self.peek().kind != .r_brace and self.peek().kind != .eof and self.peek().kind != .comma) {
-                    value = try self.parseExpr();
+                    if (self.peek().kind == .identifier and std.mem.eql(u8, self.peek().lexeme, "union")) {
+                        const te = try self.parsePrimaryType();
+                        const te_ptr = try self.allocType(te);
+                        value = try self.makeExpr(loc, .{ .type_expr = te_ptr });
+                    } else {
+                        value = try self.parseExpr();
+                    }
                 }
                 try self.checkNoSemicolon();
                 return self.makeStmt(loc, .{ .return_stmt = value });

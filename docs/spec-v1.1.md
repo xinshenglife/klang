@@ -111,7 +111,9 @@ var x: i32 = undefined
 x = 7
 ```
 
-- `undefined` 只用于 `var name: T = undefined` 的变量未初始化占位；初始化后的 `var` 必须在读取前显式赋值。
+- `undefined` 只用于 `var name: T = undefined` 的变量未初始化占位；读取前必须完成初始化，否则报 `use of uninitialized variable '<name>'`。
+- 初始化判定采用路径敏感检查：整体赋值 `x = ...`、对字段/索引赋值（如 `buf[0] = 65`、`s.field = ...`）或对可变量取地址 `&x` 后视为已初始化；复合赋值 `+=` 等先读后写，未初始化时同属非法读取。
+- `if`/`else` 分支必须所有继续执行的路径都完成初始化，之后才视为已初始化；`switch` 各继续分支同样按合并规则处理；循环体中的赋值在循环后保留初始化状态。
 - 其他任何位置禁止使用 `undefined`：`const` 绑定、赋值右值、函数参数/返回值、结构体/数组/元组字段、嵌套在其他表达式中，均由编译器报错。
 - 抽象类型注解（`Task`、`Result(Task, ...)`、迭代器）不允许用 `undefined` 占位。
 
@@ -223,7 +225,7 @@ const ProcessError = struct {
 
 ## 5. 错误处理：`Result(T, E)`
 
-`Result` 是标准库泛型，不是语言内建：
+`Result` 由标准库 prelude（[src/std/prelude.klang](../src/std/prelude.klang)）用语言级 comptime 类型函数定义，编译器将其 `union(enum)` 布局 lowering 为内建泛型表示：
 
 ```klang
 pub fn Result(comptime T: type, comptime E: type) type {
@@ -233,6 +235,9 @@ pub fn Result(comptime T: type, comptime E: type) type {
     }
 }
 ```
+
+- `union(enum)` 是类型表达式，`type` 可作为 comptime 函数的返回类型；`Result`/`Optional` 的定义来自 prelude 源码，而不是在 `resolveType` 中按名称硬编码。
+- 编译器的内建泛型 lowering 识别 `ok`/`err` 与 `some`/`none` 两种 union 布局，并保留 `Result(T, E)`/`Optional(T)` 的类型显示与组合子语义。
 
 ### 错误集显式写在签名里
 
@@ -290,7 +295,7 @@ fn parse(src: []const u8) Result(i32, ParseError) { ... }
 
 ## 6. 可选值：`Optional(T)`
 
-和 `Result` 同一模式：标准库泛型，无 `?T` 语法，无 `orelse` 糖。
+和 `Result` 同一模式：定义在标准库 prelude 中，由语言级 `comptime` 类型函数与 `union(enum)` 表达，编译器 lowering 为内建泛型表示；无 `?T` 语法，无 `orelse` 糖。
 
 ```klang
 pub fn Optional(comptime T: type) type {
@@ -470,17 +475,17 @@ const data2: Result([]u8, ReadError) = readAllStatic(MemoryReader, &mem, allocat
 
 - vtable 不暴露为语法，由 interface 声明统一生成；
 - 布局跨模块 ABI 稳定；
-- 满足关系显式构造，不靠隐式结构化匹配；
-- 动态分发用 interface 值，静态分发用 `where` 约束；
-- 编译器检查方法集，工具链聚合“类型实现了哪些 interface”；
-- 错误在构造点暴露，不在调用点。
+- 动态接口值必须通过 `Interface.from(T, value)` 显式构造，不能隐式转换为接口值；构造点检查 `T` 的方法集，错误在构造点暴露；
+- 静态 `where T: Interface` 约束按方法集结构化匹配，不要求 `implements` 声明；匹配失败在泛型实例化点报错；
+- 动态分发用接口值（vtable），静态分发用 `where` 约束的单态化调用；
+- 编译器检查方法集，工具链聚合“类型实现了哪些 interface”。
 
 ### 8.6 为什么显式构造
 
 | | Go 隐式接口 | klang 显式构造 |
 |---|---|---|
-| 满足关系 | 编译器结构化匹配，代码不写 | `Reader.from(T, value)` 写出来 |
-| 满足点 | 不可见，改签名可能悄悄破坏 | 构造点显式，改签名在构造点报错 |
+| 动态接口值 | 编译器结构化匹配，代码不写 | 必须写 `Reader.from(T, value)` 显式构造 |
+| 满足点 | 不可见，改签名可能悄悄破坏 | 动态构造点显式，改签名在构造点报错 |
 | 工具链聚合 | 难 | 扫描 `Interface.from(T, ...)` 即可 |
 | 多版本接口 | 无版本概念 | 构造点可追踪来源版本 |
 | 误用风险 | 同名方法可能意外满足 | 必须显式构造，不会意外满足 |
@@ -502,8 +507,8 @@ fn max(comptime T: type where T: Ordered, a: T, b: T) T {
 ### 规则
 
 - 约束写在签名里，不藏在函数体；
-- 结构化契约：不要求 `implements`，方法集匹配即满足；
-- 编译器检查，工具链聚合；
+- 静态结构化契约：`where T: Interface` 不要求 `implements`，按方法集（方法名、接收者形式、参数与返回类型，含 `Self`/关联类型一致性）匹配即满足；与 §8 的动态接口值不同，`where` 不要求 `Interface.from`，直接单态化静态分发；
+- 编译器在泛型实例化点检查，工具链聚合；
 - 没有宏、没有字符串拼接代码生成；
 - comptime 是部分求值，不是宏系统。
 
@@ -578,7 +583,7 @@ for 0..n as i: usize {
 }
 
 // 并行迭代用标准库组合
-const zipped: std.iter.Zip(i32, []const u8) = std.iter.zip(a, b)
+const zipped: std.iter.iterator = std.iter.zip(a, b)
 for zipped as pair: (i32, []const u8) {
     const x: i32 = pair.0
     const s: []const u8 = pair.1
@@ -594,26 +599,25 @@ for zipped as pair: (i32, []const u8) {
 - 索引可选：需要时写 `idx: usize`，不需要时不写；
 - 绑定类型必须显式写出，不允许用 `_` 推断；
 - 禁止 C 风格三表达式 `for (init; cond; inc)`；
-- 迭代源必须满足 `Iterable` 接口，展开为显式 `iterate()` + `next()` 调用。
+- 迭代源：数组/切片/字符串/范围由编译器直接支持；自定义类型采用结构化迭代协议，不要求声明 `Iterable`/`Iterator` 接口。
 
 ### 迭代器协议
 
 ```klang
-interface Iterable {
-    type Item
-    fn iterate(self: *Self) Iterator(Item)
-}
+fn (self: *Counter) iterate() CounterIter { ... }
+fn (self: *CounterIter) next() Optional(i32) { ... }
 
-interface Iterator(Item: type) {
-    fn next(self: *Self) Optional(Item)
+for counter as item: i32 {
+    ...
 }
 ```
 
-- `for items as item: T` 展开为显式调用 `items.iterate()` 和 `next()`；
-- 编译器检查 `Item` 类型和绑定类型 `T` 匹配；
-- 索引由迭代器协议提供计数；
+- 自定义迭代源必须有 `iterate()` 方法，返回迭代器值；迭代器必须有 `next()` 方法，返回 `Optional(T)`；
+- `for` 展开为显式 `iterate()` 与 `next()` 调用；编译器由 `next()` 的返回类型 `Optional(T)` 推导元素类型，并检查与绑定类型 `T` 匹配；
+- 接收者支持值、可变指针、只读指针等常规方法接收者形式；
+- 索引绑定由编译器在循环中独立计数，不要求迭代器提供索引方法；
 - 没有隐式 `.iter()`、没有隐式数组索引；
-- `zip`/`enumerate`/`filter` 是标准库类型，不是语法。
+- `zip`/`enumerate`/`filter`/`map`/`take`/`skip` 是标准库组合子，返回抽象类型 `std.iter.iterator`，不是语法；`for` 可直接迭代这些组合子结果。
 
 ### switch
 

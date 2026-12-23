@@ -2391,7 +2391,7 @@ const Gen = struct {
             .undefined_lit => {
                 return .{ .repr = "undef", .ty = self.checked.exprType(expr) };
             },
-            .generic_type_value => unreachable,
+            .generic_type_value, .type_expr => unreachable,
             .enum_lit => |tag| {
                 const id = self.checked.errorTagId(tag).?;
                 const repr = try std.fmt.allocPrint(self.allocator, "{d}", .{id});

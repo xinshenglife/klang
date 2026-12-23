@@ -1550,6 +1550,18 @@ fn appendDocType(out: *std.ArrayList(u8), arena: std.mem.Allocator, te: ast.Type
     switch (te) {
         .named => |n| try out.appendSlice(arena, n.name),
         .type_kw => try out.appendSlice(arena, "type"),
+        .union_enum => |u| {
+            try out.appendSlice(arena, "union(enum) { ");
+            for (u.variants, 0..) |v, i| {
+                if (i > 0) try out.appendSlice(arena, ", ");
+                try out.appendSlice(arena, v.name);
+                if (v.ty) |vt| {
+                    try out.appendSlice(arena, ": ");
+                    try appendDocType(out, arena, vt.*);
+                }
+            }
+            try out.appendSlice(arena, " }");
+        },
         .empty_struct => try out.appendSlice(arena, "struct {}"),
         .slice => |s| {
             try out.appendSlice(arena, "[]");

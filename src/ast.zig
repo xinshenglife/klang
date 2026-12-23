@@ -5,9 +5,16 @@ pub const Loc = struct {
     col: u32,
 };
 
+pub const UnionVariant = struct {
+    name: []const u8,
+    ty: ?*TypeExpr,
+    loc: Loc,
+};
+
 pub const TypeExpr = union(enum) {
     named: struct { name: []const u8, loc: Loc },
     type_kw: struct { loc: Loc },
+    union_enum: struct { variants: []const UnionVariant, loc: Loc },
     slice: struct { elem: *TypeExpr, is_const: bool, loc: Loc },
     array: struct { len_expr: *Expr, elem: *TypeExpr, loc: Loc },
     pointer: struct { elem: *TypeExpr, is_const: bool, loc: Loc },
@@ -103,6 +110,7 @@ pub const Expr = struct {
         tuple_lit: struct { elems: []const *Expr },
         comptime_expr: *Expr,
         comptime_const: struct { text: []const u8, ty: []const u8 },
+        type_expr: *TypeExpr,
     };
 };
 
@@ -236,6 +244,19 @@ pub fn cloneTypeExpr(a: std.mem.Allocator, te: TypeExpr, subst: *const TypeSubst
             break :blk te;
         },
         .type_kw => te,
+        .union_enum => |u| blk: {
+            const variants = try a.alloc(UnionVariant, u.variants.len);
+            for (u.variants, 0..) |v, i| {
+                var nty: ?*TypeExpr = null;
+                if (v.ty) |vt| {
+                    const nt = try a.create(TypeExpr);
+                    nt.* = try cloneTypeExpr(a, vt.*, subst);
+                    nty = nt;
+                }
+                variants[i] = .{ .name = v.name, .ty = nty, .loc = v.loc };
+            }
+            break :blk .{ .union_enum = .{ .variants = variants, .loc = u.loc } };
+        },
         .slice => |s| blk: {
             const elem = try a.create(TypeExpr);
             elem.* = try cloneTypeExpr(a, s.elem.*, subst);
@@ -314,6 +335,11 @@ pub fn cloneExpr(a: std.mem.Allocator, expr: *const Expr, subst: *const TypeSubs
                 args[i] = na;
             }
             break :blk .{ .generic_type_value = .{ .name = g.name, .args = args } };
+        },
+        .type_expr => |te| blk: {
+            const nt = try a.create(TypeExpr);
+            nt.* = try cloneTypeExpr(a, te.*, subst);
+            break :blk .{ .type_expr = nt };
         },
         .undefined_lit => .undefined_lit,
         .enum_lit => |tag| .{ .enum_lit = tag },

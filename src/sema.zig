@@ -1,6 +1,9 @@
 const std = @import("std");
 const ast = @import("ast.zig");
 const lexer = @import("lexer.zig");
+const parser = @import("parser.zig");
+
+const stdlib_source = @embedFile("std/prelude.klang");
 
 pub const IntType = struct {
     signed: bool,
@@ -558,6 +561,7 @@ const VarInfo = struct {
     mutable: bool,
     captured: bool = false,
     escaped: bool = false,
+    initialized: bool = true,
     const_val: ?ConstVal = null,
 };
 
@@ -715,12 +719,14 @@ pub const Sema = struct {
     generic_struct_instances: std.StringHashMapUnmanaged(Type) = .empty,
     generic_interfaces: std.StringHashMapUnmanaged(*const ast.InterfaceDecl) = .empty,
     generic_iface_instances: std.StringHashMapUnmanaged(Type) = .empty,
+    type_funcs: std.StringHashMapUnmanaged(*const ast.Func) = .empty,
     type_subst_frames: std.ArrayList(TypeSubstFrame) = .empty,
     next_gstruct_id: usize = 0,
     next_infer_id: usize = 0,
     next_giface_id: usize = 0,
     next_biface_id: usize = 0,
     current_iface: ?*const InterfaceInfo = null,
+    lvalue_mode: bool = false,
     comptime_funcs: std.StringHashMapUnmanaged(ComptimeFuncInfo) = .empty,
     static_methods: std.StringHashMapUnmanaged(usize) = .empty,
     generic_static_methods: std.StringHashMapUnmanaged(usize) = .empty,
@@ -853,7 +859,7 @@ pub const Sema = struct {
     }
 
     fn isBuiltinTypeName(name: []const u8) bool {
-        const fixed = [_][]const u8{ "bool", "usize", "isize", "f16", "f32", "f64", "f128", "Result", "Optional" };
+        const fixed = [_][]const u8{ "bool", "usize", "isize", "f16", "f32", "f64", "f128" };
         for (fixed) |n| {
             if (std.mem.eql(u8, name, n)) return true;
         }
@@ -865,7 +871,7 @@ pub const Sema = struct {
     }
 
     fn typeNameTaken(self: *Sema, name: []const u8) bool {
-        return self.types.contains(name) or self.generic_structs.contains(name) or self.generic_interfaces.contains(name) or isBuiltinTypeName(name);
+        return self.types.contains(name) or self.generic_structs.contains(name) or self.generic_interfaces.contains(name) or self.type_funcs.contains(name) or isBuiltinTypeName(name);
     }
 
     fn makeErrorSet(self: *Sema, name: ?[]const u8, tags_in: []const []const u8, loc: ast.Loc) error{ Semantic, OutOfMemory }!Type {
@@ -900,9 +906,84 @@ pub const Sema = struct {
         return self.resolveTypeCtx(te, false);
     }
 
+    fn resolveUnionEnumType(self: *Sema, te: ast.TypeExpr, loc: ast.Loc) error{ Semantic, OutOfMemory }!Type {
+        const variants = te.union_enum.variants;
+        if (variants.len == 2 and
+            std.mem.eql(u8, variants[0].name, "ok") and variants[0].ty != null and
+            std.mem.eql(u8, variants[1].name, "err") and variants[1].ty != null)
+        {
+            const ok = try self.resolveType(variants[0].ty.?.*);
+            const err = try self.resolveType(variants[1].ty.?.*);
+            if (err == .void) return self.fail(loc, "Result error type cannot be 'struct {{}}'", .{});
+            const info = try self.allocator.create(ResultInfo);
+            info.* = .{ .ok = try self.allocType(ok), .err = try self.allocType(err) };
+            return .{ .result_t = info };
+        }
+        if (variants.len == 2 and
+            std.mem.eql(u8, variants[0].name, "some") and variants[0].ty != null and
+            std.mem.eql(u8, variants[1].name, "none") and variants[1].ty == null)
+        {
+            const payload = try self.resolveType(variants[0].ty.?.*);
+            if (payload == .void) return self.fail(loc, "Optional payload type cannot be 'struct {{}}'", .{});
+            const info = try self.allocator.create(OptionalInfo);
+            info.* = .{ .payload = try self.allocType(payload) };
+            return .{ .optional_t = info };
+        }
+        return self.fail(loc, "union(enum) type must match the standard library 'Result(ok/err)' or 'Optional(some/none)' layout", .{});
+    }
+
+    fn registerTypeFunc(self: *Sema, func: *const ast.Func) error{ Semantic, OutOfMemory }!void {
+        if (func.is_extern or func.is_method or func.static_owner != null) {
+            return self.fail(func.loc, "function returning 'type' must be a top-level function", .{});
+        }
+        for (func.params) |p| {
+            if (!p.is_comptime or p.ty != .type_kw) {
+                return self.fail(p.loc, "type function parameters must be comptime type parameters", .{});
+            }
+        }
+        if (self.type_funcs.contains(func.name) or self.generic_structs.contains(func.name) or self.generic_interfaces.contains(func.name) or self.typeNameTaken(func.name)) {
+            return self.fail(func.loc, "duplicate type function '{s}'", .{func.name});
+        }
+        try self.type_funcs.put(self.allocator, func.name, func);
+    }
+
+    fn instantiateTypeFunc(self: *Sema, func: *const ast.Func, gargs: []const *ast.TypeExpr, loc: ast.Loc) error{ Semantic, OutOfMemory }!Type {
+        if (gargs.len != func.params.len) {
+            return self.fail(loc, "'{s}' expects {d} type argument(s), found {d}", .{ func.name, func.params.len, gargs.len });
+        }
+        const frame = TypeSubstFrame{};
+        try self.type_subst_frames.append(self.allocator, frame);
+        defer self.popTypeSubst();
+        const args = try self.allocator.alloc(ComptimeArg, func.params.len);
+        for (func.params, 0..) |p, i| {
+            if (gargs[i].* == .comptime_expr) {
+                return self.fail(typeExprLoc(gargs[i].*), "expected type argument, found comptime value", .{});
+            }
+            const ty = try self.resolveType(gargs[i].*);
+            args[i] = .{ .type_arg = ty };
+            try self.type_subst_frames.items[self.type_subst_frames.items.len - 1].map.put(self.allocator, p.name, ty);
+        }
+        try self.checkGenericConstraints(func.params, args);
+        if (func.body.stmts.len != 1) {
+            return self.fail(func.loc, "type function '{s}' must contain a single type return statement", .{func.name});
+        }
+        const stmt = func.body.stmts[0];
+        if (stmt.kind != .return_stmt) {
+            return self.fail(func.loc, "type function '{s}' must return a type", .{func.name});
+        }
+        const ret_expr = stmt.kind.return_stmt orelse {
+            return self.fail(func.loc, "type function '{s}' must return a type", .{func.name});
+        };
+        if (ret_expr.kind != .type_expr) {
+            return self.fail(ret_expr.loc, "type function '{s}' must return union(enum) type", .{func.name});
+        }
+        return try self.resolveType(ret_expr.kind.type_expr.*);
+    }
+
     fn resolveTypeCtx(self: *Sema, te: ast.TypeExpr, behind: bool) error{ Semantic, OutOfMemory }!Type {
         switch (te) {
             .empty_struct => return .void,
+            .union_enum => return try self.resolveUnionEnumType(te, te.union_enum.loc),
             .named => |n| {
                 const name = n.name;
                 var si = self.type_subst_frames.items.len;
@@ -964,7 +1045,7 @@ pub const Sema = struct {
                     }
                     return t;
                 }
-                if (self.generic_structs.contains(name) or self.generic_interfaces.contains(name)) {
+                if (self.generic_structs.contains(name) or self.generic_interfaces.contains(name) or self.type_funcs.contains(name)) {
                     return self.fail(n.loc, "generic type '{s}' requires type arguments", .{name});
                 }
                 return self.fail(n.loc, "unknown type '{s}'", .{name});
@@ -1029,26 +1110,11 @@ pub const Sema = struct {
                 return self.makeTupleType(elems);
             },
             .generic => |g| {
-                if (std.mem.eql(u8, g.name, "Result")) {
-                    if (g.args.len != 2) {
-                        return self.fail(g.loc, "'Result' expects 2 type arguments, found {d}", .{g.args.len});
+                if (self.type_funcs.get(g.name)) |tf| {
+                    if (tf.file_id != 0 and !self.isVisible(tf.file_id, tf.is_pub)) {
+                        return self.fail(g.loc, "type function '{s}' is private to its file", .{g.name});
                     }
-                    const ok = try self.resolveType(g.args[0].*);
-                    const err = try self.resolveType(g.args[1].*);
-                    if (err == .void) return self.fail(g.loc, "Result error type cannot be 'struct {{}}'", .{});
-                    const info = try self.allocator.create(ResultInfo);
-                    info.* = .{ .ok = try self.allocType(ok), .err = try self.allocType(err) };
-                    return .{ .result_t = info };
-                }
-                if (std.mem.eql(u8, g.name, "Optional")) {
-                    if (g.args.len != 1) {
-                        return self.fail(g.loc, "'Optional' expects 1 type argument, found {d}", .{g.args.len});
-                    }
-                    const payload = try self.resolveType(g.args[0].*);
-                    if (payload == .void) return self.fail(g.loc, "Optional payload type cannot be 'struct {{}}'", .{});
-                    const info = try self.allocator.create(OptionalInfo);
-                    info.* = .{ .payload = try self.allocType(payload) };
-                    return .{ .optional_t = info };
+                    return try self.instantiateTypeFunc(tf, g.args, g.loc);
                 }
                 if (std.mem.eql(u8, g.name, "std.ArrayList") or std.mem.eql(u8, g.name, "ArrayList")) {
                     if (g.args.len != 1) {
@@ -1230,6 +1296,7 @@ pub const Sema = struct {
         return switch (te) {
             .named => |n| n.loc,
             .type_kw => |k| k.loc,
+            .union_enum => |u| u.loc,
             .slice => |s| s.loc,
             .array => |a| a.loc,
             .pointer => |p| p.loc,
@@ -1541,6 +1608,19 @@ pub const Sema = struct {
         try self.types.put(self.allocator, "ProcessError", .{ .struct_t = proc_info });
         try self.type_vis.put(self.allocator, "ProcessError", .{ .file_id = 0, .is_pub = true });
 
+        // Standard library prelude: generic type constructors such as Result and Optional.
+        var prelude_parser = parser.Parser.init(self.allocator, stdlib_source);
+        const prelude = prelude_parser.parse() catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Syntax => return self.fail(.{ .line = 1, .col = 1 }, "invalid embedded standard library prelude", .{}),
+        };
+        for (prelude.funcs) |*func| {
+            const mutable_func = try self.allocator.create(ast.Func);
+            mutable_func.* = func.*;
+            mutable_func.file_id = 0;
+            try self.registerTypeFunc(mutable_func);
+        }
+
         // Pass 1: register named error sets.
         for (program.error_sets) |*es| {
             self.current_file_id = es.file_id;
@@ -1630,6 +1710,13 @@ pub const Sema = struct {
         // Pass 3: collect function signatures and generic templates.
         for (program.funcs) |*func| {
             self.current_file_id = func.file_id;
+            if (func.return_type == .type_kw) {
+                try self.registerTypeFunc(func);
+                continue;
+            }
+            if (self.type_funcs.contains(func.name)) {
+                return self.fail(func.loc, "duplicate function '{s}'", .{func.name});
+            }
             if (func.is_extern) {
                 if (func.is_comptime or func.static_owner != null) {
                     return self.fail(func.loc, "invalid extern function declaration '{s}'", .{func.name});
@@ -1986,6 +2073,66 @@ pub const Sema = struct {
         if (self.findVarPtr(name)) |vp| vp.const_val = null;
     }
 
+    fn markLValueInitialized(self: *Sema, expr: *const ast.Expr) void {
+        switch (expr.kind) {
+            .ident => |name| {
+                if (self.findVarPtr(name)) |vp| vp.initialized = true;
+            },
+            .field => |f| self.markLValueInitialized(f.base),
+            .index => |ix| self.markLValueInitialized(ix.base),
+            .tuple_lit => |tl| {
+                for (tl.elems) |el| self.markLValueInitialized(el);
+            },
+            else => {},
+        }
+    }
+
+    fn requireLValueInitialized(self: *Sema, expr: *const ast.Expr, loc: ast.Loc) error{ Semantic, OutOfMemory }!void {
+        switch (expr.kind) {
+            .ident => |name| {
+                if (self.findVarPtr(name)) |vp| {
+                    if (!vp.initialized) {
+                        return self.fail(loc, "use of uninitialized variable '{s}'", .{name});
+                    }
+                }
+            },
+            .field => |f| try self.requireLValueInitialized(f.base, loc),
+            .index => |ix| try self.requireLValueInitialized(ix.base, loc),
+            else => {},
+        }
+    }
+
+    fn captureInit(self: *Sema) error{OutOfMemory}!std.StringHashMapUnmanaged(bool) {
+        var snap: std.StringHashMapUnmanaged(bool) = .empty;
+        for (self.scopes.items) |*scope| {
+            var it = scope.vars.iterator();
+            while (it.next()) |e| {
+                try snap.put(self.allocator, e.key_ptr.*, e.value_ptr.initialized);
+            }
+        }
+        return snap;
+    }
+
+    fn applyInit(self: *Sema, snap: std.StringHashMapUnmanaged(bool)) void {
+        for (self.scopes.items) |*scope| {
+            var it = scope.vars.iterator();
+            while (it.next()) |e| {
+                if (snap.get(e.key_ptr.*)) |v| e.value_ptr.initialized = v;
+            }
+        }
+    }
+
+    fn mergeInit(self: *Sema, a: std.StringHashMapUnmanaged(bool), b: std.StringHashMapUnmanaged(bool)) void {
+        for (self.scopes.items) |*scope| {
+            var it = scope.vars.iterator();
+            while (it.next()) |e| {
+                const av = a.get(e.key_ptr.*) orelse e.value_ptr.initialized;
+                const bv = b.get(e.key_ptr.*) orelse e.value_ptr.initialized;
+                e.value_ptr.initialized = av and bv;
+            }
+        }
+    }
+
     fn invalidateLValueRoot(self: *Sema, expr: *const ast.Expr) void {
         switch (expr.kind) {
             .ident => |name| self.invalidateVarConst(name),
@@ -2221,9 +2368,9 @@ pub const Sema = struct {
                             if (self.scopes.items[i].vars.getPtr(name)) |vp| {
                                 vp.captured = true;
                             }
-                            return .{ .ty = v.ty, .mutable = v.mutable, .captured = true, .const_val = v.const_val };
+                            return .{ .ty = v.ty, .mutable = v.mutable, .captured = true, .initialized = v.initialized, .const_val = v.const_val };
                         }
-                        return .{ .ty = v.ty, .mutable = v.mutable, .captured = true, .const_val = v.const_val };
+                        return .{ .ty = v.ty, .mutable = v.mutable, .captured = true, .initialized = v.initialized, .const_val = v.const_val };
                     }
                 }
                 return v;
@@ -2354,7 +2501,12 @@ pub const Sema = struct {
                     self.lit_bind_defined = prev_lit_defined;
                     if (!was_defined) try self.defineVar(stmt.loc, d.name, .{ .ty = ty, .mutable = !d.is_const });
                 } else {
-                    try self.defineVar(stmt.loc, d.name, .{ .ty = ty, .mutable = !d.is_const, .const_val = const_val });
+                    try self.defineVar(stmt.loc, d.name, .{
+                        .ty = ty,
+                        .mutable = !d.is_const,
+                        .initialized = d.init.kind != .undefined_lit,
+                        .const_val = const_val,
+                    });
                 }
                 try self.checked.decl_types.put(self.allocator, stmt, ty);
                 return false;
@@ -2374,14 +2526,25 @@ pub const Sema = struct {
                 return true;
             },
             .if_stmt => |if_s| {
+                const pre_init = try self.captureInit();
                 _ = try self.checkExprWith(if_s.cond, .bool_t);
                 const then_term = try self.checkBlock(if_s.then_block);
+                const then_init = try self.captureInit();
+                self.applyInit(pre_init);
                 var else_term = false;
                 if (if_s.else_branch) |eb| {
                     switch (eb) {
                         .block => |b| else_term = try self.checkBlock(b),
                         .if_stmt => |s| else_term = try self.checkStmt(s),
                     }
+                }
+                const else_init = try self.captureInit();
+                if (then_term and !else_term) {
+                    self.applyInit(else_init);
+                } else if (else_term and !then_term) {
+                    self.applyInit(then_init);
+                } else if (!then_term and !else_term) {
+                    self.mergeInit(then_init, else_init);
                 }
                 return then_term and else_term;
             },
@@ -2406,10 +2569,14 @@ pub const Sema = struct {
                 if (a.target.kind == .tuple_lit) {
                     if (a.op != .assign) return self.fail(stmt.loc, "tuple destructuring assignment requires '='", .{});
                     _ = try self.checkTupleAssignPair(a.target, a.value, null);
+                    self.markLValueInitialized(a.target);
                     self.updateTupleAssignedConst(a.target, a.value);
                     return false;
                 }
+                const prev_lvalue = self.lvalue_mode;
+                self.lvalue_mode = true;
                 _ = try self.checkExpr(a.target, null);
+                self.lvalue_mode = prev_lvalue;
                 const lv = try self.lvalueInfo(a.target);
                 if (!lv.mutable) {
                     if (lv.captured_const) {
@@ -2423,11 +2590,15 @@ pub const Sema = struct {
                         else => return self.fail(stmt.loc, "cannot assign to immutable target", .{}),
                     }
                 }
+                if (a.op != .assign) {
+                    try self.requireLValueInitialized(a.target, stmt.loc);
+                }
                 if (a.op != .assign and lv.ty != .int) {
                     const d = try self.typeDesc(lv.ty);
                     return self.fail(stmt.loc, "compound assignment requires an integer target, found '{s}'", .{d});
                 }
                 _ = try self.checkExprWith(a.value, lv.ty);
+                self.markLValueInitialized(a.target);
                 if (a.op == .assign) {
                     self.updateAssignedConst(a.target, a.value);
                 } else {
@@ -2662,7 +2833,10 @@ pub const Sema = struct {
         if (target.kind == .ident and std.mem.eql(u8, target.kind.ident, "_")) {
             return try self.checkExpr(value, null);
         }
+        const prev_lvalue = self.lvalue_mode;
+        self.lvalue_mode = true;
         _ = try self.checkExpr(target, null);
+        self.lvalue_mode = prev_lvalue;
         const lv = try self.lvalueInfo(target);
         if (!lv.mutable) {
             if (lv.captured_const) {
@@ -2857,7 +3031,12 @@ pub const Sema = struct {
                 break :blk .str;
             },
             .ident => |name| blk: {
-                if (try self.lookupVar(name)) |v| break :blk v.ty;
+                if (try self.lookupVar(name)) |v| {
+                    if (!v.initialized and !self.lvalue_mode) {
+                        return self.fail(expr.loc, "use of uninitialized variable '{s}'", .{name});
+                    }
+                    break :blk v.ty;
+                }
                 if (self.lookupFuncInfo(name)) |fi| {
                     if (fi.is_varargs) return self.fail(expr.loc, "variadic extern function '{s}' cannot be used as a function value", .{name});
                     const info = try self.allocator.create(FuncType);
@@ -2867,6 +3046,12 @@ pub const Sema = struct {
                 return self.fail(expr.loc, "undefined identifier '{s}'", .{name});
             },
             .generic_type_value => |g| blk: {
+                if (self.type_funcs.get(g.name)) |tf| {
+                    if (tf.file_id != 0 and !self.isVisible(tf.file_id, tf.is_pub)) {
+                        return self.fail(expr.loc, "type function '{s}' is private to its file", .{g.name});
+                    }
+                    break :blk try self.instantiateTypeFunc(tf, g.args, expr.loc);
+                }
                 if (self.generic_structs.get(g.name)) |decl| {
                     if (g.args.len != decl.type_params.len) {
                         return self.fail(expr.loc, "generic type '{s}' expects {d} type argument(s), found {d}", .{ g.name, decl.type_params.len, g.args.len });
@@ -2892,6 +3077,9 @@ pub const Sema = struct {
             },
             .undefined_lit => {
                 return self.fail(expr.loc, "'undefined' is only allowed as uninitialized placeholder of a 'var' declaration", .{});
+            },
+            .type_expr => {
+                return self.fail(expr.loc, "type expression is only allowed as return value of a function returning 'type'", .{});
             },
             .enum_lit => |tag| blk: {
                 const exp = expected orelse return self.fail(expr.loc, "cannot infer error set for '.{s}'", .{tag});
@@ -3318,8 +3506,11 @@ pub const Sema = struct {
         var seen_ranges: std.ArrayList(RangePair) = .empty;
         var result_type: ?Type = expected;
         var saw_non_diverge = false;
+        const pre_init = try self.captureInit();
+        var merged_init: ?std.StringHashMapUnmanaged(bool) = null;
 
         for (prongs) |*prong| {
+            self.applyInit(pre_init);
             var capture_ty: ?Type = null;
             if (prong.pattern == .else_pattern) {
                 if (has_else) return self.fail(prong.loc, "duplicate 'else' in switch", .{});
@@ -3437,6 +3628,16 @@ pub const Sema = struct {
             if (pushed) self.popScope();
 
             if (!body_diverges) {
+                const post_init = try self.captureInit();
+                if (merged_init) |*m| {
+                    var sit = post_init.iterator();
+                    while (sit.next()) |e| {
+                        const prev = m.get(e.key_ptr.*) orelse e.value_ptr.*;
+                        try m.put(self.allocator, e.key_ptr.*, prev and e.value_ptr.*);
+                    }
+                } else {
+                    merged_init = post_init;
+                }
                 saw_non_diverge = true;
                 if (result_type) |cur| {
                     if (!cur.isAssignableFrom(body_ty)) {
@@ -3483,6 +3684,11 @@ pub const Sema = struct {
         const all_diverge = !saw_non_diverge;
         if (all_diverge and expected != null and expected.? != .void) {
             return self.fail(expr.loc, "switch expression has no value-producing branch", .{});
+        }
+        if (merged_init) |m| {
+            self.applyInit(m);
+        } else {
+            self.applyInit(pre_init);
         }
         try self.checked.switch_diverges.put(self.allocator, expr, all_diverge);
         if (all_diverge) return expected orelse .void;
@@ -3531,9 +3737,15 @@ pub const Sema = struct {
                 if (!isLValueExpr(operand)) {
                     return self.fail(loc, "cannot take address of non-lvalue", .{});
                 }
+                const prev_lvalue = self.lvalue_mode;
+                self.lvalue_mode = true;
                 _ = try self.checkExpr(operand, null);
+                self.lvalue_mode = prev_lvalue;
                 const lv = try self.lvalueInfo(operand);
-                if (lv.mutable) self.escapeLValueRoot(operand);
+                if (lv.mutable) {
+                    self.escapeLValueRoot(operand);
+                    self.markLValueInitialized(operand);
+                }
                 return .{ .pointer = .{ .elem = try self.allocType(lv.ty), .is_const = !lv.mutable } };
             },
             .deref => {
@@ -8074,6 +8286,110 @@ test "sema rejects undefined outside var uninitialized placeholder" {
     , "'undefined' is only allowed as uninitialized placeholder of a 'var' declaration");
 }
 
+test "sema enforces definite initialization for undefined variables" {
+    var ts = try TestSema.run(std.testing.allocator,
+        \\fn init(p: *i32) struct {} {
+        \\    *p = 5
+        \\    return .{}
+        \\}
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    var x: i32 = undefined
+        \\    x = 1
+        \\    var y: i32 = undefined
+        \\    if (true) {
+        \\        y = 2
+        \\    } else {
+        \\        y = 3
+        \\    }
+        \\    var z: i32 = undefined
+        \\    init(&z)
+        \\    var buf: [4]u8 = undefined
+        \\    buf[0] = 65
+        \\    std.io.println(x + y + z)
+        \\    std.io.println(buf[0])
+        \\    return .{ .ok = .{} }
+        \\}
+        \\
+    );
+    defer ts.deinit();
+    try std.testing.expect(ts.sema.diagnostic == null);
+    try expectSemaError(
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    var w: i32 = undefined
+        \\    w += 1
+        \\    return .{ .ok = .{} }
+        \\}
+        \\
+    , "use of uninitialized variable 'w'");
+    try expectSemaError(
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    var x: i32 = undefined
+        \\    std.io.println(x)
+        \\    return .{ .ok = .{} }
+        \\}
+        \\
+    , "use of uninitialized variable 'x'");
+    try expectSemaError(
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    var x: i32 = undefined
+        \\    if (true) {
+        \\        x = 1
+        \\    }
+        \\    std.io.println(x)
+        \\    return .{ .ok = .{} }
+        \\}
+        \\
+    , "use of uninitialized variable 'x'");
+    try expectSemaError(
+        \\const S = struct {
+        \\    x: i32,
+        \\}
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    var s: S = undefined
+        \\    std.io.println(s.x)
+        \\    return .{ .ok = .{} }
+        \\}
+        \\
+    , "use of uninitialized variable 's'");
+}
+
+test "sema accepts standard library type functions and union(enum)" {
+    var ts = try TestSema.run(std.testing.allocator,
+        \\fn Wrap(comptime T: type) type {
+        \\    return union(enum) {
+        \\        ok: T,
+        \\        err: i32,
+        \\    }
+        \\}
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    const r: Wrap(i32) = .{ .ok = 7 }
+        \\    std.io.println(switch (r) {
+        \\        .ok => |v| v,
+        \\        .err => |e| e,
+        \\    })
+        \\    const o: Optional(i32) = .{ .some = 3 }
+        \\    std.io.println(Optional.isSome(o))
+        \\    return .{ .ok = .{} }
+        \\}
+        \\
+    );
+    defer ts.deinit();
+    try std.testing.expect(ts.sema.diagnostic == null);
+    try expectSemaError(
+        \\fn Bad(comptime T: type) type {
+        \\    return union(enum) {
+        \\        a: T,
+        \\        b: T,
+        \\    }
+        \\}
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    const x: Bad(i32) = .{ .a = 1 }
+        \\    return .{ .ok = .{} }
+        \\}
+        \\
+    , "union(enum) type must match the standard library 'Result(ok/err)' or 'Optional(some/none)' layout");
+}
+
 test "sema rejects shadowing outer variables while allowing reassignment" {
     var ts = try TestSema.run(std.testing.allocator,
         \\fn main() Result(struct {}, ProcessError) {
@@ -9889,7 +10205,9 @@ test "sema accepts println for struct containing pointer" {
         \\    p: *i32,
         \\}
         \\fn main() Result(struct {}, ProcessError) {
+        \\    var n: i32 = 1
         \\    var h: Holder = undefined
+        \\    h.p = &n
         \\    std.io.println(h)
         \\    return .{ .ok = .{} }
         \\}

@@ -650,6 +650,11 @@ const Rewriter = struct {
                 n.name = try self.resolveTypeNameString(n.name, n.loc);
             },
             .type_kw => {},
+            .union_enum => |*u| {
+                for (u.variants) |*v| {
+                    if (v.ty) |vt| try self.rewriteType(@constCast(vt));
+                }
+            },
             .empty_struct => {},
             .slice => |*s| try self.rewriteType(@constCast(s.elem)),
             .array => |*a| {
@@ -750,6 +755,7 @@ const Rewriter = struct {
         switch (expr.kind) {
             .int_lit, .float_lit, .bool_lit, .string_lit, .enum_lit, .undefined_lit, .generic_type_value, .comptime_const => {},
             .comptime_expr => |e| try self.rewriteExpr(@constCast(e)),
+            .type_expr => |te| try self.rewriteType(@constCast(te)),
             .ident => {
                 const id = &expr.kind.ident;
                 if (!self.scopes.isLocal(id.*)) {
