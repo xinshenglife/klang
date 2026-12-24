@@ -1642,7 +1642,7 @@ error: NotFound: file not found
 
 ### 泛型函数（类型参数）
 
-类型参数写在 `comptime` 后面并使用 `type` 类型；调用时可以显式给出类型实参，也可以由上下文推断：
+类型参数写在 `comptime` 后面并使用 `type` 类型；调用时可以显式给出类型实参，也可以由上下文推断。单态化在编译期完成，运行时没有类型对象，也没有动态分发（显式构造的接口除外）：
 
 ```klang
 fn identity(comptime T: type, value: T) T {
@@ -1685,6 +1685,8 @@ fn main() Result(struct {}, ProcessError) {
 ```text
 12
 ```
+
+泛型参数也可以用于数组长度等类型位置，例如 `fn make(comptime N: i32) [N]i32`。
 
 ### 泛型结构体
 
@@ -2020,6 +2022,8 @@ fn main() Result(struct {}, ProcessError) {
 
 `where T: Interface` 是编译期约束，写在函数签名里。调用时编译器检查实参类型是否满足接口方法集；满足就直接单态化调用，不产生 vtable，也不需要写 `implements`。
 
+- 本版本 `where` 限制：一个参数只能写一个约束，只支持单个类型参数与单个接口约束；多约束、联合约束写了会报错。
+
 #### 实例：where 约束
 
 ```klang
@@ -2056,46 +2060,6 @@ fn main() Result(struct {}, ProcessError) {
 ```text
 20
 ```
-
-### 泛型函数
-
-泛型参数写在 `comptime` 后面：类型参数写 `: type`，值参数写具体类型（如 `comptime N: i32`）。调用时可以显式写实参，也可以省略并从运行时实参推断。
-
-#### 实例
-
-```klang
-fn identity(comptime T: type, value: T) T {
-    return value
-}
-
-const Box = struct(comptime T: type) {
-    value: T,
-}
-
-fn main() Result(struct {}, ProcessError) {
-    const a: i32 = identity(i32, 7)
-    const b: i32 = identity(i32, 8)
-    const box: Box([]const u8) = Box([]const u8){ .value = "klang" }
-    std.io.println(a)
-    std.io.println(b)
-    std.io.println(box.value)
-    return .{ .ok = .{} }
-}
-```
-
-输出结果为：
-
-```text
-7
-8
-klang
-```
-
-说明：
-
-- 本版本 `where` 限制：一个参数只能写一个约束，只支持单个类型参数与单个接口约束；多约束、联合约束写了会报错。
-- 泛型参数也可以用于数组长度等类型位置，例如 `fn make(comptime N: i32) [N]i32`。
-- 单态化在编译期完成，运行时没有类型对象，也没有动态分发（显式构造的接口除外）。
 
 ---
 
