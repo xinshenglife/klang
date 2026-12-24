@@ -1600,6 +1600,7 @@ pub const Sema = struct {
                     return self.fail(n.loc, "unknown type '{s}'", .{name});
                 }
                 if (std.mem.eql(u8, name, "bool")) return .bool_t;
+                if (std.mem.eql(u8, name, "str")) return .str;
                 if (std.mem.eql(u8, name, "usize")) return .{ .int = .{ .signed = false, .bits = 64 } };
                 if (std.mem.eql(u8, name, "isize")) return .{ .int = .{ .signed = true, .bits = 64 } };
                 if (std.mem.eql(u8, name, "std.mem.Allocator")) return .allocator;
@@ -1660,7 +1661,7 @@ pub const Sema = struct {
                     .int => |x| x,
                     else => return self.fail(a.loc, "array length must be an integer comptime expression", .{}),
                 };
-                if (len_i <= 0) return self.fail(a.loc, "array length must be greater than zero", .{});
+                if (len_i < 0) return self.fail(a.loc, "array length must be non-negative", .{});
                 if (len_i > std.math.maxInt(u32)) return self.fail(a.loc, "array length too large", .{});
                 const len: u64 = @intCast(len_i);
                 const elem = try self.resolveTypeCtx(a.elem.*, behind);
@@ -1718,7 +1719,7 @@ pub const Sema = struct {
                         return self.fail(g.loc, "'ArrayList' expects 1 type argument, found {d}", .{g.args.len});
                     }
                     const elem = try self.resolveType(g.args[0].*);
-                    if (elem == .void) return self.fail(g.loc, "ArrayList element type cannot be 'struct {{}}'", .{});
+                    if (elem == .void) return self.fail(g.loc, "ArrayList payload cannot be struct {{}}", .{});
                     return self.makeArrayListType(elem);
                 }
                 if (std.mem.eql(u8, g.name, "std.ArrayListUnmanaged") or std.mem.eql(u8, g.name, "ArrayListUnmanaged")) {
@@ -1726,7 +1727,7 @@ pub const Sema = struct {
                         return self.fail(g.loc, "'ArrayListUnmanaged' expects 1 type argument, found {d}", .{g.args.len});
                     }
                     const elem = try self.resolveType(g.args[0].*);
-                    if (elem == .void) return self.fail(g.loc, "ArrayListUnmanaged element type cannot be 'struct {{}}'", .{});
+                    if (elem == .void) return self.fail(g.loc, "ArrayList payload cannot be struct {{}}", .{});
                     return self.makeArrayListUnmanagedType(elem);
                 }
                 if (std.mem.eql(u8, g.name, "std.sync.Atomic")) {
@@ -3445,7 +3446,12 @@ pub const Sema = struct {
                     var abstract_iter_elem: ?Type = null;
                     var abstract_task = false;
                     var abstract_task_result = false;
-                    if (te == .named and std.mem.eql(u8, te.named.name, "std.iter.iterator")) {
+                    var abstract_other: bool = false;
+                    if (te == .named and (std.mem.eql(u8, te.named.name, "Coroutine") or std.mem.eql(u8, te.named.name, "std.coroutine.Coroutine"))) {
+                        abstract_other = true;
+                    } else if (te == .generic and (std.mem.eql(u8, te.generic.name, "std.async.Future") or std.mem.eql(u8, te.generic.name, "Future"))) {
+                        abstract_other = true;
+                    } else if (te == .named and std.mem.eql(u8, te.named.name, "std.iter.iterator")) {
                         abstract_iterator = true;
                     } else if (te == .generic and std.mem.eql(u8, te.generic.name, "std.iter.Iterator")) {
                         if (te.generic.args.len != 1) {
@@ -3472,6 +3478,11 @@ pub const Sema = struct {
                         if (abstract_iter_elem) |elem| {
                             const expected_desc = try std.fmt.allocPrint(self.allocator, "std.iter.Iterator({s})", .{try self.typeDesc(elem)});
                             return self.fail(stmt.loc, "undefined is not allowed for abstract type '{s}'", .{expected_desc});
+                        }
+                        if (abstract_other) {
+                            const aty = try self.resolveType(te);
+                            const desc = try self.typeDesc(aty);
+                            return self.fail(stmt.loc, "undefined is not allowed for abstract type '{s}'", .{desc});
                         }
                         if (abstract_iterator or abstract_task or abstract_task_result) {
                             return self.fail(stmt.loc, "'undefined' cannot be used with abstract type annotation", .{});
@@ -3629,9 +3640,17 @@ pub const Sema = struct {
                 if (a.op != .assign) {
                     try self.requireLValueInitialized(a.target, stmt.loc);
                 }
-                if (a.op != .assign and lv.ty != .int) {
-                    const d = try self.typeDesc(lv.ty);
-                    return self.fail(stmt.loc, "compound assignment requires an integer target, found '{s}'", .{d});
+                if (a.op != .assign) {
+                    const is_arith_op = a.op == .add or a.op == .sub or a.op == .mul or a.op == .div or a.op == .mod;
+                    if (is_arith_op) {
+                        if (lv.ty != .int and lv.ty != .float) {
+                            const d = try self.typeDesc(lv.ty);
+                            return self.fail(stmt.loc, "compound assignment requires a numeric target, found '{s}'", .{d});
+                        }
+                    } else if (lv.ty != .int) {
+                        const d = try self.typeDesc(lv.ty);
+                        return self.fail(stmt.loc, "compound assignment requires an integer target, found '{s}'", .{d});
+                    }
                 }
                 if (a.op == .shl or a.op == .shr) {
                     const lit = try self.checkShiftLiteral(a.value, lv.ty.int.bits, stmt.loc);
@@ -3734,7 +3753,8 @@ pub const Sema = struct {
             item_type = rt;
         } else {
             const it = try self.checkExpr(f.iterable, null);
-            switch (it) {
+            const iter_ty = if (it == .pointer) it.pointer.elem.* else it;
+            switch (iter_ty) {
                 .array => |a| item_type = a.elem.*,
                 .slice => |s| item_type = s.elem.*,
                 .str => item_type = .{ .int = .{ .signed = false, .bits = 8 } },
@@ -4010,11 +4030,20 @@ pub const Sema = struct {
                 try self.checkIntRange(expr.loc, value, it);
                 break :blk .{ .int = it };
             },
-            .float_lit => blk: {
+            .float_lit => |raw| blk: {
                 if (expected) |exp| {
-                    if (exp == .float) break :blk exp;
+                    if (exp == .float) {
+                        if (!try self.floatLiteralFits(raw, exp.float.bits)) {
+                            const d = try self.typeDesc(exp);
+                            return self.fail(expr.loc, "float literal is out of range for type '{s}'", .{d});
+                        }
+                        break :blk exp;
+                    }
                     const d = try self.typeDesc(exp);
                     return self.fail(expr.loc, "float literal cannot be used as type '{s}'", .{d});
+                }
+                if (!try self.floatLiteralFits(raw, 64)) {
+                    return self.fail(expr.loc, "float literal is out of range for type 'f64'", .{});
                 }
                 break :blk .{ .float = .{ .bits = 64 } };
             },
@@ -4924,6 +4953,33 @@ pub const Sema = struct {
         }
     }
 
+    fn floatLiteralFits(self: *Sema, raw: []const u8, bits: u16) error{ Semantic, OutOfMemory }!bool {
+        var clean = std.ArrayList(u8).empty;
+        defer clean.deinit(self.allocator);
+        for (raw) |c| {
+            if (c != '_') try clean.append(self.allocator, c);
+        }
+        switch (bits) {
+            16 => {
+                const v = std.fmt.parseFloat(f16, clean.items) catch return false;
+                return std.math.isFinite(v);
+            },
+            32 => {
+                const v = std.fmt.parseFloat(f32, clean.items) catch return false;
+                return std.math.isFinite(v);
+            },
+            64 => {
+                const v = std.fmt.parseFloat(f64, clean.items) catch return false;
+                return std.math.isFinite(v);
+            },
+            128 => {
+                const v = std.fmt.parseFloat(f128, clean.items) catch return false;
+                return std.math.isFinite(v);
+            },
+            else => return true,
+        }
+    }
+
     fn checkNumPair(self: *Sema, lhs: *const ast.Expr, rhs: *const ast.Expr, expected: ?Type) error{ Semantic, OutOfMemory }!Type {
         const lhs_is_int_lit = lhs.kind == .int_lit;
         const rhs_is_int_lit = rhs.kind == .int_lit;
@@ -5070,9 +5126,22 @@ pub const Sema = struct {
                     _ = try self.checkExpr(lhs, null);
                     return .bool_t;
                 } else {
-                    _ = try self.checkNumPair(lhs, rhs, null);
-                    lt = self.checked.exprType(lhs);
-                    rt = self.checked.exprType(rhs);
+                    const lhs_lit = lhs.kind == .int_lit or lhs.kind == .float_lit;
+                    const rhs_lit = rhs.kind == .int_lit or rhs.kind == .float_lit;
+                    if (lhs_lit and rhs_lit) {
+                        _ = try self.checkNumPair(lhs, rhs, null);
+                        lt = self.checked.exprType(lhs);
+                        rt = self.checked.exprType(rhs);
+                    } else if (lhs_lit) {
+                        rt = try self.checkExpr(rhs, null);
+                        lt = if (rt == .int or rt == .float) try self.checkExprWith(lhs, rt) else try self.checkExpr(lhs, null);
+                    } else if (rhs_lit) {
+                        lt = try self.checkExpr(lhs, null);
+                        rt = if (lt == .int or lt == .float) try self.checkExprWith(rhs, lt) else try self.checkExpr(rhs, null);
+                    } else {
+                        lt = try self.checkExpr(lhs, null);
+                        rt = try self.checkExpr(rhs, null);
+                    }
                 }
                 if (lt == .enum_t and rt == .enum_t) {
                     if (!lt.eql(rt)) {
@@ -5101,11 +5170,17 @@ pub const Sema = struct {
                     const d = try self.typeDesc(ut);
                     return self.fail(loc, "comparison requires integer or float operands, found '{s}'", .{d});
                 }
-                if (lt != .int and lt != .float) {
-                    const d = try self.typeDesc(lt);
-                    return self.fail(loc, "comparison requires integer or float operands, found '{s}'", .{d});
+                if (!lt.eql(rt)) {
+                    const d1 = try self.typeDesc(lt);
+                    const d2 = try self.typeDesc(rt);
+                    return self.fail(loc, "comparison requires operands of the same type, found '{s}' and '{s}'", .{ d1, d2 });
                 }
-                return .bool_t;
+                if (lt == .int or lt == .float) return .bool_t;
+                if ((op == .eq or op == .ne) and (lt == .bool_t or lt == .str or lt == .pointer or (lt == .slice and isU8(lt.slice.elem.*)))) {
+                    return .bool_t;
+                }
+                const d = try self.typeDesc(lt);
+                return self.fail(loc, "comparison requires integer or float operands, found '{s}'", .{d});
             },
             .add, .sub, .mul, .div, .mod => {
                 const exp: ?Type = if (expected) |e| (if (e == .int or e == .float) e else null) else null;
@@ -6396,7 +6471,7 @@ pub const Sema = struct {
                         i += 1;
                         index += 1;
                     }) {
-                        if (index > 100000) return self.fail(stmt.loc, "comptime loop iteration limit exceeded", .{});
+                        if (index >= 100000) return self.fail(stmt.loc, "comptime loop iteration limit exceeded", .{});
                         {
                             try self.pushEvalScope(ctx);
                             defer self.popEvalScope(ctx);
@@ -6419,7 +6494,7 @@ pub const Sema = struct {
                 if (iter_val == .array) {
                     var index: i128 = 0;
                     while (index < @as(i128, @intCast(iter_val.array.len))) : (index += 1) {
-                        if (index > 100000) return self.fail(stmt.loc, "comptime loop iteration limit exceeded", .{});
+                        if (index >= 100000) return self.fail(stmt.loc, "comptime loop iteration limit exceeded", .{});
                         {
                             try self.pushEvalScope(ctx);
                             defer self.popEvalScope(ctx);
@@ -6441,7 +6516,7 @@ pub const Sema = struct {
                 if (iter_val == .str) {
                     var index: i128 = 0;
                     for (iter_val.str) |byte| {
-                        if (index > 100000) return self.fail(stmt.loc, "comptime loop iteration limit exceeded", .{});
+                        if (index >= 100000) return self.fail(stmt.loc, "comptime loop iteration limit exceeded", .{});
                         {
                             try self.pushEvalScope(ctx);
                             defer self.popEvalScope(ctx);
@@ -6620,7 +6695,7 @@ pub const Sema = struct {
                     try self.checked.call_targets.put(self.allocator, expr, .{ .array_list_unmanaged_init = elem });
                     return list_ty;
                 }
-                return self.fail(expr.loc, "'ArrayListUnmanaged' has no static method '{s}' (supported: init)", .{name});
+                return self.fail(expr.loc, "unknown ArrayList method '{s}'", .{name});
             }
             const list_ty = try self.makeArrayListType(elem);
             if (std.mem.eql(u8, name, "init")) {
@@ -6631,7 +6706,7 @@ pub const Sema = struct {
                 try self.checked.call_targets.put(self.allocator, expr, .{ .array_list_init = elem });
                 return list_ty;
             }
-            return self.fail(expr.loc, "'ArrayList' has no static method '{s}'", .{name});
+            return self.fail(expr.loc, "unknown ArrayList method '{s}'", .{name});
         }
         if (receiver.kind == .field) {
             const rf = receiver.kind.field;
@@ -6774,8 +6849,7 @@ pub const Sema = struct {
                         else => false,
                     };
                     if (!is_str) {
-                        const d = try self.typeDesc(at);
-                        return self.fail(args[0].loc, "'std.string.trim' expects string arguments, found '{s}'", .{d});
+                        return self.fail(args[0].loc, "std.string function requires string or byte slice arguments", .{});
                     }
                     try self.checked.call_targets.put(self.allocator, expr, .string_trim);
                     return .str;
@@ -6802,8 +6876,7 @@ pub const Sema = struct {
                             else => false,
                         };
                         if (!is_str) {
-                            const d = try self.typeDesc(at);
-                            return self.fail(a.loc, "'std.string.{s}' expects string arguments, found '{s}'", .{ name, d });
+                            return self.fail(a.loc, "std.string function requires string or byte slice arguments", .{});
                         }
                         _ = ai;
                     }
@@ -7195,6 +7268,9 @@ pub const Sema = struct {
         const rwlock_recv = (recv_ty == .struct_t and std.mem.eql(u8, recv_ty.struct_t.name, "__klang.rwlock")) or
             (recv_ty == .pointer and recv_ty.pointer.elem.* == .struct_t and std.mem.eql(u8, recv_ty.pointer.elem.struct_t.name, "__klang.rwlock"));
         if (rwlock_recv) {
+            if (recv_ty == .struct_t and !isLValueExpr(receiver)) {
+                return self.fail(expr.loc, "'RwLock.{s}' requires an assignable receiver", .{name});
+            }
             if (args.len != 0) return self.fail(expr.loc, "'{s}' expects 0 arguments, found {d}", .{ name, args.len });
             if (std.mem.eql(u8, name, "lockRead")) {
                 try self.checked.call_targets.put(self.allocator, expr, .rwlock_lock_read);
@@ -7219,6 +7295,9 @@ pub const Sema = struct {
             return self.fail(expr.loc, "RwLock has no method '{s}' (supported: lockRead, unlockRead, lockWrite, unlockWrite, deinit)", .{name});
         }
         if (condvar_recv) {
+            if (recv_ty == .struct_t and !isLValueExpr(receiver)) {
+                return self.fail(expr.loc, "'Condvar.{s}' requires an assignable receiver", .{name});
+            }
             if (std.mem.eql(u8, name, "wait")) {
                 if (args.len != 1) return self.fail(expr.loc, "'Condvar.wait' expects 1 argument, found {d}", .{args.len});
                 const mt = try self.checkExpr(args[0], null);
@@ -7247,6 +7326,9 @@ pub const Sema = struct {
             return self.fail(expr.loc, "Condvar has no method '{s}' (supported: wait, signal, broadcast, deinit)", .{name});
         }
         if (mutex_recv) {
+            if (recv_ty == .struct_t and !isLValueExpr(receiver)) {
+                return self.fail(expr.loc, "'Mutex.{s}' requires an assignable receiver", .{name});
+            }
             if (args.len != 0) return self.fail(expr.loc, "'{s}' expects 0 arguments, found {d}", .{ name, args.len });
             if (std.mem.eql(u8, name, "lock")) {
                 try self.checked.call_targets.put(self.allocator, expr, .mutex_lock);
@@ -7470,7 +7552,7 @@ pub const Sema = struct {
                 try self.checked.call_targets.put(self.allocator, expr, .{ .array_list_unmanaged_shrink = elem });
                 return .void;
             }
-            return self.fail(expr.loc, "'ArrayListUnmanaged' has no method '{s}'", .{name});
+            return self.fail(expr.loc, "unknown ArrayList method '{s}'", .{name});
         }
         if (self.arrayListElem(recv_ty)) |elem| {
             if (std.mem.eql(u8, name, "append")) {
@@ -7610,7 +7692,7 @@ pub const Sema = struct {
                 try self.checked.call_targets.put(self.allocator, expr, .{ .array_list_shrink = elem });
                 return .void;
             }
-            return self.fail(expr.loc, "'ArrayList' has no method '{s}'", .{name});
+            return self.fail(expr.loc, "unknown ArrayList method '{s}'", .{name});
         }
         if (recv_ty == .allocator) {
             if (std.mem.eql(u8, name, "alloc")) return self.checkAllocatorAlloc(expr, args);
@@ -7650,27 +7732,48 @@ pub const Sema = struct {
         }
 
         var first: ?*const FuncInfo = null;
-        var chosen: ?*const FuncInfo = null;
+        var receiver_match: ?*const FuncInfo = null;
+        var receiver_match_count: usize = 0;
+        var argcount_match: ?*const FuncInfo = null;
+        var argcount_match_count: usize = 0;
         var any_named = false;
         for (self.funcs.items) |*f| {
             if (!std.mem.eql(u8, f.name, name)) continue;
             any_named = true;
             if (!self.isVisible(f.file_id, f.is_pub)) continue;
             if (first == null) first = f;
-            if (f.params.len == 0 or args.len + 1 != f.params.len) continue;
-            if (try self.methodReceiverMatches(f.params[0], recv_ty, receiver)) {
-                chosen = f;
-                break;
+            if (f.params.len == 0) continue;
+            if (!(try self.methodReceiverMatches(f.params[0], recv_ty, receiver))) continue;
+            receiver_match_count += 1;
+            if (receiver_match == null) receiver_match = f;
+            if (args.len + 1 == f.params.len) {
+                argcount_match_count += 1;
+                if (argcount_match == null) argcount_match = f;
             }
         }
+        if (argcount_match_count > 1 or (argcount_match_count == 0 and receiver_match_count > 1)) {
+            return self.fail(expr.loc, "ambiguous method '{s}'", .{name});
+        }
+        const chosen = argcount_match orelse receiver_match;
         if (chosen == null and first == null) {
             if (any_named) return self.fail(expr.loc, "function '{s}' is private to its file", .{name});
             return self.fail(expr.loc, "undefined function '{s}'", .{name});
         }
-        const f = (chosen orelse first.?).*;
-        if (f.params.len == 0) {
-            return self.fail(expr.loc, "function '{s}' has no receiver parameter", .{name});
+        if (chosen == null) {
+            // Check for a *T receiver on an immutable receiver to give the specific diagnostic.
+            for (self.funcs.items) |*f| {
+                if (!std.mem.eql(u8, f.name, name)) continue;
+                if (!self.isVisible(f.file_id, f.is_pub)) continue;
+                if (f.params.len == 0) continue;
+                const rp = f.params[0];
+                if (rp == .pointer and recv_ty.eql(rp.pointer.elem.*) and !rp.pointer.is_const) {
+                    return self.fail(expr.loc, "cannot take address of immutable receiver", .{});
+                }
+            }
+            const recv_desc = try self.typeDesc(recv_ty);
+            return self.fail(expr.loc, "method '{s}' not found for type '{s}'", .{ name, recv_desc });
         }
+        const f = chosen.?.*;
         if (args.len + 1 != f.params.len) {
             return self.fail(expr.loc, "function '{s}' expects {d} argument(s), found {d}", .{ name, f.params.len, args.len + 1 });
         }
@@ -7679,14 +7782,11 @@ pub const Sema = struct {
         if (!matched) {
             if (recv_param == .pointer and recv_ty.eql(recv_param.pointer.elem.*)) {
                 if (!isLValueExpr(receiver)) {
-                    const d1 = try self.typeDesc(recv_param);
-                    const d2 = try self.typeDesc(recv_ty);
-                    return self.fail(expr.loc, "expected type '{s}', found '{s}'", .{ d1, d2 });
+                    return self.fail(expr.loc, "cannot take address of immutable receiver", .{});
                 }
                 const lv = try self.lvalueInfo(receiver);
                 if (!recv_param.pointer.is_const and !lv.mutable) {
-                    const d1 = try self.typeDesc(recv_param);
-                    return self.fail(expr.loc, "cannot take mutable reference to immutable value for receiver of type '{s}'", .{d1});
+                    return self.fail(expr.loc, "cannot take address of immutable receiver", .{});
                 }
                 matched = true;
             } else if (recv_ty == .pointer and recv_param.eql(recv_ty.pointer.elem.*)) {
@@ -7694,9 +7794,8 @@ pub const Sema = struct {
             }
         }
         if (!matched) {
-            const d1 = try self.typeDesc(recv_param);
             const d2 = try self.typeDesc(recv_ty);
-            return self.fail(expr.loc, "expected type '{s}', found '{s}'", .{ d1, d2 });
+            return self.fail(expr.loc, "method '{s}' not found for type '{s}'", .{ name, d2 });
         }
         for (args, f.params[1..]) |arg, pty| {
             _ = try self.checkExprWith(arg, pty);
@@ -7796,7 +7895,7 @@ pub const Sema = struct {
                 return self.fail(args[1].loc, "'Optional.map' function must take exactly one argument of type '{s}'", .{d1});
             }
             if (ft.ret == .void) {
-                return self.fail(args[1].loc, "'Optional.map' function cannot return 'struct {{}}'", .{});
+                return self.fail(args[1].loc, "Optional.map function must not return struct {{}}", .{});
             }
             const info = try self.allocator.create(OptionalInfo);
             info.* = .{ .payload = try self.allocType(ft.ret) };
@@ -7868,6 +7967,9 @@ pub const Sema = struct {
                 const d1 = try self.typeDesc(ok_ty);
                 return self.fail(args[1].loc, "'Result.map' function must take exactly one argument of type '{s}'", .{d1});
             }
+            if (ft.ret == .void) {
+                return self.fail(args[1].loc, "Result.map function must not return struct {{}}", .{});
+            }
             const info = try self.allocator.create(ResultInfo);
             info.* = .{ .ok = try self.allocType(ft.ret), .err = try self.allocType(err_ty) };
             try self.checked.call_targets.put(self.allocator, expr, .result_map);
@@ -7893,7 +7995,7 @@ pub const Sema = struct {
                 return self.fail(args[1].loc, "'Result.map_err' function must take exactly one argument of type '{s}'", .{d1});
             }
             if (ft.ret == .void) {
-                return self.fail(args[1].loc, "'Result.map_err' function cannot return 'struct {{}}'", .{});
+                return self.fail(args[1].loc, "Result.map_err function must not return struct {{}}", .{});
             }
             const info = try self.allocator.create(ResultInfo);
             info.* = .{ .ok = try self.allocType(ok_ty), .err = try self.allocType(ft.ret) };
@@ -9289,13 +9391,13 @@ pub const Sema = struct {
             if (src_is_int != dst_is_int) {
                 return self.fail(expr.loc, "'truncate' requires source and target of the same kind", .{});
             }
-            if (dst_bits > src_bits) {
-                return self.fail(expr.loc, "'truncate' target type is wider than source type", .{});
+            if (dst_bits >= src_bits) {
+                return self.fail(expr.loc, "truncate target type must be narrower than source", .{});
             }
             op = .truncate;
         } else if (std.mem.eql(u8, name, "bitCast")) {
             if (dst_bits != src_bits) {
-                return self.fail(expr.loc, "'bitCast' requires source and target to have the same bit width", .{});
+                return self.fail(expr.loc, "bitCast requires same bit width", .{});
             }
             op = .bitcast;
         } else if (std.mem.eql(u8, name, "wrap")) {
@@ -9303,7 +9405,7 @@ pub const Sema = struct {
                 return self.fail(expr.loc, "'wrap' requires integer source and target", .{});
             }
             if (dst_bits > src_bits) {
-                return self.fail(expr.loc, "'wrap' target type is wider than source type", .{});
+                return self.fail(expr.loc, "wrap target type must not be wider than source", .{});
             }
             op = .wrap;
         } else {
@@ -10288,7 +10390,7 @@ test "sema rejects float truncate to wider type" {
         \\    return .{ .ok = .{} }
         \\}
         \\
-    , "'truncate' target type is wider than source type");
+    , "truncate target type must be narrower than source");
 }
 
 test "sema rejects float truncate mixed kind" {
@@ -10310,7 +10412,7 @@ test "sema rejects float bitCast width mismatch" {
         \\    return .{ .ok = .{} }
         \\}
         \\
-    , "'bitCast' requires source and target to have the same bit width");
+    , "bitCast requires same bit width");
 }
 
 test "sema rejects float wrap" {
@@ -10778,7 +10880,7 @@ test "sema rejects truncate to wider type" {
         \\    return .{ .ok = .{} }
         \\}
         \\
-    , "'truncate' target type is wider than source type");
+    , "truncate target type must be narrower than source");
 }
 
 test "sema rejects duplicate method for same receiver" {
@@ -10889,7 +10991,7 @@ test "sema rejects Optional.map function returning void" {
         \\    return .{ .ok = .{} }
         \\}
         \\
-    , "'Optional.map' function cannot return 'struct {}'");
+    , "Optional.map function must not return struct {}");
 }
 
 test "sema rejects calling function value with wrong arity" {

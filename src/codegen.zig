@@ -107,6 +107,7 @@ const Gen = struct {
     uses_print_f128: bool = false,
     uses_bool_puts: bool = false,
     uses_bounds_check: bool = false,
+    uses_arraylist_bounds_check: bool = false,
     uses_iface_check: bool = false,
     uses_union_check: bool = false,
     uses_shift_check: bool = false,
@@ -186,7 +187,7 @@ const Gen = struct {
             .int => |it| it.bits,
             .bool_t => 1,
             .float => |ft| ft.bits,
-            .slice, .str => @as(u32, self.ptr_bits) * 2,
+            .slice, .str => @as(u32, self.ptr_bits) + 64,
             .pointer, .func_t, .interface_t => self.ptr_bits,
             else => 64,
         };
@@ -898,7 +899,7 @@ const Gen = struct {
             .float => |ft| return .{ .size = ft.bits / 8, .alignment = ft.bits / 8 },
             .str, .slice => {
                 const p: u64 = self.ptr_bits / 8;
-                return .{ .size = p * 2, .alignment = p };
+                return .{ .size = p + 8, .alignment = p };
             },
             .pointer, .func_t, .interface_t => {
                 const p: u64 = self.ptr_bits / 8;
@@ -1737,7 +1738,16 @@ const Gen = struct {
         try self.emit("  {s} = icmp ne ptr {s}, null\n", .{ data_ok, data });
         var matched: []const u8 = "false";
         for (self.checked.iface_vtables, 0..) |cand, ci| {
-            if (cand.iface != iface) continue;
+            var matches = false;
+            var cur: ?*const sema.InterfaceInfo = cand.iface;
+            while (cur) |c| {
+                if (c == iface) {
+                    matches = true;
+                    break;
+                }
+                cur = c.base_iface;
+            }
+            if (!matches) continue;
             const cmp = try self.newTemp();
             try self.emit("  {s} = icmp eq ptr {s}, @klang_vtable_{s}_{d}\n", .{ cmp, vt, cand.iface.name, ci });
             if (std.mem.eql(u8, matched, "false")) {
@@ -1762,6 +1772,22 @@ const Gen = struct {
         const cond = try self.newTemp();
         try self.emit("  {s} = icmp uge i64 {s}, {s}\n", .{ cond, idx, len });
         try self.emitBoundsFailIf(cond);
+    }
+
+    fn emitArrayListBoundsFailIf(self: *Gen, cond: []const u8) !void {
+        self.uses_arraylist_bounds_check = true;
+        const fail_lbl = try self.newLabel();
+        const ok_lbl = try self.newLabel();
+        try self.emit("  br i1 {s}, label %{s}, label %{s}\n", .{ cond, fail_lbl, ok_lbl });
+        self.startBlock(fail_lbl);
+        try self.emit("  call void @klang.arraylist_bounds_fail()\n  unreachable\n", .{});
+        self.startBlock(ok_lbl);
+    }
+
+    fn emitArrayListIndexBoundsCheck(self: *Gen, idx: []const u8, len: []const u8) !void {
+        const cond = try self.newTemp();
+        try self.emit("  {s} = icmp uge i64 {s}, {s}\n", .{ cond, idx, len });
+        try self.emitArrayListBoundsFailIf(cond);
     }
 
     fn genIndexI64(self: *Gen, expr: *const ast.Expr) ![]const u8 {
@@ -2281,19 +2307,30 @@ const Gen = struct {
             }
         } else {
             const base = self.checked.exprType(f.iterable);
-            switch (base) {
+            const iter_base = if (base == .pointer) base.pointer.elem.* else base;
+            const through_ptr = base == .pointer;
+            switch (iter_base) {
                 .array => |a| {
                     kind = .array;
-                    array_lt = try self.llvmTypeAlloc(base);
-                    const lv = try self.genAddr(f.iterable);
-                    data_ptr = lv.ptr;
+                    array_lt = try self.llvmTypeAlloc(iter_base);
+                    if (through_ptr) {
+                        const pv = try self.genExpr(f.iterable);
+                        data_ptr = pv.repr;
+                    } else {
+                        const lv = try self.genAddr(f.iterable);
+                        data_ptr = lv.ptr;
+                    }
                     len_repr = try std.fmt.allocPrint(self.allocator, "{d}", .{a.len});
                 },
-                .slice => |s| {
+                .slice => {
                     kind = .slice;
-                    _ = s;
-                    const st_lt = try self.llvmTypeAlloc(base);
-                    const sv = try self.genExpr(f.iterable);
+                    const st_lt = try self.llvmTypeAlloc(iter_base);
+                    var sv = try self.genExpr(f.iterable);
+                    if (through_ptr) {
+                        const loaded = try self.newTemp();
+                        try self.emit("  {s} = load {s}, ptr {s}\n", .{ loaded, st_lt, sv.repr });
+                        sv = .{ .repr = loaded, .ty = iter_base };
+                    }
                     data_ptr = try self.newTemp();
                     len_repr = try self.newTemp();
                     try self.emit("  {s} = extractvalue {s} {s}, 0\n", .{ data_ptr, st_lt, sv.repr });
@@ -2301,7 +2338,12 @@ const Gen = struct {
                 },
                 .str => {
                     kind = .slice;
-                    const sv = try self.genExpr(f.iterable);
+                    var sv = try self.genExpr(f.iterable);
+                    if (through_ptr) {
+                        const loaded = try self.newTemp();
+                        try self.emit("  {s} = load %klang.str, ptr {s}\n", .{ loaded, sv.repr });
+                        sv = .{ .repr = loaded, .ty = iter_base };
+                    }
                     data_ptr = try self.newTemp();
                     len_repr = try self.newTemp();
                     try self.emit("  {s} = extractvalue %klang.str {s}, 0\n", .{ data_ptr, sv.repr });
@@ -4551,6 +4593,18 @@ const Gen = struct {
                     const checked = try self.emitIntArithmetic(bop, ty, old, rhs.repr);
                     return .{ .repr = checked, .ty = ty };
                 }
+                if (ty == .float) {
+                    const fop: []const u8 = switch (op) {
+                        .add => "fadd",
+                        .sub => "fsub",
+                        .mul => "fmul",
+                        .div => "fdiv",
+                        .mod => "frem",
+                        else => unreachable,
+                    };
+                    try self.emit("  {s} = {s} {s} {s}, {s}\n", .{ res, fop, lt, old, rhs.repr });
+                    return .{ .repr = res, .ty = ty };
+                }
                 const opcode: []const u8 = switch (op) {
                     .add => "add",
                     .sub => "sub",
@@ -4664,7 +4718,19 @@ const Gen = struct {
                 const r = try self.genExpr(rhs);
                 const lt = try self.llvmTypeAlloc(ty);
                 const t = try self.newTemp();
-                if (ty == .float) {
+                if ((op == .eq or op == .ne) and ty == .bool_t) {
+                    const pred: []const u8 = if (op == .eq) "eq" else "ne";
+                    try self.emit("  {s} = icmp {s} i1 {s}, {s}\n", .{ t, pred, l.repr, r.repr });
+                } else if ((op == .eq or op == .ne) and isStrLikeType(ty)) {
+                    const eq = try self.emitStrEqual(l, ty, r, ty);
+                    if (op == .eq) {
+                        return .{ .repr = eq, .ty = .bool_t };
+                    }
+                    try self.emit("  {s} = xor i1 {s}, true\n", .{ t, eq });
+                } else if ((op == .eq or op == .ne) and ty == .pointer) {
+                    const pred: []const u8 = if (op == .eq) "eq" else "ne";
+                    try self.emit("  {s} = icmp {s} ptr {s}, {s}\n", .{ t, pred, l.repr, r.repr });
+                } else if (ty == .float) {
                     const pred: []const u8 = switch (op) {
                         .eq => "oeq",
                         .ne => "une",
@@ -7261,6 +7327,17 @@ const Gen = struct {
                 try self.emit("  {s} = getelementptr i8, ptr {s}, i64 0\n", .{ mptr, inner });
                 const lrc = try self.newTemp();
                 try self.emit("  {s} = call i32 @pthread_mutex_lock(ptr {s})\n", .{ lrc, mptr });
+                const closed_now_ptr = try self.newTemp();
+                try self.emit("  {s} = getelementptr i8, ptr {s}, i64 144\n", .{ closed_now_ptr, inner });
+                const closed_now = try self.newTemp();
+                try self.emit("  {s} = load i32, ptr {s}\n", .{ closed_now, closed_now_ptr });
+                const is_closed_now = try self.newTemp();
+                try self.emit("  {s} = icmp ne i32 {s}, 0\n", .{ is_closed_now, closed_now });
+                const closed_lbl = try self.newLabel();
+                const done_lbl = try self.newLabel();
+                const proceed_lbl = try self.newLabel();
+                try self.emit("  br i1 {s}, label %{s}, label %{s}\n", .{ is_closed_now, closed_lbl, proceed_lbl });
+                self.startBlock(proceed_lbl);
                 const cap_ptr = try self.newTemp();
                 try self.emit("  {s} = getelementptr i8, ptr {s}, i64 152\n", .{ cap_ptr, inner });
                 const cap = try self.newTemp();
@@ -7273,8 +7350,6 @@ const Gen = struct {
                 const bounded_lbl = try self.newLabel();
                 const wait_lbl = try self.newLabel();
                 const ready_lbl = try self.newLabel();
-                const closed_lbl = try self.newLabel();
-                const done_lbl = try self.newLabel();
                 try self.emit("  br i1 {s}, label %{s}, label %{s}\n", .{ is_bounded, bounded_lbl, ready_lbl });
                 self.startBlock(bounded_lbl);
                 const cnt = try self.newTemp();
@@ -9509,7 +9584,7 @@ const Gen = struct {
                 try self.emit("  {s} = load ptr, ptr {s}\n", .{ raw, ptr_field });
                 const len = try self.newTemp();
                 try self.emit("  {s} = load i64, ptr {s}\n", .{ len, len_field });
-                try self.emitIndexBoundsCheck(idx, len);
+                try self.emitArrayListIndexBoundsCheck(idx, len);
                 const ep = try self.newTemp();
                 try self.emit("  {s} = getelementptr {s}, ptr {s}, i64 {s}\n", .{ ep, elem_lt, raw, idx });
                 const ev = try self.newTemp();
@@ -9619,7 +9694,7 @@ const Gen = struct {
                 try self.emit("  {s} = load ptr, ptr {s}\n", .{ raw, ptr_field });
                 const len = try self.newTemp();
                 try self.emit("  {s} = load i64, ptr {s}\n", .{ len, len_field });
-                try self.emitIndexBoundsCheck(idx, len);
+                try self.emitArrayListIndexBoundsCheck(idx, len);
                 const ep = try self.newTemp();
                 try self.emit("  {s} = getelementptr {s}, ptr {s}, i64 {s}\n", .{ ep, elem_lt, raw, idx });
                 try self.emit("  store {s} {s}, ptr {s}\n", .{ elem_lt, val.repr, ep });
@@ -9688,7 +9763,7 @@ const Gen = struct {
                 try self.emit("  {s} = load i64, ptr {s}\n", .{ old_cap, cap_field });
                 const idx_oob = try self.newTemp();
                 try self.emit("  {s} = icmp ugt i64 {s}, {s}\n", .{ idx_oob, idx, old_len });
-                try self.emitBoundsFailIf(idx_oob);
+                try self.emitArrayListBoundsFailIf(idx_oob);
                 const new_len = try self.newTemp();
                 try self.emit("  {s} = add i64 {s}, 1\n", .{ new_len, old_len });
                 const doubled = try self.newTemp();
@@ -9757,7 +9832,7 @@ const Gen = struct {
                 try self.emit("  {s} = load ptr, ptr {s}\n", .{ raw, ptr_field });
                 const old_len = try self.newTemp();
                 try self.emit("  {s} = load i64, ptr {s}\n", .{ old_len, len_field });
-                try self.emitIndexBoundsCheck(idx, old_len);
+                try self.emitArrayListIndexBoundsCheck(idx, old_len);
                 const item_ptr = try self.newTemp();
                 try self.emit("  {s} = getelementptr {s}, ptr {s}, i64 {s}\n", .{ item_ptr, elem_lt, raw, idx });
                 const removed = try self.newTemp();
@@ -9791,7 +9866,7 @@ const Gen = struct {
                 try self.emit("  {s} = load ptr, ptr {s}\n", .{ raw, ptr_field });
                 const old_len = try self.newTemp();
                 try self.emit("  {s} = load i64, ptr {s}\n", .{ old_len, len_field });
-                try self.emitIndexBoundsCheck(idx, old_len);
+                try self.emitArrayListIndexBoundsCheck(idx, old_len);
                 const item_ptr = try self.newTemp();
                 try self.emit("  {s} = getelementptr {s}, ptr {s}, i64 {s}\n", .{ item_ptr, elem_lt, raw, idx });
                 const removed = try self.newTemp();
@@ -9896,7 +9971,7 @@ const Gen = struct {
                 try self.emit("  {s} = load i64, ptr {s}\n", .{ old_len, len_field });
                 const oob = try self.newTemp();
                 try self.emit("  {s} = icmp ugt i64 {s}, {s}\n", .{ oob, new_len, old_len });
-                try self.emitBoundsFailIf(oob);
+                try self.emitArrayListBoundsFailIf(oob);
                 try self.emit("  store i64 {s}, ptr {s}\n", .{ new_len, len_field });
                 return .{ .repr = "", .ty = .void };
             },
@@ -10391,6 +10466,12 @@ const Gen = struct {
                         try self.emit("  {s} = fptrunc {s} {s} to double\n", .{ t, src_lt, val.repr });
                         d = t;
                     }
+                    if (!self.declared_intrinsics.contains("@llvm.trunc.f64")) {
+                        try self.declared_intrinsics.put(self.allocator, "@llvm.trunc.f64", {});
+                        try self.extra_decls.appendSlice(self.allocator, "declare double @llvm.trunc.f64(double)\n");
+                    }
+                    const trunc_v = try self.newTemp();
+                    try self.emit("  {s} = call double @llvm.trunc.f64(double {s})\n", .{ trunc_v, d });
                     var lower_str: []const u8 = "0.0";
                     var upper_str: []const u8 = undefined;
                     if (dst.signed) {
@@ -10401,13 +10482,13 @@ const Gen = struct {
                         upper_str = try self.doubleConst(pow2Double(@as(i32, dst.bits)));
                     }
                     const c1 = try self.newTemp();
-                    try self.emit("  {s} = fcmp oge double {s}, {s}\n", .{ c1, d, lower_str });
+                    try self.emit("  {s} = fcmp oge double {s}, {s}\n", .{ c1, trunc_v, lower_str });
                     const c2 = try self.newTemp();
-                    try self.emit("  {s} = fcmp olt double {s}, {s}\n", .{ c2, d, upper_str });
+                    try self.emit("  {s} = fcmp olt double {s}, {s}\n", .{ c2, trunc_v, upper_str });
                     const cond = try self.newTemp();
                     try self.emit("  {s} = and i1 {s}, {s}\n", .{ cond, c1, c2 });
                     const safe = try self.newTemp();
-                    try self.emit("  {s} = select i1 {s}, double {s}, double 0.0\n", .{ safe, cond, d });
+                    try self.emit("  {s} = select i1 {s}, double {s}, double 0.0\n", .{ safe, cond, trunc_v });
                     const t = try self.newTemp();
                     const op = if (dst.signed) "fptosi" else "fptoui";
                     try self.emit("  {s} = {s} double {s} to {s}\n", .{ t, op, safe, dst_lt });
@@ -10445,8 +10526,20 @@ const Gen = struct {
                 try self.emit("  {s} = fcmp ogt double {s}, {s}\n", .{ c1, d, max_str });
                 const c2 = try self.newTemp();
                 try self.emit("  {s} = fcmp olt double {s}, {s}\n", .{ c2, d, neg_max_str });
+                const cmp_over = try self.newTemp();
+                try self.emit("  {s} = or i1 {s}, {s}\n", .{ cmp_over, c1, c2 });
+                const inf = try self.newTemp();
+                try self.emit("  {s} = bitcast i64 9218868437227405312 to double\n", .{inf});
+                const neg_inf = try self.newTemp();
+                try self.emit("  {s} = fneg double {s}\n", .{ neg_inf, inf });
+                const lt_inf = try self.newTemp();
+                try self.emit("  {s} = fcmp olt double {s}, {s}\n", .{ lt_inf, d, inf });
+                const gt_ninf = try self.newTemp();
+                try self.emit("  {s} = fcmp ogt double {s}, {s}\n", .{ gt_ninf, d, neg_inf });
+                const is_finite = try self.newTemp();
+                try self.emit("  {s} = and i1 {s}, {s}\n", .{ is_finite, lt_inf, gt_ninf });
                 const bad = try self.newTemp();
-                try self.emit("  {s} = or i1 {s}, {s}\n", .{ bad, c1, c2 });
+                try self.emit("  {s} = and i1 {s}, {s}\n", .{ bad, is_finite, cmp_over });
                 const cond = try self.newTemp();
                 try self.emit("  {s} = xor i1 {s}, true\n", .{ cond, bad });
                 const safe = try self.newTemp();
@@ -11791,6 +11884,7 @@ pub fn emit(allocator: std.mem.Allocator, checked: *const sema.Checked, program:
         msg: []const u8,
     }{
         .{ .gname = "@.bounds.msg", .fname = "klang.bounds_fail", .enabled = gen.uses_bounds_check, .msg = "index out of bounds" },
+        .{ .gname = "@.arraylist.bounds.msg", .fname = "klang.arraylist_bounds_fail", .enabled = gen.uses_arraylist_bounds_check, .msg = "ArrayList index out of bounds" },
         .{ .gname = "@.iface.msg", .fname = "klang.iface_fail", .enabled = gen.uses_iface_check, .msg = "invalid interface value" },
         .{ .gname = "@.union.msg", .fname = "klang.union_fail", .enabled = gen.uses_union_check, .msg = "invalid union field access" },
         .{ .gname = "@.shift.msg", .fname = "klang.shift_fail", .enabled = gen.uses_shift_check, .msg = "shift amount out of range" },

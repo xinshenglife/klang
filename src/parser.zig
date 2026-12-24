@@ -486,9 +486,10 @@ pub const Parser = struct {
                 var unused_varargs = false;
                 try self.parseParamList(&params, false, &unused_varargs, false);
             }
-            const ret_ty = try self.parseType();
+            const ret_ty = try self.parseOptionalReturnType(locOf(method_name));
             if (self.peek().kind == .l_brace) {
-                return self.fail(locOf(self.peek()), "interface methods cannot have a body");
+                const msg = try std.fmt.allocPrint(self.allocator, "interface method '{s}' must have a signature", .{method_name.lexeme});
+                return self.fail(locOf(self.peek()), msg);
             }
             try methods.append(self.allocator, .{
                 .name = method_name.lexeme,
@@ -879,7 +880,7 @@ pub const Parser = struct {
             }
             varargs = is_varargs;
         }
-        const ret_ty = try self.parseType();
+        const ret_ty = try self.parseOptionalReturnType(locOf(name_tok));
         var body: *ast.Block = undefined;
         var extern_export = false;
         if (is_extern) {
@@ -910,6 +911,13 @@ pub const Parser = struct {
             .is_extern_export = extern_export,
             .is_varargs = varargs,
         };
+    }
+
+    fn parseOptionalReturnType(self: *Parser, default_loc: ast.Loc) error{ Syntax, OutOfMemory }!ast.TypeExpr {
+        switch (self.peek().kind) {
+            .keyword_struct, .keyword_error, .keyword_enum, .keyword_union, .keyword_fn, .identifier, .star, .l_bracket, .l_paren => return try self.parseType(),
+            else => return .{ .empty_struct = .{ .loc = default_loc } },
+        }
     }
 
     fn parsePrimaryType(self: *Parser) error{ Syntax, OutOfMemory }!ast.TypeExpr {
@@ -993,7 +1001,7 @@ pub const Parser = struct {
                     }
                 }
                 _ = try self.expect(.r_paren, "expected ')' after function type parameters");
-                const ret = try self.parseType();
+                const ret = try self.parseOptionalReturnType(loc);
                 return .{ .fn_type = .{
                     .params = try params.toOwnedSlice(self.allocator),
                     .ret = try self.allocType(ret),
@@ -1888,7 +1896,15 @@ pub const Parser = struct {
             } else if (tok.kind == .l_bracket) {
                 _ = self.nextToken();
                 self.nesting += 1;
-                const index = try self.parseExpr();
+                var index: *ast.Expr = undefined;
+                if (self.peek().kind == .dot_dot) {
+                    const dot_tok = self.nextToken();
+                    var end: ?*ast.Expr = null;
+                    if (self.peek().kind != .r_bracket) end = try self.parseOr();
+                    index = try self.makeExpr(locOf(dot_tok), .{ .range = .{ .start = null, .end = end } });
+                } else {
+                    index = try self.parseExpr();
+                }
                 self.nesting -= 1;
                 _ = try self.expect(.r_bracket, "expected ']' after index");
                 expr = try self.makeExpr(expr.loc, .{ .index = .{ .base = expr, .index = index } });
@@ -2032,7 +2048,7 @@ pub const Parser = struct {
         const destructured_start = self.destructured_params.items.len;
         var unused_varargs = false;
         try self.parseParamList(&params, false, &unused_varargs, true);
-        const ret_ty = try self.parseType();
+        const ret_ty = try self.parseOptionalReturnType(locOf(fn_tok));
         const body = try self.parseBlock();
         try self.prependDestructuredParams(body, destructured_start);
         return self.makeExpr(locOf(fn_tok), .{ .func_lit = .{

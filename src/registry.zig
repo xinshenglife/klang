@@ -202,7 +202,7 @@ pub fn validateAndExtract(
     pubkey_hex: []const u8,
 ) !bool {
     if (!verifySignature(bundle, sig_hex, pubkey_hex)) {
-        try stderr.print("error: signature verification failed for '{s}@{s}'\n", .{ module, version });
+        try stderr.print("error: package signature verification failed for '{s}@{s}'\n", .{ module, version });
         return false;
     }
     var bundle_err: []const u8 = "";

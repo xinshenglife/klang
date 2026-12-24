@@ -277,6 +277,19 @@ pub fn prepare(
             if (func.is_extern) {
                 const extern_method_like = func.is_method or (func.params.len > 0 and std.mem.eql(u8, func.params[0].name, "self"));
                 if (func.is_pub and !extern_method_like) {
+                    if (file_decls[fid].contains(func.name)) {
+                        const msg = try std.fmt.allocPrint(arena, "duplicate function '{s}'", .{func.name});
+                        try printDiag(stderr, files, fid, func.loc, msg);
+                        return null;
+                    }
+                    const info: DeclInfo = .{
+                        .name = func.name,
+                        .mangled = func.name,
+                        .kind = .function,
+                        .file_id = fid,
+                        .is_pub = true,
+                    };
+                    try file_decls[fid].put(arena, func.name, info);
                     const mod_info = &module_infos[file_infos[fid].module_id];
                     if (!mod_info.pub_decls.contains(func.name)) {
                         try mod_info.pub_decls.put(arena, func.name, .{ .file_rel = file_infos[fid].rel_path });

@@ -74,14 +74,14 @@ fn resolveTarget(arena: std.mem.Allocator, stderr: *Io.Writer, target: []const u
     var it = std.mem.splitScalar(u8, target, '-');
     while (it.next()) |part| {
         if (part.len == 0 or count >= parts.len) {
-            try stderr.print("error: unsupported target '{s}'\n", .{target});
+            try stderr.print("error: unknown target '{s}'\n", .{target});
             return null;
         }
         parts[count] = part;
         count += 1;
     }
     if (count < 2) {
-        try stderr.print("error: unsupported target '{s}'\n", .{target});
+        try stderr.print("error: unknown target '{s}'\n", .{target});
         return null;
     }
     const arch = parts[0];
@@ -100,14 +100,14 @@ fn resolveTarget(arena: std.mem.Allocator, stderr: *Io.Writer, target: []const u
     else if (std.mem.eql(u8, arch, "wasm32"))
         "wasm32"
     else {
-        try stderr.print("error: unsupported target '{s}'\n", .{target});
+        try stderr.print("error: unknown target '{s}'\n", .{target});
         return null;
     };
     const arm_musl = std.mem.eql(u8, arch, "arm") and std.mem.eql(u8, os_name, "linux") and abi != null and std.mem.eql(u8, abi.?, "musl");
     const llvm_triple = if (std.mem.eql(u8, os_name, "linux")) blk: {
         const env = abi orelse "gnu";
         if (!std.mem.eql(u8, env, "gnu") and !std.mem.eql(u8, env, "musl") and !std.mem.eql(u8, env, "none")) {
-            try stderr.print("error: unsupported target '{s}'\n", .{target});
+            try stderr.print("error: unknown target '{s}'\n", .{target});
             return null;
         }
         const llvm_env = if (arm_musl) "musleabihf" else if (std.mem.eql(u8, env, "none")) "gnu" else env;
@@ -115,7 +115,7 @@ fn resolveTarget(arena: std.mem.Allocator, stderr: *Io.Writer, target: []const u
     } else if (std.mem.eql(u8, os_name, "windows")) blk: {
         const env = abi orelse "gnu";
         if (!std.mem.eql(u8, env, "gnu") and !std.mem.eql(u8, env, "msvc")) {
-            try stderr.print("error: unsupported target '{s}'\n", .{target});
+            try stderr.print("error: unknown target '{s}'\n", .{target});
             return null;
         }
         break :blk try std.fmt.allocPrint(arena, "{s}-pc-windows-{s}", .{ llvm_arch, env });
@@ -124,7 +124,7 @@ fn resolveTarget(arena: std.mem.Allocator, stderr: *Io.Writer, target: []const u
     } else if (std.mem.eql(u8, os_name, "freestanding")) blk: {
         break :blk try std.fmt.allocPrint(arena, "{s}-unknown-unknown", .{llvm_arch});
     } else {
-        try stderr.print("error: unsupported target '{s}'\n", .{target});
+        try stderr.print("error: unknown target '{s}'\n", .{target});
         return null;
     };
     return .{ .zig_target = if (arm_musl) "arm-linux-musleabihf" else target, .llvm_triple = llvm_triple };
@@ -757,8 +757,13 @@ fn ensurePackageAvailable(
     stderr: *Io.Writer,
     klang_path: []const u8,
     item: LoadedRequire,
+    dry_run: bool,
 ) !bool {
     if (try packageDirExists(arena, io, cwd_dir, klang_path, item.module, item.version)) return true;
+    if (dry_run) {
+        try stderr.print("error: missing package '{s}@{s}' in klang_path\n", .{ item.module, item.version });
+        return false;
+    }
     if (item.git_url) |url| {
         return registry.fetchGitPackage(arena, io, cwd_dir, stderr, klang_path, item.module, item.version, url, item.git_ref);
     }
@@ -1046,11 +1051,12 @@ fn prepareDependencies(
     manifest: mod.Manifest,
     klang_path: []const u8,
     update_lock: bool,
+    dry_run: bool,
 ) !?ExternalDeps {
     var res = ResolutionState{};
     var attempts: usize = 0;
     while (attempts < 16) : (attempts += 1) {
-        const result = prepareDependenciesInner(arena, io, cwd_dir, stderr, manifest, klang_path, update_lock, &res) catch |err| switch (err) {
+        const result = prepareDependenciesInner(arena, io, cwd_dir, stderr, manifest, klang_path, update_lock, dry_run, &res) catch |err| switch (err) {
             error.RestartResolution => continue,
             else => return err,
         };
@@ -1068,6 +1074,7 @@ fn prepareDependenciesInner(
     manifest: mod.Manifest,
     klang_path: []const u8,
     update_lock: bool,
+    dry_run: bool,
     res: *ResolutionState,
 ) !?ExternalDeps {
     var modules_list: std.ArrayList(packages.ModuleSpec) = .empty;
@@ -1080,7 +1087,7 @@ fn prepareDependenciesInner(
     try module_map.put(arena, try std.fmt.allocPrint(arena, "{s}@{s}", .{ manifest.module_path, manifest.version }), 0);
     var external_files: std.ArrayList(SourceFile) = .empty;
     var lock_requires: std.ArrayList(lock_mod.LockRequire) = .empty;
-    if (!try prefetchMissingRequires(arena, io, cwd_dir, stderr, klang_path, manifest.requires)) return null;
+    if (!dry_run and !try prefetchMissingRequires(arena, io, cwd_dir, stderr, klang_path, manifest.requires)) return null;
     var queue: std.ArrayList(LoadedRequire) = .empty;
     for (manifest.requires) |req| {
         try queue.append(arena, .{ .module = req.module, .version = req.version, .git_url = req.git_url, .git_ref = req.git_ref });
@@ -1093,7 +1100,7 @@ fn prepareDependenciesInner(
         }
         const mod_key = try std.fmt.allocPrint(arena, "{s}@{s}", .{ item.module, item.version });
         if (module_map.contains(mod_key)) continue;
-        if (!try ensurePackageAvailable(arena, io, cwd_dir, stderr, klang_path, item)) return null;
+        if (!try ensurePackageAvailable(arena, io, cwd_dir, stderr, klang_path, item, dry_run)) return null;
         const version_dir = try std.fs.path.join(arena, &.{ klang_path, "pkg", "mod", item.module, item.version });
         var dir = cwd_dir.openDir(io, version_dir, .{ .iterate = true }) catch |err| switch (err) {
             error.FileNotFound => {
@@ -1157,21 +1164,22 @@ fn prepareDependenciesInner(
             const entry = maybe_entry orelse break;
             if (entry.kind != .file) continue;
             if (isBuildOutputDir(entry.path)) continue;
-            if (pathStartsWithDir(entry.path, "test")) continue;
-            if (!std.mem.endsWith(u8, entry.path, ".klang")) continue;
-            if (std.mem.endsWith(u8, entry.path, "_test.klang")) continue;
             const rel = try normalizeSlashes(arena, entry.path);
+            if (std.mem.eql(u8, rel, "klang.mod")) continue;
             const source = dir.readFileAlloc(io, entry.path, arena, .limited(max_file_bytes)) catch |err| {
                 try stderr.print("error: cannot read package '{s}@{s}' file '{s}': {s}\n", .{ item.module, item.version, rel, @errorName(err) });
                 return null;
             };
-            const display = try std.fmt.allocPrint(arena, "ext/{s}/{s}/{s}", .{ item.module, item.version, rel });
-            try external_files.append(arena, .{
-                .name = display,
-                .source = source,
-                .module_id = mod_id,
-                .rel_path = rel,
-            });
+            const is_klang_source = std.mem.endsWith(u8, rel, ".klang") and !std.mem.endsWith(u8, rel, "_test.klang") and !pathStartsWithDir(rel, "test");
+            if (is_klang_source) {
+                const display = try std.fmt.allocPrint(arena, "ext/{s}/{s}/{s}", .{ item.module, item.version, rel });
+                try external_files.append(arena, .{
+                    .name = display,
+                    .source = source,
+                    .module_id = mod_id,
+                    .rel_path = rel,
+                });
+            }
             try hash_entries.append(arena, .{ .rel_path = rel, .content = source });
         }
         sortFileEntries(hash_entries.items);
@@ -1187,13 +1195,12 @@ fn prepareDependenciesInner(
     };
     const rendered_lock = try lock_mod.render(arena, computed_lock);
     const existing_lock = try readFile(io, cwd_dir, "klang.lock", arena);
-    if (update_lock or existing_lock == null) {
+    if (!dry_run and (update_lock or existing_lock == null)) {
         cwd_dir.writeFile(io, .{ .sub_path = "klang.lock", .data = rendered_lock }) catch |err| {
             try stderr.print("error: cannot write 'klang.lock': {s}\n", .{@errorName(err)});
             return null;
         };
-    } else {
-        const text = existing_lock.?;
+    } else if (existing_lock) |text| {
         const parsed_lock = (try lock_mod.parse(arena, text)) orelse {
             try stderr.writeAll("error: invalid klang.lock\n");
             return null;
@@ -1500,7 +1507,7 @@ pub fn build(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, stderr: *Io.W
         error.Reported => return 1,
         else => return err,
     };
-    const deps = (try prepareDependencies(arena, io, cwd_dir, stderr, manifest, klang_path, false)) orelse return 1;
+    const deps = (try prepareDependencies(arena, io, cwd_dir, stderr, manifest, klang_path, false, false)) orelse return 1;
     const sources = (try loadBuildSources(arena, io, cwd_dir, stderr)) orelse return 1;
     const script_cfg = loadBuildScriptConfig(arena, io, cwd_dir, stderr, options.target) catch |err| switch (err) {
         error.Reported => return 1,
@@ -1548,7 +1555,7 @@ pub fn run(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, stderr: *Io.Wri
         error.Reported => return 1,
         else => return err,
     };
-    const deps = (try prepareDependencies(arena, io, cwd_dir, stderr, manifest, klang_path, false)) orelse return 1;
+    const deps = (try prepareDependencies(arena, io, cwd_dir, stderr, manifest, klang_path, false, false)) orelse return 1;
     const root_files = (try loadModuleSources(arena, io, cwd_dir, stderr, true)) orelse return 1;
     const script_cfg = loadBuildScriptConfig(arena, io, cwd_dir, stderr, options.target) catch |err| switch (err) {
         error.Reported => return 1,
@@ -1602,7 +1609,7 @@ pub fn vet(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, stderr: *Io.Wri
         error.Reported => return 1,
         else => return err,
     };
-    const deps = (try prepareDependencies(arena, io, cwd_dir, stderr, manifest, klang_path, false)) orelse return 1;
+    const deps = (try prepareDependencies(arena, io, cwd_dir, stderr, manifest, klang_path, false, true)) orelse return 1;
     const sources = (try loadBuildSources(arena, io, cwd_dir, stderr)) orelse return 1;
     const files = try appendExternalFiles(arena, sources.files, deps.files);
     const parsed = (try parseModule(arena, stderr, files, deps.modules)) orelse return 1;
@@ -2106,7 +2113,7 @@ pub fn modTidy(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, stderr: *Io
             return 1;
         };
     }
-    const deps = (try prepareDependencies(arena, io, cwd_dir, stderr, resolved_manifest, klang_path, true)) orelse return 1;
+    const deps = (try prepareDependencies(arena, io, cwd_dir, stderr, resolved_manifest, klang_path, true, false)) orelse return 1;
     _ = deps;
     return 0;
 }
@@ -2127,7 +2134,7 @@ pub fn get(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, stderr: *Io.Wri
             return 1;
         };
     }
-    _ = (try prepareDependencies(arena, io, cwd_dir, stderr, resolved_manifest, klang_path, true)) orelse return 1;
+    _ = (try prepareDependencies(arena, io, cwd_dir, stderr, resolved_manifest, klang_path, true, false)) orelse return 1;
     return 0;
 }
 
@@ -2274,7 +2281,7 @@ pub fn getPackage(
             return 1;
         };
     }
-    _ = (try prepareDependencies(arena, io, cwd_dir, stderr, reparsed, klang_path, true)) orelse return 1;
+    _ = (try prepareDependencies(arena, io, cwd_dir, stderr, reparsed, klang_path, true, false)) orelse return 1;
     return 0;
 }
 
@@ -2337,7 +2344,7 @@ pub fn runTests(arena: std.mem.Allocator, io: Io, stdout: *Io.Writer, stderr: *I
         error.Reported => return 1,
         else => return err,
     };
-    const deps = (try prepareDependencies(arena, io, cwd_dir, stderr, manifest, klang_path, false)) orelse return 1;
+    const deps = (try prepareDependencies(arena, io, cwd_dir, stderr, manifest, klang_path, false, false)) orelse return 1;
 
     var walk_dir = cwd_dir.openDir(io, ".", .{ .iterate = true }) catch |err| {
         try stderr.print("error: cannot open current directory: {s}\n", .{@errorName(err)});

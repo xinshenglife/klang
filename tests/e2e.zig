@@ -1849,18 +1849,6 @@ test "e2e: reject for over custom type interface and std.iter iterator" {
 
     try expectBuildError(arena, &tmp,
         \\fn main() Result(struct {}, ProcessError) {
-        \\    const arr: [2]i32 = .{ 1, 2 }
-        \\    const p: *const [2]i32 = &arr
-        \\    for p as item: i32 {
-        \\        std.io.println(item)
-        \\    }
-        \\    return .{ .ok = .{} }
-        \\}
-        \\
-    , "is not a builtin iterable");
-
-    try expectBuildError(arena, &tmp,
-        \\fn main() Result(struct {}, ProcessError) {
         \\    const a: i32 = 0
         \\    const b: i64 = 5
         \\    for a..b as item: i64 {
@@ -2127,7 +2115,7 @@ test "e2e: build errors for milestone 3 semantics" {
         \\    return .{ .ok = .{} }
         \\}
         \\
-    , "cannot take mutable reference to immutable value for receiver of type '*Point'");
+    , "cannot take address of immutable receiver");
 
     try expectBuildError(arena, &tmp,
         \\const Point = struct {
@@ -2631,7 +2619,7 @@ test "e2e: build errors for milestone 4 interfaces and conversions" {
         \\    return .{ .ok = .{} }
         \\}
         \\
-    , "'truncate' target type is wider than source type");
+    , "truncate target type must be narrower than source");
 
     try expectBuildError(arena, &tmp,
         \\fn main() Result(struct {}, ProcessError) {
@@ -2640,7 +2628,7 @@ test "e2e: build errors for milestone 4 interfaces and conversions" {
         \\    return .{ .ok = .{} }
         \\}
         \\
-    , "'bitCast' requires source and target to have the same bit width");
+    , "bitCast requires same bit width");
 
     try expectBuildError(arena, &tmp,
         \\fn main() Result(struct {}, ProcessError) {
@@ -3939,6 +3927,13 @@ test "e2e: external dependency cache import and lock" {
     defer gpa.free(rebuilt.stderr);
     try expectExit(rebuilt, 0);
     try std.testing.expectEqualStrings("", rebuilt.stderr);
+
+    try writeNested(cache.dir, "pkg/mod/github.com/user1/http/v1.2.3/README.txt", "extra\n");
+    const tampered = try runKlangEnv(arena, tmp.dir, &.{"build"}, cache_path);
+    defer gpa.free(tampered.stdout);
+    defer gpa.free(tampered.stderr);
+    try expectExit(tampered, 1);
+    try expectContains(tampered.stderr, "hash mismatch for package 'github.com/user1/http@v1.2.3' in klang.lock");
 }
 
 test "e2e: external dependency aliases multi-version and transitive" {
@@ -4169,7 +4164,7 @@ test "e2e: run float arithmetic comparisons and println" {
         \\    std.io.println(c)
         \\    std.io.println(-0.5)
         \\    std.io.println(add(1.25, 2.5))
-        \\    std.io.println(1e2)
+        \\    std.io.println(1.0e2)
         \\    std.io.println(7.5 % 2.0)
         \\    std.io.println(dot(.{ .x = 1.5, .y = 2.0 }, .{ .x = 2.0, .y = -1.0 }))
         \\    std.io.println(a > b)
@@ -4246,7 +4241,7 @@ test "e2e: run float conversions" {
         \\    std.io.println(bc)
         \\    const back: f32 = f32.bitCast(bc)
         \\    std.io.println(back)
-        \\    const big: f64 = 1e300
+        \\    const big: f64 = 1.0e300
         \\    const narrow: Result(f32, CastError) = f32.from(big)
         \\    std.io.println(switch (narrow) {
         \\        .ok as v => v,
@@ -4338,7 +4333,7 @@ test "e2e: build optimize modes and cross target" {
         defer gpa.free(bad_target.stdout);
         defer gpa.free(bad_target.stderr);
         try expectExit(bad_target, 1);
-        try expectContains(bad_target.stderr, "unsupported target 'sparc-linux'");
+        try expectContains(bad_target.stderr, "unknown target 'sparc-linux'");
 
         const bad_flag = try runKlang(arena, tmp.dir, &.{ "build", "-Dfoo=bar" });
         defer gpa.free(bad_flag.stdout);
@@ -7234,7 +7229,7 @@ test "e2e: registry downloads with semver ranges, signatures, and concurrency" {
     bad_srv.thread.join();
     bad_srv.server.deinit(io);
     try expectExit(bad, 1);
-    try expectContains(bad.stderr, "signature verification failed for 'github.com/user1/gamma@v1.0.0'");
+    try expectContains(bad.stderr, "package signature verification failed for 'github.com/user1/gamma@v1.0.0'");
     if (cache.dir.openDir(io, "pkg/mod/github.com/user1/gamma/v1.0.0", .{})) |d| {
         var dir = d;
         dir.close(io);
@@ -10002,7 +9997,7 @@ test "e2e: reject unsupported language constructs" {
         \\    return .{ .ok = .{} }
         \\}
         \\
-    , "interface methods cannot have a body");
+    , "interface method 'f' must have a signature");
 
     try expectBuildError(arena, &tmp,
         \\fn f(comptime T: type where 42: I) i32 {
@@ -11245,7 +11240,7 @@ test "e2e: std.iter reductions string time containers and target restrictions" {
         \\}
         \\
     ;
-    try expectBuildError(arena, &tmp, bad_string, "expects string arguments");
+    try expectBuildError(arena, &tmp, bad_string, "std.string function requires string or byte slice arguments");
 
     const restricted_thread =
         \\const E = error{Bad}
@@ -11328,7 +11323,7 @@ test "e2e: string search trim and list reverse" {
         \\
     );
 
-    try expectBuildError(arena, &tmp, "fn main() Result(struct {}, ProcessError) {\n    std.io.println(std.string.indexOf(\"a\", 1))\n    return .{ .ok = .{} }\n}\n", "expects string arguments");
+    try expectBuildError(arena, &tmp, "fn main() Result(struct {}, ProcessError) {\n    std.io.println(std.string.indexOf(\"a\", 1))\n    return .{ .ok = .{} }\n}\n", "std.string function requires string or byte slice arguments");
 }
 
 test "e2e: std.string.String owned buffer utf8 basics" {
@@ -15967,4 +15962,238 @@ test "e2e: fmt diagnoses malformed from-import lines" {
     try expectExit(res, 1);
     try std.testing.expectEqualStrings("", res.stdout);
     try expectContains(res.stderr, "invalid from-import declaration; expected 'from <module> import <file> as <alias>'");
+}
+
+test "e2e: spec alignment numeric comparisons strings and pointer for" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const src =
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    var f: f64 = 1.5
+        \\    f += 0.5
+        \\    f *= 2.0
+        \\    f /= 4.0
+        \\    f -= 0.25
+        \\    std.io.println(f)
+        \\    const t: bool = true
+        \\    const g: bool = false
+        \\    std.io.println(t == true)
+        \\    std.io.println(t != g)
+        \\    const sa: str = "abc"
+        \\    const sb: str = "abd"
+        \\    std.io.println(sa == "abc")
+        \\    std.io.println(sa != sb)
+        \\    const arr: [2]i32 = .{ 1, 2 }
+        \\    const pa: *const [2]i32 = &arr
+        \\    for pa as item: i32 {
+        \\        std.io.println(item)
+        \\    }
+        \\    const arr2: [2]i32 = .{ 3, 4 }
+        \\    const sl: []const i32 = arr2
+        \\    const psl: *const []const i32 = &sl
+        \\    for psl as item: i32 {
+        \\        std.io.println(item)
+        \\    }
+        \\    const s: str = "hi"
+        \\    const ps: *const str = &s
+        \\    for ps as c: u8 {
+        \\        std.io.println(c)
+        \\    }
+        \\    const r1: Result(i8, CastError) = i8.from(-128.9)
+        \\    std.io.println(switch (r1) {
+        \\        .ok as v => v,
+        \\        .err as e => -1,
+        \\    })
+        \\    const r2: Result(i8, CastError) = i8.from(-129.0)
+        \\    std.io.println(switch (r2) {
+        \\        .ok as v => v,
+        \\        .err as e => -1,
+        \\    })
+        \\    const r3: Result(u8, CastError) = u8.from(-0.5)
+        \\    std.io.println(switch (r3) {
+        \\        .ok as v => v,
+        \\        .err as e => 99,
+        \\    })
+        \\    const r4: Result(f32, CastError) = f32.from(1.0e300)
+        \\    std.io.println(switch (r4) {
+        \\        .ok as v => v,
+        \\        .err as e => 0.0,
+        \\    })
+        \\    const r5: Result(f32, CastError) = f32.from(1.5)
+        \\    std.io.println(switch (r5) {
+        \\        .ok as v => v,
+        \\        .err as e => 0.0,
+        \\    })
+        \\    return .{ .ok = .{} }
+        \\}
+        \\
+    ;
+    try expectRunOutput(arena, &tmp, src,
+        \\0.750000
+        \\true
+        \\true
+        \\true
+        \\true
+        \\1
+        \\2
+        \\3
+        \\4
+        \\104
+        \\105
+        \\-128
+        \\-1
+        \\0
+        \\0.000000
+        \\1.500000
+        \\
+    );
+}
+
+test "e2e: spec alignment diagnostics" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cases = [_]struct { src: []const u8, msg: []const u8 }{
+        .{
+            .src = "fn main() Result(struct {}, ProcessError) {\n    const x: f32 = 1.0e40\n    return .{ .ok = .{} }\n}\n",
+            .msg = "float literal is out of range for type 'f32'",
+        },
+        .{
+            .src = "fn main() Result(struct {}, ProcessError) {\n    const x: f64 = 1.0e400\n    return .{ .ok = .{} }\n}\n",
+            .msg = "float literal is out of range for type 'f64'",
+        },
+        .{
+            .src = "fn main() Result(struct {}, ProcessError) {\n    const x: i32 = 1\n    const y: i32 = i32.truncate(x)\n    return .{ .ok = .{} }\n}\n",
+            .msg = "truncate target type must be narrower than source",
+        },
+        .{
+            .src = "fn main() Result(struct {}, ProcessError) {\n    const x: i32 = 1\n    const y: i64 = i64.wrap(x)\n    return .{ .ok = .{} }\n}\n",
+            .msg = "wrap target type must not be wider than source",
+        },
+        .{
+            .src = "fn main() Result(struct {}, ProcessError) {\n    var c: Coroutine = undefined\n    return .{ .ok = .{} }\n}\n",
+            .msg = "undefined is not allowed for abstract type 'std.coroutine.Coroutine'",
+        },
+        .{
+            .src = "fn main() Result(struct {}, ProcessError) {\n    var f: std.async.Future(i32) = undefined\n    return .{ .ok = .{} }\n}\n",
+            .msg = "undefined is not allowed for abstract type 'std.async.Future(i32)'",
+        },
+        .{
+            .src = "const A = struct {\n    x: i32,\n}\nfn (self: A) f() i32 {\n    return 1\n}\nfn (self: *A) f() i32 {\n    return 2\n}\nfn main() Result(struct {}, ProcessError) {\n    var a: A = .{ .x = 1 }\n    std.io.println(a.f())\n    return .{ .ok = .{} }\n}\n",
+            .msg = "ambiguous method 'f'",
+        },
+        .{
+            .src = "const A = struct {\n    x: i32,\n}\nconst B = struct {\n    y: i32,\n}\nfn (self: B) g() i32 {\n    return 1\n}\nfn main() Result(struct {}, ProcessError) {\n    const a: A = .{ .x = 1 }\n    std.io.println(a.g())\n    return .{ .ok = .{} }\n}\n",
+            .msg = "method 'g' not found for type 'A'",
+        },
+        .{
+            .src = "fn main() Result(struct {}, ProcessError) {\n    const x: std.ArrayList(struct {}) = std.ArrayList(struct {}).init(std.heap.page_allocator)\n    return .{ .ok = .{} }\n}\n",
+            .msg = "ArrayList payload cannot be struct {}",
+        },
+        .{
+            .src = "fn main() Result(struct {}, ProcessError) {\n    var list: std.ArrayList(i32) = std.ArrayList(i32).init(std.heap.page_allocator)\n    list.bogus()\n    return .{ .ok = .{} }\n}\n",
+            .msg = "unknown ArrayList method 'bogus'",
+        },
+    };
+    for (cases) |case| {
+        try expectBuildError(arena, &tmp, case.src, case.msg);
+    }
+}
+
+test "e2e: spec alignment channel closed send and ArrayList bounds" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const src =
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    var ch: std.sync.Channel(i32) = std.sync.Channel(i32).init(2)
+        \\    ch.close()
+        \\    ch.send(1)
+        \\    std.io.println(ch.len())
+        \\    const r: Optional(i32) = ch.receive()
+        \\    switch (r) {
+        \\        .some as v => std.io.println(v),
+        \\        .none => std.io.println(0),
+        \\    }
+        \\    return .{ .ok = .{} }
+        \\}
+        \\
+    ;
+    try expectRunOutput(arena, &tmp, src,
+        \\0
+        \\0
+        \\
+    );
+
+    var bounds_tmp = std.testing.tmpDir(.{});
+    defer bounds_tmp.cleanup();
+    try writeProject(&bounds_tmp,
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    var list: std.ArrayList(i32) = std.ArrayList(i32).init(std.heap.page_allocator)
+        \\    std.io.println(list.get(2))
+        \\    return .{ .ok = .{} }
+        \\}
+        \\
+    );
+    const res = try runKlang(arena, bounds_tmp.dir, &.{"run"});
+    defer gpa.free(res.stdout);
+    defer gpa.free(res.stderr);
+    try expectRuntimePanic(res, arena, "ArrayList index out of bounds");
+}
+
+test "e2e: spec alignment release vet and pub extern" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeProject(&tmp, "fn main() Result(struct {}, ProcessError) {\n    std.io.println(42)\n    return .{ .ok = .{} }\n}\n");
+    const release = try runKlang(arena, tmp.dir, &.{ "build", "--release" });
+    defer gpa.free(release.stdout);
+    defer gpa.free(release.stderr);
+    try expectExit(release, 0);
+    try std.testing.expectEqualStrings("", release.stderr);
+
+    var vet_tmp = std.testing.tmpDir(.{});
+    defer vet_tmp.cleanup();
+    try writeProject(&vet_tmp, "fn main() Result(struct {}, ProcessError) {\n    std.io.println(42)\n    return .{ .ok = .{} }\n}\n");
+    const vet = try runKlang(arena, vet_tmp.dir, &.{"vet"});
+    defer gpa.free(vet.stdout);
+    defer gpa.free(vet.stderr);
+    try expectExit(vet, 0);
+    if (vet_tmp.dir.openDir(io, ".klang", .{})) |d| {
+        var dir = d;
+        dir.close(io);
+        return error.TestUnexpectedResult;
+    } else |_| {}
+    if (vet_tmp.dir.openFile(io, "klang.lock", .{})) |f| {
+        var file = f;
+        file.close(io);
+        return error.TestUnexpectedResult;
+    } else |_| {}
+
+    var ext_tmp = std.testing.tmpDir(.{});
+    defer ext_tmp.cleanup();
+    try writeNested(ext_tmp.dir, "klang.mod", hello_mod);
+    try writeNested(ext_tmp.dir, "util.klang", "pub extern fn abs(x: i32) i32\n");
+    try writeNested(ext_tmp.dir, "main.klang",
+        \\from self import util as util
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    std.io.println(util.abs(-5))
+        \\    return .{ .ok = .{} }
+        \\}
+        \\
+    );
+    const ext = try runKlang(arena, ext_tmp.dir, &.{"run"});
+    defer gpa.free(ext.stdout);
+    defer gpa.free(ext.stderr);
+    try expectExit(ext, 0);
+    try std.testing.expectEqualStrings("5\n", try normalizeNewlines(arena, ext.stdout));
 }

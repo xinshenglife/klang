@@ -40,6 +40,11 @@ const usage =
 ;
 
 fn parseBuildOptionArg(opts: *driver.BuildOptions, arg: []const u8, stderr: *Io.Writer) !?bool {
+    if (std.mem.eql(u8, arg, "--release")) {
+        opts.optimize = .release_fast;
+        opts.optimize_explicit = true;
+        return true;
+    }
     if (std.mem.startsWith(u8, arg, "-Dtarget=")) {
         const val = arg["-Dtarget=".len..];
         if (val.len == 0) {

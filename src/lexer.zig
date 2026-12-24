@@ -289,7 +289,7 @@ pub const Lexer = struct {
                 }
                 continue;
             }
-            if (valid_digits == isDigit and (c == 'e' or c == 'E')) {
+            if (valid_digits == isDigit and is_float and (c == 'e' or c == 'E')) {
                 is_float = true;
                 self.advance();
                 if (self.pos < self.source.len and (self.source[self.pos] == '+' or self.source[self.pos] == '-')) {
@@ -317,6 +317,13 @@ pub const Lexer = struct {
                     } };
                 }
                 continue;
+            }
+            if (valid_digits == isDigit and !is_float and (c == 'e' or c == 'E')) {
+                return .{ .diagnostic = .{
+                    .line = start_line,
+                    .col = start_col,
+                    .message = "invalid float literal",
+                } };
             }
             if (isIdentStart(c) and valid_digits == isDigit and !is_float and digits > 0) {
                 // Unquoted module and file paths may contain digit-prefixed segments
@@ -751,11 +758,11 @@ test "lex invalid integer literal" {
 }
 
 test "lex float literals and range dots" {
-    var lex = Lexer.init("1.5 1_000.25 1e3 2.5e-2 1..2");
+    var lex = Lexer.init("1.5 1_000.25 1.0e3 2.5e-2 1..2");
     const expected = [_]struct { kind: TokenKind, lexeme: []const u8 }{
         .{ .kind = .float_literal, .lexeme = "1.5" },
         .{ .kind = .float_literal, .lexeme = "1_000.25" },
-        .{ .kind = .float_literal, .lexeme = "1e3" },
+        .{ .kind = .float_literal, .lexeme = "1.0e3" },
         .{ .kind = .float_literal, .lexeme = "2.5e-2" },
         .{ .kind = .int_literal, .lexeme = "1" },
         .{ .kind = .dot_dot, .lexeme = ".." },
