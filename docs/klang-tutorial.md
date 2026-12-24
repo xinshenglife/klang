@@ -21,7 +21,7 @@ klang 是一门底层系统编程语言，核心口号是：**显式优先，隐
 11. [klang 数组、切片与字符串](#11-klang-数组切片与字符串)
 12. [klang 指针](#12-klang-指针)
 13. [klang 错误处理](#13-klang-错误处理)
-14. [klang 接口与泛型](#14-klang-接口与泛型)
+14. [泛型和接口](#14-泛型和接口)
     - [OOP：用接口实现面向对象编程（struct 只装数据、方法外置、组合、动态/静态分发）](#oop用接口实现面向对象编程)
 15. [klang comptime 编译期计算](#15-klang-comptime-编译期计算)
 16. [klang 内存与分配器](#16-klang-内存与分配器)
@@ -1636,7 +1636,122 @@ error: NotFound: file not found
 
 ---
 
-## 14. klang 接口与泛型
+## 14. 泛型和接口
+
+本章先介绍泛型的常见写法，再介绍接口和 `where` 约束；接口负责抽象与动态分发，泛型负责类型参数化与静态分发。
+
+### 泛型函数（类型参数）
+
+类型参数写在 `comptime` 后面并使用 `type` 类型；调用时可以显式给出类型实参，也可以由上下文推断：
+
+```klang
+fn identity(comptime T: type, value: T) T {
+    return value
+}
+
+fn main() Result(struct {}, ProcessError) {
+    const a: i32 = identity(i32, 7)
+    const s: []const u8 = identity([]const u8, "klang")
+    std.io.println(a)
+    std.io.println(s)
+    return .{ .ok = .{} }
+}
+```
+
+输出结果为：
+
+```text
+7
+klang
+```
+
+### 泛型函数（编译期值参数）
+
+值参数同样可以泛型化，写 `comptime 名称: 具体类型`；它在编译期求值，可用于生成不同常量行为或数组长度：
+
+```klang
+fn addN(comptime N: i32, x: i32) i32 {
+    return x + N
+}
+
+fn main() Result(struct {}, ProcessError) {
+    std.io.println(addN(5, 7))
+    return .{ .ok = .{} }
+}
+```
+
+输出结果为：
+
+```text
+12
+```
+
+### 泛型结构体
+
+结构体类型声明后跟 `(comptime T: type)`，字段类型可以使用 `T`；构造字面量时写 `Box(i32){ ... }` 或省略类型实参由字段推断：
+
+```klang
+const Box = struct(comptime T: type) {
+    value: T,
+}
+
+fn main() Result(struct {}, ProcessError) {
+    const b: Box([]const u8) = Box([]const u8){ .value = "klang" }
+    const n: Box(i32) = Box{ .value = 42 }
+    std.io.println(b.value)
+    std.io.println(n.value)
+    return .{ .ok = .{} }
+}
+```
+
+输出结果为：
+
+```text
+klang
+42
+```
+
+### 泛型接口与关联类型
+
+接口也可以带泛型参数，并声明关联类型 `type Item`；实现类型通过方法返回具体类型，使用 `where T: Interface(实参)` 在编译期约束：
+
+```klang
+interface Seq(comptime T: type) {
+    type Item
+    fn first(self: *const Self) T
+    fn item(self: *const Self) Self.Item
+}
+
+const Pair = struct {
+    a: i32,
+    item: i32,
+}
+
+fn (self: *const Pair) first() i32 {
+    return self.a
+}
+
+fn (self: *const Pair) item() i32 {
+    return self.item
+}
+
+fn main() Result(struct {}, ProcessError) {
+    const p: Pair = Pair{ .a = 2, .item = 42 }
+    const s: Seq(i32) = Seq(i32).from(Pair, &p)
+    std.io.println(s.first())
+    std.io.println(s.item())
+    return .{ .ok = .{} }
+}
+```
+
+输出结果为：
+
+```text
+2
+42
+```
+
+泛型的完整约束写法（`where T: Interface`）见后文《where 静态约束》和 OOP 栏目中的静态分发示例。
 
 ### 接口
 
