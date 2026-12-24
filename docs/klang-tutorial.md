@@ -1713,35 +1713,34 @@ klang
 42
 ```
 
-### 泛型接口与关联类型
+### 泛型接口
 
-接口也可以带泛型参数，并声明关联类型 `type Item`；实现类型通过方法返回具体类型，使用 `where T: Interface(实参)` 在编译期约束：
+接口也可以带泛型参数；实现类型的方法签名使用具体类型，使用 `Seq(i32).from(...)` 构造接口值：
 
 ```klang
 interface Seq(comptime T: type) {
-    type Item
     fn first(self: *const Self) T
-    fn item(self: *const Self) Self.Item
+    fn last(self: *const Self) T
 }
 
 const Pair = struct {
     a: i32,
-    item: i32,
+    b: i32,
 }
 
 fn (self: *const Pair) first() i32 {
     return self.a
 }
 
-fn (self: *const Pair) item() i32 {
-    return self.item
+fn (self: *const Pair) last() i32 {
+    return self.b
 }
 
 fn main() Result(struct {}, ProcessError) {
-    const p: Pair = Pair{ .a = 2, .item = 42 }
+    const p: Pair = Pair{ .a = 2, .b = 42 }
     const s: Seq(i32) = Seq(i32).from(Pair, &p)
     std.io.println(s.first())
-    std.io.println(s.item())
+    std.io.println(s.last())
     return .{ .ok = .{} }
 }
 ```
@@ -1753,11 +1752,11 @@ fn main() Result(struct {}, ProcessError) {
 42
 ```
 
-泛型的完整约束写法（`where T: Interface`）见后文《where 静态约束》和 OOP 栏目中的静态分发示例。
+泛型的静态约束写法（`where T: Interface`）见后文《where 静态约束》和 OOP 栏目中的静态分发示例。
 
 ### 接口
 
-`interface` 只声明方法签名（和关联类型 `type Item`），不存数据，不支持继承。方法签名里的 `Self` 表示“将来实现这个接口的具体类型”。
+`interface` 只声明方法签名，不存数据，不支持继承。方法签名里的 `Self` 表示“将来实现这个接口的具体类型”。
 
 动态接口值必须通过 `Interface.from(T, value)` **显式构造**，构造点会检查 `T` 的方法集：
 
@@ -1807,13 +1806,13 @@ klang 没有 `class` 关键字，也不支持继承；OOP 由五条规则组合�
 - **struct 只装数据**：`struct` 块里只写字段和字段类型，不写方法实现。
 - **方法外置**：方法写成顶层的 `fn (self: *T) method()`，与普通函数首参等价，不放在 `struct` 内部。
 - **组合代替继承**：在结构体里放另一个结构体字段来复用数据，通过字段访问或方法转发复用行为。
-- **动态分发用 interface**：`interface` 只声明方法签名（和关联类型 `type Item`），不存数据、不做实现；用 `Interface.from(T, value)` 显式构造接口值，动态调用经 vtable 分发。
+- **动态分发用 interface**：`interface` 只声明方法签名，不存数据、不做实现；用 `Interface.from(T, value)` 显式构造接口值，动态调用经 vtable 分发。
 - **静态分发用 where 约束**：用 `where T: Interface` 泛型约束在编译期检查方法集并单态化，无 vtable。
 
 | OOP 特性 | klang 的实现方式 |
 |---|---|
 | 封装 | `struct` 字段 + 方法；`pub` 控制跨文件可见性，非 `pub` 字段仅定义文件可访问 |
-| 抽象 | `interface` 只写方法签名和关联类型，不能直接创建接口实例，必须 `Interface.from` |
+| 抽象 | `interface` 只写方法签名，不能直接创建接口实例，必须 `Interface.from` |
 | 多态 | 动态：接口值 + vtable；静态：`fn f(comptime T: type where T: I, x: T)` |
 | 继承 | 不支持继承；用嵌套字段组合复用数据，用接口复用行为约定 |
 | 重写/动态绑定 | 具体类型各自实现接口方法，调用时按运行时具体类型分派 |
