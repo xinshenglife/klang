@@ -22,6 +22,7 @@ klang 是一门底层系统编程语言，核心口号是：**显式优先，隐
 12. [klang 指针](#12-klang-指针)
 13. [klang 错误处理](#13-klang-错误处理)
 14. [klang 接口与泛型](#14-klang-接口与泛型)
+    - [OOP：用接口实现面向对象编程](#oop用接口实现面向对象编程)
 15. [klang comptime 编译期计算](#15-klang-comptime-编译期计算)
 16. [klang 内存与分配器](#16-klang-内存与分配器)
 17. [klang 类型转换](#17-klang-类型转换)
@@ -1681,6 +1682,84 @@ fn main() Result(struct {}, ProcessError) {
 ```text
 klang
 ```
+
+### OOP：用接口实现面向对象编程
+
+klang 没有 `class` 关键字，也不支持继承；OOP 由三样东西组合实现：
+
+- **数据与行为**：`struct` 保存字段，方法写成 `fn (self: *T) method()`，与普通函数首参等价。
+- **抽象与多态**：`interface` 只声明方法签名（和关联类型 `type Item`），不存数据、不做实现；具体类型实现方法后，用 `Interface.from(T, value)` 显式构造接口值，动态调用经 vtable 分发。
+- **复用与扩展**：用结构体字段**组合**代替继承；需要静态多态时用 `where T: Interface` 泛型约束，编译期单态化，无 vtable。
+
+| OOP 特性 | klang 的实现方式 |
+|---|---|
+| 封装 | `struct` 字段 + 方法；`pub` 控制跨文件可见性，非 `pub` 字段仅定义文件可访问 |
+| 抽象 | `interface` 只写方法签名和关联类型，不能直接创建接口实例，必须 `Interface.from` |
+| 多态 | 动态：接口值 + vtable；静态：`fn f(comptime T: type where T: I, x: T)` |
+| 继承 | 不支持继承；用嵌套字段组合复用数据，用接口复用行为约定 |
+| 重写/动态绑定 | 具体类型各自实现接口方法，调用时按运行时具体类型分派 |
+
+#### 实例：接口多态（不同形状计算面积）
+
+```klang
+interface Shape {
+    fn label(self: *Self) []const u8
+    fn area(self: *Self) i64
+}
+
+const Rect = struct {
+    width: i64,
+    height: i64,
+}
+
+fn (self: *Rect) label() []const u8 {
+    return "rect"
+}
+
+fn (self: *Rect) area() i64 {
+    return self.width * self.height
+}
+
+const Square = struct {
+    side: i64,
+}
+
+fn (self: *Square) label() []const u8 {
+    return "square"
+}
+
+fn (self: *Square) area() i64 {
+    return self.side * self.side
+}
+
+fn main() Result(struct {}, ProcessError) {
+    var rect: Rect = Rect{ .width = 3, .height = 4 }
+    var square: Square = Square{ .side = 5 }
+    const s1: Shape = Shape.from(Rect, &rect)
+    const s2: Shape = Shape.from(Square, &square)
+    std.io.println(s1.label())
+    std.io.println(s1.area())
+    std.io.println(s2.label())
+    std.io.println(s2.area())
+    return .{ .ok = .{} }
+}
+```
+
+输出结果为：
+
+```text
+rect
+12
+square
+25
+```
+
+说明：
+
+- 方法接收者写 `self: *Self` 表示通过指针调用并允许修改状态；`Shape.from(Rect, &rect)` 传入指针时接口共享原对象，传入具体值 `Rect` 时运行时会堆拷贝一份交给接口值保存。
+- 接口值非法（例如未初始化或数据不完整）时动态调用会触发 `panic: invalid interface value`。
+- 想把多个对象放在一起统一处理，可以组合接口值与循环，或在结构体里保存接口字段实现组合；klang 不提供继承、虚基类和析构函数，也不支持直接写 `class`。
+- 若不需要运行期多态，优先用 `where T: Shape` 的泛型函数，避免 vtable 开销。
 
 ### where 静态约束
 
