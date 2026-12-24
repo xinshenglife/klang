@@ -22,7 +22,7 @@ klang 是一门底层系统编程语言，核心口号是：**显式优先，隐
 12. [klang 指针](#12-klang-指针)
 13. [klang 错误处理](#13-klang-错误处理)
 14. [klang 接口与泛型](#14-klang-接口与泛型)
-    - [OOP：用接口实现面向对象编程](#oop用接口实现面向对象编程)
+    - [OOP：用接口实现面向对象编程（struct 只装数据、方法外置、组合、动态/静态分发）](#oop用接口实现面向对象编程)
 15. [klang comptime 编译期计算](#15-klang-comptime-编译期计算)
 16. [klang 内存与分配器](#16-klang-内存与分配器)
 17. [klang 类型转换](#17-klang-类型转换)
@@ -1685,11 +1685,13 @@ klang
 
 ### OOP：用接口实现面向对象编程
 
-klang 没有 `class` 关键字，也不支持继承；OOP 由三样东西组合实现：
+klang 没有 `class` 关键字，也不支持继承；OOP 由五条规则组合实现：
 
-- **数据与行为**：`struct` 保存字段，方法写成 `fn (self: *T) method()`，与普通函数首参等价。
-- **抽象与多态**：`interface` 只声明方法签名（和关联类型 `type Item`），不存数据、不做实现；具体类型实现方法后，用 `Interface.from(T, value)` 显式构造接口值，动态调用经 vtable 分发。
-- **复用与扩展**：用结构体字段**组合**代替继承；需要静态多态时用 `where T: Interface` 泛型约束，编译期单态化，无 vtable。
+- **struct 只装数据**：`struct` 块里只写字段和字段类型，不写方法实现。
+- **方法外置**：方法写成顶层的 `fn (self: *T) method()`，与普通函数首参等价，不放在 `struct` 内部。
+- **组合代替继承**：在结构体里放另一个结构体字段来复用数据，通过字段访问或方法转发复用行为。
+- **动态分发用 interface**：`interface` 只声明方法签名（和关联类型 `type Item`），不存数据、不做实现；用 `Interface.from(T, value)` 显式构造接口值，动态调用经 vtable 分发。
+- **静态分发用 where 约束**：用 `where T: Interface` 泛型约束在编译期检查方法集并单态化，无 vtable。
 
 | OOP 特性 | klang 的实现方式 |
 |---|---|
@@ -1699,7 +1701,100 @@ klang 没有 `class` 关键字，也不支持继承；OOP 由三样东西组合�
 | 继承 | 不支持继承；用嵌套字段组合复用数据，用接口复用行为约定 |
 | 重写/动态绑定 | 具体类型各自实现接口方法，调用时按运行时具体类型分派 |
 
-#### 实例：接口多态（不同形状计算面积）
+#### 1. struct 只装数据
+
+`struct` 只负责描述数据布局；下面 `User` 里只有字段，没有方法：
+
+```klang
+const User = struct {
+    name: []const u8,
+    age: i32,
+}
+
+fn main() Result(struct {}, ProcessError) {
+    const u: User = User{ .name = "klang", .age = 3 }
+    std.io.println(u.name)
+    std.io.println(u.age)
+    return .{ .ok = .{} }
+}
+```
+
+输出结果为：
+
+```text
+klang
+3
+```
+
+#### 2. 方法外置
+
+方法定义在 `struct` 外面，接收者 `self` 写在参数列表第一位；调用时用 `对象.方法()` 语法：
+
+```klang
+const Counter = struct {
+    value: i64,
+}
+
+fn (self: *Counter) add(delta: i64) i64 {
+    self.value += delta
+    return self.value
+}
+
+fn main() Result(struct {}, ProcessError) {
+    var c: Counter = Counter{ .value = 0 }
+    std.io.println(c.add(3))
+    std.io.println(c.add(4))
+    return .{ .ok = .{} }
+}
+```
+
+输出结果为：
+
+```text
+3
+7
+```
+
+`self: *Counter` 表示通过指针接收者可修改原对象；只读方法可以写值接收者。
+
+#### 3. 组合代替继承
+
+用嵌套字段组合复用数据，并在方法里转发调用，而不是继承父类：
+
+```klang
+const Engine = struct {
+    power: i64,
+}
+
+fn (self: *Engine) showPower() i64 {
+    return self.power
+}
+
+const Car = struct {
+    engine: Engine,
+    seats: i64,
+}
+
+fn (self: *Car) total() i64 {
+    return self.engine.showPower() + self.seats
+}
+
+fn main() Result(struct {}, ProcessError) {
+    var car: Car = Car{ .engine = Engine{ .power = 100 }, .seats = 5 }
+    std.io.println(car.total())
+    return .{ .ok = .{} }
+}
+```
+
+输出结果为：
+
+```text
+105
+```
+
+#### 4. 动态分发：用 interface 接口值
+
+接口值在运行期保存具体类型指针和 vtable，调用哪个实现由运行时具体类型决定：
 
 ```klang
 interface Shape {
@@ -1753,6 +1848,51 @@ rect
 square
 25
 ```
+
+#### 5. 静态分发：用 where 约束
+
+`where T: Interface` 在编译期检查类型是否实现接口，并直接单态化调用，不产生 vtable：
+
+```klang
+interface Valued {
+    fn value(self: Self) i64
+}
+
+const Box = struct {
+    n: i64,
+}
+
+fn (self: Box) value() i64 {
+    return self.n
+}
+
+fn valueOf(comptime T: type where T: Valued, item: T) i64 {
+    return item.value()
+}
+
+fn main() Result(struct {}, ProcessError) {
+    const b: Box = Box{ .n = 42 }
+    std.io.println(valueOf(Box, b))
+    return .{ .ok = .{} }
+}
+```
+
+输出结果为：
+
+```text
+42
+```
+
+`where` 的约束检查发生在编译期；满足约束的具体类型只生成对应的单态化函数。
+
+#### 两种分发方式对比
+
+| 对比项 | 动态分发 | 静态分发 |
+|---|---|---|
+| 语法 | `const s: Shape = Shape.from(T, value)` | `fn f(comptime T: type where T: I, x: T)` |
+| 实现 | 运行期接口值 + vtable | 编译期单态化 |
+| 分发时机 | 运行时 | 编译期 |
+| 适用场景 | 容器里存放多种具体类型、运行期决定调用 | 类型已知、追求零运行期开销 |
 
 说明：
 
