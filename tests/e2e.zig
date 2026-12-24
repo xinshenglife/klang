@@ -16197,3 +16197,130 @@ test "e2e: spec alignment release vet and pub extern" {
     try expectExit(ext, 0);
     try std.testing.expectEqualStrings("5\n", try normalizeNewlines(arena, ext.stdout));
 }
+
+test "e2e: spec alignment comptime enum union mismatch and switch" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const src =
+        \\const Kind = enum {
+        \\    A,
+        \\    B,
+        \\}
+        \\comptime fn kindScore(k: Kind) i32 {
+        \\    switch (k) {
+        \\        .A => return 10,
+        \\        .B => return 20,
+        \\    }
+        \\}
+        \\const Payload = union(enum) {
+        \\    Num: i32,
+        \\    None,
+        \\}
+        \\comptime fn payloadScore(u: Payload) i32 {
+        \\    return switch (u) {
+        \\        .Num as v => v,
+        \\        .None as _ => 0,
+        \\    }
+        \\}
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    const a: i32 = comptime kindScore(Kind.A)
+        \\    const b: i32 = comptime kindScore(Kind.B)
+        \\    const c: i32 = comptime payloadScore(Payload{ .Num = 7 })
+        \\    const d: i32 = comptime payloadScore(Payload{ .None })
+        \\    const k: Kind = comptime Kind.B
+        \\    const eq: bool = comptime Kind.A == Kind.B
+        \\    std.io.println(a)
+        \\    std.io.println(b)
+        \\    std.io.println(c)
+        \\    std.io.println(d)
+        \\    std.io.println(switch (k) {
+        \\        .A => 1,
+        \\        .B => 2,
+        \\    })
+        \\    std.io.println(eq)
+        \\    return .{ .ok = .{} }
+        \\}
+        \\
+    ;
+    try expectRunOutput(arena, &tmp, src,
+        \\10
+        \\20
+        \\7
+        \\0
+        \\2
+        \\false
+        \\
+    );
+}
+
+test "e2e: spec alignment identifier digit rule and digit path segments" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeNested(tmp.dir, "for/1net.klang",
+        \\pub fn extra() i32 {
+        \\    return 1
+        \\}
+        \\
+    );
+    try writeProject(&tmp,
+        \\from self import for/1net as f
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    std.io.println(f.extra())
+        \\    return .{ .ok = .{} }
+        \\}
+        \\
+    );
+    try expectRunOutput(arena, &tmp,
+        \\from self import for/1net as f
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    std.io.println(f.extra())
+        \\    return .{ .ok = .{} }
+        \\}
+        \\
+    , "1\n");
+
+    var bad_tmp = std.testing.tmpDir(.{});
+    defer bad_tmp.cleanup();
+    try expectBuildError(arena, &bad_tmp,
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    const x: i32 = 1abc
+        \\    return .{ .ok = .{} }
+        \\}
+        \\
+    , "unexpected token");
+}
+
+test "e2e: spec alignment async race both branches fail" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const src =
+        \\const WorkerError = error{Failed}
+        \\fn failer(x: i32) Result(i32, WorkerError) {
+        \\    return .{ .err = .Failed }
+        \\}
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    const a: std.async.Future(i32) = std.async.start(failer, .{ 1 })
+        \\    const b: std.async.Future(i32) = std.async.start(failer, .{ 2 })
+        \\    const rc: std.async.Future(i32) = std.async.race(a, b)
+        \\    const r: Result(i32, AsyncError) = std.async.run(rc)
+        \\    switch (r) {
+        \\        .ok as v => std.io.println(v),
+        \\        .err as e => switch (e) {
+        \\            .AsyncFailed => std.io.println("race-failed"),
+        \\        },
+        \\    }
+        \\    return .{ .ok = .{} }
+        \\}
+        \\
+    ;
+    try expectRunOutput(arena, &tmp, src, "race-failed\n");
+}

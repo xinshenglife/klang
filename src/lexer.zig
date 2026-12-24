@@ -325,21 +325,14 @@ pub const Lexer = struct {
                     .message = "invalid float literal",
                 } };
             }
-            if (isIdentStart(c) and valid_digits == isDigit and !is_float and digits > 0) {
-                // Unquoted module and file paths may contain digit-prefixed segments
-                // such as github.com/1user/for. Lex those as identifiers.
-                while (self.pos < self.source.len and isIdentContinue(self.source[self.pos])) {
-                    self.advance();
-                }
-                return self.single(.identifier, start_pos, start_line, start_col);
-            }
-            if (isIdentStart(c) or isDigit(c)) {
+            if (is_float and isIdentStart(c)) {
                 return .{ .diagnostic = .{
                     .line = start_line,
                     .col = start_col,
-                    .message = if (is_float) "invalid float literal" else "invalid integer literal",
+                    .message = "invalid float literal",
                 } };
             }
+            if (isIdentStart(c) or isDigit(c)) break;
             break;
         }
         if (digits == 0) {
@@ -860,13 +853,22 @@ test "lex pub keyword" {
     }
 }
 
-test "lex from-import tokens and digit-leading identifier" {
+test "lex from-import tokens and digit-leading path segment" {
     var lex = Lexer.init("from self import for/1user as u");
-    const expected = [_]TokenKind{ .identifier, .identifier, .keyword_import, .keyword_for, .slash, .identifier, .keyword_as, .identifier };
+    const expected = [_]TokenKind{ .identifier, .identifier, .keyword_import, .keyword_for, .slash, .int_literal, .identifier, .keyword_as, .identifier };
     for (expected) |kind| {
         switch (lex.next()) {
             .token => |tok| try std.testing.expectEqual(kind, tok.kind),
             .diagnostic => return error.TestUnexpectedResult,
         }
+    }
+    var bad = Lexer.init("1abc");
+    switch (bad.next()) {
+        .token => |tok| try std.testing.expectEqual(TokenKind.int_literal, tok.kind),
+        .diagnostic => return error.TestUnexpectedResult,
+    }
+    switch (bad.next()) {
+        .token => |tok| try std.testing.expectEqual(TokenKind.identifier, tok.kind),
+        .diagnostic => return error.TestUnexpectedResult,
     }
 }

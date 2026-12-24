@@ -879,6 +879,8 @@ pub const ConstVal = union(enum) {
     str: []const u8,
     array: []const ConstVal,
     struct_val: []const StructConstField,
+    enum_val: struct { info: *const EnumInfo, tag: []const u8, value: i128 },
+    union_val: struct { info: *const UnionInfo, tag: []const u8, payload: ?*const ConstVal },
 };
 
 const EvalVar = struct {
@@ -1868,6 +1870,13 @@ pub const Sema = struct {
         if (cc.ty.len > 0 and cc.ty[0] == 'f') {
             const f = std.fmt.parseFloat(f64, cc.text) catch return self.fail(loc, "invalid comptime float value", .{});
             return .{ .float = f };
+        }
+        if (self.lookupTypeByName(cc.ty)) |ty| {
+            if (ty == .enum_t) {
+                const e = ty.enum_t;
+                const idx = enumFieldIndex(e, cc.text) orelse return self.fail(loc, "enum '{s}' has no field '{s}'", .{ enumDisplayName(e), cc.text });
+                return .{ .enum_val = .{ .info = e, .tag = e.fields[idx].name, .value = e.fields[idx].value } };
+            }
         }
         const v = parseComptimeIntText(cc.text) catch return self.fail(loc, "invalid comptime integer value", .{});
         return .{ .int = v };
@@ -4067,6 +4076,11 @@ pub const Sema = struct {
                     .float => {
                         _ = std.fmt.parseFloat(f64, c.text) catch return self.fail(expr.loc, "invalid comptime float constant", .{});
                     },
+                    .enum_t => |e| {
+                        if (enumFieldIndex(e, c.text) == null) {
+                            return self.fail(expr.loc, "enum '{s}' has no field '{s}'", .{ enumDisplayName(e), c.text });
+                        }
+                    },
                     else => return self.fail(expr.loc, "type '{s}' cannot be used for a comptime value", .{c.ty}),
                 }
                 break :blk ty;
@@ -4082,6 +4096,8 @@ pub const Sema = struct {
                     .float => Type{ .float = .{ .bits = 64 } },
                     .str => .str,
                     .void_val => .void,
+                    .enum_val => |ev| Type{ .enum_t = ev.info },
+                    .union_val => |uv| Type{ .union_t = uv.info },
                     .array, .struct_val => return self.fail(expr.loc, "comptime array/struct value must be reduced to a scalar before use", .{}),
                 };
                 const cc = try self.coerceComptimeConst(val, target, expr.loc);
@@ -5814,6 +5830,17 @@ pub const Sema = struct {
                 };
                 return .{ .text = s, .ty = "str" };
             },
+            .enum_t => |e| {
+                const ev = switch (val) {
+                    .enum_val => |x| x,
+                    else => return self.fail(loc, "comptime value is not an enum", .{}),
+                };
+                if (ev.info != e) {
+                    const d = try self.typeDesc(ty);
+                    return self.fail(loc, "comptime enum value does not match type '{s}'", .{d});
+                }
+                return .{ .text = ev.tag, .ty = enumDisplayName(e) };
+            },
             else => {
                 const d = try self.typeDesc(ty);
                 return self.fail(loc, "type '{s}' cannot be used for a comptime value", .{d});
@@ -5862,8 +5889,45 @@ pub const Sema = struct {
                         const f = std.fmt.parseFloat(f64, c.text) catch return self.fail(expr.loc, "invalid comptime float constant", .{});
                         break :blk .{ .float = f };
                     },
+                    .enum_t => |e| blk: {
+                        const idx = enumFieldIndex(e, c.text) orelse {
+                            return self.fail(expr.loc, "enum '{s}' has no field '{s}'", .{ enumDisplayName(e), c.text });
+                        };
+                        break :blk .{ .enum_val = .{ .info = e, .tag = e.fields[idx].name, .value = e.fields[idx].value } };
+                    },
                     else => return self.fail(expr.loc, "type '{s}' cannot be used in a comptime expression", .{c.ty}),
                 };
+            },
+            .enum_lit => |tag| {
+                var found_enum: ?*const EnumInfo = null;
+                var found_count: usize = 0;
+                for (self.enum_infos.items) |ei| {
+                    if (enumFieldIndex(ei, tag) != null) {
+                        found_enum = ei;
+                        found_count += 1;
+                    }
+                }
+                var found_union: ?*const UnionInfo = null;
+                for (self.union_infos.items) |ui| {
+                    if (!ui.is_tagged) continue;
+                    if (unionFieldIndex(ui, tag)) |idx| {
+                        if (ui.fields[idx].ty == null) {
+                            found_union = ui;
+                            found_count += 1;
+                        }
+                    }
+                }
+                if (found_count == 1) {
+                    if (found_enum) |ei| {
+                        const idx = enumFieldIndex(ei, tag).?;
+                        return .{ .enum_val = .{ .info = ei, .tag = ei.fields[idx].name, .value = ei.fields[idx].value } };
+                    }
+                    if (found_union) |ui| {
+                        return .{ .union_val = .{ .info = ui, .tag = tag, .payload = null } };
+                    }
+                }
+                if (found_count > 1) return self.fail(expr.loc, "ambiguous enum or union tag '.{s}' in comptime expression", .{tag});
+                return self.fail(expr.loc, "expected enum or error set type for '.{s}' literal", .{tag});
             },
             .unary => |u| {
                 const v = try self.evalComptimeExpr(ctx, u.operand);
@@ -5909,6 +5973,28 @@ pub const Sema = struct {
                 return self.applyComptimeBinary(lv, rv, b.op, expr.loc);
             },
             .composite => |comp| {
+                if (comp.type_name) |tn| {
+                    if (self.lookupTypeByName(tn) orelse self.types.get(tn)) |bt| {
+                        if (bt == .union_t) {
+                            const ui = bt.union_t;
+                            if (comp.entries.len != 1) return self.fail(expr.loc, "union literal must initialize exactly one field", .{});
+                            const entry = comp.entries[0];
+                            const nm = entry.name orelse return self.fail(entry.loc, "union literal must initialize exactly one field", .{});
+                            const idx = unionFieldIndex(ui, nm) orelse return self.fail(entry.loc, "union literal has no variant '{s}'", .{nm});
+                            const fi = ui.fields[idx];
+                            var payload: ?*const ConstVal = null;
+                            if (fi.ty != null) {
+                                const ve = entry.value orelse return self.fail(entry.loc, "payload variant '{s}' requires a value", .{nm});
+                                const pv = try self.allocator.create(ConstVal);
+                                pv.* = try self.evalComptimeExpr(ctx, ve);
+                                payload = pv;
+                            } else if (entry.value != null) {
+                                return self.fail(entry.loc, "unit variant '{s}' does not accept a payload value", .{nm});
+                            }
+                            return .{ .union_val = .{ .info = ui, .tag = fi.name, .payload = payload } };
+                        }
+                    }
+                }
                 var vals: std.ArrayList(ConstVal) = .empty;
                 for (comp.entries) |entry| {
                     const ve = entry.value orelse return self.fail(entry.loc, "comptime composite entry requires a value", .{});
@@ -5939,6 +6025,18 @@ pub const Sema = struct {
                 return .{ .array = vals };
             },
             .field => |f| {
+                if (f.base.kind == .ident) {
+                    const bname = f.base.kind.ident;
+                    if ((try self.lookupVar(bname)) == null) {
+                        if (self.types.get(bname) orelse self.lookupTypeByName(bname)) |bt| {
+                            if (bt == .enum_t) {
+                                const ei = bt.enum_t;
+                                const idx = enumFieldIndex(ei, f.name) orelse return self.fail(expr.loc, "enum '{s}' has no field '{s}'", .{ enumDisplayName(ei), f.name });
+                                return .{ .enum_val = .{ .info = ei, .tag = ei.fields[idx].name, .value = ei.fields[idx].value } };
+                            }
+                        }
+                    }
+                }
                 const base = try self.evalComptimeExpr(ctx, f.base);
                 if (base == .str and std.mem.eql(u8, f.name, "len")) {
                     return .{ .int = @intCast(base.str.len) };
@@ -6126,30 +6224,43 @@ pub const Sema = struct {
             },
             .switch_expr => |sw| {
                 const sv = try self.evalComptimeExpr(ctx, sw.scrutinee);
-                const scrutinee = switch (sv) {
-                    .int => |x| x,
-                    else => return self.fail(sw.scrutinee.loc, "comptime switch requires an integer scrutinee", .{}),
-                };
+                if (sv != .int and sv != .enum_val and sv != .union_val) {
+                    return self.fail(sw.scrutinee.loc, "comptime switch requires an integer, enum, or union scrutinee", .{});
+                }
                 for (sw.prongs) |p| {
                     var matched = false;
+                    var capture_val: ConstVal = sv;
                     switch (p.pattern) {
                         .else_pattern => matched = true,
                         .int_lit => |raw| {
                             const v = parseComptimeIntText(raw) catch return self.fail(p.loc, "invalid integer pattern in comptime switch", .{});
-                            matched = scrutinee == v;
+                            if (sv != .int) return self.fail(p.loc, "comptime switch integer pattern requires an integer scrutinee", .{});
+                            matched = sv.int == v;
                         },
                         .int_range => |r| {
                             const lo = parseComptimeIntText(r.start) catch return self.fail(p.loc, "invalid range pattern in comptime switch", .{});
                             const hi = parseComptimeIntText(r.end) catch return self.fail(p.loc, "invalid range pattern in comptime switch", .{});
-                            matched = scrutinee >= lo and scrutinee <= hi;
+                            if (sv != .int) return self.fail(p.loc, "comptime switch range pattern requires an integer scrutinee", .{});
+                            matched = sv.int >= lo and sv.int <= hi;
                         },
-                        .tag => return self.fail(p.loc, "comptime switch does not support tag patterns", .{}),
+                        .tag => |tag| switch (sv) {
+                            .enum_val => |ev| {
+                                matched = std.mem.eql(u8, ev.tag, tag);
+                            },
+                            .union_val => |uv| {
+                                matched = std.mem.eql(u8, uv.tag, tag);
+                                capture_val = if (uv.payload) |pl| pl.* else .void_val;
+                            },
+                            else => return self.fail(p.loc, "comptime switch tag pattern requires an enum or union scrutinee", .{}),
+                        },
                     }
                     if (!matched) continue;
                     try self.pushEvalScope(ctx);
                     defer self.popEvalScope(ctx);
                     if (p.capture) |name| {
-                        try self.defineEvalVar(ctx, name, sv, true);
+                        if (!std.mem.eql(u8, name, "_")) {
+                            try self.defineEvalVar(ctx, name, capture_val, true);
+                        }
                     }
                     return switch (p.body) {
                         .expr => |e| self.evalComptimeExpr(ctx, e),
@@ -6176,6 +6287,16 @@ pub const Sema = struct {
                 .eq => return .{ .bool_t = std.mem.eql(u8, lhs.str, rhs.str) },
                 .ne => return .{ .bool_t = !std.mem.eql(u8, lhs.str, rhs.str) },
                 else => return self.fail(loc, "unsupported string operator in comptime expression", .{}),
+            }
+        }
+        if (lhs == .enum_val and rhs == .enum_val) {
+            if (lhs.enum_val.info != rhs.enum_val.info) {
+                return self.fail(loc, "cannot compare enum values of different types", .{});
+            }
+            switch (op) {
+                .eq => return .{ .bool_t = lhs.enum_val.value == rhs.enum_val.value },
+                .ne => return .{ .bool_t = lhs.enum_val.value != rhs.enum_val.value },
+                else => return self.fail(loc, "enum values do not support ordered comparison", .{}),
             }
         }
         if (lhs == .bool_t and rhs == .bool_t) {
@@ -6344,6 +6465,58 @@ pub const Sema = struct {
         };
     }
 
+    fn evalComptimeSwitchFlow(self: *Sema, ctx: *EvalCtx, sw: anytype) error{ Semantic, OutOfMemory }!EvalFlow {
+        const sv = try self.evalComptimeExpr(ctx, sw.scrutinee);
+        if (sv != .int and sv != .enum_val and sv != .union_val) {
+            return self.fail(sw.scrutinee.loc, "comptime switch requires an integer, enum, or union scrutinee", .{});
+        }
+        for (sw.prongs) |p| {
+            var matched = false;
+            var capture_val: ConstVal = sv;
+            switch (p.pattern) {
+                .else_pattern => matched = true,
+                .int_lit => |raw| {
+                    const v = parseComptimeIntText(raw) catch return self.fail(p.loc, "invalid integer pattern in comptime switch", .{});
+                    if (sv != .int) return self.fail(p.loc, "comptime switch integer pattern requires an integer scrutinee", .{});
+                    matched = sv.int == v;
+                },
+                .int_range => |r| {
+                    const lo = parseComptimeIntText(r.start) catch return self.fail(p.loc, "invalid range pattern in comptime switch", .{});
+                    const hi = parseComptimeIntText(r.end) catch return self.fail(p.loc, "invalid range pattern in comptime switch", .{});
+                    if (sv != .int) return self.fail(p.loc, "comptime switch range pattern requires an integer scrutinee", .{});
+                    matched = sv.int >= lo and sv.int <= hi;
+                },
+                .tag => |tag| switch (sv) {
+                    .enum_val => |ev| matched = std.mem.eql(u8, ev.tag, tag),
+                    .union_val => |uv| {
+                        matched = std.mem.eql(u8, uv.tag, tag);
+                        capture_val = if (uv.payload) |pl| pl.* else .void_val;
+                    },
+                    else => return self.fail(p.loc, "comptime switch tag pattern requires an enum or union scrutinee", .{}),
+                },
+            }
+            if (!matched) continue;
+            try self.pushEvalScope(ctx);
+            defer self.popEvalScope(ctx);
+            if (p.capture) |name| {
+                if (!std.mem.eql(u8, name, "_")) try self.defineEvalVar(ctx, name, capture_val, true);
+            }
+            return switch (p.body) {
+                .expr => |e| blk: {
+                    const v = try self.evalComptimeExpr(ctx, e);
+                    break :blk .{ .normal = v };
+                },
+                .block => |b| self.evalComptimeBlock(ctx, b),
+                .return_stmt => |maybe| blk: {
+                    const v: ConstVal = if (maybe) |e| try self.evalComptimeExpr(ctx, e) else .void_val;
+                    break :blk .{ .ret = v };
+                },
+                .unreachable_prong => return self.fail(p.loc, "unreachable is not allowed in comptime context", .{}),
+            };
+        }
+        return self.fail(sw.scrutinee.loc, "comptime switch has no matching branch", .{});
+    }
+
     fn evalComptimeBlock(self: *Sema, ctx: *EvalCtx, block: *const ast.Block) error{ Semantic, OutOfMemory }!EvalFlow {
         try self.pushEvalScope(ctx);
         defer self.popEvalScope(ctx);
@@ -6444,6 +6617,13 @@ pub const Sema = struct {
                 return .{ .normal = .void_val };
             },
             .expr_stmt => |e| {
+                if (e.kind == .switch_expr) {
+                    const sw = switch (e.kind) {
+                        .switch_expr => |x| x,
+                        else => unreachable,
+                    };
+                    return self.evalComptimeSwitchFlow(ctx, sw);
+                }
                 _ = try self.evalComptimeExpr(ctx, e);
                 return .{ .normal = .void_val };
             },

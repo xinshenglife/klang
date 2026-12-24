@@ -1984,8 +1984,14 @@ pub const Parser = struct {
         const tok = self.nextToken();
         const loc = locOf(tok);
         switch (tok.kind) {
-            .int_literal => return self.makeExpr(loc, .{ .int_lit = tok.lexeme }),
-            .float_literal => return self.makeExpr(loc, .{ .float_lit = tok.lexeme }),
+            .int_literal, .float_literal => {
+                const next_tok = self.peek();
+                if (self.pos < self.tokens.len and tokensAdjacent(tok, next_tok) and next_tok.kind == .identifier) {
+                    return self.fail(locOf(next_tok), "unexpected token");
+                }
+                if (tok.kind == .int_literal) return self.makeExpr(loc, .{ .int_lit = tok.lexeme });
+                return self.makeExpr(loc, .{ .float_lit = tok.lexeme });
+            },
             .string_literal => return self.makeExpr(loc, .{ .string_lit = tok.lexeme }),
             .keyword_true => return self.makeExpr(loc, .{ .bool_lit = true }),
             .keyword_false => return self.makeExpr(loc, .{ .bool_lit = false }),

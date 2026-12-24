@@ -3703,6 +3703,64 @@ const Gen = struct {
         return try self.emitAsyncFutureFromState(result_ty, tuple_lt, state);
     }
 
+    fn emitAsyncRaceBranchTramp(self: *Gen, recv_lt: []const u8, elem_lt: []const u8, name_out: *[]const u8) ![]const u8 {
+        const name = try std.fmt.allocPrint(self.allocator, "__klang.async.race.tramp.{d}", .{self.next_tramp_id});
+        self.next_tramp_id += 1;
+        name_out.* = name;
+        var tr: std.ArrayList(u8) = .empty;
+        try tr.print(self.allocator, "define ptr @{s}(ptr %ctx) {{\nentry:\n", .{name});
+        try tr.print(self.allocator, "  %fp = getelementptr {{ {s}, ptr }}, ptr %ctx, i32 0, i32 0\n", .{recv_lt});
+        try tr.print(self.allocator, "  %f = load {s}, ptr %fp\n", .{recv_lt});
+        try tr.print(self.allocator, "  %sp = getelementptr {{ {s}, ptr }}, ptr %ctx, i32 0, i32 1\n", .{recv_lt});
+        try tr.appendSlice(self.allocator,
+            \\  %state = load ptr, ptr %sp
+            \\  call void @free(ptr %ctx)
+            \\
+        );
+        try tr.print(self.allocator, "  %cf = extractvalue {s} %f, 0\n", .{recv_lt});
+        try tr.print(self.allocator, "  %sf = extractvalue {s} %f, 2\n", .{recv_lt});
+        try tr.appendSlice(self.allocator,
+            \\  %cell = call ptr @klang.async.resolve(ptr %cf, ptr %sf)
+            \\
+        );
+        try tr.print(self.allocator, "  %tagp = getelementptr {{ i8, {s} }}, ptr %cell, i32 0, i32 0\n", .{elem_lt});
+        try tr.appendSlice(self.allocator,
+            \\  %tag = load i8, ptr %tagp
+            \\  %isok = icmp eq i8 %tag, 0
+            \\  %m = getelementptr i8, ptr %state, i64 0
+            \\  %lrc = call i32 @pthread_mutex_lock(ptr %m)
+            \\  %donep = getelementptr i8, ptr %state, i64 144
+            \\  %done = load i32, ptr %donep
+            \\  %notdone = icmp eq i32 %done, 0
+            \\  br i1 %isok, label %try_ok, label %try_err
+            \\try_ok:
+            \\  br i1 %notdone, label %claim, label %unlock
+            \\try_err:
+            \\  br i1 %notdone, label %dec, label %unlock
+            \\dec:
+            \\  %pendp = getelementptr i8, ptr %state, i64 152
+            \\  %pend = load i32, ptr %pendp
+            \\  %pnext = add i32 %pend, -1
+            \\  store i32 %pnext, ptr %pendp
+            \\  %last = icmp sle i32 %pnext, 0
+            \\  br i1 %last, label %claim, label %unlock
+            \\claim:
+            \\  %cellp = getelementptr i8, ptr %state, i64 160
+            \\  store ptr %cell, ptr %cellp
+            \\  store i32 1, ptr %donep
+            \\  %condp = getelementptr i8, ptr %state, i64 64
+            \\  %sig = call i32 @pthread_cond_signal(ptr %condp)
+            \\  br label %unlock
+            \\unlock:
+            \\  %urc = call i32 @pthread_mutex_unlock(ptr %m)
+            \\  ret ptr null
+            \\}
+            \\
+            \\
+        );
+        return try tr.toOwnedSlice(self.allocator);
+    }
+
     fn genAsyncRace(self: *Gen, expr: *const ast.Expr, args: []const *ast.Expr, elem: Type) anyerror!Val {
         self.uses_async = true;
         const elem_lt = try self.llvmTypeAlloc(elem);
@@ -3711,60 +3769,43 @@ const Gen = struct {
         const recv2 = try self.genExpr(args[1]);
         const recv2_lt = try self.llvmTypeAlloc(self.checked.exprType(args[1]));
         const state = try self.emitAsyncStateInit();
-        const ctx_lt = try std.fmt.allocPrint(self.allocator, "{{ {s}, {s}, ptr }}", .{ recv1_lt, recv2_lt });
-        const tramp_name = try std.fmt.allocPrint(self.allocator, "__klang.async.tramp.{d}", .{self.next_tramp_id});
-        self.next_tramp_id += 1;
-        var tr: std.ArrayList(u8) = .empty;
-        try tr.print(self.allocator, "define ptr @{s}(ptr %ctx) {{\nentry:\n", .{tramp_name});
-        try tr.print(self.allocator, "  %f1p = getelementptr {s}, ptr %ctx, i32 0, i32 0\n", .{ctx_lt});
-        try tr.print(self.allocator, "  %f1 = load {s}, ptr %f1p\n", .{recv1_lt});
-        try tr.print(self.allocator, "  %f2p = getelementptr {s}, ptr %ctx, i32 0, i32 1\n", .{ctx_lt});
-        try tr.print(self.allocator, "  %f2 = load {s}, ptr %f2p\n", .{recv2_lt});
-        try tr.print(self.allocator, "  %stp = getelementptr {s}, ptr %ctx, i32 0, i32 2\n", .{ctx_lt});
-        try tr.appendSlice(self.allocator, "  %state = load ptr, ptr %stp\n");
-        try tr.appendSlice(self.allocator, "  call void @free(ptr %ctx)\n");
-        const cell_lt = try std.fmt.allocPrint(self.allocator, "{{ i8, {s} }}", .{elem_lt});
-        try tr.print(self.allocator, "  %c1f = extractvalue {s} %f1, 0\n", .{recv1_lt});
-        try tr.print(self.allocator, "  %s1f = extractvalue {s} %f1, 2\n", .{recv1_lt});
-        try tr.appendSlice(self.allocator, "  %cell1 = call ptr @klang.async.resolve(ptr %c1f, ptr %s1f)\n");
-        try tr.print(self.allocator, "  %c1t = getelementptr {s}, ptr %cell1, i32 0, i32 0\n", .{cell_lt});
-        try tr.appendSlice(self.allocator, "  %tag1 = load i8, ptr %c1t\n");
-        try tr.print(self.allocator, "  %c1v = getelementptr {s}, ptr %cell1, i32 0, i32 1\n", .{cell_lt});
-        try tr.print(self.allocator, "  %val1 = load {s}, ptr %c1v\n", .{elem_lt});
-        try tr.print(self.allocator, "  %c2f = extractvalue {s} %f2, 0\n", .{recv2_lt});
-        try tr.print(self.allocator, "  %s2f = extractvalue {s} %f2, 2\n", .{recv2_lt});
-        try tr.appendSlice(self.allocator, "  %cell2 = call ptr @klang.async.resolve(ptr %c2f, ptr %s2f)\n");
-        try tr.print(self.allocator, "  %c2t = getelementptr {s}, ptr %cell2, i32 0, i32 0\n", .{cell_lt});
-        try tr.appendSlice(self.allocator, "  %tag2 = load i8, ptr %c2t\n");
-        try tr.print(self.allocator, "  %c2v = getelementptr {s}, ptr %cell2, i32 0, i32 1\n", .{cell_lt});
-        try tr.print(self.allocator, "  %val2 = load {s}, ptr %c2v\n", .{elem_lt});
-        try tr.appendSlice(self.allocator, "  %ok1 = icmp eq i8 %tag1, 0\n  %ok2 = icmp eq i8 %tag2, 0\n");
-        try tr.appendSlice(self.allocator, "  %tag_b = select i1 %ok2, i8 0, i8 1\n  %tag_f = select i1 %ok1, i8 0, i8 %tag_b\n");
-        try tr.print(self.allocator, "  %pay_f = select i1 %ok1, {s} %val1, {s} %val2\n", .{ elem_lt, elem_lt });
-        try tr.print(self.allocator, "  %sizep = getelementptr {s}, ptr null, i64 1\n", .{cell_lt});
-        try tr.appendSlice(self.allocator, "  %bytes = ptrtoint ptr %sizep to i64\n  %cell = call ptr @malloc(i64 %bytes)\n");
-        try tr.print(self.allocator, "  %f0 = getelementptr {s}, ptr %cell, i32 0, i32 0\n", .{cell_lt});
-        try tr.appendSlice(self.allocator, "  store i8 %tag_f, ptr %f0\n");
-        try tr.print(self.allocator, "  %f1v = getelementptr {s}, ptr %cell, i32 0, i32 1\n", .{cell_lt});
-        try tr.print(self.allocator, "  store {s} %pay_f, ptr %f1v\n", .{elem_lt});
-        try self.emitAsyncTrampCellSuffix(&tr, "%cell", "%state");
-        try self.trampolines.append(self.allocator, try tr.toOwnedSlice(self.allocator));
-        const size_ptr = try self.newTemp();
-        try self.emit("  {s} = getelementptr {s}, ptr null, i64 1\n", .{ size_ptr, ctx_lt });
-        const bytes = try self.newTemp();
-        try self.emit("  {s} = ptrtoint ptr {s} to i64\n", .{ bytes, size_ptr });
-        const ctx = try self.newTemp();
-        try self.emit("  {s} = call ptr @malloc(i64 {s})\n", .{ ctx, bytes });
-        const p1 = try self.newTemp();
-        try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i32 0\n", .{ p1, ctx_lt, ctx });
-        try self.emit("  store {s} {s}, ptr {s}\n", .{ recv1_lt, recv1.repr, p1 });
-        const p2 = try self.newTemp();
-        try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i32 1\n", .{ p2, ctx_lt, ctx });
-        try self.emit("  store {s} {s}, ptr {s}\n", .{ recv2_lt, recv2.repr, p2 });
-        const stp = try self.newTemp();
-        try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i32 2\n", .{ stp, ctx_lt, ctx });
-        try self.emit("  store ptr {s}, ptr {s}\n", .{ state, stp });
-        try self.emitAsyncSpawn(state, tramp_name, ctx, elem_lt);
+        const pendp = try self.newTemp();
+        try self.emit("  {s} = getelementptr i8, ptr {s}, i64 152\n", .{ pendp, state });
+        try self.emit("  store i32 2, ptr {s}\n", .{pendp});
+        var tramp1_name: []const u8 = "";
+        const tramp1_ir = try self.emitAsyncRaceBranchTramp(recv1_lt, elem_lt, &tramp1_name);
+        var tramp2_name: []const u8 = "";
+        const tramp2_ir = try self.emitAsyncRaceBranchTramp(recv2_lt, elem_lt, &tramp2_name);
+        try self.trampolines.append(self.allocator, tramp1_ir);
+        try self.trampolines.append(self.allocator, tramp2_ir);
+        const ctx1_lt = try std.fmt.allocPrint(self.allocator, "{{ {s}, ptr }}", .{recv1_lt});
+        const size1 = try self.newTemp();
+        try self.emit("  {s} = getelementptr {s}, ptr null, i64 1\n", .{ size1, ctx1_lt });
+        const bytes1 = try self.newTemp();
+        try self.emit("  {s} = ptrtoint ptr {s} to i64\n", .{ bytes1, size1 });
+        const ctx1 = try self.newTemp();
+        try self.emit("  {s} = call ptr @malloc(i64 {s})\n", .{ ctx1, bytes1 });
+        const c1f = try self.newTemp();
+        try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i32 0\n", .{ c1f, ctx1_lt, ctx1 });
+        try self.emit("  store {s} {s}, ptr {s}\n", .{ recv1_lt, recv1.repr, c1f });
+        const c1s = try self.newTemp();
+        try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i32 1\n", .{ c1s, ctx1_lt, ctx1 });
+        try self.emit("  store ptr {s}, ptr {s}\n", .{ state, c1s });
+        try self.emitAsyncSpawn(state, tramp1_name, ctx1, elem_lt);
+        const ctx2_lt = try std.fmt.allocPrint(self.allocator, "{{ {s}, ptr }}", .{recv2_lt});
+        const size2 = try self.newTemp();
+        try self.emit("  {s} = getelementptr {s}, ptr null, i64 1\n", .{ size2, ctx2_lt });
+        const bytes2 = try self.newTemp();
+        try self.emit("  {s} = ptrtoint ptr {s} to i64\n", .{ bytes2, size2 });
+        const ctx2 = try self.newTemp();
+        try self.emit("  {s} = call ptr @malloc(i64 {s})\n", .{ ctx2, bytes2 });
+        const c2f = try self.newTemp();
+        try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i32 0\n", .{ c2f, ctx2_lt, ctx2 });
+        try self.emit("  store {s} {s}, ptr {s}\n", .{ recv2_lt, recv2.repr, c2f });
+        const c2s = try self.newTemp();
+        try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i32 1\n", .{ c2s, ctx2_lt, ctx2 });
+        try self.emit("  store ptr {s}, ptr {s}\n", .{ state, c2s });
+        try self.emitAsyncSpawn(state, tramp2_name, ctx2, elem_lt);
         const result_ty = self.checked.exprType(expr);
         return try self.emitAsyncFutureFromState(result_ty, elem_lt, state);
     }
@@ -4062,6 +4103,16 @@ const Gen = struct {
                 const t2 = try self.newTemp();
                 try self.emit("  {s} = insertvalue %klang.str {s}, i64 {d}, 1\n", .{ t2, t1, decoded.len });
                 return .{ .repr = t2, .ty = .str };
+            },
+            .enum_t => |e| {
+                var repr: []const u8 = "0";
+                for (e.fields) |ef| {
+                    if (std.mem.eql(u8, ef.name, text)) {
+                        repr = try std.fmt.allocPrint(self.allocator, "{d}", .{ef.value});
+                        break;
+                    }
+                }
+                return .{ .repr = repr, .ty = ty };
             },
             else => unreachable,
         }
@@ -8190,51 +8241,7 @@ const Gen = struct {
                 try self.emit("  {s} = load {s}, ptr {s}\n", .{ out, future_lt, fptr });
                 return .{ .repr = out, .ty = result_ty };
             },
-            .async_race => |elem| {
-                self.uses_async = true;
-                const elem_lt = try self.llvmTypeAlloc(elem);
-                const recv1 = try self.genExpr(args[0]);
-                const recv1_lt = try self.llvmTypeAlloc(self.checked.exprType(args[0]));
-                const cell1_field = try self.newTemp();
-                try self.emit("  {s} = extractvalue {s} {s}, 0\n", .{ cell1_field, recv1_lt, recv1.repr });
-                const state1_field = try self.newTemp();
-                try self.emit("  {s} = extractvalue {s} {s}, 2\n", .{ state1_field, recv1_lt, recv1.repr });
-                const cell1 = try self.newTemp();
-                try self.emit("  {s} = call ptr @klang.async.resolve(ptr {s}, ptr {s})\n", .{ cell1, cell1_field, state1_field });
-                const recv2 = try self.genExpr(args[1]);
-                const recv2_lt = try self.llvmTypeAlloc(self.checked.exprType(args[1]));
-                const cell2_field = try self.newTemp();
-                try self.emit("  {s} = extractvalue {s} {s}, 0\n", .{ cell2_field, recv2_lt, recv2.repr });
-                const state2_field = try self.newTemp();
-                try self.emit("  {s} = extractvalue {s} {s}, 2\n", .{ state2_field, recv2_lt, recv2.repr });
-                const cell2 = try self.newTemp();
-                try self.emit("  {s} = call ptr @klang.async.resolve(ptr {s}, ptr {s})\n", .{ cell2, cell2_field, state2_field });
-                const cell_lt = try std.fmt.allocPrint(self.allocator, "{{ i8, {s} }}", .{elem_lt});
-                const c1 = try self.newTemp();
-                try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i32 0\n", .{ c1, cell_lt, cell1 });
-                const tag1 = try self.newTemp();
-                try self.emit("  {s} = load i8, ptr {s}\n", .{ tag1, c1 });
-                const is_ok1 = try self.newTemp();
-                try self.emit("  {s} = icmp eq i8 {s}, 0\n", .{ is_ok1, tag1 });
-                const chosen = try self.newTemp();
-                try self.emit("  {s} = select i1 {s}, ptr {s}, ptr {s}\n", .{ chosen, is_ok1, cell1, cell2 });
-                const result_ty = self.checked.exprType(expr);
-                const future_lt = try self.llvmTypeAlloc(result_ty);
-                const future_struct_lt = try std.fmt.allocPrint(self.allocator, "%struct.{s}", .{result_ty.struct_t.name});
-                const fptr = try self.newAlloca(future_lt);
-                const ff0 = try self.newTemp();
-                try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i32 0\n", .{ ff0, future_struct_lt, fptr });
-                try self.emit("  store ptr {s}, ptr {s}\n", .{ chosen, ff0 });
-                const ff1 = try self.newTemp();
-                try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i32 1\n", .{ ff1, future_struct_lt, fptr });
-                try self.emit("  store {s} zeroinitializer, ptr {s}\n", .{ elem_lt, ff1 });
-                const ff2 = try self.newTemp();
-                try self.emit("  {s} = getelementptr {s}, ptr {s}, i32 0, i32 2\n", .{ ff2, future_struct_lt, fptr });
-                try self.emit("  store ptr null, ptr {s}\n", .{ff2});
-                const out = try self.newTemp();
-                try self.emit("  {s} = load {s}, ptr {s}\n", .{ out, future_lt, fptr });
-                return .{ .repr = out, .ty = result_ty };
-            },
+            .async_race => |elem| return try self.genAsyncRace(expr, args, elem),
             .atomic_init => |elem| {
                 const result_ty = self.checked.exprType(expr);
                 const lt = try self.llvmTypeAlloc(result_ty);
