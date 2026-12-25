@@ -1,4 +1,5 @@
 const std = @import("std");
+const stdlib = @import("stdlib.zig");
 
 pub const Diagnostic = struct {
     line: u32,
@@ -86,6 +87,10 @@ pub const Parser = struct {
     fn parseRequireLine(self: *Parser, it: anytype, line_no: u32, requires: *std.ArrayList(Require)) error{ Invalid, OutOfMemory }!void {
         const module = it.next() orelse return self.fail(line_no, 1, "require entry requires a module path");
         if (!validModulePath(module)) return self.fail(line_no, 1, "invalid module path in require");
+        if (stdlib.isLockedModulePath(module)) {
+            const msg = try std.fmt.allocPrint(self.allocator, "module '{s}' is provided by the compiler-locked std snapshot and cannot be required from KLANG_PATH", .{module});
+            return self.fail(line_no, 1, msg);
+        }
         const version = it.next() orelse return self.fail(line_no, 1, "require entry requires a version");
         var alias: ?[]const u8 = null;
         var git_url: ?[]const u8 = null;
@@ -404,4 +409,40 @@ test "git url scheme survives comment stripping" {
     );
     try std.testing.expectEqualStrings("file:///tmp/lib", manifest.requires[0].git_url.?);
     try std.testing.expectEqualStrings("abc123", manifest.requires[0].git_ref.?);
+}
+
+test "compiler-locked std snapshot manifest and reserved require rejection" {
+    var snapshot_parser = Parser{};
+    const snapshot = try snapshot_parser.parse(stdlib.manifest_source);
+    try std.testing.expectEqualStrings(stdlib.module_path, snapshot.module_path);
+    try std.testing.expectEqualStrings(stdlib.version, snapshot.version);
+
+    var p = Parser{};
+    try std.testing.expectError(error.Invalid, p.parse(
+        \\module github.com/user1/app
+        \\version v1.0.0
+        \\require (
+        \\    github.com/xinshenglife/klang_std v1.0.0
+        \\)
+        \\
+    ));
+    try std.testing.expectEqualStrings(
+        "module 'github.com/xinshenglife/klang_std' is provided by the compiler-locked std snapshot and cannot be required from KLANG_PATH",
+        p.diagnostic.?.message,
+    );
+    try std.testing.expectEqual(@as(u32, 4), p.diagnostic.?.line);
+
+    var p_std = Parser{};
+    try std.testing.expectError(error.Invalid, p_std.parse(
+        \\module github.com/user1/app
+        \\version v1.0.0
+        \\require (
+        \\    std v1.0.0
+        \\)
+        \\
+    ));
+    try std.testing.expectEqualStrings(
+        "module 'std' is provided by the compiler-locked std snapshot and cannot be required from KLANG_PATH",
+        p_std.diagnostic.?.message,
+    );
 }

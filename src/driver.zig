@@ -11,6 +11,7 @@ const fmt_mod = @import("fmt.zig");
 const mod = @import("mod.zig");
 const semver = @import("semver.zig");
 const registry = @import("registry.zig");
+const stdlib = @import("stdlib.zig");
 
 const Io = std.Io;
 
@@ -2157,6 +2158,10 @@ pub fn getPackage(
     if (module.len == 0 or requested_version.len == 0) {
         try stderr.print("error: invalid package spec '{s}' (expected <module>@<version>)\n", .{spec});
         return 2;
+    }
+    if (stdlib.isLockedModulePath(module)) {
+        try stderr.print("error: module '{s}' is provided by the compiler-locked std snapshot and cannot be required from KLANG_PATH\n", .{module});
+        return 1;
     }
     const pkg_version = (try resolveVersionRange(arena, io, stderr, module, requested_version)) orelse return 1;
     const cwd_dir = Io.Dir.cwd();

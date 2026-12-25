@@ -288,6 +288,74 @@ test "e2e: version" {
     try std.testing.expectEqualStrings("", res.stderr);
 }
 
+test "e2e: compiler-locked std snapshot and KLANG_PATH isolation" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const std_info = try runKlang(arena, tmp.dir, &.{"std"});
+    defer gpa.free(std_info.stdout);
+    defer gpa.free(std_info.stderr);
+    try expectExit(std_info, 0);
+    try std.testing.expectEqualStrings("", std_info.stderr);
+    try expectContains(std_info.stdout, "module github.com/xinshenglife/klang_std\n");
+    try expectContains(std_info.stdout, "version v1.0.0\n");
+    try expectContains(std_info.stdout, "hash h1:");
+
+    const std_info_again = try runKlang(arena, tmp.dir, &.{"std"});
+    defer gpa.free(std_info_again.stdout);
+    defer gpa.free(std_info_again.stderr);
+    try expectExit(std_info_again, 0);
+    try std.testing.expectEqualStrings(std_info.stdout, std_info_again.stdout);
+
+    var cache = std.testing.tmpDir(.{});
+    defer cache.cleanup();
+    try writeNested(cache.dir, "pkg/mod/github.com/xinshenglife/klang_std/v1.0.0/klang.mod", "module github.com/xinshenglife/klang_std\nversion v1.0.0\n");
+    try writeNested(cache.dir, "pkg/mod/github.com/xinshenglife/klang_std/v1.0.0/prelude.klang", "this file must never be read from KLANG_PATH\n");
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const cache_len = try cache.dir.realPath(io, &path_buf);
+    const cache_path = try arena.dupe(u8, path_buf[0..cache_len]);
+
+    var app_tmp = std.testing.tmpDir(.{});
+    defer app_tmp.cleanup();
+    try writeProject(&app_tmp,
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    std.io.println(42)
+        \\    return .{ .ok = .{} }
+        \\}
+        \\
+    );
+    const run_res = try runKlangEnv(arena, app_tmp.dir, &.{"run"}, cache_path);
+    defer gpa.free(run_res.stdout);
+    defer gpa.free(run_res.stderr);
+    try expectExit(run_res, 0);
+    try std.testing.expectEqualStrings("42\n", try normalizeNewlines(arena, run_res.stdout));
+
+    const reserved_mod =
+        \\module github.com/user1/app
+        \\version v1.0.0
+        \\require (
+        \\    github.com/xinshenglife/klang_std v1.0.0
+        \\)
+        \\
+    ;
+    try app_tmp.dir.writeFile(io, .{ .sub_path = "klang.mod", .data = reserved_mod });
+    const bad = try runKlangEnv(arena, app_tmp.dir, &.{"build"}, cache_path);
+    defer gpa.free(bad.stdout);
+    defer gpa.free(bad.stderr);
+    try expectExit(bad, 1);
+    try expectContains(bad.stderr, "module 'github.com/xinshenglife/klang_std' is provided by the compiler-locked std snapshot and cannot be required from KLANG_PATH");
+
+    try app_tmp.dir.writeFile(io, .{ .sub_path = "klang.mod", .data = "module github.com/user1/app\nversion v1.0.0\n" });
+    const fetched = try runKlangEnv(arena, app_tmp.dir, &.{ "get", "github.com/xinshenglife/klang_std@v1.0.0" }, cache_path);
+    defer gpa.free(fetched.stdout);
+    defer gpa.free(fetched.stderr);
+    try expectExit(fetched, 1);
+    try expectContains(fetched.stderr, "module 'github.com/xinshenglife/klang_std' is provided by the compiler-locked std snapshot and cannot be required from KLANG_PATH");
+}
+
 test "e2e: unknown command" {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();

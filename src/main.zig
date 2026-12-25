@@ -1,7 +1,9 @@
 const std = @import("std");
 const driver = @import("driver.zig");
+const stdlib = @import("stdlib.zig");
 
 test {
+    _ = @import("stdlib.zig");
     _ = @import("lexer.zig");
     _ = @import("parser.zig");
     _ = @import("sema.zig");
@@ -21,6 +23,7 @@ const usage =
     \\usage: klang <command> [args]
     \\commands:
     \\  version                 print klang version
+    \\  std                     show compiler-locked std snapshot version and hash
     \\  build [-Dtarget=...] [-Doptimize=...] [-Dlto]
     \\                          build current project
     \\  run [-Dtarget=...] [-Doptimize=...] [-Dlto]
@@ -203,6 +206,11 @@ fn dispatch(
     const cmd = args[1];
     if (std.mem.eql(u8, cmd, "version")) {
         try stdout.print("klang {s}\n", .{driver.version});
+        return 0;
+    }
+    if (std.mem.eql(u8, cmd, "std")) {
+        const hash = try stdlib.snapshotHash(arena);
+        try stdout.print("module {s}\nversion {s}\nhash {s}\n", .{ stdlib.module_path, stdlib.version, hash });
         return 0;
     }
     if (std.mem.eql(u8, cmd, "build")) {

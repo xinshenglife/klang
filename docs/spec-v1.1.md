@@ -1426,7 +1426,7 @@
   version_range = "^" version | "~" version | ( ">=" | ">" | "<=" | "<" ) version
                 | version "." "x" | version "." version "." "x" | "*" | version ;
   ```
-- **静态语义**：`klang.mod` 只有 `module`、`version`、`require` 三种指令，无 `alias` 块（出现 `alias` 即报错）；`module` 是模块逻辑名，全局唯一，必须与仓库地址一致，路径不得含空段或 `.`/`..` 段；`version` 是本模块版本；`require` 列出直接依赖；模块别名只在 `require` 行的 `as <alias>` 中定义，单一来源；同一模块第一次出现为默认版本且不得写 `as`，第二次及以后必须写 `as <alias>`，否则报错；模块别名在项目内唯一、不得与目标模块逻辑名最后一段冲突、不得是语言关键字（含词法关键字 `test` 与上下文关键字 `from`）或 `self`、只对当前项目有效不传播给依赖方；require 条目记录行号，别名规则/重复条目/条目内语法诊断使用对应 `require` 行号；行注释仅识别行首或空白后的 `//`，保留 URL 中的 `://`；未知指令、重复 `module`/`version`、非法模块路径/别名/版本格式均报错；`require` 支持单行与块形式；`git <url> [ref <ref>]` 指定 Git 源。
+- **静态语义**：`klang.mod` 只有 `module`、`version`、`require` 三种指令，无 `alias` 块（出现 `alias` 即报错）；`module` 是模块逻辑名，全局唯一，必须与仓库地址一致，路径不得含空段或 `.`/`..` 段；`version` 是本模块版本；`require` 列出直接第三方依赖，不得要求编译器锁定标准库保留模块名（`std`、`klang_std`、`github.com/xinshenglife/klang_std`）；模块别名只在 `require` 行的 `as <alias>` 中定义，单一来源；同一模块第一次出现为默认版本且不得写 `as`，第二次及以后必须写 `as <alias>`，否则报错；模块别名在项目内唯一、不得与目标模块逻辑名最后一段冲突、不得是语言关键字（含词法关键字 `test` 与上下文关键字 `from`）或 `self`、只对当前项目有效不传播给依赖方；require 条目记录行号，别名规则/重复条目/条目内语法诊断使用对应 `require` 行号；行注释仅识别行首或空白后的 `//`，保留 URL 中的 `://`；未知指令、重复 `module`/`version`、非法模块路径/别名/版本格式均报错；`require` 支持单行与块形式；`git <url> [ref <ref>]` 指定 Git 源。
 - **动态语义**：无
 - **ABI/降级**：无
 - **诊断**：
@@ -1437,10 +1437,11 @@
   - `duplicate alias name`：模块别名重复。
   - `module alias cannot be a keyword` / `module alias cannot be 'self'`：非法模块别名（`from`/`test` 也按关键字拒绝）。
   - `unsupported klang.mod directive (supported: module, version, require)`：未知指令。
+  - `module '<name>' is provided by the compiler-locked std snapshot and cannot be required from KLANG_PATH`：`require` 或 `klang get` 试图从 `KLANG_PATH` 获取标准库保留模块。
 - **验收**：
-  - 正向：`parse klang.mod require module aliases`、`render klang.mod roundtrip`。
-  - 负向：`reject invalid klang.mod dependency declarations`、`e2e: same-module explicit from-import and alias constraints`。
-- **实现**：`src/mod.zig`
+  - 正向：`parse klang.mod require module aliases`、`render klang.mod roundtrip`、`compiler-locked std snapshot manifest and reserved require rejection`。
+  - 负向：`reject invalid klang.mod dependency declarations`、`e2e: same-module explicit from-import and alias constraints`、`e2e: compiler-locked std snapshot and KLANG_PATH isolation`。
+- **实现**：`src/mod.zig`、`src/driver.zig`、`src/stdlib.zig`
 - **状态**：冻结
 
 ### R-PKG-002 `klang.lock` 与缓存
@@ -1451,7 +1452,7 @@
   lock_file = "version" "1" { "module" module_path version } { "require" "(" { lock_entry } ")" } ;
   lock_entry = module_path version "h1:" hex_hash ;
   ```
-- **静态语义**：`klang.lock` 由工具链自动生成，不手写；记录「模块逻辑名 + 版本 + 文件集合 SHA-256 哈希」（`h1:` 前缀），不记录模块别名；构建时校验哈希，不匹配即失败；锁文件提交到版本库；`klang get` 无参数校验本地缓存并重写锁文件；`klang.mod` 依赖变更后锁文件刷新。`klang_path` 默认 `~/.klang`，缓存布局 `${KLANG_PATH}/pkg/mod/<module>/<version>/`，每个版本独立目录互不覆盖，同一模块多个版本可共存；缓存源码根即版本目录本身（不再支持 `src/` 优先），文件相对路径与模块内 import 路径一致（如 `client.klang`、`net/tcp.klang`）；内容哈希校验通过后才写入缓存。
+- **静态语义**：`klang.lock` 由工具链自动生成，不手写；记录「模块逻辑名 + 版本 + 文件集合 SHA-256 哈希」（`h1:` 前缀），不记录模块别名；构建时校验哈希，不匹配即失败；锁文件提交到版本库；`klang get` 无参数校验本地缓存并重写锁文件；`klang.mod` 依赖变更后锁文件刷新。`klang_path` 默认 `~/.klang`，**仅用于第三方依赖缓存**，缓存布局 `${KLANG_PATH}/pkg/mod/<module>/<version>/`，每个版本独立目录互不覆盖，同一模块多个版本可共存；编译器发布时固化的标准库快照 `github.com/xinshenglife/klang_std@v1.0.0` 不属于第三方缓存，不写入项目 `klang.lock`，也不从 `${KLANG_PATH}` 解析；缓存源码根即版本目录本身（不再支持 `src/` 优先），文件相对路径与模块内 import 路径一致（如 `client.klang`、`net/tcp.klang`）；内容哈希校验通过后才写入缓存。
 - **动态语义**：构建/运行时读取锁文件选择精确版本；哈希不符报告校验失败并终止；缓存缺失且离线时报 `missing package '<module>@<version>' in klang_path`。
 - **ABI/降级**：哈希计算覆盖依赖版本目录内全部文件（相对路径与内容，按确定性顺序），具体清单格式由 `src/lock.zig` 定义并在所有平台一致。
 - **诊断**：
@@ -1590,9 +1591,9 @@
 - **语法**：
   ```ebnf
   cli = "klang" ( "build" | "run" | "test" | "fmt" | "vet" | "get" | "mod"
-                | "doc" | "version" | "list" ) { arg } ;
+                | "doc" | "version" | "std" | "list" ) { arg } ;
   ```
-- **静态语义**：`klang build` 构建当前项目并输出 `.klang/out/` 产物；`klang run` 构建并运行可执行文件；`klang test` 发现并运行全部 `test` 块，支持 `--filter <text>`（名称包含子串）、`--run <name>`（精确名称）、`--list`（仅列出不编译运行）、`--verbose`（每个测试前打印开始行）与构建参数 `-Doptimize`/`-Dtarget`/`--release`；`klang fmt` 格式化，`-d` 显示差异、`-w` 写回；`klang vet` 对当前项目（含依赖）执行解析与语义检查但不写产物；`klang get` 无参数校验本地缓存并重写锁文件，`klang get <module>@<version> [as <alias>]` 拉取/校验指定版本并更新 `klang.mod` 与 `klang.lock`（新模块首次 require 不得直接写 `as`，报错附带先默认版本再 `as <alias>` 的帮助提示）；`klang mod tidy` 清理未使用 `require`，规范化重写 `klang.mod`，解析版本范围并刷新现有依赖缓存与 `klang.lock`，不自动添加源码中缺失的 `require`（缺失依赖由 `klang get` 添加）；`klang mod download` 预下载 `klang.mod`/`klang.lock` 中全部依赖到缓存（配置 `KLANG_REGISTRY` 时可联网，未配置时仅校验本地缓存并报缺失）；`klang doc [pkg]` 无参数时按 `file <相对路径>` 分组输出当前项目全部文件的声明签名；带参数时依赖包只接受根 `klang.mod` 的完整模块逻辑名或 `require ... as` 模块别名（不再接受逻辑名最后一段简写），同模块按文件路径（相对模块根、不含 `.klang`，如 `net/tcp`）输出该文件声明，输出按文件分组；`klang version` 输出版本信息；`klang list` 输出模块版本与递归依赖树，逐层缩进并保留 `require ... as` 别名映射，已展开的 `module@version` 与循环依赖只打印不重复展开，缓存缺少依赖 `klang.mod` 时停止该分支展开；未知命令报 `unknown command '<cmd>'`；`klang.mod` 缺失报 `error: klang.mod not found in current directory`；CLI 错误输出到 stderr 并以非零退出。
+- **静态语义**：`klang build` 构建当前项目并输出 `.klang/out/` 产物；`klang run` 构建并运行可执行文件；`klang test` 发现并运行全部 `test` 块，支持 `--filter <text>`（名称包含子串）、`--run <name>`（精确名称）、`--list`（仅列出不编译运行）、`--verbose`（每个测试前打印开始行）与构建参数 `-Doptimize`/`-Dtarget`/`--release`；`klang fmt` 格式化，`-d` 显示差异、`-w` 写回；`klang vet` 对当前项目（含依赖）执行解析与语义检查但不写产物；`klang get` 无参数校验本地缓存并重写锁文件，`klang get <module>@<version> [as <alias>]` 拉取/校验指定版本并更新 `klang.mod` 与 `klang.lock`（新模块首次 require 不得直接写 `as`，报错附带先默认版本再 `as <alias>` 的帮助提示）；`klang mod tidy` 清理未使用 `require`，规范化重写 `klang.mod`，解析版本范围并刷新现有依赖缓存与 `klang.lock`，不自动添加源码中缺失的 `require`（缺失依赖由 `klang get` 添加）；`klang mod download` 预下载 `klang.mod`/`klang.lock` 中全部依赖到缓存（配置 `KLANG_REGISTRY` 时可联网，未配置时仅校验本地缓存并报缺失）；`klang doc [pkg]` 无参数时按 `file <相对路径>` 分组输出当前项目全部文件的声明签名；带参数时依赖包只接受根 `klang.mod` 的完整模块逻辑名或 `require ... as` 模块别名（不再接受逻辑名最后一段简写），同模块按文件路径（相对模块根、不含 `.klang`，如 `net/tcp`）输出该文件声明，输出按文件分组；`klang version` 输出版本信息；`klang std` 输出编译器锁定标准库快照的模块逻辑名、版本与内容哈希（`module <path>` / `version <version>` / `hash h1:<hex>` 三行）；`klang list` 输出模块版本与递归依赖树，逐层缩进并保留 `require ... as` 别名映射，已展开的 `module@version` 与循环依赖只打印不重复展开，缓存缺少依赖 `klang.mod` 时停止该分支展开；未知命令报 `unknown command '<cmd>'`；`klang.mod` 缺失报 `error: klang.mod not found in current directory`；CLI 错误输出到 stderr 并以非零退出。
 - **动态语义**：命令按上述行为执行并以退出码 0 表示成功、非零表示失败；`klang vet` 不修改磁盘；`klang fmt` 无 `-w` 时不修改文件，`-d` 输出 unified diff 风格差异，`-w` 原子写回；`klang get <module>@<version>` 在本地缓存基本命中时不联网，缺失时按 R-PKG-003 拉取；`klang doc` 输出声明签名（函数、结构体、接口、错误集、常量）；`klang list` 递归读取 `$KLANG_PATH/pkg/mod/<module>/<version>/klang.mod` 展开依赖树。
 - **ABI/降级**：无
 - **诊断**：
@@ -1604,7 +1605,7 @@
   - `test '<name>' not found`：`--run` 未匹配任何测试（退出码 1）。
   - `duplicate test name '<name>'`：跨项目重复测试名（附文件、行、列）。
 - **验收**：
-  - 正向：`e2e: version`、`e2e: doc command prints declarations`、`e2e: doc lists files and resolves dependencies only by full name or alias`、`e2e: list expands dependency tree with aliases and deduplicates cycles`、`e2e: get first require alias hint`、`e2e: mod tidy removes unused dependencies`、`e2e: list vet and mod download commands`、`e2e: registry downloads with semver ranges, signatures, and concurrency`。
+  - 正向：`e2e: version`、`e2e: compiler-locked std snapshot and KLANG_PATH isolation`、`e2e: doc command prints declarations`、`e2e: doc lists files and resolves dependencies only by full name or alias`、`e2e: list expands dependency tree with aliases and deduplicates cycles`、`e2e: get first require alias hint`、`e2e: mod tidy removes unused dependencies`、`e2e: list vet and mod download commands`、`e2e: registry downloads with semver ranges, signatures, and concurrency`。
   - 负向：`e2e: unknown command`。
 - **实现**：`src/main.zig`、`src/driver.zig`（`klang mod download` 复用依赖预取流程，配置 `KLANG_REGISTRY` 时联网下载缺失依赖并更新 `klang.lock`，未配置时校验本地缓存）
 - **状态**：冻结
@@ -1812,7 +1813,7 @@
 
 - **级别**：必须
 - **语法**：无
-- **静态语义**：`src/std/prelude.klang` 提供 `Result` 与 `Optional` 的类型函数定义（见 R-ERR-003/R-OPT-001）；内建错误类型固定为：`ProcessError = struct { tag: error{Usage, NotFound, Io, Failed}, code: u8, message: []const u8 }`、`CastError = error{Overflow}`、`AllocError = error{OutOfMemory}`、`ThreadError = error{SpawnFailed}`、`TaskError = error{SpawnFailed}`、`CoroutineError = error{CreateFailed}`、`AsyncError = error{AsyncFailed}`、`TestError = error{ExpectFailed, UnexpectedError}`；`Result` 组合子：`Result.isOk(r)`/`Result.isErr(r)` 返回 `bool`；`Result.unwrapOr(r, default)` 要求 ok 类型非 `struct {}`，成功返回载荷否则返回 `default`；`Result.toOptional(r)` 要求 ok 类型非 `struct {}`，ok 转 `.some`、err 转 `.none`；`Result.map(r, f)` 对 ok 调用 `f` 并包装结果、err 透传；`Result.map_err(r, f)` 对 err 调用 `f` 并返回新错误、ok 透传；`Result.or_else(r, f)` 在 ok 时转换错误类型并保持成功、err 时调用 `f: fn(E) Result(T, F)`；`Result.context(r, ctx)` 在 err 时以 `ctx`（错误集值、字符串或带 payload 错误结构）替换错误并返回 `Result(T, CtxType)`；`Optional` 组合子见 R-OPT-001；对要求非 `struct {}` 的函数返回 `struct {}` 报错。
+- **静态语义**：标准库是随编译器发布的锁定快照，模块逻辑名 `github.com/xinshenglife/klang_std`、版本 `v1.0.0`、快照内容与哈希固化在编译器二进制中；快照包含 `klang.mod` 与 `prelude.klang`，其余 `std.*` 内建能力由编译器同一版本实现；标准库不从 `KLANG_PATH` 读取，也不接受 `klang.mod` `require` 或 `klang get` 从第三方缓存安装或覆盖。`src/std/prelude.klang` 提供 `Result` 与 `Optional` 的类型函数定义（见 R-ERR-003/R-OPT-001）；内建错误类型固定为：`ProcessError = struct { tag: error{Usage, NotFound, Io, Failed}, code: u8, message: []const u8 }`、`CastError = error{Overflow}`、`AllocError = error{OutOfMemory}`、`ThreadError = error{SpawnFailed}`、`TaskError = error{SpawnFailed}`、`CoroutineError = error{CreateFailed}`、`AsyncError = error{AsyncFailed}`、`TestError = error{ExpectFailed, UnexpectedError}`；`Result` 组合子：`Result.isOk(r)`/`Result.isErr(r)` 返回 `bool`；`Result.unwrapOr(r, default)` 要求 ok 类型非 `struct {}`，成功返回载荷否则返回 `default`；`Result.toOptional(r)` 要求 ok 类型非 `struct {}`，ok 转 `.some`、err 转 `.none`；`Result.map(r, f)` 对 ok 调用 `f` 并包装结果、err 透传；`Result.map_err(r, f)` 对 err 调用 `f` 并返回新错误、ok 透传；`Result.or_else(r, f)` 在 ok 时转换错误类型并保持成功、err 时调用 `f: fn(E) Result(T, F)`；`Result.context(r, ctx)` 在 err 时以 `ctx`（错误集值、字符串或带 payload 错误结构）替换错误并返回 `Result(T, CtxType)`；`Optional` 组合子见 R-OPT-001；对要求非 `struct {}` 的函数返回 `struct {}` 报错。
 - **动态语义**：组合子仅在对应标签下调用用户函数，避免访问无效载荷；`map_err`/`or_else`/`context` 的返回错误类型由函数返回或上下文类型确定。
 - **ABI/降级**：组合子为静态单态化的普通函数，内联或直接调用；Result/Optional 布局遵循 R-ERR-003/R-OPT-001；错误集扩展遵循 R-ERR-001。
 - **诊断**：
@@ -1822,7 +1823,7 @@
 - **验收**：
   - 正向：`e2e: optional and result combinators`（既有断言）。
   - 负向：`sema rejects Optional.map function returning void`。
-- **实现**：`src/std/prelude.klang`、`src/sema.zig`、`src/codegen.zig`
+- **实现**：`src/stdlib.zig`、`src/std/klang.mod`、`src/std/prelude.klang`、`src/sema.zig`、`src/codegen.zig`
 - **状态**：冻结
 
 ### R-STD-002 `std.io.print` / `std.io.println` 输出契约

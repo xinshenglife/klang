@@ -3,7 +3,8 @@ const ast = @import("ast.zig");
 const lexer = @import("lexer.zig");
 const parser = @import("parser.zig");
 
-const stdlib_source = @embedFile("std/prelude.klang");
+const stdlib = @import("stdlib.zig");
+const stdlib_source = stdlib.prelude_source;
 
 pub const IntType = struct {
     signed: bool,
