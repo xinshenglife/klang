@@ -466,17 +466,9 @@ pub const CallTarget = union(enum) {
     allocator_realloc: Type,
     allocator_free,
     array_list_init: Type,
-    array_list_ensure_total_capacity: Type,
-    array_list_ensure_unused_capacity: Type,
-    array_list_resize: Type,
-    array_list_shrink: Type,
     array_list_unmanaged_init: Type,
     array_list_unmanaged_ordered_remove: Type,
     array_list_unmanaged_swap_remove: Type,
-    array_list_unmanaged_ensure_total: Type,
-    array_list_unmanaged_ensure_unused: Type,
-    array_list_unmanaged_resize: Type,
-    array_list_unmanaged_shrink: Type,
     func_value: *const FuncType,
     func_ref: []const u8,
     iter_zip,
@@ -7782,16 +7774,14 @@ pub const Sema = struct {
                 if (!isLValueExpr(receiver)) return self.fail(expr.loc, "'ArrayListUnmanaged.ensureTotalCapacity' requires an assignable receiver", .{});
                 _ = try self.checkExprWith(args[0], .allocator);
                 _ = try self.checkExprWith(args[1], usize_ty);
-                try self.checked.call_targets.put(self.allocator, expr, .{ .array_list_unmanaged_ensure_total = elem });
-                return self.makeAllocVoidResult();
+                return self.callPreludeGenericMethod(expr, "__klang_std_array_list_unmanaged_ensure_total_capacity", &.{elem}, receiver, args);
             }
             if (std.mem.eql(u8, name, "ensureUnusedCapacity")) {
                 if (args.len != 2) return self.fail(expr.loc, "'ArrayListUnmanaged.ensureUnusedCapacity' expects 2 arguments, found {d}", .{args.len});
                 if (!isLValueExpr(receiver)) return self.fail(expr.loc, "'ArrayListUnmanaged.ensureUnusedCapacity' requires an assignable receiver", .{});
                 _ = try self.checkExprWith(args[0], .allocator);
                 _ = try self.checkExprWith(args[1], usize_ty);
-                try self.checked.call_targets.put(self.allocator, expr, .{ .array_list_unmanaged_ensure_unused = elem });
-                return self.makeAllocVoidResult();
+                return self.callPreludeGenericMethod(expr, "__klang_std_array_list_unmanaged_ensure_unused_capacity", &.{elem}, receiver, args);
             }
             if (std.mem.eql(u8, name, "resize")) {
                 if (args.len != 3) return self.fail(expr.loc, "'ArrayListUnmanaged.resize' expects 3 arguments, found {d}", .{args.len});
@@ -7799,16 +7789,14 @@ pub const Sema = struct {
                 _ = try self.checkExprWith(args[0], .allocator);
                 _ = try self.checkExprWith(args[1], usize_ty);
                 _ = try self.checkExprWith(args[2], elem);
-                try self.checked.call_targets.put(self.allocator, expr, .{ .array_list_unmanaged_resize = elem });
-                return self.makeAllocVoidResult();
+                return self.callPreludeGenericMethod(expr, "__klang_std_array_list_unmanaged_resize", &.{elem}, receiver, args);
             }
             if (std.mem.eql(u8, name, "shrinkRetainingCapacity")) {
                 if (args.len != 2) return self.fail(expr.loc, "'ArrayListUnmanaged.shrinkRetainingCapacity' expects 2 arguments, found {d}", .{args.len});
                 if (!isLValueExpr(receiver)) return self.fail(expr.loc, "'ArrayListUnmanaged.shrinkRetainingCapacity' requires an assignable receiver", .{});
                 _ = try self.checkExprWith(args[0], .allocator);
                 _ = try self.checkExprWith(args[1], usize_ty);
-                try self.checked.call_targets.put(self.allocator, expr, .{ .array_list_unmanaged_shrink = elem });
-                return .void;
+                return self.callPreludeGenericMethod(expr, "__klang_std_array_list_unmanaged_shrink_retaining_capacity", &.{elem}, receiver, args);
             }
             return self.fail(expr.loc, "unknown ArrayList method '{s}'", .{name});
         }
@@ -7903,30 +7891,26 @@ pub const Sema = struct {
                 if (args.len != 1) return self.fail(expr.loc, "'ArrayList.ensureTotalCapacity' expects 1 argument, found {d}", .{args.len});
                 if (!isLValueExpr(receiver)) return self.fail(expr.loc, "'ArrayList.ensureTotalCapacity' requires an assignable receiver", .{});
                 _ = try self.checkExprWith(args[0], .{ .int = .{ .signed = false, .bits = 64 } });
-                try self.checked.call_targets.put(self.allocator, expr, .{ .array_list_ensure_total_capacity = elem });
-                return self.makeAllocVoidResult();
+                return self.callPreludeGenericMethod(expr, "__klang_std_array_list_ensure_total_capacity", &.{elem}, receiver, args);
             }
             if (std.mem.eql(u8, name, "ensureUnusedCapacity")) {
                 if (args.len != 1) return self.fail(expr.loc, "'ArrayList.ensureUnusedCapacity' expects 1 argument, found {d}", .{args.len});
                 if (!isLValueExpr(receiver)) return self.fail(expr.loc, "'ArrayList.ensureUnusedCapacity' requires an assignable receiver", .{});
                 _ = try self.checkExprWith(args[0], .{ .int = .{ .signed = false, .bits = 64 } });
-                try self.checked.call_targets.put(self.allocator, expr, .{ .array_list_ensure_unused_capacity = elem });
-                return self.makeAllocVoidResult();
+                return self.callPreludeGenericMethod(expr, "__klang_std_array_list_ensure_unused_capacity", &.{elem}, receiver, args);
             }
             if (std.mem.eql(u8, name, "resize")) {
                 if (args.len != 2) return self.fail(expr.loc, "'ArrayList.resize' expects 2 arguments, found {d}", .{args.len});
                 if (!isLValueExpr(receiver)) return self.fail(expr.loc, "'ArrayList.resize' requires an assignable receiver", .{});
                 _ = try self.checkExprWith(args[0], .{ .int = .{ .signed = false, .bits = 64 } });
                 _ = try self.checkExprWith(args[1], elem);
-                try self.checked.call_targets.put(self.allocator, expr, .{ .array_list_resize = elem });
-                return self.makeAllocVoidResult();
+                return self.callPreludeGenericMethod(expr, "__klang_std_array_list_resize", &.{elem}, receiver, args);
             }
             if (std.mem.eql(u8, name, "shrinkRetainingCapacity")) {
                 if (args.len != 1) return self.fail(expr.loc, "'ArrayList.shrinkRetainingCapacity' expects 1 argument, found {d}", .{args.len});
                 if (!isLValueExpr(receiver)) return self.fail(expr.loc, "'ArrayList.shrinkRetainingCapacity' requires an assignable receiver", .{});
                 _ = try self.checkExprWith(args[0], .{ .int = .{ .signed = false, .bits = 64 } });
-                try self.checked.call_targets.put(self.allocator, expr, .{ .array_list_shrink = elem });
-                return .void;
+                return self.callPreludeGenericMethod(expr, "__klang_std_array_list_shrink_retaining_capacity", &.{elem}, receiver, args);
             }
             return self.fail(expr.loc, "unknown ArrayList method '{s}'", .{name});
         }

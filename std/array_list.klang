@@ -20,6 +20,60 @@ pub fn __klang_std_array_list_to_owned(comptime T: type, list: *std.ArrayList(T)
     return .{ .ok = owned }
 }
 
+pub fn __klang_std_array_list_ensure_total_capacity(comptime T: type, list: *std.ArrayList(T), new_cap: usize) Result(struct {}, AllocError) {
+    if (new_cap <= list.cap) {
+        return .{ .ok = .{} }
+    }
+    const alloc: std.mem.Allocator = list.allocator
+    const old_len: usize = list.len
+    list.len = list.cap
+    const old_full: []T = list.items
+    list.len = old_len
+    const resized: Result([]T, AllocError) = alloc.realloc(old_full, new_cap)
+    switch (resized) {
+        .ok as new_items => {
+            list.ptr = &new_items[0]
+            list.len = old_len
+            list.cap = new_cap
+            return .{ .ok = .{} }
+        },
+        .err as e => return .{ .err = e },
+    }
+}
+
+pub fn __klang_std_array_list_ensure_unused_capacity(comptime T: type, list: *std.ArrayList(T), additional: usize) Result(struct {}, AllocError) {
+    const total: usize = list.len + additional
+    return (*list).ensureTotalCapacity(total)
+}
+
+pub fn __klang_std_array_list_resize(comptime T: type, list: *std.ArrayList(T), new_len: usize, value: T) Result(struct {}, AllocError) {
+    if (new_len > list.cap) {
+        const ensured: Result(struct {}, AllocError) = (*list).ensureTotalCapacity(new_len)
+        switch (ensured) {
+            .ok => {},
+            .err as e => return .{ .err = e },
+        }
+    }
+    const old_len: usize = list.len
+    list.len = new_len
+    if (new_len > old_len) {
+        const items: []T = list.items
+        var i: usize = old_len
+        while (i < new_len) {
+            items[i] = value
+            i += 1
+        }
+    }
+    return .{ .ok = .{} }
+}
+
+pub fn __klang_std_array_list_shrink_retaining_capacity(comptime T: type, list: *std.ArrayList(T), new_len: usize) struct {} {
+    if (new_len < list.len) {
+        list.len = new_len
+    }
+    return .{}
+}
+
 pub fn __klang_std_array_list_clear(comptime T: type, list: *std.ArrayList(T)) struct {} {
     list.len = 0
     return .{}
@@ -209,6 +263,59 @@ pub fn __klang_std_array_list_unmanaged_to_owned(comptime T: type, list: *std.Ar
     list.len = 0
     list.cap = 0
     return .{ .ok = owned }
+}
+
+pub fn __klang_std_array_list_unmanaged_ensure_total_capacity(comptime T: type, list: *std.ArrayListUnmanaged(T), alloc: std.mem.Allocator, new_cap: usize) Result(struct {}, AllocError) {
+    if (new_cap <= list.cap) {
+        return .{ .ok = .{} }
+    }
+    const old_len: usize = list.len
+    list.len = list.cap
+    const old_full: []T = list.items
+    list.len = old_len
+    const resized: Result([]T, AllocError) = alloc.realloc(old_full, new_cap)
+    switch (resized) {
+        .ok as new_items => {
+            list.ptr = &new_items[0]
+            list.len = old_len
+            list.cap = new_cap
+            return .{ .ok = .{} }
+        },
+        .err as e => return .{ .err = e },
+    }
+}
+
+pub fn __klang_std_array_list_unmanaged_ensure_unused_capacity(comptime T: type, list: *std.ArrayListUnmanaged(T), alloc: std.mem.Allocator, additional: usize) Result(struct {}, AllocError) {
+    const total: usize = list.len + additional
+    return (*list).ensureTotalCapacity(alloc, total)
+}
+
+pub fn __klang_std_array_list_unmanaged_resize(comptime T: type, list: *std.ArrayListUnmanaged(T), alloc: std.mem.Allocator, new_len: usize, value: T) Result(struct {}, AllocError) {
+    if (new_len > list.cap) {
+        const ensured: Result(struct {}, AllocError) = (*list).ensureTotalCapacity(alloc, new_len)
+        switch (ensured) {
+            .ok => {},
+            .err as e => return .{ .err = e },
+        }
+    }
+    const old_len: usize = list.len
+    list.len = new_len
+    if (new_len > old_len) {
+        const items: []T = list.items
+        var i: usize = old_len
+        while (i < new_len) {
+            items[i] = value
+            i += 1
+        }
+    }
+    return .{ .ok = .{} }
+}
+
+pub fn __klang_std_array_list_unmanaged_shrink_retaining_capacity(comptime T: type, list: *std.ArrayListUnmanaged(T), _alloc: std.mem.Allocator, new_len: usize) struct {} {
+    if (new_len < list.len) {
+        list.len = new_len
+    }
+    return .{}
 }
 
 pub fn __klang_std_array_list_unmanaged_clear(comptime T: type, list: *std.ArrayListUnmanaged(T)) struct {} {
