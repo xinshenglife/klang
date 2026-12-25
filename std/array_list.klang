@@ -1,0 +1,139 @@
+pub fn __klang_std_array_list_clear(comptime T: type, list: *std.ArrayList(T)) struct {} {
+    list.len = 0
+    return .{}
+}
+
+pub fn __klang_std_array_list_pop(comptime T: type, list: *std.ArrayList(T)) Optional(T) {
+    if (list.len == 0) {
+        return .{ .none }
+    }
+    const index: usize = list.len - 1
+    const items: []T = list.items
+    const value: T = items[index]
+    list.len = index
+    return .{ .some = value }
+}
+
+pub fn __klang_std_array_list_reverse(comptime T: type, list: *std.ArrayList(T)) struct {} {
+    const items: []T = list.items
+    var left: usize = 0
+    var right: usize = list.len
+    while (left + 1 < right) {
+        right -= 1
+        const tmp: T = items[left]
+        items[left] = items[right]
+        items[right] = tmp
+        left += 1
+    }
+    return .{}
+}
+
+pub fn __klang_std_array_list_first(comptime T: type, list: *std.ArrayList(T)) Optional(T) {
+    if (list.len == 0) {
+        return .{ .none }
+    }
+    const items: []T = list.items
+    return .{ .some = items[0] }
+}
+
+pub fn __klang_std_array_list_last(comptime T: type, list: *std.ArrayList(T)) Optional(T) {
+    if (list.len == 0) {
+        return .{ .none }
+    }
+    const items: []T = list.items
+    return .{ .some = items[list.len - 1] }
+}
+
+pub fn __klang_std_array_list_index_of(comptime T: type, list: *std.ArrayList(T), value: T) Optional(usize) {
+    const items: []T = list.items
+    var i: usize = 0
+    while (i < list.len) {
+        if (items[i] == value) {
+            return .{ .some = i }
+        }
+        i += 1
+    }
+    return .{ .none }
+}
+
+pub fn __klang_std_array_list_contains(comptime T: type, list: *std.ArrayList(T), value: T) bool {
+    const items: []T = list.items
+    var i: usize = 0
+    while (i < list.len) {
+        if (items[i] == value) {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+pub fn __klang_std_array_list_unmanaged_clear(comptime T: type, list: *std.ArrayListUnmanaged(T)) struct {} {
+    list.len = 0
+    return .{}
+}
+
+pub fn __klang_std_array_list_unmanaged_pop(comptime T: type, list: *std.ArrayListUnmanaged(T)) Optional(T) {
+    if (list.len == 0) {
+        return .{ .none }
+    }
+    const index: usize = list.len - 1
+    const items: []T = list.items
+    const value: T = items[index]
+    list.len = index
+    return .{ .some = value }
+}
+
+pub fn __klang_std_array_list_unmanaged_reverse(comptime T: type, list: *std.ArrayListUnmanaged(T)) struct {} {
+    const items: []T = list.items
+    var left: usize = 0
+    var right: usize = list.len
+    while (left + 1 < right) {
+        right -= 1
+        const tmp: T = items[left]
+        items[left] = items[right]
+        items[right] = tmp
+        left += 1
+    }
+    return .{}
+}
+
+pub fn __klang_std_array_list_unmanaged_first(comptime T: type, list: *std.ArrayListUnmanaged(T)) Optional(T) {
+    if (list.len == 0) {
+        return .{ .none }
+    }
+    const items: []T = list.items
+    return .{ .some = items[0] }
+}
+
+pub fn __klang_std_array_list_unmanaged_last(comptime T: type, list: *std.ArrayListUnmanaged(T)) Optional(T) {
+    if (list.len == 0) {
+        return .{ .none }
+    }
+    const items: []T = list.items
+    return .{ .some = items[list.len - 1] }
+}
+
+pub fn __klang_std_array_list_unmanaged_index_of(comptime T: type, list: *std.ArrayListUnmanaged(T), value: T) Optional(usize) {
+    const items: []T = list.items
+    var i: usize = 0
+    while (i < list.len) {
+        if (items[i] == value) {
+            return .{ .some = i }
+        }
+        i += 1
+    }
+    return .{ .none }
+}
+
+pub fn __klang_std_array_list_unmanaged_contains(comptime T: type, list: *std.ArrayListUnmanaged(T), value: T) bool {
+    const items: []T = list.items
+    var i: usize = 0
+    while (i < list.len) {
+        if (items[i] == value) {
+            return true
+        }
+        i += 1
+    }
+    return false
+}

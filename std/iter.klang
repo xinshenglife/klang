@@ -1,0 +1,136 @@
+pub fn __klang_std_iter_fold(comptime It: type, comptime T: type, comptime Acc: type, it: It, init: Acc, f: fn(Acc, T) Acc) Acc {
+    var acc: Acc = init
+    while (true) {
+        const nxt: Optional(T) = it.next()
+        switch (nxt) {
+            .some as value => {
+                acc = f(acc, value)
+            },
+            .none => {
+                return acc
+            },
+        }
+    }
+    return acc
+}
+
+pub fn __klang_std_iter_any(comptime It: type, comptime T: type, it: It, f: fn(T) bool) bool {
+    while (true) {
+        const nxt: Optional(T) = it.next()
+        switch (nxt) {
+            .some as value => {
+                if (f(value)) {
+                    return true
+                }
+            },
+            .none => {
+                return false
+            },
+        }
+    }
+    return false
+}
+
+pub fn __klang_std_iter_all(comptime It: type, comptime T: type, it: It, f: fn(T) bool) bool {
+    while (true) {
+        const nxt: Optional(T) = it.next()
+        switch (nxt) {
+            .some as value => {
+                if (!f(value)) {
+                    return false
+                }
+            },
+            .none => {
+                return true
+            },
+        }
+    }
+    return true
+}
+
+pub fn __klang_std_iter_count(comptime It: type, comptime T: type, it: It) usize {
+    var total: usize = 0
+    while (true) {
+        const nxt: Optional(T) = it.next()
+        switch (nxt) {
+            .some => {
+                total += 1
+            },
+            .none => {
+                return total
+            },
+        }
+    }
+    return total
+}
+
+pub fn __klang_std_iter_find(comptime It: type, comptime T: type, it: It, f: fn(T) bool) Optional(T) {
+    while (true) {
+        const nxt: Optional(T) = it.next()
+        switch (nxt) {
+            .some as value => {
+                if (f(value)) {
+                    return .{ .some = value }
+                }
+            },
+            .none => {
+                return .{ .none }
+            },
+        }
+    }
+    return .{ .none }
+}
+
+pub fn __klang_std_iter_position(comptime It: type, comptime T: type, it: It, f: fn(T) bool) Optional(usize) {
+    var index: usize = 0
+    while (true) {
+        const nxt: Optional(T) = it.next()
+        switch (nxt) {
+            .some as value => {
+                if (f(value)) {
+                    return .{ .some = index }
+                }
+                index += 1
+            },
+            .none => {
+                return .{ .none }
+            },
+        }
+    }
+    return .{ .none }
+}
+
+pub fn __klang_std_iter_last(comptime It: type, comptime T: type, it: It) Optional(T) {
+    var result: Optional(T) = .{ .none }
+    while (true) {
+        const nxt: Optional(T) = it.next()
+        switch (nxt) {
+            .some as value => {
+                result = .{ .some = value }
+            },
+            .none => {
+                return result
+            },
+        }
+    }
+    return .{ .none }
+}
+
+pub fn __klang_std_iter_nth(comptime It: type, comptime T: type, comptime N: type, it: It, n: N) Optional(T) {
+    var index: N = 0
+    while (true) {
+        const nxt: Optional(T) = it.next()
+        switch (nxt) {
+            .some as value => {
+                if (index == n) {
+                    return .{ .some = value }
+                }
+                index += 1
+            },
+            .none => {
+                return .{ .none }
+            },
+        }
+    }
+    return .{ .none }
+}

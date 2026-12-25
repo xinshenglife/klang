@@ -468,14 +468,10 @@ pub const CallTarget = union(enum) {
     array_list_init: Type,
     array_list_append: Type,
     array_list_append_slice: Type,
-    array_list_clear: Type,
     array_list_deinit: Type,
     array_list_to_owned: Type,
-    array_list_pop: Type,
     array_list_get: Type,
     array_list_set: Type,
-    array_list_first: Type,
-    array_list_last: Type,
     array_list_insert: Type,
     array_list_ordered_remove: Type,
     array_list_swap_remove: Type,
@@ -483,9 +479,6 @@ pub const CallTarget = union(enum) {
     array_list_ensure_unused_capacity: Type,
     array_list_resize: Type,
     array_list_shrink: Type,
-    array_list_index_of: Type,
-    array_list_contains: Type,
-    array_list_reverse: Type,
     array_list_unmanaged_init: Type,
     array_list_unmanaged_append: Type,
     array_list_unmanaged_append_slice: Type,
@@ -506,14 +499,6 @@ pub const CallTarget = union(enum) {
     iter_map,
     iter_take,
     iter_skip,
-    iter_fold: struct { iter_ty: Type, acc_ty: Type },
-    iter_any: struct { iter_ty: Type },
-    iter_all: struct { iter_ty: Type },
-    iter_count: struct { iter_ty: Type },
-    iter_find: struct { iter_ty: Type },
-    iter_position: struct { iter_ty: Type },
-    iter_last: struct { iter_ty: Type },
-    iter_nth: struct { iter_ty: Type },
     iter_to_slice,
     build_standard_target,
     build_add_executable,
@@ -2228,7 +2213,7 @@ pub const Sema = struct {
         try self.type_vis.put(self.allocator, "ProcessError", .{ .file_id = 0, .is_pub = true });
 
         // Standard library snapshot: type constructors and klang runtime helpers.
-        const std_sources = [_][]const u8{ stdlib.prelude_source, stdlib.string_source };
+        const std_sources = [_][]const u8{ stdlib.prelude_source, stdlib.string_source, stdlib.iter_source, stdlib.array_list_source };
         for (std_sources) |source| {
             var prelude_parser = parser.Parser.init(self.allocator, source);
             const parsed_std = prelude_parser.parse() catch |err| switch (err) {
@@ -5228,6 +5213,29 @@ pub const Sema = struct {
             return self.fail(loc, "function '{s}' expects {d} argument(s), found {d}", .{ f.name, f.params.len, args.len });
         }
         for (args, f.params) |arg, pty| {
+            if (pty == .pointer) {
+                const inner = pty.pointer.elem.*;
+                if (self.arrayListElem(inner) != null or self.arrayListUnmanagedElem(inner) != null) {
+                    _ = try self.checkExprWith(arg, inner);
+                    if (!isLValueExpr(arg)) return self.fail(arg.loc, "method receiver must be an assignable value", .{});
+                    continue;
+                }
+            }
+            if (pty == .struct_t) {
+                if (self.iter_types.get(pty.struct_t)) |ii| {
+                    if (ii.kind == .source) {
+                        const sa = (try self.resolveIterSource(arg)) orelse {
+                            const d = try self.typeDesc(try self.checkExpr(arg, null));
+                            return self.fail(arg.loc, "expected an iterable source, found '{s}'", .{d});
+                        };
+                        if (!sa.info.elem.*.eql(ii.elem.*)) {
+                            const d = try self.typeDesc(sa.info.elem.*);
+                            return self.fail(arg.loc, "iterator element type mismatch: found '{s}'", .{d});
+                        }
+                        continue;
+                    }
+                }
+            }
             _ = try self.checkExprWith(arg, pty);
         }
     }
@@ -5680,7 +5688,7 @@ pub const Sema = struct {
                 },
             }
         }
-        return self.instantiateGenericCall(expr, generic_index, comptime_args, &subst, args[if (infer) 0 else comptime_count..], is_func_value, if (infer) 0 else comptime_count, false);
+        return self.instantiateGenericCall(expr, generic_index, comptime_args, &subst, args[if (infer) 0 else comptime_count..], is_func_value, if (infer) 0 else comptime_count, false, false);
     }
 
     fn instantiateGenericCall(
@@ -5693,6 +5701,7 @@ pub const Sema = struct {
         is_func_value: bool,
         skip_comptime: usize,
         static_call: bool,
+        method_call: bool,
     ) error{ Semantic, OutOfMemory }!Type {
         const g = self.generic_funcs.items[generic_index];
         var func_index: ?usize = null;
@@ -5769,7 +5778,9 @@ pub const Sema = struct {
             return .{ .func_t = ft_info };
         }
         try self.checkArgs(expr.loc, &f, runtime_args);
-        if (static_call) {
+        if (method_call) {
+            try self.checked.call_targets.put(self.allocator, expr, .{ .user = f.symbol });
+        } else if (static_call) {
             try self.checked.call_targets.put(self.allocator, expr, .{ .static_method = f.symbol });
         } else if (g.is_static) {
             try self.checked.call_targets.put(self.allocator, expr, .{ .generic_static = .{ .symbol = f.symbol, .skip = skip_comptime } });
@@ -5808,7 +5819,43 @@ pub const Sema = struct {
             comptime_args[i] = .{ .type_arg = ty };
             try subst.types.put(self.allocator, tp.name, tname);
         }
-        return self.instantiateGenericCall(expr, gi, comptime_args, &subst, runtime_args, false, 0, true);
+        return self.instantiateGenericCall(expr, gi, comptime_args, &subst, runtime_args, false, 0, true, false);
+    }
+
+    fn callPreludeGenericMethod(
+        self: *Sema,
+        expr: *const ast.Expr,
+        name: []const u8,
+        type_args: []const Type,
+        receiver: *const ast.Expr,
+        args: []const *ast.Expr,
+    ) error{ Semantic, OutOfMemory }!Type {
+        var generic_index: ?usize = null;
+        for (self.generic_funcs.items, 0..) |g, gi| {
+            if (std.mem.eql(u8, g.name, name)) {
+                generic_index = gi;
+                break;
+            }
+        }
+        const gi = generic_index orelse return self.fail(expr.loc, "missing embedded std function '{s}'", .{name});
+        const g = self.generic_funcs.items[gi];
+        if (type_args.len != g.type_params.len) {
+            return self.fail(expr.loc, "embedded std function '{s}' expects {d} type argument(s), found {d}", .{ name, g.type_params.len, type_args.len });
+        }
+        const comptime_args = try self.allocator.alloc(ComptimeArg, type_args.len);
+        var subst: ast.TypeSubst = .{};
+        for (g.type_params, type_args, 0..) |tp, ty, i| {
+            if (tp.kind != .type_param) {
+                return self.fail(expr.loc, "embedded std function '{s}' requires type parameters", .{name});
+            }
+            const tname = try self.registerInferredTypeName(ty);
+            comptime_args[i] = .{ .type_arg = ty };
+            try subst.types.put(self.allocator, tp.name, tname);
+        }
+        const runtime_args = try self.allocator.alloc(*ast.Expr, args.len + 1);
+        runtime_args[0] = @constCast(receiver);
+        for (args, 0..) |arg, i| runtime_args[i + 1] = arg;
+        return self.instantiateGenericCall(expr, gi, comptime_args, &subst, runtime_args, false, 0, false, true);
     }
 
     fn callPreludeFunction(
@@ -7665,16 +7712,12 @@ pub const Sema = struct {
             if (std.mem.eql(u8, name, "clearRetainingCapacity")) {
                 if (args.len != 0) return self.fail(expr.loc, "'ArrayListUnmanaged.clearRetainingCapacity' expects 0 arguments, found {d}", .{args.len});
                 if (!isLValueExpr(receiver)) return self.fail(expr.loc, "'ArrayListUnmanaged.clearRetainingCapacity' requires an assignable receiver", .{});
-                try self.checked.call_targets.put(self.allocator, expr, .{ .array_list_clear = elem });
-                return .void;
+                return self.callPreludeGenericMethod(expr, "__klang_std_array_list_unmanaged_clear", &.{elem}, receiver, args);
             }
             if (std.mem.eql(u8, name, "pop")) {
                 if (args.len != 0) return self.fail(expr.loc, "'ArrayListUnmanaged.pop' expects 0 arguments, found {d}", .{args.len});
                 if (!isLValueExpr(receiver)) return self.fail(expr.loc, "'ArrayListUnmanaged.pop' requires an assignable receiver", .{});
-                try self.checked.call_targets.put(self.allocator, expr, .{ .array_list_pop = elem });
-                const info = try self.allocator.create(OptionalInfo);
-                info.* = .{ .payload = try self.allocType(elem) };
-                return .{ .optional_t = info };
+                return self.callPreludeGenericMethod(expr, "__klang_std_array_list_unmanaged_pop", &.{elem}, receiver, args);
             }
             if (std.mem.eql(u8, name, "get")) {
                 if (args.len != 1) return self.fail(expr.loc, "'ArrayListUnmanaged.get' expects 1 argument, found {d}", .{args.len});
@@ -7685,8 +7728,7 @@ pub const Sema = struct {
             if (std.mem.eql(u8, name, "reverse")) {
                 if (args.len != 0) return self.fail(expr.loc, "'ArrayListUnmanaged.reverse' expects 0 arguments, found {d}", .{args.len});
                 if (!isLValueExpr(receiver)) return self.fail(expr.loc, "'ArrayListUnmanaged.reverse' requires an assignable receiver", .{});
-                try self.checked.call_targets.put(self.allocator, expr, .{ .array_list_reverse = elem });
-                return .void;
+                return self.callPreludeGenericMethod(expr, "__klang_std_array_list_unmanaged_reverse", &.{elem}, receiver, args);
             }
             if (std.mem.eql(u8, name, "indexOf") or std.mem.eql(u8, name, "contains")) {
                 if (args.len != 1) return self.fail(expr.loc, "'ArrayListUnmanaged.{s}' expects 1 argument, found {d}", .{ name, args.len });
@@ -7699,14 +7741,8 @@ pub const Sema = struct {
                     return self.fail(expr.loc, "'ArrayListUnmanaged.{s}' does not support element type '{s}'", .{ name, d });
                 }
                 _ = try self.checkExprWith(args[0], elem);
-                if (std.mem.eql(u8, name, "indexOf")) {
-                    try self.checked.call_targets.put(self.allocator, expr, .{ .array_list_index_of = elem });
-                    const info = try self.allocator.create(OptionalInfo);
-                    info.* = .{ .payload = try self.allocType(usize_ty) };
-                    return .{ .optional_t = info };
-                }
-                try self.checked.call_targets.put(self.allocator, expr, .{ .array_list_contains = elem });
-                return .bool_t;
+                const fn_name = if (std.mem.eql(u8, name, "indexOf")) "__klang_std_array_list_unmanaged_index_of" else "__klang_std_array_list_unmanaged_contains";
+                return self.callPreludeGenericMethod(expr, fn_name, &.{elem}, receiver, args);
             }
             if (std.mem.eql(u8, name, "set")) {
                 if (args.len != 2) return self.fail(expr.loc, "'ArrayListUnmanaged.set' expects 2 arguments, found {d}", .{args.len});
@@ -7718,10 +7754,8 @@ pub const Sema = struct {
             }
             if (std.mem.eql(u8, name, "first") or std.mem.eql(u8, name, "last")) {
                 if (args.len != 0) return self.fail(expr.loc, "'ArrayListUnmanaged.{s}' expects 0 arguments, found {d}", .{ name, args.len });
-                try self.checked.call_targets.put(self.allocator, expr, if (std.mem.eql(u8, name, "first")) .{ .array_list_first = elem } else .{ .array_list_last = elem });
-                const info = try self.allocator.create(OptionalInfo);
-                info.* = .{ .payload = try self.allocType(elem) };
-                return .{ .optional_t = info };
+                const fn_name = if (std.mem.eql(u8, name, "first")) "__klang_std_array_list_unmanaged_first" else "__klang_std_array_list_unmanaged_last";
+                return self.callPreludeGenericMethod(expr, fn_name, &.{elem}, receiver, args);
             }
             if (std.mem.eql(u8, name, "insert")) {
                 if (args.len != 3) return self.fail(expr.loc, "'ArrayListUnmanaged.insert' expects 3 arguments, found {d}", .{args.len});
@@ -7806,8 +7840,7 @@ pub const Sema = struct {
             if (std.mem.eql(u8, name, "clearRetainingCapacity")) {
                 if (args.len != 0) return self.fail(expr.loc, "'ArrayList.clearRetainingCapacity' expects 0 arguments, found {d}", .{args.len});
                 if (!isLValueExpr(receiver)) return self.fail(expr.loc, "'ArrayList.clearRetainingCapacity' requires an assignable receiver", .{});
-                try self.checked.call_targets.put(self.allocator, expr, .{ .array_list_clear = elem });
-                return .void;
+                return self.callPreludeGenericMethod(expr, "__klang_std_array_list_clear", &.{elem}, receiver, args);
             }
             if (std.mem.eql(u8, name, "toOwnedSlice")) {
                 if (args.len != 0) return self.fail(expr.loc, "'ArrayList.toOwnedSlice' expects 0 arguments, found {d}", .{args.len});
@@ -7818,10 +7851,7 @@ pub const Sema = struct {
             if (std.mem.eql(u8, name, "pop")) {
                 if (args.len != 0) return self.fail(expr.loc, "'ArrayList.pop' expects 0 arguments, found {d}", .{args.len});
                 if (!isLValueExpr(receiver)) return self.fail(expr.loc, "'ArrayList.pop' requires an assignable receiver", .{});
-                try self.checked.call_targets.put(self.allocator, expr, .{ .array_list_pop = elem });
-                const info = try self.allocator.create(OptionalInfo);
-                info.* = .{ .payload = try self.allocType(elem) };
-                return .{ .optional_t = info };
+                return self.callPreludeGenericMethod(expr, "__klang_std_array_list_pop", &.{elem}, receiver, args);
             }
             if (std.mem.eql(u8, name, "get")) {
                 if (args.len != 1) return self.fail(expr.loc, "'ArrayList.get' expects 1 argument, found {d}", .{args.len});
@@ -7832,8 +7862,7 @@ pub const Sema = struct {
             if (std.mem.eql(u8, name, "reverse")) {
                 if (args.len != 0) return self.fail(expr.loc, "'ArrayList.reverse' expects 0 arguments, found {d}", .{args.len});
                 if (!isLValueExpr(receiver)) return self.fail(expr.loc, "'ArrayList.reverse' requires an assignable receiver", .{});
-                try self.checked.call_targets.put(self.allocator, expr, .{ .array_list_reverse = elem });
-                return .void;
+                return self.callPreludeGenericMethod(expr, "__klang_std_array_list_reverse", &.{elem}, receiver, args);
             }
             if (std.mem.eql(u8, name, "indexOf") or std.mem.eql(u8, name, "contains")) {
                 if (args.len != 1) return self.fail(expr.loc, "'ArrayList.{s}' expects 1 argument, found {d}", .{ name, args.len });
@@ -7846,14 +7875,8 @@ pub const Sema = struct {
                     return self.fail(expr.loc, "'ArrayList.{s}' does not support element type '{s}'", .{ name, d });
                 }
                 _ = try self.checkExprWith(args[0], elem);
-                if (std.mem.eql(u8, name, "indexOf")) {
-                    try self.checked.call_targets.put(self.allocator, expr, .{ .array_list_index_of = elem });
-                    const info = try self.allocator.create(OptionalInfo);
-                    info.* = .{ .payload = try self.allocType(.{ .int = .{ .signed = false, .bits = 64 } }) };
-                    return .{ .optional_t = info };
-                }
-                try self.checked.call_targets.put(self.allocator, expr, .{ .array_list_contains = elem });
-                return .bool_t;
+                const fn_name = if (std.mem.eql(u8, name, "indexOf")) "__klang_std_array_list_index_of" else "__klang_std_array_list_contains";
+                return self.callPreludeGenericMethod(expr, fn_name, &.{elem}, receiver, args);
             }
             if (std.mem.eql(u8, name, "set")) {
                 if (args.len != 2) return self.fail(expr.loc, "'ArrayList.set' expects 2 arguments, found {d}", .{args.len});
@@ -7865,10 +7888,8 @@ pub const Sema = struct {
             }
             if (std.mem.eql(u8, name, "first") or std.mem.eql(u8, name, "last")) {
                 if (args.len != 0) return self.fail(expr.loc, "'ArrayList.{s}' expects 0 arguments, found {d}", .{ name, args.len });
-                try self.checked.call_targets.put(self.allocator, expr, if (std.mem.eql(u8, name, "first")) .{ .array_list_first = elem } else .{ .array_list_last = elem });
-                const info = try self.allocator.create(OptionalInfo);
-                info.* = .{ .payload = try self.allocType(elem) };
-                return .{ .optional_t = info };
+                const fn_name = if (std.mem.eql(u8, name, "first")) "__klang_std_array_list_first" else "__klang_std_array_list_last";
+                return self.callPreludeGenericMethod(expr, fn_name, &.{elem}, receiver, args);
             }
             if (std.mem.eql(u8, name, "insert")) {
                 if (args.len != 2) return self.fail(expr.loc, "'ArrayList.insert' expects 2 arguments, found {d}", .{args.len});
@@ -8486,7 +8507,7 @@ pub const Sema = struct {
             const elem = try self.allocType(rt);
             return .{ .info = .{ .kind = .range, .elem = elem }, .field_types = .{ rt, rt }, .field_count = 2 };
         }
-        const t = try self.checkExpr(arg, null);
+        const t = self.checked.expr_types.get(arg) orelse try self.checkExpr(arg, null);
         switch (t) {
             .array => |a| {
                 const slice_ty = if (isU8(a.elem.*)) Type.str else Type{ .slice = .{ .elem = a.elem, .is_const = true } };
@@ -9278,8 +9299,7 @@ pub const Sema = struct {
             return self.fail(args[2].loc, "'std.iter.fold' function must return '{s}', found '{s}'", .{ d1, d2 });
         }
         const iter_ty = try self.makeIterType(.source, sa, null, null, sa.info.elem.*);
-        try self.checked.call_targets.put(self.allocator, expr, .{ .iter_fold = .{ .iter_ty = iter_ty, .acc_ty = init_ty } });
-        return init_ty;
+        return self.callPreludeGeneric(expr, "__klang_std_iter_fold", &.{ iter_ty, sa.info.elem.*, init_ty }, args);
     }
 
     fn checkIterAnyAll(self: *Sema, expr: *const ast.Expr, args: []const *ast.Expr, name: []const u8, is_any: bool) error{ Semantic, OutOfMemory }!Type {
@@ -9302,12 +9322,8 @@ pub const Sema = struct {
             return self.fail(args[1].loc, "'std.iter.{s}' function must return 'bool'", .{name});
         }
         const iter_ty = try self.makeIterType(.source, sa, null, null, sa.info.elem.*);
-        if (is_any) {
-            try self.checked.call_targets.put(self.allocator, expr, .{ .iter_any = .{ .iter_ty = iter_ty } });
-        } else {
-            try self.checked.call_targets.put(self.allocator, expr, .{ .iter_all = .{ .iter_ty = iter_ty } });
-        }
-        return .bool_t;
+        const fn_name = if (is_any) "__klang_std_iter_any" else "__klang_std_iter_all";
+        return self.callPreludeGeneric(expr, fn_name, &.{ iter_ty, sa.info.elem.* }, args);
     }
 
     fn checkIterCount(self: *Sema, expr: *const ast.Expr, args: []const *ast.Expr) error{ Semantic, OutOfMemory }!Type {
@@ -9317,8 +9333,7 @@ pub const Sema = struct {
             return self.fail(args[0].loc, "'std.iter.count' expects an array, slice, or string argument, found '{s}'", .{d});
         };
         const iter_ty = try self.makeIterType(.source, sa, null, null, sa.info.elem.*);
-        try self.checked.call_targets.put(self.allocator, expr, .{ .iter_count = .{ .iter_ty = iter_ty } });
-        return .{ .int = .{ .signed = false, .bits = 64 } };
+        return self.callPreludeGeneric(expr, "__klang_std_iter_count", &.{ iter_ty, sa.info.elem.* }, args);
     }
 
     fn checkIterFindPosition(self: *Sema, expr: *const ast.Expr, args: []const *ast.Expr, name: []const u8, is_find: bool) error{ Semantic, OutOfMemory }!Type {
@@ -9341,12 +9356,8 @@ pub const Sema = struct {
             return self.fail(args[1].loc, "'std.iter.{s}' function must return 'bool'", .{name});
         }
         const iter_ty = try self.makeIterType(.source, sa, null, null, sa.info.elem.*);
-        if (is_find) {
-            try self.checked.call_targets.put(self.allocator, expr, .{ .iter_find = .{ .iter_ty = iter_ty } });
-            return try self.makeOptionalOf(sa.info.elem.*);
-        }
-        try self.checked.call_targets.put(self.allocator, expr, .{ .iter_position = .{ .iter_ty = iter_ty } });
-        return try self.makeOptionalOf(.{ .int = .{ .signed = false, .bits = 64 } });
+        const fn_name = if (is_find) "__klang_std_iter_find" else "__klang_std_iter_position";
+        return self.callPreludeGeneric(expr, fn_name, &.{ iter_ty, sa.info.elem.* }, args);
     }
 
     fn checkIterLast(self: *Sema, expr: *const ast.Expr, args: []const *ast.Expr) error{ Semantic, OutOfMemory }!Type {
@@ -9356,8 +9367,7 @@ pub const Sema = struct {
             return self.fail(args[0].loc, "'std.iter.last' expects an array, slice, or string argument, found '{s}'", .{d});
         };
         const iter_ty = try self.makeIterType(.source, sa, null, null, sa.info.elem.*);
-        try self.checked.call_targets.put(self.allocator, expr, .{ .iter_last = .{ .iter_ty = iter_ty } });
-        return try self.makeOptionalOf(sa.info.elem.*);
+        return self.callPreludeGeneric(expr, "__klang_std_iter_last", &.{ iter_ty, sa.info.elem.* }, args);
     }
 
     fn checkIterNth(self: *Sema, expr: *const ast.Expr, args: []const *ast.Expr) error{ Semantic, OutOfMemory }!Type {
@@ -9372,8 +9382,7 @@ pub const Sema = struct {
             return self.fail(args[1].loc, "'std.iter.nth' index must be an integer, found '{s}'", .{d});
         }
         const iter_ty = try self.makeIterType(.source, sa, null, null, sa.info.elem.*);
-        try self.checked.call_targets.put(self.allocator, expr, .{ .iter_nth = .{ .iter_ty = iter_ty } });
-        return try self.makeOptionalOf(sa.info.elem.*);
+        return self.callPreludeGeneric(expr, "__klang_std_iter_nth", &.{ iter_ty, sa.info.elem.*, n_ty }, args);
     }
 
     fn checkIterToSlice(self: *Sema, expr: *const ast.Expr, args: []const *ast.Expr) error{ Semantic, OutOfMemory }!Type {
