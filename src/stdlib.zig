@@ -48,6 +48,7 @@ test "stdlib snapshot metadata and isolation guard" {
     try std.testing.expect(std.mem.indexOf(u8, string_source, "pub fn __klang_std_string_index_of(") != null);
     try std.testing.expect(std.mem.indexOf(u8, iter_source, "pub fn __klang_std_iter_fold(") != null);
     try std.testing.expect(std.mem.indexOf(u8, iter_source, "pub fn __klang_std_iter_nth(") != null);
+    try std.testing.expect(std.mem.indexOf(u8, iter_source, "pub fn __klang_std_iter_to_slice(") != null);
     try std.testing.expect(std.mem.indexOf(u8, array_list_source, "pub fn __klang_std_array_list_pop(") != null);
     try std.testing.expect(std.mem.indexOf(u8, array_list_source, "pub fn __klang_std_array_list_unmanaged_pop(") != null);
     const h1 = try snapshotHash(arena);

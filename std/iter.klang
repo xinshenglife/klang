@@ -116,6 +116,33 @@ pub fn __klang_std_iter_last(comptime It: type, comptime T: type, it: It) Option
     return .{ .none }
 }
 
+pub fn __klang_std_iter_to_slice(comptime It: type, comptime T: type, alloc: std.mem.Allocator, it: *It) Result([]T, AllocError) {
+    var list: std.ArrayList(T) = std.ArrayList(T).init(alloc)
+    while (true) {
+        const nxt: Optional(T) = it.next()
+        switch (nxt) {
+            .some as value => {
+                const appended: Result(struct {}, AllocError) = list.append(value)
+                switch (appended) {
+                    .ok => {},
+                    .err as append_err => {
+                        list.deinit()
+                        return .{ .err = append_err }
+                    },
+                }
+            },
+            .none => {
+                break
+            },
+        }
+    }
+    const owned: Result([]T, AllocError) = list.toOwnedSlice()
+    return switch (owned) {
+        .ok as slice => .{ .ok = slice },
+        .err as owned_err => .{ .err = owned_err },
+    }
+}
+
 pub fn __klang_std_iter_nth(comptime It: type, comptime T: type, comptime N: type, it: It, n: N) Optional(T) {
     var index: N = 0
     while (true) {

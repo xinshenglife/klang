@@ -499,7 +499,6 @@ pub const CallTarget = union(enum) {
     iter_map,
     iter_take,
     iter_skip,
-    iter_to_slice,
     build_standard_target,
     build_add_executable,
     build_install_artifact,
@@ -5213,11 +5212,18 @@ pub const Sema = struct {
             return self.fail(loc, "function '{s}' expects {d} argument(s), found {d}", .{ f.name, f.params.len, args.len });
         }
         for (args, f.params) |arg, pty| {
+            if (self.checked.expr_types.get(arg)) |cached| {
+                if (cached.eql(pty)) continue;
+            }
             if (pty == .pointer) {
                 const inner = pty.pointer.elem.*;
                 if (self.arrayListElem(inner) != null or self.arrayListUnmanagedElem(inner) != null) {
                     _ = try self.checkExprWith(arg, inner);
                     if (!isLValueExpr(arg)) return self.fail(arg.loc, "method receiver must be an assignable value", .{});
+                    continue;
+                }
+                if (inner == .struct_t and self.iter_types.get(inner.struct_t) != null) {
+                    _ = try self.checkExprWith(arg, inner);
                     continue;
                 }
             }
@@ -7660,6 +7666,18 @@ pub const Sema = struct {
             }
             return self.fail(expr.loc, "{s} has no method '{s}'", .{ if (is_task) "Task" else "Thread", name });
         }
+        if (recv_ty == .pointer and recv_ty.pointer.elem.* == .struct_t) {
+            if (self.iter_types.get(recv_ty.pointer.elem.*.struct_t)) |ii| {
+                if (std.mem.eql(u8, name, "next")) {
+                    if (args.len != 0) return self.fail(expr.loc, "'next' expects 0 arguments, found {d}", .{args.len});
+                    try self.checked.call_targets.put(self.allocator, expr, .{ .iter_next = ii });
+                    const oi = try self.allocator.create(OptionalInfo);
+                    oi.* = .{ .payload = ii.elem };
+                    return .{ .optional_t = oi };
+                }
+                return self.fail(expr.loc, "iterator type has no method '{s}'", .{name});
+            }
+        }
         if (recv_ty == .struct_t) {
             if (self.iter_types.get(recv_ty.struct_t)) |ii| {
                 if (std.mem.eql(u8, name, "iterate")) {
@@ -9398,8 +9416,7 @@ pub const Sema = struct {
         const ii = info orelse {
             return self.fail(args[1].loc, "'std.iter.toSlice' expects a std.iter.iterator as second argument", .{});
         };
-        try self.checked.call_targets.put(self.allocator, expr, .iter_to_slice);
-        return try self.makeAllocResult(ii.elem.*);
+        return self.callPreludeGeneric(expr, "__klang_std_iter_to_slice", &.{ iter_ty, ii.elem.* }, args);
     }
 
     fn checkBuildMethod(self: *Sema, expr: *const ast.Expr, name: []const u8, args: []const *ast.Expr) error{ Semantic, OutOfMemory }!Type {
