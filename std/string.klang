@@ -84,3 +84,347 @@ pub fn __klang_std_string_contains(hay: str, needle: str) bool {
         .none => false,
     }
 }
+
+fn __klang_std_string_u8_to_u32(b: u8) u32 {
+    const r: Result(u32, CastError) = u32.from(b)
+    return switch (r) {
+        .ok as v => v,
+        .err => 0,
+    }
+}
+
+fn __klang_std_string_width_at(s: str, pos: usize) usize {
+    const b: u8 = s[pos]
+    if (b < 0x80) {
+        return 1
+    }
+    if (b < 0xE0) {
+        return 2
+    }
+    if (b < 0xF0) {
+        return 3
+    }
+    return 4
+}
+
+fn __klang_std_string_decode_at(s: str, pos: usize) u32 {
+    const b0: u8 = s[pos]
+    if (b0 < 0x80) {
+        return __klang_std_string_u8_to_u32(b0)
+    }
+    if (b0 < 0xE0) {
+        const b1: u8 = s[pos + 1]
+        const v0: u32 = __klang_std_string_u8_to_u32(b0 & 0x1F)
+        const v1: u32 = __klang_std_string_u8_to_u32(b1 & 0x3F)
+        return (v0 << 6) | v1
+    }
+    if (b0 < 0xF0) {
+        const b1: u8 = s[pos + 1]
+        const b2: u8 = s[pos + 2]
+        const v0: u32 = __klang_std_string_u8_to_u32(b0 & 0x0F)
+        const v1: u32 = __klang_std_string_u8_to_u32(b1 & 0x3F)
+        const v2: u32 = __klang_std_string_u8_to_u32(b2 & 0x3F)
+        return (v0 << 12) | (v1 << 6) | v2
+    }
+    const b1: u8 = s[pos + 1]
+    const b2: u8 = s[pos + 2]
+    const b3: u8 = s[pos + 3]
+    const w0: u32 = __klang_std_string_u8_to_u32(b0 & 0x07)
+    const w1: u32 = __klang_std_string_u8_to_u32(b1 & 0x3F)
+    const w2: u32 = __klang_std_string_u8_to_u32(b2 & 0x3F)
+    const w3: u32 = __klang_std_string_u8_to_u32(b3 & 0x3F)
+    return (w0 << 18) | (w1 << 12) | (w2 << 6) | w3
+}
+
+fn __klang_std_string_utf8_valid(s: str) bool {
+    const n: usize = s.len
+    var i: usize = 0
+    while (i < n) {
+        const b0: u8 = s[i]
+        if (b0 < 0x80) {
+            i += 1
+        } else if (b0 >= 0xC2 && b0 <= 0xDF) {
+            if (i + 1 >= n) {
+                return false
+            }
+            const b1: u8 = s[i + 1]
+            if (b1 < 0x80 || b1 > 0xBF) {
+                return false
+            }
+            i += 2
+        } else if (b0 >= 0xE0 && b0 <= 0xEF) {
+            if (i + 2 >= n) {
+                return false
+            }
+            const b1: u8 = s[i + 1]
+            const b2: u8 = s[i + 2]
+            if (b2 < 0x80 || b2 > 0xBF) {
+                return false
+            }
+            if (b0 == 0xE0) {
+                if (b1 < 0xA0 || b1 > 0xBF) {
+                    return false
+                }
+            } else if (b0 == 0xED) {
+                if (b1 < 0x80 || b1 > 0x9F) {
+                    return false
+                }
+            } else {
+                if (b1 < 0x80 || b1 > 0xBF) {
+                    return false
+                }
+            }
+            i += 3
+        } else if (b0 >= 0xF0 && b0 <= 0xF4) {
+            if (i + 3 >= n) {
+                return false
+            }
+            const b1: u8 = s[i + 1]
+            const b2: u8 = s[i + 2]
+            const b3: u8 = s[i + 3]
+            if (b2 < 0x80 || b2 > 0xBF || b3 < 0x80 || b3 > 0xBF) {
+                return false
+            }
+            if (b0 == 0xF0) {
+                if (b1 < 0x90 || b1 > 0xBF) {
+                    return false
+                }
+            } else if (b0 == 0xF4) {
+                if (b1 < 0x80 || b1 > 0x8F) {
+                    return false
+                }
+            } else {
+                if (b1 < 0x80 || b1 > 0xBF) {
+                    return false
+                }
+            }
+            i += 4
+        } else {
+            return false
+        }
+    }
+    return true
+}
+
+fn __klang_std_string_utf8_count(s: str) usize {
+    const n: usize = s.len
+    var pos: usize = 0
+    var count: usize = 0
+    while (pos < n) {
+        const b: u8 = s[pos]
+        if (b < 0x80) {
+            pos += 1
+        } else if (b < 0xE0) {
+            pos += 2
+        } else if (b < 0xF0) {
+            pos += 3
+        } else {
+            pos += 4
+        }
+        count += 1
+    }
+    return count
+}
+
+fn __klang_std_string_byte_offset(s: str, char_idx: usize) Optional(usize) {
+    if (char_idx == 0) {
+        return .{ .some = 0 }
+    }
+    const n: usize = s.len
+    var pos: usize = 0
+    var count: usize = 0
+    while (pos < n) {
+        pos += __klang_std_string_width_at(s, pos)
+        count += 1
+        if (count == char_idx) {
+            return .{ .some = pos }
+        }
+    }
+    return .{ .none }
+}
+
+pub fn __klang_std_string_String_init(alloc: std.mem.Allocator, source: str) Result(std.string.String, AllocError) {
+    const n: usize = source.len
+    const allocated: Result([]u8, AllocError) = alloc.alloc(u8, n)
+    switch (allocated) {
+        .ok as buf => {
+            var i: usize = 0
+            while (i < n) {
+                buf[i] = source[i]
+                i += 1
+            }
+            const out: std.string.String = .{ .bytes = buf, .cap = n, .allocator = alloc }
+            return .{ .ok = out }
+        },
+        .err as e => return .{ .err = e },
+    }
+}
+
+pub fn __klang_std_string_String_as_slice(s: std.string.String) []u8 {
+    return s.bytes
+}
+
+pub fn __klang_std_string_String_len(s: std.string.String) usize {
+    return s.bytes.len
+}
+
+pub fn __klang_std_string_String_capacity(s: std.string.String) usize {
+    return s.cap
+}
+
+pub fn __klang_std_string_String_is_empty(s: std.string.String) bool {
+    return s.bytes.len == 0
+}
+
+pub fn __klang_std_string_String_deinit(s: *std.string.String) struct {} {
+    const alloc: std.mem.Allocator = s.allocator
+    const bytes: []u8 = s.bytes
+    alloc.free(bytes)
+    s.bytes = bytes[0..0]
+    s.cap = 0
+    return .{}
+}
+
+pub fn __klang_std_string_String_append(s: *std.string.String, source: str) Result(struct {}, AllocError) {
+    const old_len: usize = s.bytes.len
+    const add_len: usize = source.len
+    const new_len: usize = old_len + add_len
+    const old_cap: usize = s.cap
+    var final_cap: usize = old_cap
+    if (new_len > old_cap) {
+        var doubled: usize = old_cap * 2
+        if (doubled < 4) {
+            doubled = 4
+        }
+        if (doubled > new_len) {
+            final_cap = doubled
+        } else {
+            final_cap = new_len
+        }
+    }
+    const alloc: std.mem.Allocator = s.allocator
+    const old_bytes: []u8 = s.bytes
+    const resized: Result([]u8, AllocError) = alloc.realloc(old_bytes, final_cap)
+    switch (resized) {
+        .ok as grown => {
+            var i: usize = 0
+            while (i < add_len) {
+                grown[old_len + i] = source[i]
+                i += 1
+            }
+            s.bytes = grown[0..new_len]
+            s.cap = final_cap
+            return .{ .ok = .{} }
+        },
+        .err as e => return .{ .err = e },
+    }
+}
+
+pub fn __klang_std_string_String_as_text(s: std.string.String) Result(std.string.Text, std.string.Utf8Error) {
+    const bytes: []u8 = s.bytes
+    if (!__klang_std_string_utf8_valid(bytes)) {
+        return .{ .err = .InvalidUtf8 }
+    }
+    const out: std.string.Text = .{ .bytes = bytes }
+    return .{ .ok = out }
+}
+
+pub fn __klang_std_string_String_char_count(s: std.string.String) Result(usize, std.string.Utf8Error) {
+    const bytes: []u8 = s.bytes
+    if (!__klang_std_string_utf8_valid(bytes)) {
+        return .{ .err = .InvalidUtf8 }
+    }
+    const count: usize = __klang_std_string_utf8_count(bytes)
+    return .{ .ok = count }
+}
+
+pub fn __klang_std_string_String_is_valid_utf8(s: std.string.String) bool {
+    const bytes: []u8 = s.bytes
+    return __klang_std_string_utf8_valid(bytes)
+}
+
+pub fn __klang_std_string_Text_from(source: str) Result(std.string.Text, std.string.Utf8Error) {
+    if (!__klang_std_string_utf8_valid(source)) {
+        return .{ .err = .InvalidUtf8 }
+    }
+    const out: std.string.Text = .{ .bytes = source }
+    return .{ .ok = out }
+}
+
+pub fn __klang_std_string_Text_as_slice(t: std.string.Text) str {
+    return t.bytes
+}
+
+pub fn __klang_std_string_Text_byte_len(t: std.string.Text) usize {
+    return t.bytes.len
+}
+
+pub fn __klang_std_string_Text_char_count(t: std.string.Text) usize {
+    return __klang_std_string_utf8_count(t.bytes)
+}
+
+pub fn __klang_std_string_Text_is_empty(t: std.string.Text) bool {
+    return t.bytes.len == 0
+}
+
+pub fn __klang_std_string_Text_char_at(t: std.string.Text, index: usize) Optional(u32) {
+    const s: str = t.bytes
+    const n: usize = s.len
+    var pos: usize = 0
+    var count: usize = 0
+    while (pos < n) {
+        if (count == index) {
+            return .{ .some = __klang_std_string_decode_at(s, pos) }
+        }
+        pos += __klang_std_string_width_at(s, pos)
+        count += 1
+    }
+    return .{ .none }
+}
+
+pub fn __klang_std_string_Text_slice_chars(t: std.string.Text, start: usize, end: usize) Optional(std.string.Text) {
+    if (start > end) {
+        return .{ .none }
+    }
+    const s: str = t.bytes
+    var start_byte: usize = 0
+    const start_off: Optional(usize) = __klang_std_string_byte_offset(s, start)
+    switch (start_off) {
+        .some as sb => {
+            start_byte = sb
+        },
+        .none => {
+            return .{ .none }
+        },
+    }
+    var end_byte: usize = 0
+    const end_off: Optional(usize) = __klang_std_string_byte_offset(s, end)
+    switch (end_off) {
+        .some as eb => {
+            end_byte = eb
+        },
+        .none => {
+            return .{ .none }
+        },
+    }
+    const sliced: str = s[start_byte..end_byte]
+    const out: std.string.Text = .{ .bytes = sliced }
+    return .{ .some = out }
+}
+
+pub fn __klang_std_string_Text_chars(t: std.string.Text) std.string.CharsIterator {
+    const out: std.string.CharsIterator = .{ .bytes = t.bytes, .pos = 0 }
+    return out
+}
+
+pub fn __klang_std_string_CharsIterator_next(it: *std.string.CharsIterator) Optional(u32) {
+    const s: str = it.bytes
+    const pos: usize = it.pos
+    if (pos >= s.len) {
+        return .{ .none }
+    }
+    const cp: u32 = __klang_std_string_decode_at(s, pos)
+    const width: usize = __klang_std_string_width_at(s, pos)
+    it.pos = pos + width
+    return .{ .some = cp }
+}

@@ -474,22 +474,6 @@ pub const CallTarget = union(enum) {
     time_sleep,
     time_nano_timestamp,
     time_millis,
-    string_init,
-    string_as_slice,
-    string_byte_len,
-    string_capacity,
-    string_is_empty,
-    string_deinit,
-    string_append,
-    string_as_text,
-    string_char_count,
-    string_is_valid_utf8,
-    text_from,
-    text_char_count,
-    text_char_at,
-    text_slice_chars,
-    text_chars,
-    chars_next,
     iter_self,
     iter_next: *const IterInfo,
     thread_spawn,
@@ -937,6 +921,7 @@ pub const Sema = struct {
     types: std.StringHashMapUnmanaged(Type) = .empty,
     type_vis: std.StringHashMapUnmanaged(TypeVis) = .empty,
     current_file_id: u32 = 0,
+    in_std_source: bool = false,
     struct_infos: std.ArrayList(*StructInfo) = .empty,
     enum_infos: std.ArrayList(*EnumInfo) = .empty,
     union_infos: std.ArrayList(*UnionInfo) = .empty,
@@ -2196,6 +2181,7 @@ pub const Sema = struct {
                 const mutable_func = try self.allocator.create(ast.Func);
                 mutable_func.* = func.*;
                 mutable_func.file_id = 0;
+                mutable_func.is_std = true;
                 if (func.return_type == .type_kw) {
                     try self.registerTypeFunc(mutable_func);
                 } else {
@@ -2812,6 +2798,9 @@ pub const Sema = struct {
     fn checkFuncBody(self: *Sema, func_index: usize) error{ Semantic, OutOfMemory }!void {
         const func = self.func_asts.items[func_index];
         self.current_file_id = func.file_id;
+        const prev_std_source = self.in_std_source;
+        self.in_std_source = func.is_std;
+        defer self.in_std_source = prev_std_source;
         const ret_ty = self.funcs.items[func_index].ret;
         self.current_ret = ret_ty;
         self.loop_depth = 0;
@@ -4303,7 +4292,7 @@ pub const Sema = struct {
                 }
             }
             const si = cur.struct_t;
-            if (std.mem.startsWith(u8, si.name, "__klang.string.")) {
+            if (std.mem.startsWith(u8, si.name, "__klang.string.") and !self.in_std_source) {
                 const d = try self.typeDesc(cur);
                 return self.fail(expr.loc, "field access is not allowed on type '{s}'", .{d});
             }
@@ -4502,7 +4491,7 @@ pub const Sema = struct {
                 const d = try self.typeDesc(named);
                 return self.fail(expr.loc, "composite literal type '{s}' is not a struct", .{d});
             }
-            if (std.mem.startsWith(u8, named.struct_t.name, "__klang.string.")) {
+            if (std.mem.startsWith(u8, named.struct_t.name, "__klang.string.") and !self.in_std_source) {
                 const d = try self.typeDesc(named);
                 return self.fail(expr.loc, "type '{s}' cannot be constructed with a struct literal", .{d});
             }
@@ -4536,7 +4525,7 @@ pub const Sema = struct {
                     }
                     return exp;
                 }
-                if (std.mem.startsWith(u8, si.name, "__klang.string.")) {
+                if (std.mem.startsWith(u8, si.name, "__klang.string.") and !self.in_std_source) {
                     const d = try self.typeDesc(exp);
                     return self.fail(expr.loc, "type '{s}' cannot be constructed with a struct literal", .{d});
                 }
@@ -5209,6 +5198,11 @@ pub const Sema = struct {
                     _ = try self.checkExprWith(arg, inner);
                     continue;
                 }
+                if (inner == .struct_t and (std.mem.eql(u8, inner.struct_t.name, "__klang.string.String") or std.mem.eql(u8, inner.struct_t.name, "__klang.string.Text") or std.mem.eql(u8, inner.struct_t.name, "__klang.string.CharsIterator"))) {
+                    _ = try self.checkExprWith(arg, inner);
+                    if (!isLValueExpr(arg)) return self.fail(arg.loc, "method receiver must be an assignable value", .{});
+                    continue;
+                }
             }
             if (pty == .struct_t) {
                 if (self.iter_types.get(pty.struct_t)) |ii| {
@@ -5864,6 +5858,26 @@ pub const Sema = struct {
             }
         }
         return self.fail(expr.loc, "missing embedded std function '{s}'", .{name});
+    }
+
+    fn callPreludeMethod(
+        self: *Sema,
+        expr: *const ast.Expr,
+        name: []const u8,
+        receiver: *const ast.Expr,
+        args: []const *ast.Expr,
+    ) error{ Semantic, OutOfMemory }!Type {
+        for (self.funcs.items) |*f| {
+            if (std.mem.eql(u8, f.name, name)) {
+                const runtime_args = try self.allocator.alloc(*ast.Expr, args.len + 1);
+                runtime_args[0] = @constCast(receiver);
+                for (args, 0..) |arg, i| runtime_args[i + 1] = arg;
+                try self.checkArgs(expr.loc, f, runtime_args);
+                try self.checked.call_targets.put(self.allocator, expr, .{ .user = f.symbol });
+                return f.ret;
+            }
+        }
+        return self.fail(expr.loc, "missing embedded std method '{s}'", .{name});
     }
 
     fn deinitEvalCtx(self: *Sema, ctx: *EvalCtx) void {
@@ -7101,8 +7115,7 @@ pub const Sema = struct {
                     if (args.len != 2) return self.fail(expr.loc, "'std.string.String.{s}' expects 2 arguments, found {d}", .{ name, args.len });
                     _ = try self.checkExprWith(args[0], .allocator);
                     _ = try self.checkExprWith(args[1], .str);
-                    try self.checked.call_targets.put(self.allocator, expr, .string_init);
-                    return self.makeStringResult(try self.getStringType(), self.types.get("AllocError").?);
+                    return self.callPreludeFunction(expr, "__klang_std_string_String_init", args);
                 }
                 return self.fail(expr.loc, "std.string.String has no static method '{s}' (supported: init, fromBytes)", .{name});
             }
@@ -7110,8 +7123,7 @@ pub const Sema = struct {
                 if (std.mem.eql(u8, name, "from")) {
                     if (args.len != 1) return self.fail(expr.loc, "'std.string.Text.from' expects 1 argument, found {d}", .{args.len});
                     _ = try self.checkExprWith(args[0], .str);
-                    try self.checked.call_targets.put(self.allocator, expr, .text_from);
-                    return self.makeStringResult(try self.getTextType(), self.getUtf8ErrorType());
+                    return self.callPreludeFunction(expr, "__klang_std_string_Text_from", args);
                 }
                 return self.fail(expr.loc, "std.string.Text has no static method '{s}' (supported: from)", .{name});
             }
@@ -7324,33 +7336,26 @@ pub const Sema = struct {
             return self.checkTestingTMethod(expr, name, args);
         }
         if (recv_ty == .struct_t and std.mem.eql(u8, recv_ty.struct_t.name, "__klang.string.String")) {
-            const usize_ty = Type{ .int = .{ .signed = false, .bits = 64 } };
             if (std.mem.eql(u8, name, "asSlice")) {
                 if (args.len != 0) return self.fail(expr.loc, "'std.string.String.asSlice' expects 0 arguments, found {d}", .{args.len});
-                try self.checked.call_targets.put(self.allocator, expr, .string_as_slice);
-                const u8_ty = try self.allocType(Type{ .int = .{ .signed = false, .bits = 8 } });
-                return .{ .slice = .{ .elem = u8_ty, .is_const = false } };
+                return self.callPreludeMethod(expr, "__klang_std_string_String_as_slice", receiver, args);
             }
             if (std.mem.eql(u8, name, "len")) {
                 if (args.len != 0) return self.fail(expr.loc, "'std.string.String.len' expects 0 arguments, found {d}", .{args.len});
-                try self.checked.call_targets.put(self.allocator, expr, .string_byte_len);
-                return usize_ty;
+                return self.callPreludeMethod(expr, "__klang_std_string_String_len", receiver, args);
             }
             if (std.mem.eql(u8, name, "capacity")) {
                 if (args.len != 0) return self.fail(expr.loc, "'std.string.String.capacity' expects 0 arguments, found {d}", .{args.len});
-                try self.checked.call_targets.put(self.allocator, expr, .string_capacity);
-                return usize_ty;
+                return self.callPreludeMethod(expr, "__klang_std_string_String_capacity", receiver, args);
             }
             if (std.mem.eql(u8, name, "isEmpty")) {
                 if (args.len != 0) return self.fail(expr.loc, "'std.string.String.isEmpty' expects 0 arguments, found {d}", .{args.len});
-                try self.checked.call_targets.put(self.allocator, expr, .string_is_empty);
-                return .bool_t;
+                return self.callPreludeMethod(expr, "__klang_std_string_String_is_empty", receiver, args);
             }
             if (std.mem.eql(u8, name, "deinit")) {
                 if (args.len != 0) return self.fail(expr.loc, "'std.string.String.deinit' expects 0 arguments, found {d}", .{args.len});
                 if (!isLValueExpr(receiver)) return self.fail(expr.loc, "'std.string.String.deinit' requires an assignable receiver", .{});
-                try self.checked.call_targets.put(self.allocator, expr, .string_deinit);
-                return .void;
+                return self.callPreludeMethod(expr, "__klang_std_string_String_deinit", receiver, args);
             }
             if (std.mem.eql(u8, name, "append")) {
                 if (args.len != 1) return self.fail(expr.loc, "'std.string.String.append' expects 1 argument, found {d}", .{args.len});
@@ -7360,23 +7365,19 @@ pub const Sema = struct {
                     const d = try self.typeDesc(at);
                     return self.fail(args[0].loc, "'std.string.String.append' expects string arguments, found '{s}'", .{d});
                 }
-                try self.checked.call_targets.put(self.allocator, expr, .string_append);
-                return self.makeAllocVoidResult();
+                return self.callPreludeMethod(expr, "__klang_std_string_String_append", receiver, args);
             }
             if (std.mem.eql(u8, name, "asText")) {
                 if (args.len != 0) return self.fail(expr.loc, "'std.string.String.asText' expects 0 arguments, found {d}", .{args.len});
-                try self.checked.call_targets.put(self.allocator, expr, .string_as_text);
-                return self.makeStringResult(try self.getTextType(), self.getUtf8ErrorType());
+                return self.callPreludeMethod(expr, "__klang_std_string_String_as_text", receiver, args);
             }
             if (std.mem.eql(u8, name, "charCount")) {
                 if (args.len != 0) return self.fail(expr.loc, "'std.string.String.charCount' expects 0 arguments, found {d}", .{args.len});
-                try self.checked.call_targets.put(self.allocator, expr, .string_char_count);
-                return self.makeStringResult(usize_ty, self.getUtf8ErrorType());
+                return self.callPreludeMethod(expr, "__klang_std_string_String_char_count", receiver, args);
             }
             if (std.mem.eql(u8, name, "isValidUtf8")) {
                 if (args.len != 0) return self.fail(expr.loc, "'std.string.String.isValidUtf8' expects 0 arguments, found {d}", .{args.len});
-                try self.checked.call_targets.put(self.allocator, expr, .string_is_valid_utf8);
-                return .bool_t;
+                return self.callPreludeMethod(expr, "__klang_std_string_String_is_valid_utf8", receiver, args);
             }
             return self.fail(expr.loc, "'std.string.String' has no method '{s}' (supported: asSlice, len, capacity, isEmpty, deinit, append, asText, charCount, isValidUtf8)", .{name});
         }
@@ -7384,41 +7385,34 @@ pub const Sema = struct {
             const usize_ty = Type{ .int = .{ .signed = false, .bits = 64 } };
             if (std.mem.eql(u8, name, "asSlice")) {
                 if (args.len != 0) return self.fail(expr.loc, "'std.string.Text.asSlice' expects 0 arguments, found {d}", .{args.len});
-                try self.checked.call_targets.put(self.allocator, expr, .string_as_slice);
-                return .str;
+                return self.callPreludeMethod(expr, "__klang_std_string_Text_as_slice", receiver, args);
             }
             if (std.mem.eql(u8, name, "byteLen")) {
                 if (args.len != 0) return self.fail(expr.loc, "'std.string.Text.byteLen' expects 0 arguments, found {d}", .{args.len});
-                try self.checked.call_targets.put(self.allocator, expr, .string_byte_len);
-                return usize_ty;
+                return self.callPreludeMethod(expr, "__klang_std_string_Text_byte_len", receiver, args);
             }
             if (std.mem.eql(u8, name, "charCount")) {
                 if (args.len != 0) return self.fail(expr.loc, "'std.string.Text.charCount' expects 0 arguments, found {d}", .{args.len});
-                try self.checked.call_targets.put(self.allocator, expr, .text_char_count);
-                return usize_ty;
+                return self.callPreludeMethod(expr, "__klang_std_string_Text_char_count", receiver, args);
             }
             if (std.mem.eql(u8, name, "isEmpty")) {
                 if (args.len != 0) return self.fail(expr.loc, "'std.string.Text.isEmpty' expects 0 arguments, found {d}", .{args.len});
-                try self.checked.call_targets.put(self.allocator, expr, .string_is_empty);
-                return .bool_t;
+                return self.callPreludeMethod(expr, "__klang_std_string_Text_is_empty", receiver, args);
             }
             if (std.mem.eql(u8, name, "charAt")) {
                 if (args.len != 1) return self.fail(expr.loc, "'std.string.Text.charAt' expects 1 argument, found {d}", .{args.len});
                 _ = try self.checkExprWith(args[0], usize_ty);
-                try self.checked.call_targets.put(self.allocator, expr, .text_char_at);
-                return self.makeStringOptional(.{ .int = .{ .signed = false, .bits = 32 } });
+                return self.callPreludeMethod(expr, "__klang_std_string_Text_char_at", receiver, args);
             }
             if (std.mem.eql(u8, name, "sliceChars")) {
                 if (args.len != 2) return self.fail(expr.loc, "'std.string.Text.sliceChars' expects 2 arguments, found {d}", .{args.len});
                 _ = try self.checkExprWith(args[0], usize_ty);
                 _ = try self.checkExprWith(args[1], usize_ty);
-                try self.checked.call_targets.put(self.allocator, expr, .text_slice_chars);
-                return self.makeStringOptional(try self.getTextType());
+                return self.callPreludeMethod(expr, "__klang_std_string_Text_slice_chars", receiver, args);
             }
             if (std.mem.eql(u8, name, "chars")) {
                 if (args.len != 0) return self.fail(expr.loc, "'std.string.Text.chars' expects 0 arguments, found {d}", .{args.len});
-                try self.checked.call_targets.put(self.allocator, expr, .text_chars);
-                return self.getCharsIterType();
+                return self.callPreludeMethod(expr, "__klang_std_string_Text_chars", receiver, args);
             }
             return self.fail(expr.loc, "'std.string.Text' has no method '{s}' (supported: asSlice, byteLen, charCount, isEmpty, charAt, sliceChars, chars)", .{name});
         }
@@ -7426,8 +7420,7 @@ pub const Sema = struct {
             if (std.mem.eql(u8, name, "next")) {
                 if (args.len != 0) return self.fail(expr.loc, "'std.string.CharsIterator.next' expects 0 arguments, found {d}", .{args.len});
                 if (!isLValueExpr(receiver)) return self.fail(expr.loc, "'std.string.CharsIterator.next' requires an assignable receiver", .{});
-                try self.checked.call_targets.put(self.allocator, expr, .chars_next);
-                return self.makeStringOptional(.{ .int = .{ .signed = false, .bits = 32 } });
+                return self.callPreludeMethod(expr, "__klang_std_string_CharsIterator_next", receiver, args);
             }
             return self.fail(expr.loc, "'std.string.CharsIterator' has no method '{s}' (supported: next)", .{name});
         }
@@ -8928,16 +8921,6 @@ pub const Sema = struct {
         const info = try self.allocator.create(ResultInfo);
         info.* = .{ .ok = try self.allocType(ok), .err = try self.allocType(err) };
         return .{ .result_t = info };
-    }
-
-    fn makeStringOptional(self: *Sema, payload: Type) error{OutOfMemory}!Type {
-        const info = try self.allocator.create(OptionalInfo);
-        info.* = .{ .payload = try self.allocType(payload) };
-        return .{ .optional_t = info };
-    }
-
-    fn getUtf8ErrorType(self: *const Sema) Type {
-        return self.types.get("std.string.Utf8Error").?;
     }
 
     fn getMutexType(self: *Sema) error{OutOfMemory}!Type {

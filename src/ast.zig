@@ -207,6 +207,7 @@ pub const Func = struct {
     is_extern_export: bool = false,
     is_extern_klang: bool = false,
     is_varargs: bool = false,
+    is_std: bool = false,
 };
 
 pub const FieldDecl = struct {
@@ -609,5 +610,6 @@ pub fn cloneFunc(a: std.mem.Allocator, func: *const Func, subst: *const TypeSubs
         .is_extern = func.is_extern,
         .is_extern_export = func.is_extern_export,
         .is_varargs = func.is_varargs,
+        .is_std = func.is_std,
     };
 }

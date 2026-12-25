@@ -12149,6 +12149,185 @@ test "e2e: reject invalid std.string struct usage" {
     , "type 'std.string.String' cannot be constructed with a struct literal");
 }
 
+test "e2e: std.string.String allocation failure and invalid utf8" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\fn allocBytes(ctx: *u8, n: usize) Optional(*u8) {
+        \\    const r: Result([]u8, AllocError) = std.heap.page_allocator.alloc(u8, n)
+        \\    switch (r) {
+        \\        .ok as s => return .{ .some = &s[0] },
+        \\        .err => return .{ .none },
+        \\    }
+        \\}
+        \\fn freeBytes(ctx: *u8, p: *u8) struct {} {
+        \\    std.heap.page_allocator.free(p)
+        \\}
+        \\fn denyRealloc(ctx: *u8, p: *u8, n: usize) Optional(*u8) {
+        \\    *ctx = u8.truncate(n)
+        \\    return .{ .none }
+        \\}
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    var requested: u8 = 0
+        \\    const a: std.mem.Allocator = std.mem.Allocator.init(&requested, allocBytes, freeBytes, denyRealloc)
+        \\    const r: Result(std.string.String, AllocError) = std.string.String.init(a, "hi")
+        \\    var s: std.string.String = switch (r) {
+        \\        .ok as v => v,
+        \\        .err => return .{ .err = .{ .tag = .Failed, .code = 1, .message = "init" } },
+        \\    }
+        \\    const ap: Result(struct {}, AllocError) = s.append("世界")
+        \\    switch (ap) {
+        \\        .ok => std.io.println("unexpected"),
+        \\        .err as e => {
+        \\            std.io.println(e)
+        \\            std.io.println(requested)
+        \\            std.io.println(s.len())
+        \\            std.io.println(s.capacity())
+        \\            std.io.println(s)
+        \\        },
+        \\    }
+        \\    s.deinit()
+        \\    std.io.println(s.len())
+        \\    std.io.println(s.capacity())
+        \\    const r2: Result(std.string.String, AllocError) = std.string.String.fromBytes(a, "abc")
+        \\    switch (r2) {
+        \\        .ok as v => {
+        \\            std.io.println(v)
+        \\            v.deinit()
+        \\        },
+        \\        .err as e => std.io.println(e),
+        \\    }
+        \\    const bad: [2]u8 = .{ 0xC3, 0x28 }
+        \\    const rb: Result(std.string.String, AllocError) = std.string.String.init(a, bad)
+        \\    switch (rb) {
+        \\        .ok as v => {
+        \\            std.io.println(v.isValidUtf8())
+        \\            const tx: Result(std.string.Text, std.string.Utf8Error) = v.asText()
+        \\            switch (tx) {
+        \\                .ok => std.io.println("unexpected"),
+        \\                .err as e => std.io.println(e),
+        \\            }
+        \\            const cc: Result(usize, std.string.Utf8Error) = v.charCount()
+        \\            switch (cc) {
+        \\                .ok => std.io.println("unexpected"),
+        \\                .err as e => std.io.println(e),
+        \\            }
+        \\            v.deinit()
+        \\        },
+        \\        .err as e => std.io.println(e),
+        \\    }
+        \\    return .{ .ok = .{} }
+        \\}
+        \\
+    ;
+    try expectRunOutput(arena, &tmp, src,
+        \\OutOfMemory
+        \\8
+        \\2
+        \\2
+        \\hi
+        \\0
+        \\0
+        \\abc
+        \\false
+        \\InvalidUtf8
+        \\InvalidUtf8
+        \\
+    );
+}
+
+test "e2e: std.string.Text sliceChars boundaries and empty text" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    const r: Result(std.string.Text, std.string.Utf8Error) = std.string.Text.from("abc世界")
+        \\    const t: std.string.Text = switch (r) {
+        \\        .ok as v => v,
+        \\        .err => return .{ .err = .{ .tag = .Failed, .code = 1, .message = "utf8" } },
+        \\    }
+        \\    std.io.println(t.byteLen())
+        \\    std.io.println(t.charCount())
+        \\    const sl: Optional(std.string.Text) = t.sliceChars(3, 5)
+        \\    switch (sl) {
+        \\        .some as s => std.io.println(s),
+        \\        .none => std.io.println("none"),
+        \\    }
+        \\    const empty_tail: Optional(std.string.Text) = t.sliceChars(5, 5)
+        \\    switch (empty_tail) {
+        \\        .some as s => std.io.println(s.byteLen()),
+        \\        .none => std.io.println("none"),
+        \\    }
+        \\    const empty_head: Optional(std.string.Text) = t.sliceChars(0, 0)
+        \\    switch (empty_head) {
+        \\        .some as s => std.io.println(s.byteLen()),
+        \\        .none => std.io.println("none"),
+        \\    }
+        \\    const beyond_end: Optional(std.string.Text) = t.sliceChars(0, 6)
+        \\    switch (beyond_end) {
+        \\        .some as s => std.io.println(s.byteLen()),
+        \\        .none => std.io.println("none"),
+        \\    }
+        \\    const beyond_both: Optional(std.string.Text) = t.sliceChars(7, 7)
+        \\    switch (beyond_both) {
+        \\        .some as s => std.io.println(s.byteLen()),
+        \\        .none => std.io.println("none"),
+        \\    }
+        \\    const reversed: Optional(std.string.Text) = t.sliceChars(4, 2)
+        \\    switch (reversed) {
+        \\        .some as s => std.io.println(s.byteLen()),
+        \\        .none => std.io.println("none"),
+        \\    }
+        \\    const cp: Optional(u32) = t.charAt(4)
+        \\    switch (cp) {
+        \\        .some as v => std.io.println(v),
+        \\        .none => std.io.println(-1),
+        \\    }
+        \\    const oob: Optional(u32) = t.charAt(5)
+        \\    switch (oob) {
+        \\        .some as v => std.io.println(v),
+        \\        .none => std.io.println(-1),
+        \\    }
+        \\    const er: Result(std.string.Text, std.string.Utf8Error) = std.string.Text.from("")
+        \\    switch (er) {
+        \\        .ok as et => {
+        \\            std.io.println(et.isEmpty())
+        \\            std.io.println(et.charCount())
+        \\        },
+        \\        .err => std.io.println("unexpected"),
+        \\    }
+        \\    const asl: []const u8 = t.asSlice()
+        \\    std.io.println(asl.len)
+        \\    return .{ .ok = .{} }
+        \\}
+        \\
+    ;
+    try expectRunOutput(arena, &tmp, src,
+        \\9
+        \\5
+        \\世界
+        \\0
+        \\0
+        \\none
+        \\none
+        \\none
+        \\30028
+        \\-1
+        \\true
+        \\0
+        \\9
+        \\
+    );
+}
+
 test "e2e: optional and result combinators" {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
