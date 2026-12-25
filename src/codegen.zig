@@ -4877,6 +4877,114 @@ const Gen = struct {
                 try self.emit("  unreachable\n", .{});
                 return .{ .repr = "", .ty = .void };
             },
+            .allocator_init => {
+                const result_ty = self.checked.exprType(expr);
+                const ctx_val = try self.genExpr(args[0]);
+                const alloc_val = try self.genExpr(args[1]);
+                const free_val = try self.genExpr(args[2]);
+                const realloc_val = try self.genExpr(args[3]);
+                self.uses_allocator_init = true;
+                const state = try self.allocHeapCell("%klang.alloc_ctx");
+                const p0 = try self.newTemp();
+                try self.emit("  {s} = getelementptr %klang.alloc_ctx, ptr {s}, i32 0, i32 0\n", .{ p0, state });
+                try self.emit("  store ptr {s}, ptr {s}\n", .{ ctx_val.repr, p0 });
+                const p1 = try self.newTemp();
+                try self.emit("  {s} = getelementptr %klang.alloc_ctx, ptr {s}, i32 0, i32 1\n", .{ p1, state });
+                try self.emit("  store %klang.fn {s}, ptr {s}\n", .{ alloc_val.repr, p1 });
+                const p2 = try self.newTemp();
+                try self.emit("  {s} = getelementptr %klang.alloc_ctx, ptr {s}, i32 0, i32 2\n", .{ p2, state });
+                try self.emit("  store %klang.fn {s}, ptr {s}\n", .{ free_val.repr, p2 });
+                const p3 = try self.newTemp();
+                try self.emit("  {s} = getelementptr %klang.alloc_ctx, ptr {s}, i32 0, i32 3\n", .{ p3, state });
+                try self.emit("  store %klang.fn {s}, ptr {s}\n", .{ realloc_val.repr, p3 });
+                const t0 = try self.newTemp();
+                try self.emit("  {s} = insertvalue %klang.allocator zeroinitializer, ptr {s}, 0\n", .{ t0, state });
+                const t1 = try self.newTemp();
+                try self.emit("  {s} = insertvalue %klang.allocator {s}, ptr @klang.alloc_adapt, 1\n", .{ t1, t0 });
+                const t2 = try self.newTemp();
+                try self.emit("  {s} = insertvalue %klang.allocator {s}, ptr @klang.free_adapt, 2\n", .{ t2, t1 });
+                const t3 = try self.newTemp();
+                try self.emit("  {s} = insertvalue %klang.allocator {s}, ptr @klang.realloc_adapt, 3\n", .{ t3, t2 });
+                return .{ .repr = t3, .ty = result_ty };
+            },
+            .mem_alloc_bytes => {
+                const alloc_val = try self.genExpr(args[0]);
+                const bytes_val = try self.genExpr(args[1]);
+                const bytes_i64 = try self.toI64(bytes_val);
+                const raw = try self.emitAllocBytes(alloc_val.repr, bytes_i64);
+                const failed = try self.newTemp();
+                try self.emit("  {s} = icmp eq ptr {s}, null\n", .{ failed, raw });
+                const tag = try self.newTemp();
+                try self.emit("  {s} = select i1 {s}, i8 0, i8 1\n", .{ tag, failed });
+                const result_ty = self.checked.exprType(expr);
+                const rlt = try self.llvmTypeAlloc(result_ty);
+                const o0 = try self.newTemp();
+                try self.emit("  {s} = insertvalue {s} zeroinitializer, i8 {s}, 0\n", .{ o0, rlt, tag });
+                const o1 = try self.newTemp();
+                try self.emit("  {s} = insertvalue {s} {s}, ptr {s}, 1\n", .{ o1, rlt, o0, raw });
+                return .{ .repr = o1, .ty = result_ty };
+            },
+            .mem_realloc_bytes => {
+                const alloc_val = try self.genExpr(args[0]);
+                const old_val = try self.genExpr(args[1]);
+                const bytes_val = try self.genExpr(args[2]);
+                const bytes_i64 = try self.toI64(bytes_val);
+                const raw = try self.emitReallocBytes(alloc_val.repr, old_val.repr, bytes_i64);
+                const failed = try self.newTemp();
+                try self.emit("  {s} = icmp eq ptr {s}, null\n", .{ failed, raw });
+                const tag = try self.newTemp();
+                try self.emit("  {s} = select i1 {s}, i8 0, i8 1\n", .{ tag, failed });
+                const result_ty = self.checked.exprType(expr);
+                const rlt = try self.llvmTypeAlloc(result_ty);
+                const o0 = try self.newTemp();
+                try self.emit("  {s} = insertvalue {s} zeroinitializer, i8 {s}, 0\n", .{ o0, rlt, tag });
+                const o1 = try self.newTemp();
+                try self.emit("  {s} = insertvalue {s} {s}, ptr {s}, 1\n", .{ o1, rlt, o0, raw });
+                return .{ .repr = o1, .ty = result_ty };
+            },
+            .mem_free => {
+                const alloc_val = try self.genExpr(args[0]);
+                const v = try self.genExpr(args[1]);
+                var ptr_repr = v.repr;
+                if (v.ty == .slice or v.ty == .str) {
+                    const lt = try self.llvmTypeAlloc(v.ty);
+                    const p = try self.newTemp();
+                    try self.emit("  {s} = extractvalue {s} {s}, 0\n", .{ p, lt, v.repr });
+                    ptr_repr = p;
+                }
+                try self.emitFreePtr(alloc_val.repr, ptr_repr);
+                return .{ .repr = "", .ty = .void };
+            },
+            .mem_sizeof => |elem| {
+                const elem_lt = try self.llvmTypeAlloc(elem);
+                const size_ptr = try self.newTemp();
+                try self.emit("  {s} = getelementptr {s}, ptr null, i64 1\n", .{ size_ptr, elem_lt });
+                const size_val = try self.newTemp();
+                try self.emit("  {s} = ptrtoint ptr {s} to i64\n", .{ size_val, size_ptr });
+                const result_ty = self.checked.exprType(expr);
+                return .{ .repr = size_val, .ty = result_ty };
+            },
+            .mem_slice_ptr => |elem| {
+                _ = elem;
+                const v = try self.genExpr(args[1]);
+                const lt = try self.llvmTypeAlloc(v.ty);
+                const p = try self.newTemp();
+                try self.emit("  {s} = extractvalue {s} {s}, 0\n", .{ p, lt, v.repr });
+                const result_ty = self.checked.exprType(expr);
+                return .{ .repr = p, .ty = result_ty };
+            },
+            .mem_raw_to_slice => |elem| {
+                _ = elem;
+                const raw = try self.genExpr(args[1]);
+                const len_val = try self.genExpr(args[2]);
+                const len_i64 = try self.toI64(len_val);
+                const result_ty = self.checked.exprType(expr);
+                const s0 = try self.newTemp();
+                try self.emit("  {s} = insertvalue %klang.slice zeroinitializer, ptr {s}, 0\n", .{ s0, raw.repr });
+                const s1 = try self.newTemp();
+                try self.emit("  {s} = insertvalue %klang.slice {s}, i64 {s}, 1\n", .{ s1, s0, len_i64 });
+                return .{ .repr = s1, .ty = result_ty };
+            },
             .inline_asm => |ia| {
                 const operand_exprs = if (args.len >= 2) args[2..] else args[0..0];
                 var call_args: std.ArrayList(u8) = .empty;
@@ -6427,36 +6535,6 @@ const Gen = struct {
                     else => unreachable,
                 }
             },
-            .allocator_init => {
-                const result_ty = self.checked.exprType(expr);
-                const ctx_val = try self.genExpr(args[0]);
-                const alloc_val = try self.genExpr(args[1]);
-                const free_val = try self.genExpr(args[2]);
-                const realloc_val = try self.genExpr(args[3]);
-                self.uses_allocator_init = true;
-                const state = try self.allocHeapCell("%klang.alloc_ctx");
-                const p0 = try self.newTemp();
-                try self.emit("  {s} = getelementptr %klang.alloc_ctx, ptr {s}, i32 0, i32 0\n", .{ p0, state });
-                try self.emit("  store ptr {s}, ptr {s}\n", .{ ctx_val.repr, p0 });
-                const p1 = try self.newTemp();
-                try self.emit("  {s} = getelementptr %klang.alloc_ctx, ptr {s}, i32 0, i32 1\n", .{ p1, state });
-                try self.emit("  store %klang.fn {s}, ptr {s}\n", .{ alloc_val.repr, p1 });
-                const p2 = try self.newTemp();
-                try self.emit("  {s} = getelementptr %klang.alloc_ctx, ptr {s}, i32 0, i32 2\n", .{ p2, state });
-                try self.emit("  store %klang.fn {s}, ptr {s}\n", .{ free_val.repr, p2 });
-                const p3 = try self.newTemp();
-                try self.emit("  {s} = getelementptr %klang.alloc_ctx, ptr {s}, i32 0, i32 3\n", .{ p3, state });
-                try self.emit("  store %klang.fn {s}, ptr {s}\n", .{ realloc_val.repr, p3 });
-                const t0 = try self.newTemp();
-                try self.emit("  {s} = insertvalue %klang.allocator zeroinitializer, ptr {s}, 0\n", .{ t0, state });
-                const t1 = try self.newTemp();
-                try self.emit("  {s} = insertvalue %klang.allocator {s}, ptr @klang.alloc_adapt, 1\n", .{ t1, t0 });
-                const t2 = try self.newTemp();
-                try self.emit("  {s} = insertvalue %klang.allocator {s}, ptr @klang.free_adapt, 2\n", .{ t2, t1 });
-                const t3 = try self.newTemp();
-                try self.emit("  {s} = insertvalue %klang.allocator {s}, ptr @klang.realloc_adapt, 3\n", .{ t3, t2 });
-                return .{ .repr = t3, .ty = result_ty };
-            },
             .mutex_init => {
                 const result_ty = self.checked.exprType(expr);
                 const lt = try self.llvmTypeAlloc(result_ty);
@@ -7333,139 +7411,6 @@ const Gen = struct {
                 _ = elem;
                 return .{ .repr = t, .ty = list_ty };
             },
-            .allocator_alloc => |elem| {
-                const alloc_val = try self.genExpr(receiver);
-                const len_val = try self.genExpr(args[1]);
-                const len_i64 = try self.toI64(len_val);
-                const elem_lt = try self.llvmTypeAlloc(elem);
-                const size_ptr = try self.newTemp();
-                try self.emit("  {s} = getelementptr {s}, ptr null, i64 {s}\n", .{ size_ptr, elem_lt, len_i64 });
-                const bytes = try self.newTemp();
-                try self.emit("  {s} = ptrtoint ptr {s} to i64\n", .{ bytes, size_ptr });
-                const is_zero = try self.newTemp();
-                try self.emit("  {s} = icmp eq i64 {s}, 0\n", .{ is_zero, bytes });
-                const alloc_bytes = try self.newTemp();
-                try self.emit("  {s} = select i1 {s}, i64 1, i64 {s}\n", .{ alloc_bytes, is_zero, bytes });
-                const raw = try self.emitAllocBytes(alloc_val.repr, alloc_bytes);
-                const failed = try self.newTemp();
-                try self.emit("  {s} = icmp eq ptr {s}, null\n", .{ failed, raw });
-                const tag = try self.newTemp();
-                try self.emit("  {s} = select i1 {s}, i8 1, i8 0\n", .{ tag, failed });
-                const slice0 = try self.newTemp();
-                try self.emit("  {s} = insertvalue %klang.slice zeroinitializer, ptr {s}, 0\n", .{ slice0, raw });
-                const len_out = try self.newTemp();
-                try self.emit("  {s} = select i1 {s}, i64 0, i64 {s}\n", .{ len_out, failed, len_i64 });
-                const slice1 = try self.newTemp();
-                try self.emit("  {s} = insertvalue %klang.slice {s}, i64 {s}, 1\n", .{ slice1, slice0, len_out });
-                const result_ty = self.checked.exprType(expr);
-                const rlt = try self.llvmTypeAlloc(result_ty);
-                const res0 = try self.newTemp();
-                try self.emit("  {s} = insertvalue {s} zeroinitializer, i8 {s}, 0\n", .{ res0, rlt, tag });
-                const res1 = try self.newTemp();
-                try self.emit("  {s} = insertvalue {s} {s}, %klang.slice {s}, 1\n", .{ res1, rlt, res0, slice1 });
-                const err_id = self.checked.errorTagId("OutOfMemory") orelse 0;
-                const res2 = try self.newTemp();
-                try self.emit("  {s} = insertvalue {s} {s}, i32 {d}, 2\n", .{ res2, rlt, res1, err_id });
-                return .{ .repr = res2, .ty = result_ty };
-            },
-            .allocator_dupe => |elem| {
-                const alloc_val = try self.genExpr(receiver);
-                const src_val = try self.genExpr(args[1]);
-                const src_lt = try self.llvmTypeAlloc(src_val.ty);
-                const src_ptr = try self.newTemp();
-                try self.emit("  {s} = extractvalue {s} {s}, 0\n", .{ src_ptr, src_lt, src_val.repr });
-                const src_len = try self.newTemp();
-                try self.emit("  {s} = extractvalue {s} {s}, 1\n", .{ src_len, src_lt, src_val.repr });
-                const elem_lt = try self.llvmTypeAlloc(elem);
-                const size_ptr = try self.newTemp();
-                try self.emit("  {s} = getelementptr {s}, ptr null, i64 {s}\n", .{ size_ptr, elem_lt, src_len });
-                const bytes = try self.newTemp();
-                try self.emit("  {s} = ptrtoint ptr {s} to i64\n", .{ bytes, size_ptr });
-                const is_zero = try self.newTemp();
-                try self.emit("  {s} = icmp eq i64 {s}, 0\n", .{ is_zero, bytes });
-                const alloc_bytes = try self.newTemp();
-                try self.emit("  {s} = select i1 {s}, i64 1, i64 {s}\n", .{ alloc_bytes, is_zero, bytes });
-                const raw = try self.emitAllocBytes(alloc_val.repr, alloc_bytes);
-                const failed = try self.newTemp();
-                try self.emit("  {s} = icmp eq ptr {s}, null\n", .{ failed, raw });
-                const copy_lbl = try self.newLabel();
-                const done_lbl = try self.newLabel();
-                try self.emit("  br i1 {s}, label %{s}, label %{s}\n", .{ failed, done_lbl, copy_lbl });
-                self.startBlock(copy_lbl);
-                try self.emit("  call void @llvm.memcpy.p0.p0.i64(ptr {s}, ptr {s}, i64 {s}, i1 false)\n", .{ raw, src_ptr, bytes });
-                try self.emit("  br label %{s}\n", .{done_lbl});
-                self.startBlock(done_lbl);
-                const tag = try self.newTemp();
-                try self.emit("  {s} = select i1 {s}, i8 1, i8 0\n", .{ tag, failed });
-                const slice0 = try self.newTemp();
-                try self.emit("  {s} = insertvalue %klang.slice zeroinitializer, ptr {s}, 0\n", .{ slice0, raw });
-                const len_out = try self.newTemp();
-                try self.emit("  {s} = select i1 {s}, i64 0, i64 {s}\n", .{ len_out, failed, src_len });
-                const slice1 = try self.newTemp();
-                try self.emit("  {s} = insertvalue %klang.slice {s}, i64 {s}, 1\n", .{ slice1, slice0, len_out });
-                const result_ty = self.checked.exprType(expr);
-                const rlt = try self.llvmTypeAlloc(result_ty);
-                const res0 = try self.newTemp();
-                try self.emit("  {s} = insertvalue {s} zeroinitializer, i8 {s}, 0\n", .{ res0, rlt, tag });
-                const res1 = try self.newTemp();
-                try self.emit("  {s} = insertvalue {s} {s}, %klang.slice {s}, 1\n", .{ res1, rlt, res0, slice1 });
-                const err_id = self.checked.errorTagId("OutOfMemory") orelse 0;
-                const res2 = try self.newTemp();
-                try self.emit("  {s} = insertvalue {s} {s}, i32 {d}, 2\n", .{ res2, rlt, res1, err_id });
-                return .{ .repr = res2, .ty = result_ty };
-            },
-            .allocator_realloc => |elem| {
-                const alloc_val = try self.genExpr(receiver);
-                const old_val = try self.genExpr(args[0]);
-                const old_lt = try self.llvmTypeAlloc(old_val.ty);
-                const old_ptr = try self.newTemp();
-                try self.emit("  {s} = extractvalue {s} {s}, 0\n", .{ old_ptr, old_lt, old_val.repr });
-                const len_val = try self.genExpr(args[1]);
-                const len_i64 = try self.toI64(len_val);
-                const elem_lt = try self.llvmTypeAlloc(elem);
-                const size_ptr = try self.newTemp();
-                try self.emit("  {s} = getelementptr {s}, ptr null, i64 {s}\n", .{ size_ptr, elem_lt, len_i64 });
-                const bytes = try self.newTemp();
-                try self.emit("  {s} = ptrtoint ptr {s} to i64\n", .{ bytes, size_ptr });
-                const is_zero = try self.newTemp();
-                try self.emit("  {s} = icmp eq i64 {s}, 0\n", .{ is_zero, bytes });
-                const alloc_bytes = try self.newTemp();
-                try self.emit("  {s} = select i1 {s}, i64 1, i64 {s}\n", .{ alloc_bytes, is_zero, bytes });
-                const raw = try self.emitReallocBytes(alloc_val.repr, old_ptr, alloc_bytes);
-                const failed = try self.newTemp();
-                try self.emit("  {s} = icmp eq ptr {s}, null\n", .{ failed, raw });
-                const tag = try self.newTemp();
-                try self.emit("  {s} = select i1 {s}, i8 1, i8 0\n", .{ tag, failed });
-                const slice0 = try self.newTemp();
-                try self.emit("  {s} = insertvalue %klang.slice zeroinitializer, ptr {s}, 0\n", .{ slice0, raw });
-                const len_out = try self.newTemp();
-                try self.emit("  {s} = select i1 {s}, i64 0, i64 {s}\n", .{ len_out, failed, len_i64 });
-                const slice1 = try self.newTemp();
-                try self.emit("  {s} = insertvalue %klang.slice {s}, i64 {s}, 1\n", .{ slice1, slice0, len_out });
-                const result_ty = self.checked.exprType(expr);
-                const rlt = try self.llvmTypeAlloc(result_ty);
-                const res0 = try self.newTemp();
-                try self.emit("  {s} = insertvalue {s} zeroinitializer, i8 {s}, 0\n", .{ res0, rlt, tag });
-                const res1 = try self.newTemp();
-                try self.emit("  {s} = insertvalue {s} {s}, %klang.slice {s}, 1\n", .{ res1, rlt, res0, slice1 });
-                const err_id = self.checked.errorTagId("OutOfMemory") orelse 0;
-                const res2 = try self.newTemp();
-                try self.emit("  {s} = insertvalue {s} {s}, i32 {d}, 2\n", .{ res2, rlt, res1, err_id });
-                return .{ .repr = res2, .ty = result_ty };
-            },
-            .allocator_free => {
-                const alloc_val = try self.genExpr(receiver);
-                const v = try self.genExpr(args[0]);
-                var ptr_repr = v.repr;
-                if (v.ty == .slice or v.ty == .str) {
-                    const lt = try self.llvmTypeAlloc(v.ty);
-                    const p = try self.newTemp();
-                    try self.emit("  {s} = extractvalue {s} {s}, 0\n", .{ p, lt, v.repr });
-                    ptr_repr = p;
-                }
-                try self.emitFreePtr(alloc_val.repr, ptr_repr);
-                return .{ .repr = "", .ty = .void };
-            },
             .static_method => |symbol| {
                 const f = self.checked.lookupFuncBySymbol(symbol).?;
                 var buf: std.ArrayList(u8) = .empty;
@@ -7511,6 +7456,34 @@ const Gen = struct {
                 const lt0 = try self.llvmTypeAlloc(f.params[0]);
                 try buf.print(self.allocator, "{s} {s}", .{ lt0, recv_val.repr });
                 for (args, 0..) |arg, i| {
+                    const val = try self.genArgVal(arg, f.params[i + 1]);
+                    const lt = try self.llvmTypeAlloc(f.params[i + 1]);
+                    try buf.print(self.allocator, ", {s} {s}", .{ lt, val.repr });
+                }
+                return self.emitUserCall(f, try buf.toOwnedSlice(self.allocator));
+            },
+            .user_skip => |us| {
+                const f = self.checked.lookupFuncBySymbol(us.symbol).?;
+                var buf: std.ArrayList(u8) = .empty;
+                const recv_param = f.params[0];
+                const recv_ty = self.checked.exprType(receiver);
+                var recv_val: Val = undefined;
+                if (recv_param == .pointer and recv_ty.eql(recv_param.pointer.elem.*)) {
+                    const lv = try self.genLVal(receiver);
+                    recv_val = .{ .repr = lv.ptr, .ty = recv_param };
+                } else if (recv_ty == .pointer and recv_param.eql(recv_ty.pointer.elem.*)) {
+                    const pv = try self.genExpr(receiver);
+                    const elem_ty = recv_ty.pointer.elem.*;
+                    const elem_lt = try self.llvmTypeAlloc(elem_ty);
+                    const t = try self.newTemp();
+                    try self.emit("  {s} = load {s}, ptr {s}\n", .{ t, elem_lt, pv.repr });
+                    recv_val = .{ .repr = t, .ty = elem_ty };
+                } else {
+                    recv_val = try self.genExpr(receiver);
+                }
+                const lt0 = try self.llvmTypeAlloc(f.params[0]);
+                try buf.print(self.allocator, "{s} {s}", .{ lt0, recv_val.repr });
+                for (args[us.skip..], 0..) |arg, i| {
                     const val = try self.genArgVal(arg, f.params[i + 1]);
                     const lt = try self.llvmTypeAlloc(f.params[i + 1]);
                     try buf.print(self.allocator, ", {s} {s}", .{ lt, val.repr });
@@ -7575,6 +7548,7 @@ const Gen = struct {
                 return .{ .repr = res, .ty = ret_ty };
             },
             .int_conv => |conv| return self.genIntConv(expr, conv, args[0]),
+            else => unreachable,
         }
     }
 
@@ -9184,7 +9158,7 @@ pub fn emit(allocator: std.mem.Allocator, checked: *const sema.Checked, program:
 
     if (gen.uses_allocator_init) {
         try gen.funcs.appendSlice(allocator,
-            \\define { i8, ptr } @klang.alloc_adapt(ptr %unused, ptr %state, i64 %bytes) {
+            \\define internal { i8, ptr } @klang.alloc_adapt(ptr %unused, ptr %state, i64 %bytes) {
             \\entry:
             \\  %userp = getelementptr %klang.alloc_ctx, ptr %state, i32 0, i32 0
             \\  %user = load ptr, ptr %userp
@@ -9195,7 +9169,7 @@ pub fn emit(allocator: std.mem.Allocator, checked: *const sema.Checked, program:
             \\  %r = call { i8, ptr } %code(ptr %env, ptr %user, i64 %bytes)
             \\  ret { i8, ptr } %r
             \\}
-            \\define void @klang.free_adapt(ptr %unused, ptr %state, ptr %p) {
+            \\define internal void @klang.free_adapt(ptr %unused, ptr %state, ptr %p) {
             \\entry:
             \\  %userp = getelementptr %klang.alloc_ctx, ptr %state, i32 0, i32 0
             \\  %user = load ptr, ptr %userp
@@ -9206,7 +9180,7 @@ pub fn emit(allocator: std.mem.Allocator, checked: *const sema.Checked, program:
             \\  call void %code(ptr %env, ptr %user, ptr %p)
             \\  ret void
             \\}
-            \\define { i8, ptr } @klang.realloc_adapt(ptr %unused, ptr %state, ptr %old, i64 %bytes) {
+            \\define internal { i8, ptr } @klang.realloc_adapt(ptr %unused, ptr %state, ptr %old, i64 %bytes) {
             \\entry:
             \\  %userp = getelementptr %klang.alloc_ctx, ptr %state, i32 0, i32 0
             \\  %user = load ptr, ptr %userp

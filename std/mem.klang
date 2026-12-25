@@ -1,0 +1,94 @@
+pub fn __klang_std_mem_Allocator_init(ctx: *u8, alloc_fn: fn(*u8, usize) Optional(*u8), free_fn: fn(*u8, *u8) struct {}, realloc_fn: fn(*u8, *u8, usize) Optional(*u8)) std.mem.Allocator {
+    return __klang_prim_mem_allocator_init(ctx, alloc_fn, free_fn, realloc_fn)
+}
+
+pub fn __klang_std_mem_Allocator_alloc(comptime T: type, alloc: std.mem.Allocator, n: usize) Result([]T, AllocError) {
+    const elem_size: usize = __klang_prim_mem_sizeof(T)
+    var alloc_bytes: usize = n * elem_size
+    if (alloc_bytes == 0) {
+        alloc_bytes = 1
+    }
+    const raw: Optional(*u8) = __klang_prim_mem_alloc_bytes(alloc, alloc_bytes)
+    switch (raw) {
+        .some as ptr => {
+            const out: []T = __klang_prim_mem_raw_to_slice(T, ptr, n)
+            return .{ .ok = out }
+        },
+        .none => return .{ .err = .OutOfMemory },
+    }
+}
+
+pub fn __klang_std_mem_Allocator_dupe(comptime T: type, alloc: std.mem.Allocator, src: []const T) Result([]T, AllocError) {
+    const n: usize = src.len
+    const elem_size: usize = __klang_prim_mem_sizeof(T)
+    var alloc_bytes: usize = n * elem_size
+    if (alloc_bytes == 0) {
+        alloc_bytes = 1
+    }
+    const raw: Optional(*u8) = __klang_prim_mem_alloc_bytes(alloc, alloc_bytes)
+    switch (raw) {
+        .some as ptr => {
+            const out: []T = __klang_prim_mem_raw_to_slice(T, ptr, n)
+            var i: usize = 0
+            while (i < n) {
+                out[i] = src[i]
+                i += 1
+            }
+            return .{ .ok = out }
+        },
+        .none => return .{ .err = .OutOfMemory },
+    }
+}
+
+pub fn __klang_std_mem_Allocator_dupe_str(alloc: std.mem.Allocator, src: str) Result([]u8, AllocError) {
+    const n: usize = src.len
+    var alloc_bytes: usize = n
+    if (alloc_bytes == 0) {
+        alloc_bytes = 1
+    }
+    const raw: Optional(*u8) = __klang_prim_mem_alloc_bytes(alloc, alloc_bytes)
+    switch (raw) {
+        .some as ptr => {
+            const out: []u8 = __klang_prim_mem_raw_to_slice(u8, ptr, n)
+            var i: usize = 0
+            while (i < n) {
+                out[i] = src[i]
+                i += 1
+            }
+            return .{ .ok = out }
+        },
+        .none => return .{ .err = .OutOfMemory },
+    }
+}
+
+pub fn __klang_std_mem_Allocator_realloc(comptime T: type, alloc: std.mem.Allocator, old: []T, n: usize) Result([]T, AllocError) {
+    const elem_size: usize = __klang_prim_mem_sizeof(T)
+    var alloc_bytes: usize = n * elem_size
+    if (alloc_bytes == 0) {
+        alloc_bytes = 1
+    }
+    const old_ptr: *T = __klang_prim_mem_slice_ptr(T, old)
+    const raw: Optional(*u8) = __klang_prim_mem_realloc_bytes(alloc, old_ptr, alloc_bytes)
+    switch (raw) {
+        .some as ptr => {
+            const out: []T = __klang_prim_mem_raw_to_slice(T, ptr, n)
+            return .{ .ok = out }
+        },
+        .none => return .{ .err = .OutOfMemory },
+    }
+}
+
+pub fn __klang_std_mem_Allocator_free_slice(comptime T: type, alloc: std.mem.Allocator, s: []const T) struct {} {
+    __klang_prim_mem_free(alloc, s)
+    return .{}
+}
+
+pub fn __klang_std_mem_Allocator_free_str(alloc: std.mem.Allocator, s: str) struct {} {
+    __klang_prim_mem_free(alloc, s)
+    return .{}
+}
+
+pub fn __klang_std_mem_Allocator_free_ptr(comptime T: type, alloc: std.mem.Allocator, p: *const T) struct {} {
+    __klang_prim_mem_free(alloc, p)
+    return .{}
+}

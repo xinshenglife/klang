@@ -5,3 +5,4 @@ pub const prelude_source = @embedFile("prelude.klang");
 pub const string_source = @embedFile("string.klang");
 pub const iter_source = @embedFile("iter.klang");
 pub const array_list_source = @embedFile("array_list.klang");
+pub const mem_source = @embedFile("mem.klang");

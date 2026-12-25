@@ -1225,15 +1225,15 @@
 - **级别**：必须
 - **语法**：无
 - **静态语义**：所有堆分配必须显式传入 `std.mem.Allocator`，禁止隐式分配、全局 allocator 状态与隐式清理；`std.mem.Allocator` 布局与回调方法：`alloc(T, n) Result([]T, AllocError)`、`dupe(T, slice) Result([]T, AllocError)`、`realloc(slice, n) Result([]T, AllocError)`（按元素类型 `T` 的尺寸计算字节数 `n * sizeof(T)`，保留前 `min(slice.len, n)` 个元素）、`free(slice|ptr) struct {}`；`Allocator.init(ctx, alloc, free, realloc)` 构造自定义分配器，回调签名分别为 `fn(*u8, usize) Optional(*u8)`、`fn(*u8, *u8) struct {}`、`fn(*u8, *u8, usize) Optional(*u8)`；内置 `std.heap.page_allocator` 在回调为空时回退 `malloc`/`free`/`realloc`；内置 `AllocError = error{OutOfMemory}`；`alloc` 在 `n=0` 时分配 1 字节，失败或回调返回 `.none` 时返回 `.err = .OutOfMemory`；`realloc` 失败保留原切片；除列出的静态/实例方法外其他方法报错。
-- **动态语义**：`alloc` 调用回调并返回指向新内存的切片（长度 `n`）；`dupe` 分配后复制；`realloc` 按 `n * sizeof(T)` 字节调用回调重分配，成功返回长度 `n` 的切片，失败返回 `.err = .OutOfMemory` 且保留原切片；`free` 调用回调释放；失败路径不泄漏新分配并保持原值；Allocator 可按值传递/存储。
-- **ABI/降级**：`%klang.allocator = type { ptr, ptr, ptr, ptr }`，依次为 `ctx`、`alloc_fn`、`free_fn`、`realloc_fn`；`page_allocator` 为零值；捕获型闭包回调经 `%klang.alloc_ctx` 与 `@klang.alloc_adapt`/`@klang.free_adapt`/`@klang.realloc_adapt` 适配，保持 4 指针布局。
+- **动态语义**：`std/mem.klang` 实现 `Allocator.init`、`alloc`、`dupe`、`realloc`、`free` 的外层逻辑：`alloc` 计算 `sizeof(T)` 与字节数后调用回调并返回指向新内存的切片（长度 `n`）；`dupe` 分配后复制；`realloc` 按 `n * sizeof(T)` 字节调用回调重分配，成功返回长度 `n` 的切片，失败返回 `.err = .OutOfMemory` 且保留原切片；`free` 调用回调释放；失败路径不泄漏新分配并保持原值；Allocator 可按值传递/存储。
+- **ABI/降级**：`%klang.allocator = type { ptr, ptr, ptr, ptr }`，依次为 `ctx`、`alloc_fn`、`free_fn`、`realloc_fn`；`page_allocator` 为零值；捕获型闭包回调经 `%klang.alloc_ctx` 与 `@klang.alloc_adapt`/`@klang.free_adapt`/`@klang.realloc_adapt` 适配，保持 4 指针布局；编译器仅保留 allocator 布局、`page_allocator` 常量、回调适配与 raw 分配 / 重分配 / 释放原语。
 - **诊断**：
   - `unknown Allocator method '<name>'`：未支持的 Allocator 方法。
   - `allocator callback signature mismatch`：`Allocator.init` 回调签名不符。
 - **验收**：
-  - 正向：`e2e: run allocator alloc and free`、`e2e: run allocator dupe and realloc`、`e2e: custom allocator callbacks`、`e2e: allocator typed realloc scales by element size`、`e2e: allocator typed realloc failure keeps original slice`。
+  - 正向：`e2e: run allocator alloc and free`、`e2e: run allocator dupe and realloc`、`e2e: custom allocator callbacks`、`e2e: allocator typed realloc scales by element size`、`e2e: allocator typed realloc failure keeps original slice`、`e2e: std.mem Allocator dupe free pointer and failure paths`。
   - 负向：`sema rejects invalid allocator calls`。
-- **实现**：`src/sema.zig`、`src/codegen.zig`
+- **实现**：`std/mem.klang`、`src/sema.zig`、`src/codegen.zig`
 - **状态**：冻结
 
 ### R-CAST-001 类型转换函数

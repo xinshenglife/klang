@@ -10,6 +10,7 @@ pub const prelude_source = snapshot.prelude_source;
 pub const string_source = snapshot.string_source;
 pub const iter_source = snapshot.iter_source;
 pub const array_list_source = snapshot.array_list_source;
+pub const mem_source = snapshot.mem_source;
 
 pub const SnapshotFile = struct {
     rel_path: []const u8,
@@ -20,6 +21,7 @@ pub const files = [_]SnapshotFile{
     .{ .rel_path = "array_list.klang", .source = array_list_source },
     .{ .rel_path = "iter.klang", .source = iter_source },
     .{ .rel_path = "klang.mod", .source = manifest_source },
+    .{ .rel_path = "mem.klang", .source = mem_source },
     .{ .rel_path = "prelude.klang", .source = prelude_source },
     .{ .rel_path = "string.klang", .source = string_source },
 };
@@ -51,6 +53,8 @@ test "stdlib snapshot metadata and isolation guard" {
     try std.testing.expect(std.mem.indexOf(u8, iter_source, "pub fn __klang_std_iter_to_slice(") != null);
     try std.testing.expect(std.mem.indexOf(u8, array_list_source, "pub fn __klang_std_array_list_pop(") != null);
     try std.testing.expect(std.mem.indexOf(u8, array_list_source, "pub fn __klang_std_array_list_unmanaged_pop(") != null);
+    try std.testing.expect(std.mem.indexOf(u8, mem_source, "pub fn __klang_std_mem_Allocator_alloc(") != null);
+    try std.testing.expect(std.mem.indexOf(u8, mem_source, "pub fn __klang_std_mem_Allocator_realloc(") != null);
     const h1 = try snapshotHash(arena);
     const h2 = try snapshotHash(arena);
     try std.testing.expect(std.mem.startsWith(u8, h1, "h1:"));

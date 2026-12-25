@@ -5512,6 +5512,105 @@ test "e2e: allocator typed realloc failure keeps original slice" {
     );
 }
 
+test "e2e: std.mem Allocator dupe free pointer and failure paths" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\const Pair = struct {
+        \\    a: i32,
+        \\    b: i32,
+        \\}
+        \\fn denyAlloc(ctx: *u8, n: usize) Optional(*u8) {
+        \\    return .{ .none }
+        \\}
+        \\fn noopFree(ctx: *u8, p: *u8) struct {} {
+        \\    return .{}
+        \\}
+        \\fn denyRealloc(ctx: *u8, p: *u8, n: usize) Optional(*u8) {
+        \\    return .{ .none }
+        \\}
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    const a: std.mem.Allocator = std.heap.page_allocator
+        \\    const ds: Result([]u8, AllocError) = a.dupe(u8, "hello")
+        \\    switch (ds) {
+        \\        .ok as bytes => {
+        \\            std.io.println(bytes.len)
+        \\            std.io.println(bytes)
+        \\            bytes[0] = 72
+        \\            std.io.println(bytes)
+        \\            a.free(bytes)
+        \\        },
+        \\        .err as e => std.io.println(e),
+        \\    }
+        \\    const orig: Result([]i32, AllocError) = a.alloc(i32, 2)
+        \\    switch (orig) {
+        \\        .ok as values => {
+        \\            values[0] = 10
+        \\            values[1] = 20
+        \\            const copied: Result([]i32, AllocError) = a.dupe(i32, values)
+        \\            switch (copied) {
+        \\                .ok as cp => {
+        \\                    std.io.println(cp.len)
+        \\                    cp[0] = 99
+        \\                    std.io.println(values[0])
+        \\                    std.io.println(cp[0])
+        \\                    a.free(cp)
+        \\                    const first: *i32 = &values[0]
+        \\                    a.free(first)
+        \\                },
+        \\                .err as e => {
+        \\                    a.free(values)
+        \\                    std.io.println(e)
+        \\                },
+        \\            }
+        \\        },
+        \\        .err as e => std.io.println(e),
+        \\    }
+        \\    const zeroed: Result([]Pair, AllocError) = a.alloc(Pair, 0)
+        \\    switch (zeroed) {
+        \\        .ok as empty => {
+        \\            std.io.println(empty.len)
+        \\            a.free(empty)
+        \\        },
+        \\        .err as e => std.io.println(e),
+        \\    }
+        \\    var marker: u8 = 0
+        \\    const denied: std.mem.Allocator = std.mem.Allocator.init(&marker, denyAlloc, noopFree, denyRealloc)
+        \\    const da: Result([]i32, AllocError) = denied.alloc(i32, 3)
+        \\    switch (da) {
+        \\        .ok as bad => {
+        \\            std.io.println("unexpected")
+        \\            denied.free(bad)
+        \\        },
+        \\        .err as e => std.io.println(e),
+        \\    }
+        \\    const dd: Result([]u8, AllocError) = denied.dupe(u8, "hi")
+        \\    switch (dd) {
+        \\        .ok => std.io.println("unexpected"),
+        \\        .err as e => std.io.println(e),
+        \\    }
+        \\    return .{ .ok = .{} }
+        \\}
+        \\
+    ;
+    try expectRunOutput(arena, &tmp, src,
+        \\5
+        \\hello
+        \\Hello
+        \\2
+        \\10
+        \\99
+        \\0
+        \\OutOfMemory
+        \\OutOfMemory
+        \\
+    );
+}
+
 test "e2e: doc command prints declarations" {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();

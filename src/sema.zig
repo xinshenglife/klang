@@ -429,6 +429,7 @@ pub const TestInfo = struct {
 
 pub const CallTarget = union(enum) {
     user: []const u8,
+    user_skip: struct { symbol: []const u8, skip: usize },
     static_method: []const u8,
     generic_static: struct { symbol: []const u8, skip: usize },
     inline_asm: struct {
@@ -456,10 +457,12 @@ pub const CallTarget = union(enum) {
     interface_method: struct { iface: *const InterfaceInfo, method_index: usize },
     int_conv: struct { op: IntConvOp, target: Type, source: Type },
     allocator_init,
-    allocator_alloc: Type,
-    allocator_dupe: Type,
-    allocator_realloc: Type,
-    allocator_free,
+    mem_alloc_bytes,
+    mem_realloc_bytes,
+    mem_free,
+    mem_sizeof: Type,
+    mem_slice_ptr: Type,
+    mem_raw_to_slice: Type,
     array_list_init: Type,
     array_list_unmanaged_init: Type,
     array_list_unmanaged_ordered_remove: Type,
@@ -2170,7 +2173,7 @@ pub const Sema = struct {
         try self.type_vis.put(self.allocator, "ProcessError", .{ .file_id = 0, .is_pub = true });
 
         // Standard library snapshot: type constructors and klang runtime helpers.
-        const std_sources = [_][]const u8{ stdlib.prelude_source, stdlib.string_source, stdlib.iter_source, stdlib.array_list_source };
+        const std_sources = [_][]const u8{ stdlib.prelude_source, stdlib.string_source, stdlib.iter_source, stdlib.array_list_source, stdlib.mem_source };
         for (std_sources) |source| {
             var prelude_parser = parser.Parser.init(self.allocator, source);
             const parsed_std = prelude_parser.parse() catch |err| switch (err) {
@@ -5348,6 +5351,9 @@ pub const Sema = struct {
             try self.checked.call_targets.put(self.allocator, expr, .builtin_panic);
             return .void;
         }
+        if (self.in_std_source and std.mem.startsWith(u8, callee, "__klang_prim_mem_")) {
+            return self.checkMemPrimitive(expr, callee, args);
+        }
         if (self.comptime_funcs.get(callee)) |cf| {
             if (!self.isVisible(cf.file_id, cf.is_pub)) {
                 return self.fail(expr.loc, "function '{s}' is private to its file", .{callee});
@@ -5816,6 +5822,18 @@ pub const Sema = struct {
         receiver: *const ast.Expr,
         args: []const *ast.Expr,
     ) error{ Semantic, OutOfMemory }!Type {
+        return self.callPreludeGenericMethodSkip(expr, name, type_args, receiver, args, 0);
+    }
+
+    fn callPreludeGenericMethodSkip(
+        self: *Sema,
+        expr: *const ast.Expr,
+        name: []const u8,
+        type_args: []const Type,
+        receiver: *const ast.Expr,
+        raw_args: []const *ast.Expr,
+        skip: usize,
+    ) error{ Semantic, OutOfMemory }!Type {
         var generic_index: ?usize = null;
         for (self.generic_funcs.items, 0..) |g, gi| {
             if (std.mem.eql(u8, g.name, name)) {
@@ -5838,10 +5856,18 @@ pub const Sema = struct {
             comptime_args[i] = .{ .type_arg = ty };
             try subst.types.put(self.allocator, tp.name, tname);
         }
-        const runtime_args = try self.allocator.alloc(*ast.Expr, args.len + 1);
+        const func_index = try self.instantiateGenericFunc(gi, comptime_args, &subst, expr.loc);
+        const f = self.funcs.items[func_index];
+        const runtime_args = try self.allocator.alloc(*ast.Expr, raw_args.len - skip + 1);
         runtime_args[0] = @constCast(receiver);
-        for (args, 0..) |arg, i| runtime_args[i + 1] = arg;
-        return self.instantiateGenericCall(expr, gi, comptime_args, &subst, runtime_args, false, 0, false, true);
+        for (raw_args[skip..], 0..) |arg, i| runtime_args[i + 1] = arg;
+        try self.checkArgs(expr.loc, &f, runtime_args);
+        if (skip == 0) {
+            try self.checked.call_targets.put(self.allocator, expr, .{ .user = f.symbol });
+        } else {
+            try self.checked.call_targets.put(self.allocator, expr, .{ .user_skip = .{ .symbol = f.symbol, .skip = skip } });
+        }
+        return f.ret;
     }
 
     fn callPreludeFunction(
@@ -5867,13 +5893,28 @@ pub const Sema = struct {
         receiver: *const ast.Expr,
         args: []const *ast.Expr,
     ) error{ Semantic, OutOfMemory }!Type {
+        return self.callPreludeMethodSkip(expr, name, receiver, args, 0);
+    }
+
+    fn callPreludeMethodSkip(
+        self: *Sema,
+        expr: *const ast.Expr,
+        name: []const u8,
+        receiver: *const ast.Expr,
+        raw_args: []const *ast.Expr,
+        skip: usize,
+    ) error{ Semantic, OutOfMemory }!Type {
         for (self.funcs.items) |*f| {
             if (std.mem.eql(u8, f.name, name)) {
-                const runtime_args = try self.allocator.alloc(*ast.Expr, args.len + 1);
+                const runtime_args = try self.allocator.alloc(*ast.Expr, raw_args.len - skip + 1);
                 runtime_args[0] = @constCast(receiver);
-                for (args, 0..) |arg, i| runtime_args[i + 1] = arg;
+                for (raw_args[skip..], 0..) |arg, i| runtime_args[i + 1] = arg;
                 try self.checkArgs(expr.loc, f, runtime_args);
-                try self.checked.call_targets.put(self.allocator, expr, .{ .user = f.symbol });
+                if (skip == 0) {
+                    try self.checked.call_targets.put(self.allocator, expr, .{ .user = f.symbol });
+                } else {
+                    try self.checked.call_targets.put(self.allocator, expr, .{ .user_skip = .{ .symbol = f.symbol, .skip = skip } });
+                }
                 return f.ret;
             }
         }
@@ -7938,10 +7979,10 @@ pub const Sema = struct {
             return self.fail(expr.loc, "unknown ArrayList method '{s}'", .{name});
         }
         if (recv_ty == .allocator) {
-            if (std.mem.eql(u8, name, "alloc")) return self.checkAllocatorAlloc(expr, args);
-            if (std.mem.eql(u8, name, "dupe")) return self.checkAllocatorDupe(expr, args);
-            if (std.mem.eql(u8, name, "realloc")) return self.checkAllocatorRealloc(expr, args);
-            if (std.mem.eql(u8, name, "free")) return self.checkAllocatorFree(expr, args);
+            if (std.mem.eql(u8, name, "alloc")) return self.checkAllocatorAlloc(expr, receiver, args);
+            if (std.mem.eql(u8, name, "dupe")) return self.checkAllocatorDupe(expr, receiver, args);
+            if (std.mem.eql(u8, name, "realloc")) return self.checkAllocatorRealloc(expr, receiver, args);
+            if (std.mem.eql(u8, name, "free")) return self.checkAllocatorFree(expr, receiver, args);
             return self.fail(expr.loc, "std.mem.Allocator has no method '{s}'", .{name});
         }
         if (recv_ty == .interface_t) {
@@ -8297,6 +8338,86 @@ pub const Sema = struct {
         return .{ .func_t = info };
     }
 
+    fn checkMemPrimitive(self: *Sema, expr: *const ast.Expr, name: []const u8, args: []const *ast.Expr) error{ Semantic, OutOfMemory }!Type {
+        const usize_ty = Type{ .int = .{ .signed = false, .bits = 64 } };
+        const u8_ty = Type{ .int = .{ .signed = false, .bits = 8 } };
+        const u8_ptr = Type{ .pointer = .{ .elem = try self.allocType(u8_ty), .is_const = false } };
+        if (std.mem.eql(u8, name, "__klang_prim_mem_allocator_init")) {
+            if (args.len != 4) return self.fail(expr.loc, "memory primitive expects 4 arguments, found {d}", .{args.len});
+            const opt_ptr = try self.makeOptionalOf(u8_ptr);
+            _ = try self.checkExprWith(args[0], u8_ptr);
+            const alloc_ft = try self.makeFuncTypeOf(&.{ u8_ptr, usize_ty }, opt_ptr);
+            _ = try self.checkExprWith(args[1], alloc_ft);
+            const free_ft = try self.makeFuncTypeOf(&.{ u8_ptr, u8_ptr }, .void);
+            _ = try self.checkExprWith(args[2], free_ft);
+            const realloc_ft = try self.makeFuncTypeOf(&.{ u8_ptr, u8_ptr, usize_ty }, opt_ptr);
+            _ = try self.checkExprWith(args[3], realloc_ft);
+            try self.checked.call_targets.put(self.allocator, expr, .allocator_init);
+            return .allocator;
+        }
+        if (std.mem.eql(u8, name, "__klang_prim_mem_sizeof")) {
+            if (args.len != 1) return self.fail(expr.loc, "memory sizeof primitive expects 1 argument, found {d}", .{args.len});
+            const tname = switch (args[0].kind) {
+                .ident => |n| n,
+                else => return self.fail(args[0].loc, "memory sizeof primitive expects a type name", .{}),
+            };
+            const elem = self.lookupTypeByName(tname) orelse return self.fail(args[0].loc, "unknown type '{s}'", .{tname});
+            try self.checked.call_targets.put(self.allocator, expr, .{ .mem_sizeof = elem });
+            return usize_ty;
+        }
+        if (std.mem.eql(u8, name, "__klang_prim_mem_slice_ptr")) {
+            if (args.len != 2) return self.fail(expr.loc, "memory slice pointer primitive expects 2 arguments, found {d}", .{args.len});
+            const tname = switch (args[0].kind) {
+                .ident => |n| n,
+                else => return self.fail(args[0].loc, "memory slice pointer primitive expects a type name", .{}),
+            };
+            const elem = self.lookupTypeByName(tname) orelse return self.fail(args[0].loc, "unknown type '{s}'", .{tname});
+            const s_ty = try self.checkExpr(args[1], null);
+            if (s_ty != .slice) return self.fail(args[1].loc, "memory slice pointer primitive expects a slice", .{});
+            try self.checked.call_targets.put(self.allocator, expr, .{ .mem_slice_ptr = elem });
+            return .{ .pointer = .{ .elem = try self.allocType(elem), .is_const = false } };
+        }
+        if (std.mem.eql(u8, name, "__klang_prim_mem_raw_to_slice")) {
+            if (args.len != 3) return self.fail(expr.loc, "memory raw slice primitive expects 3 arguments, found {d}", .{args.len});
+            const tname = switch (args[0].kind) {
+                .ident => |n| n,
+                else => return self.fail(args[0].loc, "memory raw slice primitive expects a type name", .{}),
+            };
+            const elem = self.lookupTypeByName(tname) orelse return self.fail(args[0].loc, "unknown type '{s}'", .{tname});
+            _ = try self.checkExprWith(args[1], .{ .pointer = .{ .elem = try self.allocType(u8_ty), .is_const = false } });
+            _ = try self.checkExprWith(args[2], usize_ty);
+            try self.checked.call_targets.put(self.allocator, expr, .{ .mem_raw_to_slice = elem });
+            return .{ .slice = .{ .elem = try self.allocType(elem), .is_const = false } };
+        }
+        if (std.mem.eql(u8, name, "__klang_prim_mem_alloc_bytes")) {
+            if (args.len != 2) return self.fail(expr.loc, "memory alloc primitive expects 2 arguments, found {d}", .{args.len});
+            _ = try self.checkExprWith(args[0], .allocator);
+            _ = try self.checkExprWith(args[1], usize_ty);
+            try self.checked.call_targets.put(self.allocator, expr, .mem_alloc_bytes);
+            return self.makeOptionalOf(u8_ptr);
+        }
+        if (std.mem.eql(u8, name, "__klang_prim_mem_realloc_bytes")) {
+            if (args.len != 3) return self.fail(expr.loc, "memory realloc primitive expects 3 arguments, found {d}", .{args.len});
+            _ = try self.checkExprWith(args[0], .allocator);
+            const old_ty = try self.checkExpr(args[1], null);
+            if (old_ty != .pointer) return self.fail(args[1].loc, "memory realloc primitive expects a pointer", .{});
+            _ = try self.checkExprWith(args[2], usize_ty);
+            try self.checked.call_targets.put(self.allocator, expr, .mem_realloc_bytes);
+            return self.makeOptionalOf(u8_ptr);
+        }
+        if (std.mem.eql(u8, name, "__klang_prim_mem_free")) {
+            if (args.len != 2) return self.fail(expr.loc, "memory free primitive expects 2 arguments, found {d}", .{args.len});
+            _ = try self.checkExprWith(args[0], .allocator);
+            const v_ty = try self.checkExpr(args[1], null);
+            if (v_ty != .slice and v_ty != .pointer and v_ty != .str) {
+                return self.fail(args[1].loc, "memory free primitive expects a slice or pointer", .{});
+            }
+            try self.checked.call_targets.put(self.allocator, expr, .mem_free);
+            return .void;
+        }
+        return self.fail(expr.loc, "unknown memory primitive '{s}'", .{name});
+    }
+
     fn checkAllocatorInit(self: *Sema, expr: *const ast.Expr, args: []const *ast.Expr) error{ Semantic, OutOfMemory }!Type {
         if (args.len != 4) {
             return self.fail(expr.loc, "'std.mem.Allocator.init' expects 4 arguments, found {d}", .{args.len});
@@ -8312,11 +8433,10 @@ pub const Sema = struct {
         _ = try self.checkExprWith(args[2], free_ft);
         const realloc_ft = try self.makeFuncTypeOf(&.{ u8_ptr, u8_ptr, usize_ty }, opt_ptr);
         _ = try self.checkExprWith(args[3], realloc_ft);
-        try self.checked.call_targets.put(self.allocator, expr, .allocator_init);
-        return .allocator;
+        return self.callPreludeFunction(expr, "__klang_std_mem_Allocator_init", args);
     }
 
-    fn checkAllocatorAlloc(self: *Sema, expr: *const ast.Expr, args: []const *ast.Expr) error{ Semantic, OutOfMemory }!Type {
+    fn checkAllocatorAlloc(self: *Sema, expr: *const ast.Expr, receiver: *const ast.Expr, args: []const *ast.Expr) error{ Semantic, OutOfMemory }!Type {
         if (args.len != 2) {
             return self.fail(expr.loc, "'Allocator.alloc' expects 2 arguments, found {d}", .{args.len});
         }
@@ -8332,12 +8452,7 @@ pub const Sema = struct {
             return self.fail(args[0].loc, "'Allocator.alloc' cannot allocate 'struct {{}}'", .{});
         }
         _ = try self.checkExprWith(args[1], .{ .int = .{ .signed = false, .bits = 64 } });
-        const slice_ty = Type{ .slice = .{ .elem = try self.allocType(elem), .is_const = false } };
-        const err_ty = self.types.get("AllocError").?;
-        const info = try self.allocator.create(ResultInfo);
-        info.* = .{ .ok = try self.allocType(slice_ty), .err = try self.allocType(err_ty) };
-        try self.checked.call_targets.put(self.allocator, expr, .{ .allocator_alloc = elem });
-        return .{ .result_t = info };
+        return self.callPreludeGenericMethodSkip(expr, "__klang_std_mem_Allocator_alloc", &.{elem}, receiver, args, 1);
     }
 
     fn resolveAllocElemArg(self: *Sema, args: []const *ast.Expr) error{ Semantic, OutOfMemory }!Type {
@@ -9467,7 +9582,7 @@ pub const Sema = struct {
         return self.fail(expr.loc, "'std.Build' has no method '{s}' (supported: standardTargetOptions, addExecutable, installArtifact, linkLib)", .{name});
     }
 
-    fn checkAllocatorDupe(self: *Sema, expr: *const ast.Expr, args: []const *ast.Expr) error{ Semantic, OutOfMemory }!Type {
+    fn checkAllocatorDupe(self: *Sema, expr: *const ast.Expr, receiver: *const ast.Expr, args: []const *ast.Expr) error{ Semantic, OutOfMemory }!Type {
         if (args.len != 2) {
             return self.fail(expr.loc, "'Allocator.dupe' expects 2 arguments, found {d}", .{args.len});
         }
@@ -9483,11 +9598,13 @@ pub const Sema = struct {
             const e = try self.typeDesc(elem);
             return self.fail(args[1].loc, "'Allocator.dupe' expects a slice of '{s}', found '{s}'", .{ e, d });
         }
-        try self.checked.call_targets.put(self.allocator, expr, .{ .allocator_dupe = elem });
-        return self.makeAllocResult(elem);
+        if (arg_ty == .str) {
+            return self.callPreludeMethodSkip(expr, "__klang_std_mem_Allocator_dupe_str", receiver, args, 1);
+        }
+        return self.callPreludeGenericMethodSkip(expr, "__klang_std_mem_Allocator_dupe", &.{elem}, receiver, args, 1);
     }
 
-    fn checkAllocatorRealloc(self: *Sema, expr: *const ast.Expr, args: []const *ast.Expr) error{ Semantic, OutOfMemory }!Type {
+    fn checkAllocatorRealloc(self: *Sema, expr: *const ast.Expr, receiver: *const ast.Expr, args: []const *ast.Expr) error{ Semantic, OutOfMemory }!Type {
         if (args.len != 2) {
             return self.fail(expr.loc, "'Allocator.realloc' expects 2 arguments, found {d}", .{args.len});
         }
@@ -9497,11 +9614,10 @@ pub const Sema = struct {
             return self.fail(args[0].loc, "'Allocator.realloc' expects a mutable slice, found '{s}'", .{d});
         }
         _ = try self.checkExprWith(args[1], .{ .int = .{ .signed = false, .bits = 64 } });
-        try self.checked.call_targets.put(self.allocator, expr, .{ .allocator_realloc = arg_ty.slice.elem.* });
-        return self.makeAllocResult(arg_ty.slice.elem.*);
+        return self.callPreludeGenericMethod(expr, "__klang_std_mem_Allocator_realloc", &.{arg_ty.slice.elem.*}, receiver, args);
     }
 
-    fn checkAllocatorFree(self: *Sema, expr: *const ast.Expr, args: []const *ast.Expr) error{ Semantic, OutOfMemory }!Type {
+    fn checkAllocatorFree(self: *Sema, expr: *const ast.Expr, receiver: *const ast.Expr, args: []const *ast.Expr) error{ Semantic, OutOfMemory }!Type {
         if (args.len != 1) {
             return self.fail(expr.loc, "'Allocator.free' expects 1 argument, found {d}", .{args.len});
         }
@@ -9510,8 +9626,13 @@ pub const Sema = struct {
             const d = try self.typeDesc(arg_ty);
             return self.fail(args[0].loc, "'Allocator.free' expects a slice or pointer, found '{s}'", .{d});
         }
-        try self.checked.call_targets.put(self.allocator, expr, .allocator_free);
-        return .void;
+        if (arg_ty == .str) {
+            return self.callPreludeMethod(expr, "__klang_std_mem_Allocator_free_str", receiver, args);
+        }
+        if (arg_ty == .slice) {
+            return self.callPreludeGenericMethod(expr, "__klang_std_mem_Allocator_free_slice", &.{arg_ty.slice.elem.*}, receiver, args);
+        }
+        return self.callPreludeGenericMethod(expr, "__klang_std_mem_Allocator_free_ptr", &.{arg_ty.pointer.elem.*}, receiver, args);
     }
 
     fn checkInterfaceFrom(self: *Sema, expr: *const ast.Expr, iface: *const InterfaceInfo, args: []const *ast.Expr) error{ Semantic, OutOfMemory }!Type {
