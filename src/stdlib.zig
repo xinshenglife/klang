@@ -36,6 +36,8 @@ test "stdlib snapshot metadata and isolation guard" {
     const arena = arena_state.allocator();
     try std.testing.expectEqualStrings("module github.com/xinshenglife/klang_std\nversion v1.0.0\n", manifest_source);
     try std.testing.expect(std.mem.indexOf(u8, prelude_source, "pub fn Result") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prelude_source, "pub fn __klang_std_optional_map(") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prelude_source, "pub fn __klang_std_result_context(") != null);
     const h1 = try snapshotHash(arena);
     const h2 = try snapshotHash(arena);
     try std.testing.expect(std.mem.startsWith(u8, h1, "h1:"));

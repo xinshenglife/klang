@@ -501,19 +501,6 @@ pub const CallTarget = union(enum) {
     array_list_unmanaged_shrink: Type,
     func_value: *const FuncType,
     func_ref: []const u8,
-    optional_unwrap_or,
-    optional_map,
-    optional_is_some,
-    optional_is_none,
-    optional_map_or,
-    result_map,
-    result_map_err,
-    result_or_else,
-    result_context,
-    result_is_ok,
-    result_is_err,
-    result_unwrap_or,
-    result_to_optional,
     iter_zip,
     iter_enumerate,
     iter_filter,
@@ -1014,6 +1001,7 @@ pub const Sema = struct {
     iface_vtables: std.ArrayList(IfaceVtable) = .empty,
     generic_funcs: std.ArrayList(GenericFuncInfo) = .empty,
     func_asts: std.ArrayList(*const ast.Func) = .empty,
+    prelude_runtime_funcs: std.ArrayList(*const ast.Func) = .empty,
     pending_specs: std.ArrayList(usize) = .empty,
     specs: std.ArrayList(Specialization) = .empty,
     next_mono_id: usize = 0,
@@ -2256,7 +2244,11 @@ pub const Sema = struct {
             const mutable_func = try self.allocator.create(ast.Func);
             mutable_func.* = func.*;
             mutable_func.file_id = 0;
-            try self.registerTypeFunc(mutable_func);
+            if (func.return_type == .type_kw) {
+                try self.registerTypeFunc(mutable_func);
+            } else {
+                try self.prelude_runtime_funcs.append(self.allocator, mutable_func);
+            }
         }
 
         // Pass 1: register named error sets.
@@ -2391,7 +2383,10 @@ pub const Sema = struct {
         self.checked.interfaces = self.iface_infos.items;
 
         // Pass 3: collect function signatures and generic templates.
-        for (program.funcs) |*func| {
+        var all_func_sources: std.ArrayList(*const ast.Func) = .empty;
+        for (program.funcs) |*func| try all_func_sources.append(self.allocator, func);
+        for (self.prelude_runtime_funcs.items) |func| try all_func_sources.append(self.allocator, func);
+        for (all_func_sources.items) |func| {
             self.current_file_id = func.file_id;
             if (self.test_mode and !func.is_method and func.static_owner == null and std.mem.eql(u8, func.name, "main")) continue;
             if (func.return_type == .type_kw) {
@@ -5689,6 +5684,21 @@ pub const Sema = struct {
                 },
             }
         }
+        return self.instantiateGenericCall(expr, generic_index, comptime_args, &subst, args[if (infer) 0 else comptime_count..], is_func_value, if (infer) 0 else comptime_count, false);
+    }
+
+    fn instantiateGenericCall(
+        self: *Sema,
+        expr: *const ast.Expr,
+        generic_index: usize,
+        comptime_args: []const ComptimeArg,
+        subst: *const ast.TypeSubst,
+        runtime_args: []const *ast.Expr,
+        is_func_value: bool,
+        skip_comptime: usize,
+        static_call: bool,
+    ) error{ Semantic, OutOfMemory }!Type {
+        const g = self.generic_funcs.items[generic_index];
         var func_index: ?usize = null;
         for (self.specs.items) |sp| {
             if (sp.generic_index != generic_index or sp.comptime_args.len != comptime_args.len) continue;
@@ -5717,7 +5727,7 @@ pub const Sema = struct {
         if (func_index == null) {
             const symbol = try self.makeMonoSymbol(g.name);
             const cloned = try self.allocator.create(ast.Func);
-            cloned.* = ast.cloneFunc(self.allocator, g.ast, &subst, symbol) catch |err| switch (err) {
+            cloned.* = ast.cloneFunc(self.allocator, g.ast, subst, symbol) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => unreachable,
             };
@@ -5762,13 +5772,47 @@ pub const Sema = struct {
             try self.checked.call_targets.put(self.allocator, expr, .{ .func_ref = f.symbol });
             return .{ .func_t = ft_info };
         }
-        try self.checkArgs(expr.loc, &f, args[if (infer) 0 else comptime_count..]);
-        if (g.is_static) {
-            try self.checked.call_targets.put(self.allocator, expr, .{ .generic_static = .{ .symbol = f.symbol, .skip = if (infer) 0 else comptime_count } });
+        try self.checkArgs(expr.loc, &f, runtime_args);
+        if (static_call) {
+            try self.checked.call_targets.put(self.allocator, expr, .{ .static_method = f.symbol });
+        } else if (g.is_static) {
+            try self.checked.call_targets.put(self.allocator, expr, .{ .generic_static = .{ .symbol = f.symbol, .skip = skip_comptime } });
         } else {
             try self.checked.call_targets.put(self.allocator, expr, .{ .user = f.symbol });
         }
         return f.ret;
+    }
+
+    fn callPreludeGeneric(
+        self: *Sema,
+        expr: *const ast.Expr,
+        name: []const u8,
+        type_args: []const Type,
+        runtime_args: []const *ast.Expr,
+    ) error{ Semantic, OutOfMemory }!Type {
+        var generic_index: ?usize = null;
+        for (self.generic_funcs.items, 0..) |g, gi| {
+            if (std.mem.eql(u8, g.name, name)) {
+                generic_index = gi;
+                break;
+            }
+        }
+        const gi = generic_index orelse return self.fail(expr.loc, "missing embedded std function '{s}'", .{name});
+        const g = self.generic_funcs.items[gi];
+        if (type_args.len != g.type_params.len) {
+            return self.fail(expr.loc, "embedded std function '{s}' expects {d} type argument(s), found {d}", .{ name, g.type_params.len, type_args.len });
+        }
+        const comptime_args = try self.allocator.alloc(ComptimeArg, type_args.len);
+        var subst: ast.TypeSubst = .{};
+        for (g.type_params, type_args, 0..) |tp, ty, i| {
+            if (tp.kind != .type_param) {
+                return self.fail(expr.loc, "embedded std function '{s}' requires type parameters", .{name});
+            }
+            const tname = try self.registerInferredTypeName(ty);
+            comptime_args[i] = .{ .type_arg = ty };
+            try subst.types.put(self.allocator, tp.name, tname);
+        }
+        return self.instantiateGenericCall(expr, gi, comptime_args, &subst, runtime_args, false, 0, true);
     }
 
     fn deinitEvalCtx(self: *Sema, ctx: *EvalCtx) void {
@@ -8019,8 +8063,7 @@ pub const Sema = struct {
             }
             const payload = ot.optional_t.payload.*;
             _ = try self.checkExprWith(args[1], payload);
-            try self.checked.call_targets.put(self.allocator, expr, .optional_unwrap_or);
-            return payload;
+            return self.callPreludeGeneric(expr, "__klang_std_optional_unwrap_or", &.{payload}, args);
         }
         if (std.mem.eql(u8, name, "isSome") or std.mem.eql(u8, name, "isNone")) {
             if (args.len != 1) return self.fail(expr.loc, "'Optional.{s}' expects 1 argument, found {d}", .{ name, args.len });
@@ -8029,8 +8072,9 @@ pub const Sema = struct {
                 const d = try self.typeDesc(ot);
                 return self.fail(args[0].loc, "'Optional.{s}' requires an Optional value, found '{s}'", .{ name, d });
             }
-            try self.checked.call_targets.put(self.allocator, expr, if (std.mem.eql(u8, name, "isSome")) .optional_is_some else .optional_is_none);
-            return .bool_t;
+            const payload = ot.optional_t.payload.*;
+            const fn_name = if (std.mem.eql(u8, name, "isSome")) "__klang_std_optional_is_some" else "__klang_std_optional_is_none";
+            return self.callPreludeGeneric(expr, fn_name, &.{payload}, args);
         }
         if (std.mem.eql(u8, name, "mapOr")) {
             if (args.len != 3) return self.fail(expr.loc, "'Optional.mapOr' expects 3 arguments, found {d}", .{args.len});
@@ -8054,8 +8098,7 @@ pub const Sema = struct {
                 return self.fail(args[2].loc, "'Optional.mapOr' function cannot return 'struct {{}}'", .{});
             }
             _ = try self.checkExprWith(args[1], ft.ret);
-            try self.checked.call_targets.put(self.allocator, expr, .optional_map_or);
-            return ft.ret;
+            return self.callPreludeGeneric(expr, "__klang_std_optional_map_or", &.{ payload, ft.ret }, args);
         }
         if (std.mem.eql(u8, name, "map")) {
             if (args.len != 2) return self.fail(expr.loc, "'Optional.map' expects 2 arguments, found {d}", .{args.len});
@@ -8078,10 +8121,7 @@ pub const Sema = struct {
             if (ft.ret == .void) {
                 return self.fail(args[1].loc, "Optional.map function must not return struct {{}}", .{});
             }
-            const info = try self.allocator.create(OptionalInfo);
-            info.* = .{ .payload = try self.allocType(ft.ret) };
-            try self.checked.call_targets.put(self.allocator, expr, .optional_map);
-            return .{ .optional_t = info };
+            return self.callPreludeGeneric(expr, "__klang_std_optional_map", &.{ payload, ft.ret }, args);
         }
         return self.fail(expr.loc, "'Optional' has no static method '{s}' (supported: unwrapOr, map, isSome, isNone, mapOr)", .{name});
     }
@@ -8094,8 +8134,10 @@ pub const Sema = struct {
                 const d = try self.typeDesc(rt);
                 return self.fail(args[0].loc, "'Result.{s}' requires a Result value, found '{s}'", .{ name, d });
             }
-            try self.checked.call_targets.put(self.allocator, expr, if (std.mem.eql(u8, name, "isOk")) .result_is_ok else .result_is_err);
-            return .bool_t;
+            const ok_ty = rt.result_t.ok.*;
+            const err_ty = rt.result_t.err.*;
+            const fn_name = if (std.mem.eql(u8, name, "isOk")) "__klang_std_result_is_ok" else "__klang_std_result_is_err";
+            return self.callPreludeGeneric(expr, fn_name, &.{ ok_ty, err_ty }, args);
         }
         if (std.mem.eql(u8, name, "unwrapOr")) {
             if (args.len != 2) return self.fail(expr.loc, "'Result.unwrapOr' expects 2 arguments, found {d}", .{args.len});
@@ -8109,8 +8151,7 @@ pub const Sema = struct {
                 return self.fail(args[0].loc, "'Result.unwrapOr' requires a non-void ok type", .{});
             }
             _ = try self.checkExprWith(args[1], ok_ty);
-            try self.checked.call_targets.put(self.allocator, expr, .result_unwrap_or);
-            return ok_ty;
+            return self.callPreludeGeneric(expr, "__klang_std_result_unwrap_or", &.{ ok_ty, rt.result_t.err.* }, args);
         }
         if (std.mem.eql(u8, name, "toOptional")) {
             if (args.len != 1) return self.fail(expr.loc, "'Result.toOptional' expects 1 argument, found {d}", .{args.len});
@@ -8123,8 +8164,7 @@ pub const Sema = struct {
             if (ok_ty == .void) {
                 return self.fail(args[0].loc, "'Result.toOptional' requires a non-void ok type", .{});
             }
-            try self.checked.call_targets.put(self.allocator, expr, .result_to_optional);
-            return try self.makeOptionalOf(ok_ty);
+            return self.callPreludeGeneric(expr, "__klang_std_result_to_optional", &.{ ok_ty, rt.result_t.err.* }, args);
         }
         if (std.mem.eql(u8, name, "map")) {
             if (args.len != 2) return self.fail(expr.loc, "'Result.map' expects 2 arguments, found {d}", .{args.len});
@@ -8151,10 +8191,7 @@ pub const Sema = struct {
             if (ft.ret == .void) {
                 return self.fail(args[1].loc, "Result.map function must not return struct {{}}", .{});
             }
-            const info = try self.allocator.create(ResultInfo);
-            info.* = .{ .ok = try self.allocType(ft.ret), .err = try self.allocType(err_ty) };
-            try self.checked.call_targets.put(self.allocator, expr, .result_map);
-            return .{ .result_t = info };
+            return self.callPreludeGeneric(expr, "__klang_std_result_map", &.{ ok_ty, err_ty, ft.ret }, args);
         }
         if (std.mem.eql(u8, name, "map_err")) {
             if (args.len != 2) return self.fail(expr.loc, "'Result.map_err' expects 2 arguments, found {d}", .{args.len});
@@ -8178,10 +8215,7 @@ pub const Sema = struct {
             if (ft.ret == .void) {
                 return self.fail(args[1].loc, "Result.map_err function must not return struct {{}}", .{});
             }
-            const info = try self.allocator.create(ResultInfo);
-            info.* = .{ .ok = try self.allocType(ok_ty), .err = try self.allocType(ft.ret) };
-            try self.checked.call_targets.put(self.allocator, expr, .result_map_err);
-            return .{ .result_t = info };
+            return self.callPreludeGeneric(expr, "__klang_std_result_map_err", &.{ ok_ty, err_ty, ft.ret }, args);
         }
         if (std.mem.eql(u8, name, "or_else")) {
             if (args.len != 2) return self.fail(expr.loc, "'Result.or_else' expects 2 arguments, found {d}", .{args.len});
@@ -8210,10 +8244,7 @@ pub const Sema = struct {
                 const d2 = try self.typeDesc(ft.ret);
                 return self.fail(args[1].loc, "'Result.or_else' function must return 'Result({s}, F)', found '{s}'", .{ d1, d2 });
             }
-            const info = try self.allocator.create(ResultInfo);
-            info.* = .{ .ok = try self.allocType(ok_ty), .err = try self.allocType(ft.ret.result_t.err.*) };
-            try self.checked.call_targets.put(self.allocator, expr, .result_or_else);
-            return .{ .result_t = info };
+            return self.callPreludeGeneric(expr, "__klang_std_result_or_else", &.{ ok_ty, err_ty, ft.ret.result_t.err.* }, args);
         }
         if (std.mem.eql(u8, name, "context")) {
             if (args.len != 2) return self.fail(expr.loc, "'Result.context' expects 2 arguments, found {d}", .{args.len});
@@ -8229,10 +8260,7 @@ pub const Sema = struct {
                 const d = try self.typeDesc(ctx_ty);
                 return self.fail(args[1].loc, "'Result.context' requires an error value, found '{s}'", .{d});
             }
-            const info = try self.allocator.create(ResultInfo);
-            info.* = .{ .ok = try self.allocType(ok_ty), .err = try self.allocType(ctx_ty) };
-            try self.checked.call_targets.put(self.allocator, expr, .result_context);
-            return .{ .result_t = info };
+            return self.callPreludeGeneric(expr, "__klang_std_result_context", &.{ ok_ty, rt.result_t.err.*, ctx_ty }, args);
         }
         return self.fail(expr.loc, "'Result' has no static method '{s}' (supported: map, map_err, or_else, context, isOk, isErr, unwrapOr, toOptional)", .{name});
     }

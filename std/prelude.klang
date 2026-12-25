@@ -11,3 +11,94 @@ pub fn Optional(comptime T: type) type {
         none,
     }
 }
+
+pub fn __klang_std_optional_unwrap_or(comptime T: type, o: Optional(T), default: T) T {
+    return switch (o) {
+        .some as value => value,
+        .none => default,
+    }
+}
+
+pub fn __klang_std_optional_map(comptime T: type, comptime U: type, o: Optional(T), f: fn(T) U) Optional(U) {
+    return switch (o) {
+        .some as value => .{ .some = f(value) },
+        .none => .{ .none },
+    }
+}
+
+pub fn __klang_std_optional_is_some(comptime T: type, o: Optional(T)) bool {
+    return switch (o) {
+        .some => true,
+        .none => false,
+    }
+}
+
+pub fn __klang_std_optional_is_none(comptime T: type, o: Optional(T)) bool {
+    return switch (o) {
+        .some => false,
+        .none => true,
+    }
+}
+
+pub fn __klang_std_optional_map_or(comptime T: type, comptime U: type, o: Optional(T), default: U, f: fn(T) U) U {
+    return switch (o) {
+        .some as value => f(value),
+        .none => default,
+    }
+}
+
+pub fn __klang_std_result_is_ok(comptime T: type, comptime E: type, r: Result(T, E)) bool {
+    return switch (r) {
+        .ok => true,
+        .err => false,
+    }
+}
+
+pub fn __klang_std_result_is_err(comptime T: type, comptime E: type, r: Result(T, E)) bool {
+    return switch (r) {
+        .ok => false,
+        .err => true,
+    }
+}
+
+pub fn __klang_std_result_unwrap_or(comptime T: type, comptime E: type, r: Result(T, E), default: T) T {
+    return switch (r) {
+        .ok as value => value,
+        .err => default,
+    }
+}
+
+pub fn __klang_std_result_to_optional(comptime T: type, comptime E: type, r: Result(T, E)) Optional(T) {
+    return switch (r) {
+        .ok as value => .{ .some = value },
+        .err => .{ .none },
+    }
+}
+
+pub fn __klang_std_result_map(comptime T: type, comptime E: type, comptime U: type, r: Result(T, E), f: fn(T) U) Result(U, E) {
+    return switch (r) {
+        .ok as value => .{ .ok = f(value) },
+        .err as err => .{ .err = err },
+    }
+}
+
+pub fn __klang_std_result_map_err(comptime T: type, comptime E: type, comptime F: type, r: Result(T, E), f: fn(E) F) Result(T, F) {
+    return switch (r) {
+        .ok as value => .{ .ok = value },
+        .err as err => .{ .err = f(err) },
+    }
+}
+
+pub fn __klang_std_result_or_else(comptime T: type, comptime E: type, comptime F: type, r: Result(T, E), f: fn(E) Result(T, F)) Result(T, F) {
+    return switch (r) {
+        .ok as value => .{ .ok = value },
+        .err as err => f(err),
+    }
+}
+
+pub fn __klang_std_result_context(comptime T: type, comptime E: type, comptime C: type, r: Result(T, E), ctx: C) Result(T, C) {
+    return switch (r) {
+        .ok as value => .{ .ok = value },
+        .err => .{ .err = ctx },
+    }
+}
