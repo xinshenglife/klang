@@ -5619,14 +5619,6 @@ const Gen = struct {
                 target = .{ .array_list_insert = elem };
                 args = args[1..];
             },
-            .array_list_unmanaged_ordered_remove => |elem| {
-                target = .{ .array_list_ordered_remove = elem };
-                args = args[1..];
-            },
-            .array_list_unmanaged_swap_remove => |elem| {
-                target = .{ .array_list_swap_remove = elem };
-                args = args[1..];
-            },
             .array_list_unmanaged_ensure_total => |elem| {
                 unmanaged_alloc = (try self.genExpr(args[0])).repr;
                 target = .{ .array_list_ensure_total_capacity = elem };
@@ -8635,42 +8627,6 @@ const Gen = struct {
                 const result_ty = self.checked.exprType(expr);
                 return self.emitAllocResult(expr, "0", s1, result_ty.result_t.ok.*);
             },
-            .array_list_get => |elem| {
-                const lv = try self.genLVal(receiver);
-                const list_lt = try self.llvmTypeAlloc(lv.ty);
-                const elem_lt = try self.llvmTypeAlloc(elem);
-                const idx = try self.genIndexI64(args[0]);
-                const ptr_field = try self.listFieldPtr(list_lt, lv.ptr, 0);
-                const len_field = try self.listFieldPtr(list_lt, lv.ptr, 1);
-                const raw = try self.newTemp();
-                try self.emit("  {s} = load ptr, ptr {s}\n", .{ raw, ptr_field });
-                const len = try self.newTemp();
-                try self.emit("  {s} = load i64, ptr {s}\n", .{ len, len_field });
-                try self.emitArrayListIndexBoundsCheck(idx, len);
-                const ep = try self.newTemp();
-                try self.emit("  {s} = getelementptr {s}, ptr {s}, i64 {s}\n", .{ ep, elem_lt, raw, idx });
-                const ev = try self.newTemp();
-                try self.emit("  {s} = load {s}, ptr {s}\n", .{ ev, elem_lt, ep });
-                return .{ .repr = ev, .ty = elem };
-            },
-            .array_list_set => |elem| {
-                const lv = try self.genLVal(receiver);
-                const list_lt = try self.llvmTypeAlloc(lv.ty);
-                const elem_lt = try self.llvmTypeAlloc(elem);
-                const idx = try self.genIndexI64(args[0]);
-                const val = try self.genExpr(args[1]);
-                const ptr_field = try self.listFieldPtr(list_lt, lv.ptr, 0);
-                const len_field = try self.listFieldPtr(list_lt, lv.ptr, 1);
-                const raw = try self.newTemp();
-                try self.emit("  {s} = load ptr, ptr {s}\n", .{ raw, ptr_field });
-                const len = try self.newTemp();
-                try self.emit("  {s} = load i64, ptr {s}\n", .{ len, len_field });
-                try self.emitArrayListIndexBoundsCheck(idx, len);
-                const ep = try self.newTemp();
-                try self.emit("  {s} = getelementptr {s}, ptr {s}, i64 {s}\n", .{ ep, elem_lt, raw, idx });
-                try self.emit("  store {s} {s}, ptr {s}\n", .{ elem_lt, val.repr, ep });
-                return .{ .repr = "", .ty = .void };
-            },
             .array_list_insert => |elem| {
                 const lv = try self.genLVal(receiver);
                 const list_lt = try self.llvmTypeAlloc(lv.ty);
@@ -8745,66 +8701,6 @@ const Gen = struct {
                 const tag = try self.newTemp();
                 try self.emit("  {s} = select i1 {s}, i8 1, i8 0\n", .{ tag, failed });
                 return self.emitAllocResult(expr, tag, "", .void);
-            },
-            .array_list_ordered_remove => |elem| {
-                const lv = try self.genLVal(receiver);
-                const list_lt = try self.llvmTypeAlloc(lv.ty);
-                const elem_lt = try self.llvmTypeAlloc(elem);
-                const idx = try self.genIndexI64(args[0]);
-                const ptr_field = try self.listFieldPtr(list_lt, lv.ptr, 0);
-                const len_field = try self.listFieldPtr(list_lt, lv.ptr, 1);
-                const raw = try self.newTemp();
-                try self.emit("  {s} = load ptr, ptr {s}\n", .{ raw, ptr_field });
-                const old_len = try self.newTemp();
-                try self.emit("  {s} = load i64, ptr {s}\n", .{ old_len, len_field });
-                try self.emitArrayListIndexBoundsCheck(idx, old_len);
-                const item_ptr = try self.newTemp();
-                try self.emit("  {s} = getelementptr {s}, ptr {s}, i64 {s}\n", .{ item_ptr, elem_lt, raw, idx });
-                const removed = try self.newTemp();
-                try self.emit("  {s} = load {s}, ptr {s}\n", .{ removed, elem_lt, item_ptr });
-                const count = try self.newTemp();
-                try self.emit("  {s} = sub i64 {s}, {s}\n", .{ count, old_len, idx });
-                const count2 = try self.newTemp();
-                try self.emit("  {s} = sub i64 {s}, 1\n", .{ count2, count });
-                const move_size_ptr = try self.newTemp();
-                try self.emit("  {s} = getelementptr {s}, ptr null, i64 {s}\n", .{ move_size_ptr, elem_lt, count2 });
-                const move_bytes = try self.newTemp();
-                try self.emit("  {s} = ptrtoint ptr {s} to i64\n", .{ move_bytes, move_size_ptr });
-                const idx1 = try self.newTemp();
-                try self.emit("  {s} = add i64 {s}, 1\n", .{ idx1, idx });
-                const src = try self.newTemp();
-                try self.emit("  {s} = getelementptr {s}, ptr {s}, i64 {s}\n", .{ src, elem_lt, raw, idx1 });
-                try self.emit("  call void @llvm.memmove.p0.p0.i64(ptr {s}, ptr {s}, i64 {s}, i1 false)\n", .{ item_ptr, src, move_bytes });
-                const new_len = try self.newTemp();
-                try self.emit("  {s} = sub i64 {s}, 1\n", .{ new_len, old_len });
-                try self.emit("  store i64 {s}, ptr {s}\n", .{ new_len, len_field });
-                return .{ .repr = removed, .ty = elem };
-            },
-            .array_list_swap_remove => |elem| {
-                const lv = try self.genLVal(receiver);
-                const list_lt = try self.llvmTypeAlloc(lv.ty);
-                const elem_lt = try self.llvmTypeAlloc(elem);
-                const idx = try self.genIndexI64(args[0]);
-                const ptr_field = try self.listFieldPtr(list_lt, lv.ptr, 0);
-                const len_field = try self.listFieldPtr(list_lt, lv.ptr, 1);
-                const raw = try self.newTemp();
-                try self.emit("  {s} = load ptr, ptr {s}\n", .{ raw, ptr_field });
-                const old_len = try self.newTemp();
-                try self.emit("  {s} = load i64, ptr {s}\n", .{ old_len, len_field });
-                try self.emitArrayListIndexBoundsCheck(idx, old_len);
-                const item_ptr = try self.newTemp();
-                try self.emit("  {s} = getelementptr {s}, ptr {s}, i64 {s}\n", .{ item_ptr, elem_lt, raw, idx });
-                const removed = try self.newTemp();
-                try self.emit("  {s} = load {s}, ptr {s}\n", .{ removed, elem_lt, item_ptr });
-                const last_idx = try self.newTemp();
-                try self.emit("  {s} = sub i64 {s}, 1\n", .{ last_idx, old_len });
-                const last_ptr = try self.newTemp();
-                try self.emit("  {s} = getelementptr {s}, ptr {s}, i64 {s}\n", .{ last_ptr, elem_lt, raw, last_idx });
-                const last = try self.newTemp();
-                try self.emit("  {s} = load {s}, ptr {s}\n", .{ last, elem_lt, last_ptr });
-                try self.emit("  store {s} {s}, ptr {s}\n", .{ elem_lt, last, item_ptr });
-                try self.emit("  store i64 {s}, ptr {s}\n", .{ last_idx, len_field });
-                return .{ .repr = removed, .ty = elem };
             },
             .array_list_ensure_total_capacity => |elem| {
                 const lv = try self.genLVal(receiver);

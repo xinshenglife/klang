@@ -470,11 +470,7 @@ pub const CallTarget = union(enum) {
     array_list_append_slice: Type,
     array_list_deinit: Type,
     array_list_to_owned: Type,
-    array_list_get: Type,
-    array_list_set: Type,
     array_list_insert: Type,
-    array_list_ordered_remove: Type,
-    array_list_swap_remove: Type,
     array_list_ensure_total_capacity: Type,
     array_list_ensure_unused_capacity: Type,
     array_list_resize: Type,
@@ -7740,8 +7736,7 @@ pub const Sema = struct {
             if (std.mem.eql(u8, name, "get")) {
                 if (args.len != 1) return self.fail(expr.loc, "'ArrayListUnmanaged.get' expects 1 argument, found {d}", .{args.len});
                 _ = try self.checkExprWith(args[0], usize_ty);
-                try self.checked.call_targets.put(self.allocator, expr, .{ .array_list_get = elem });
-                return elem;
+                return self.callPreludeGenericMethod(expr, "__klang_std_array_list_unmanaged_get", &.{elem}, receiver, args);
             }
             if (std.mem.eql(u8, name, "reverse")) {
                 if (args.len != 0) return self.fail(expr.loc, "'ArrayListUnmanaged.reverse' expects 0 arguments, found {d}", .{args.len});
@@ -7767,8 +7762,7 @@ pub const Sema = struct {
                 if (!isLValueExpr(receiver)) return self.fail(expr.loc, "'ArrayListUnmanaged.set' requires an assignable receiver", .{});
                 _ = try self.checkExprWith(args[0], usize_ty);
                 _ = try self.checkExprWith(args[1], elem);
-                try self.checked.call_targets.put(self.allocator, expr, .{ .array_list_set = elem });
-                return .void;
+                return self.callPreludeGenericMethod(expr, "__klang_std_array_list_unmanaged_set", &.{elem}, receiver, args);
             }
             if (std.mem.eql(u8, name, "first") or std.mem.eql(u8, name, "last")) {
                 if (args.len != 0) return self.fail(expr.loc, "'ArrayListUnmanaged.{s}' expects 0 arguments, found {d}", .{ name, args.len });
@@ -7789,16 +7783,14 @@ pub const Sema = struct {
                 if (!isLValueExpr(receiver)) return self.fail(expr.loc, "'ArrayListUnmanaged.orderedRemove' requires an assignable receiver", .{});
                 _ = try self.checkExprWith(args[0], .allocator);
                 _ = try self.checkExprWith(args[1], usize_ty);
-                try self.checked.call_targets.put(self.allocator, expr, .{ .array_list_unmanaged_ordered_remove = elem });
-                return elem;
+                return self.callPreludeGenericMethod(expr, "__klang_std_array_list_unmanaged_ordered_remove", &.{elem}, receiver, args);
             }
             if (std.mem.eql(u8, name, "swapRemove")) {
                 if (args.len != 2) return self.fail(expr.loc, "'ArrayListUnmanaged.swapRemove' expects 2 arguments, found {d}", .{args.len});
                 if (!isLValueExpr(receiver)) return self.fail(expr.loc, "'ArrayListUnmanaged.swapRemove' requires an assignable receiver", .{});
                 _ = try self.checkExprWith(args[0], .allocator);
                 _ = try self.checkExprWith(args[1], usize_ty);
-                try self.checked.call_targets.put(self.allocator, expr, .{ .array_list_unmanaged_swap_remove = elem });
-                return elem;
+                return self.callPreludeGenericMethod(expr, "__klang_std_array_list_unmanaged_swap_remove", &.{elem}, receiver, args);
             }
             if (std.mem.eql(u8, name, "ensureTotalCapacity")) {
                 if (args.len != 2) return self.fail(expr.loc, "'ArrayListUnmanaged.ensureTotalCapacity' expects 2 arguments, found {d}", .{args.len});
@@ -7874,8 +7866,7 @@ pub const Sema = struct {
             if (std.mem.eql(u8, name, "get")) {
                 if (args.len != 1) return self.fail(expr.loc, "'ArrayList.get' expects 1 argument, found {d}", .{args.len});
                 _ = try self.checkExprWith(args[0], .{ .int = .{ .signed = false, .bits = 64 } });
-                try self.checked.call_targets.put(self.allocator, expr, .{ .array_list_get = elem });
-                return elem;
+                return self.callPreludeGenericMethod(expr, "__klang_std_array_list_get", &.{elem}, receiver, args);
             }
             if (std.mem.eql(u8, name, "reverse")) {
                 if (args.len != 0) return self.fail(expr.loc, "'ArrayList.reverse' expects 0 arguments, found {d}", .{args.len});
@@ -7901,8 +7892,7 @@ pub const Sema = struct {
                 if (!isLValueExpr(receiver)) return self.fail(expr.loc, "'ArrayList.set' requires an assignable receiver", .{});
                 _ = try self.checkExprWith(args[0], .{ .int = .{ .signed = false, .bits = 64 } });
                 _ = try self.checkExprWith(args[1], elem);
-                try self.checked.call_targets.put(self.allocator, expr, .{ .array_list_set = elem });
-                return .void;
+                return self.callPreludeGenericMethod(expr, "__klang_std_array_list_set", &.{elem}, receiver, args);
             }
             if (std.mem.eql(u8, name, "first") or std.mem.eql(u8, name, "last")) {
                 if (args.len != 0) return self.fail(expr.loc, "'ArrayList.{s}' expects 0 arguments, found {d}", .{ name, args.len });
@@ -7921,15 +7911,13 @@ pub const Sema = struct {
                 if (args.len != 1) return self.fail(expr.loc, "'ArrayList.orderedRemove' expects 1 argument, found {d}", .{args.len});
                 if (!isLValueExpr(receiver)) return self.fail(expr.loc, "'ArrayList.orderedRemove' requires an assignable receiver", .{});
                 _ = try self.checkExprWith(args[0], .{ .int = .{ .signed = false, .bits = 64 } });
-                try self.checked.call_targets.put(self.allocator, expr, .{ .array_list_ordered_remove = elem });
-                return elem;
+                return self.callPreludeGenericMethod(expr, "__klang_std_array_list_ordered_remove", &.{elem}, receiver, args);
             }
             if (std.mem.eql(u8, name, "swapRemove")) {
                 if (args.len != 1) return self.fail(expr.loc, "'ArrayList.swapRemove' expects 1 argument, found {d}", .{args.len});
                 if (!isLValueExpr(receiver)) return self.fail(expr.loc, "'ArrayList.swapRemove' requires an assignable receiver", .{});
                 _ = try self.checkExprWith(args[0], .{ .int = .{ .signed = false, .bits = 64 } });
-                try self.checked.call_targets.put(self.allocator, expr, .{ .array_list_swap_remove = elem });
-                return elem;
+                return self.callPreludeGenericMethod(expr, "__klang_std_array_list_swap_remove", &.{elem}, receiver, args);
             }
             if (std.mem.eql(u8, name, "ensureTotalCapacity")) {
                 if (args.len != 1) return self.fail(expr.loc, "'ArrayList.ensureTotalCapacity' expects 1 argument, found {d}", .{args.len});
