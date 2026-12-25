@@ -2,3 +2,4 @@
 // 标准库源码本身均以 klang 代码形式存放在本目录。
 pub const manifest_source = @embedFile("klang.mod");
 pub const prelude_source = @embedFile("prelude.klang");
+pub const string_source = @embedFile("string.klang");

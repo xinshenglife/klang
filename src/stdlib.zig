@@ -7,6 +7,7 @@ pub const version = "v1.0.0";
 
 pub const manifest_source = snapshot.manifest_source;
 pub const prelude_source = snapshot.prelude_source;
+pub const string_source = snapshot.string_source;
 
 pub const SnapshotFile = struct {
     rel_path: []const u8,
@@ -16,6 +17,7 @@ pub const SnapshotFile = struct {
 pub const files = [_]SnapshotFile{
     .{ .rel_path = "klang.mod", .source = manifest_source },
     .{ .rel_path = "prelude.klang", .source = prelude_source },
+    .{ .rel_path = "string.klang", .source = string_source },
 };
 
 pub fn isLockedModulePath(path: []const u8) bool {
@@ -38,6 +40,8 @@ test "stdlib snapshot metadata and isolation guard" {
     try std.testing.expect(std.mem.indexOf(u8, prelude_source, "pub fn Result") != null);
     try std.testing.expect(std.mem.indexOf(u8, prelude_source, "pub fn __klang_std_optional_map(") != null);
     try std.testing.expect(std.mem.indexOf(u8, prelude_source, "pub fn __klang_std_result_context(") != null);
+    try std.testing.expect(std.mem.indexOf(u8, string_source, "pub fn __klang_std_string_trim(") != null);
+    try std.testing.expect(std.mem.indexOf(u8, string_source, "pub fn __klang_std_string_index_of(") != null);
     const h1 = try snapshotHash(arena);
     const h2 = try snapshotHash(arena);
     try std.testing.expect(std.mem.startsWith(u8, h1, "h1:"));

@@ -1,0 +1,86 @@
+fn __klang_std_string_is_space(b: u8) bool {
+    return b == 32 || b == 9 || b == 10 || b == 13
+}
+
+pub fn __klang_std_string_trim(s: str) str {
+    var start: usize = 0
+    var end: usize = s.len
+    while (start < end && __klang_std_string_is_space(s[start])) {
+        start += 1
+    }
+    while (end > start && __klang_std_string_is_space(s[end - 1])) {
+        end -= 1
+    }
+    return s[start..end]
+}
+
+pub fn __klang_std_string_eql(a: str, b: str) bool {
+    if (a.len != b.len) {
+        return false
+    }
+    var i: usize = 0
+    while (i < a.len) {
+        if (a[i] != b[i]) {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+pub fn __klang_std_string_starts_with(s: str, prefix: str) bool {
+    if (prefix.len > s.len) {
+        return false
+    }
+    var i: usize = 0
+    while (i < prefix.len) {
+        if (s[i] != prefix[i]) {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+pub fn __klang_std_string_ends_with(s: str, suffix: str) bool {
+    if (suffix.len > s.len) {
+        return false
+    }
+    const offset: usize = s.len - suffix.len
+    var i: usize = 0
+    while (i < suffix.len) {
+        if (s[offset + i] != suffix[i]) {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+pub fn __klang_std_string_index_of(hay: str, needle: str) Optional(usize) {
+    const hlen: usize = hay.len
+    const nlen: usize = needle.len
+    if (nlen > hlen) {
+        return .{ .none }
+    }
+    var i: usize = 0
+    while (i + nlen <= hlen) {
+        var j: usize = 0
+        while (j < nlen && hay[i + j] == needle[j]) {
+            j += 1
+        }
+        if (j == nlen) {
+            return .{ .some = i }
+        }
+        i += 1
+    }
+    return .{ .none }
+}
+
+pub fn __klang_std_string_contains(hay: str, needle: str) bool {
+    const found: Optional(usize) = __klang_std_string_index_of(hay, needle)
+    return switch (found) {
+        .some => true,
+        .none => false,
+    }
+}

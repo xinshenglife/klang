@@ -4,7 +4,6 @@ const lexer = @import("lexer.zig");
 const parser = @import("parser.zig");
 
 const stdlib = @import("stdlib.zig");
-const stdlib_source = stdlib.prelude_source;
 
 pub const IntType = struct {
     signed: bool,
@@ -524,12 +523,6 @@ pub const CallTarget = union(enum) {
     time_sleep,
     time_nano_timestamp,
     time_millis,
-    string_eql,
-    string_starts_with,
-    string_ends_with,
-    string_index_of,
-    string_contains,
-    string_trim,
     string_init,
     string_as_slice,
     string_byte_len,
@@ -2234,20 +2227,23 @@ pub const Sema = struct {
         try self.types.put(self.allocator, "ProcessError", .{ .struct_t = proc_info });
         try self.type_vis.put(self.allocator, "ProcessError", .{ .file_id = 0, .is_pub = true });
 
-        // Standard library prelude: generic type constructors such as Result and Optional.
-        var prelude_parser = parser.Parser.init(self.allocator, stdlib_source);
-        const prelude = prelude_parser.parse() catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.Syntax => return self.fail(.{ .line = 1, .col = 1 }, "invalid embedded standard library prelude", .{}),
-        };
-        for (prelude.funcs) |*func| {
-            const mutable_func = try self.allocator.create(ast.Func);
-            mutable_func.* = func.*;
-            mutable_func.file_id = 0;
-            if (func.return_type == .type_kw) {
-                try self.registerTypeFunc(mutable_func);
-            } else {
-                try self.prelude_runtime_funcs.append(self.allocator, mutable_func);
+        // Standard library snapshot: type constructors and klang runtime helpers.
+        const std_sources = [_][]const u8{ stdlib.prelude_source, stdlib.string_source };
+        for (std_sources) |source| {
+            var prelude_parser = parser.Parser.init(self.allocator, source);
+            const parsed_std = prelude_parser.parse() catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.Syntax => return self.fail(.{ .line = 1, .col = 1 }, "invalid embedded standard library source", .{}),
+            };
+            for (parsed_std.funcs) |*func| {
+                const mutable_func = try self.allocator.create(ast.Func);
+                mutable_func.* = func.*;
+                mutable_func.file_id = 0;
+                if (func.return_type == .type_kw) {
+                    try self.registerTypeFunc(mutable_func);
+                } else {
+                    try self.prelude_runtime_funcs.append(self.allocator, mutable_func);
+                }
             }
         }
 
@@ -5815,6 +5811,22 @@ pub const Sema = struct {
         return self.instantiateGenericCall(expr, gi, comptime_args, &subst, runtime_args, false, 0, true);
     }
 
+    fn callPreludeFunction(
+        self: *Sema,
+        expr: *const ast.Expr,
+        name: []const u8,
+        runtime_args: []const *ast.Expr,
+    ) error{ Semantic, OutOfMemory }!Type {
+        for (self.funcs.items) |*f| {
+            if (std.mem.eql(u8, f.name, name)) {
+                try self.checkArgs(expr.loc, f, runtime_args);
+                try self.checked.call_targets.put(self.allocator, expr, .{ .static_method = f.symbol });
+                return f.ret;
+            }
+        }
+        return self.fail(expr.loc, "missing embedded std function '{s}'", .{name});
+    }
+
     fn deinitEvalCtx(self: *Sema, ctx: *EvalCtx) void {
         for (ctx.scopes.items) |*s| {
             s.vars.deinit(self.allocator);
@@ -7076,24 +7088,23 @@ pub const Sema = struct {
                     if (!is_str) {
                         return self.fail(args[0].loc, "std.string function requires string or byte slice arguments", .{});
                     }
-                    try self.checked.call_targets.put(self.allocator, expr, .string_trim);
-                    return .str;
+                    return self.callPreludeFunction(expr, "__klang_std_string_trim", args);
                 }
-                const op_kind: ?CallTarget = if (std.mem.eql(u8, name, "eql"))
-                    .string_eql
+                const fn_name: ?[]const u8 = if (std.mem.eql(u8, name, "eql"))
+                    "__klang_std_string_eql"
                 else if (std.mem.eql(u8, name, "startsWith"))
-                    .string_starts_with
+                    "__klang_std_string_starts_with"
                 else if (std.mem.eql(u8, name, "endsWith"))
-                    .string_ends_with
+                    "__klang_std_string_ends_with"
                 else if (std.mem.eql(u8, name, "indexOf"))
-                    .string_index_of
+                    "__klang_std_string_index_of"
                 else if (std.mem.eql(u8, name, "contains"))
-                    .string_contains
+                    "__klang_std_string_contains"
                 else
                     null;
-                if (op_kind) |ct| {
+                if (fn_name) |prelude_fn| {
                     if (args.len != 2) return self.fail(expr.loc, "'std.string.{s}' expects 2 arguments, found {d}", .{ name, args.len });
-                    for (args, 0..) |a, ai| {
+                    for (args) |a| {
                         const at = try self.checkExpr(a, null);
                         const is_str = switch (at) {
                             .str => true,
@@ -7103,15 +7114,8 @@ pub const Sema = struct {
                         if (!is_str) {
                             return self.fail(a.loc, "std.string function requires string or byte slice arguments", .{});
                         }
-                        _ = ai;
                     }
-                    try self.checked.call_targets.put(self.allocator, expr, ct);
-                    if (std.mem.eql(u8, name, "indexOf")) {
-                        const info = try self.allocator.create(OptionalInfo);
-                        info.* = .{ .payload = try self.allocType(.{ .int = .{ .signed = false, .bits = 64 } }) };
-                        return .{ .optional_t = info };
-                    }
-                    return .bool_t;
+                    return self.callPreludeFunction(expr, prelude_fn, args);
                 }
                 return self.fail(expr.loc, "std.string has no method '{s}' (supported: eql, startsWith, endsWith, indexOf, contains, trim)", .{name});
             }
