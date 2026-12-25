@@ -1,3 +1,25 @@
+pub fn __klang_std_array_list_deinit(comptime T: type, list: *std.ArrayList(T)) struct {} {
+    if (list.cap == 0) {
+        return .{}
+    }
+    const alloc: std.mem.Allocator = list.allocator
+    const old_len: usize = list.len
+    list.len = list.cap
+    const full: []T = list.items
+    list.len = old_len
+    alloc.free(full)
+    list.len = 0
+    list.cap = 0
+    return .{}
+}
+
+pub fn __klang_std_array_list_to_owned(comptime T: type, list: *std.ArrayList(T)) Result([]T, AllocError) {
+    const owned: []T = list.items
+    list.len = 0
+    list.cap = 0
+    return .{ .ok = owned }
+}
+
 pub fn __klang_std_array_list_clear(comptime T: type, list: *std.ArrayList(T)) struct {} {
     list.len = 0
     return .{}
@@ -166,6 +188,27 @@ pub fn __klang_std_array_list_swap_remove(comptime T: type, list: *std.ArrayList
     }
     list.len = last
     return removed
+}
+
+pub fn __klang_std_array_list_unmanaged_deinit(comptime T: type, list: *std.ArrayListUnmanaged(T), alloc: std.mem.Allocator) struct {} {
+    if (list.cap == 0) {
+        return .{}
+    }
+    const old_len: usize = list.len
+    list.len = list.cap
+    const full: []T = list.items
+    list.len = old_len
+    alloc.free(full)
+    list.len = 0
+    list.cap = 0
+    return .{}
+}
+
+pub fn __klang_std_array_list_unmanaged_to_owned(comptime T: type, list: *std.ArrayListUnmanaged(T), _alloc: std.mem.Allocator) Result([]T, AllocError) {
+    const owned: []T = list.items
+    list.len = 0
+    list.cap = 0
+    return .{ .ok = owned }
 }
 
 pub fn __klang_std_array_list_unmanaged_clear(comptime T: type, list: *std.ArrayListUnmanaged(T)) struct {} {

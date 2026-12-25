@@ -466,15 +466,11 @@ pub const CallTarget = union(enum) {
     allocator_realloc: Type,
     allocator_free,
     array_list_init: Type,
-    array_list_deinit: Type,
-    array_list_to_owned: Type,
     array_list_ensure_total_capacity: Type,
     array_list_ensure_unused_capacity: Type,
     array_list_resize: Type,
     array_list_shrink: Type,
     array_list_unmanaged_init: Type,
-    array_list_unmanaged_deinit: Type,
-    array_list_unmanaged_to_owned: Type,
     array_list_unmanaged_ordered_remove: Type,
     array_list_unmanaged_swap_remove: Type,
     array_list_unmanaged_ensure_total: Type,
@@ -7705,15 +7701,13 @@ pub const Sema = struct {
                 if (args.len != 1) return self.fail(expr.loc, "'ArrayListUnmanaged.deinit' expects 1 argument, found {d}", .{args.len});
                 if (!isLValueExpr(receiver)) return self.fail(expr.loc, "'ArrayListUnmanaged.deinit' requires an assignable receiver", .{});
                 _ = try self.checkExprWith(args[0], .allocator);
-                try self.checked.call_targets.put(self.allocator, expr, .{ .array_list_unmanaged_deinit = elem });
-                return .void;
+                return self.callPreludeGenericMethod(expr, "__klang_std_array_list_unmanaged_deinit", &.{elem}, receiver, args);
             }
             if (std.mem.eql(u8, name, "toOwnedSlice")) {
                 if (args.len != 1) return self.fail(expr.loc, "'ArrayListUnmanaged.toOwnedSlice' expects 1 argument, found {d}", .{args.len});
                 if (!isLValueExpr(receiver)) return self.fail(expr.loc, "'ArrayListUnmanaged.toOwnedSlice' requires an assignable receiver", .{});
                 _ = try self.checkExprWith(args[0], .allocator);
-                try self.checked.call_targets.put(self.allocator, expr, .{ .array_list_unmanaged_to_owned = elem });
-                return self.makeAllocResult(elem);
+                return self.callPreludeGenericMethod(expr, "__klang_std_array_list_unmanaged_to_owned", &.{elem}, receiver, args);
             }
             if (std.mem.eql(u8, name, "clearRetainingCapacity")) {
                 if (args.len != 0) return self.fail(expr.loc, "'ArrayListUnmanaged.clearRetainingCapacity' expects 0 arguments, found {d}", .{args.len});
@@ -7833,8 +7827,7 @@ pub const Sema = struct {
             if (std.mem.eql(u8, name, "deinit")) {
                 if (args.len != 0) return self.fail(expr.loc, "'ArrayList.deinit' expects 0 arguments, found {d}", .{args.len});
                 if (!isLValueExpr(receiver)) return self.fail(expr.loc, "'ArrayList.deinit' requires an assignable receiver", .{});
-                try self.checked.call_targets.put(self.allocator, expr, .{ .array_list_deinit = elem });
-                return .void;
+                return self.callPreludeGenericMethod(expr, "__klang_std_array_list_deinit", &.{elem}, receiver, args);
             }
             if (std.mem.eql(u8, name, "clearRetainingCapacity")) {
                 if (args.len != 0) return self.fail(expr.loc, "'ArrayList.clearRetainingCapacity' expects 0 arguments, found {d}", .{args.len});
@@ -7844,8 +7837,7 @@ pub const Sema = struct {
             if (std.mem.eql(u8, name, "toOwnedSlice")) {
                 if (args.len != 0) return self.fail(expr.loc, "'ArrayList.toOwnedSlice' expects 0 arguments, found {d}", .{args.len});
                 if (!isLValueExpr(receiver)) return self.fail(expr.loc, "'ArrayList.toOwnedSlice' requires an assignable receiver", .{});
-                try self.checked.call_targets.put(self.allocator, expr, .{ .array_list_to_owned = elem });
-                return self.makeAllocResult(elem);
+                return self.callPreludeGenericMethod(expr, "__klang_std_array_list_to_owned", &.{elem}, receiver, args);
             }
             if (std.mem.eql(u8, name, "pop")) {
                 if (args.len != 0) return self.fail(expr.loc, "'ArrayList.pop' expects 0 arguments, found {d}", .{args.len});

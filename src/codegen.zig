@@ -5599,11 +5599,6 @@ const Gen = struct {
                 try self.emit("  {s} = load {s}, ptr {s}\n", .{ t, lt, slot });
                 return .{ .repr = t, .ty = list_ty };
             },
-            .array_list_unmanaged_deinit => |elem| {
-                unmanaged_alloc = (try self.genExpr(args[0])).repr;
-                target = .{ .array_list_deinit = elem };
-            },
-            .array_list_unmanaged_to_owned => |elem| target = .{ .array_list_to_owned = elem },
             .array_list_unmanaged_ensure_total => |elem| {
                 unmanaged_alloc = (try self.genExpr(args[0])).repr;
                 target = .{ .array_list_ensure_total_capacity = elem };
@@ -5684,7 +5679,7 @@ const Gen = struct {
             },
             .inline_asm => return self.genCall(expr, "", args),
             .build_standard_target, .build_add_executable, .build_install_artifact, .build_link_lib => return self.genBuildCall(expr, target, args),
-            .array_list_unmanaged_init, .array_list_unmanaged_deinit, .array_list_unmanaged_to_owned, .array_list_unmanaged_ordered_remove, .array_list_unmanaged_swap_remove, .array_list_unmanaged_ensure_total, .array_list_unmanaged_ensure_unused, .array_list_unmanaged_resize, .array_list_unmanaged_shrink => unreachable,
+            .array_list_unmanaged_init, .array_list_unmanaged_ordered_remove, .array_list_unmanaged_swap_remove, .array_list_unmanaged_ensure_total, .array_list_unmanaged_ensure_unused, .array_list_unmanaged_resize, .array_list_unmanaged_shrink => unreachable,
             .iter_zip => {
                 const result_ty = self.checked.exprType(expr);
                 const si = result_ty.struct_t;
@@ -8440,41 +8435,6 @@ const Gen = struct {
                 try self.emit("  {s} = insertvalue {s} zeroinitializer, %klang.allocator {s}, 3\n", .{ t, lt, alloc_val.repr });
                 _ = elem;
                 return .{ .repr = t, .ty = list_ty };
-            },
-            .array_list_deinit => {
-                const lv = try self.genLVal(receiver);
-                const list_lt = try self.llvmTypeAlloc(lv.ty);
-                const ptr_field = try self.listFieldPtr(list_lt, lv.ptr, 0);
-                const len_field = try self.listFieldPtr(list_lt, lv.ptr, 1);
-                const cap_field = try self.listFieldPtr(list_lt, lv.ptr, 2);
-                const old_ptr = try self.newTemp();
-                try self.emit("  {s} = load ptr, ptr {s}\n", .{ old_ptr, ptr_field });
-                const alloc_val = unmanaged_alloc orelse try self.loadListAllocator(list_lt, lv.ptr);
-                try self.emitFreePtr(alloc_val, old_ptr);
-                try self.emit("  store ptr null, ptr {s}\n", .{ptr_field});
-                try self.emit("  store i64 0, ptr {s}\n", .{len_field});
-                try self.emit("  store i64 0, ptr {s}\n", .{cap_field});
-                return .{ .repr = "", .ty = .void };
-            },
-            .array_list_to_owned => {
-                const lv = try self.genLVal(receiver);
-                const list_lt = try self.llvmTypeAlloc(lv.ty);
-                const ptr_field = try self.listFieldPtr(list_lt, lv.ptr, 0);
-                const len_field = try self.listFieldPtr(list_lt, lv.ptr, 1);
-                const cap_field = try self.listFieldPtr(list_lt, lv.ptr, 2);
-                const old_ptr = try self.newTemp();
-                try self.emit("  {s} = load ptr, ptr {s}\n", .{ old_ptr, ptr_field });
-                const old_len = try self.newTemp();
-                try self.emit("  {s} = load i64, ptr {s}\n", .{ old_len, len_field });
-                try self.emit("  store ptr null, ptr {s}\n", .{ptr_field});
-                try self.emit("  store i64 0, ptr {s}\n", .{len_field});
-                try self.emit("  store i64 0, ptr {s}\n", .{cap_field});
-                const s0 = try self.newTemp();
-                try self.emit("  {s} = insertvalue %klang.slice zeroinitializer, ptr {s}, 0\n", .{ s0, old_ptr });
-                const s1 = try self.newTemp();
-                try self.emit("  {s} = insertvalue %klang.slice {s}, i64 {s}, 1\n", .{ s1, s0, old_len });
-                const result_ty = self.checked.exprType(expr);
-                return self.emitAllocResult(expr, "0", s1, result_ty.result_t.ok.*);
             },
             .array_list_ensure_total_capacity => |elem| {
                 const lv = try self.genLVal(receiver);
