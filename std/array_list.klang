@@ -85,6 +85,28 @@ pub fn __klang_std_array_list_set(comptime T: type, list: *std.ArrayList(T), ind
     return .{}
 }
 
+pub fn __klang_std_array_list_insert(comptime T: type, list: *std.ArrayList(T), index: usize, value: T) Result(struct {}, AllocError) {
+    const old_len: usize = list.len
+    if (index > old_len) {
+        panic("ArrayList index out of bounds")
+    }
+    const appended: Result(struct {}, AllocError) = (*list).append(value)
+    switch (appended) {
+        .ok => {},
+        .err as append_err => {
+            return .{ .err = append_err }
+        },
+    }
+    const items: []T = list.items
+    var i: usize = list.len - 1
+    while (i > index) {
+        items[i] = items[i - 1]
+        i -= 1
+    }
+    items[index] = value
+    return .{ .ok = .{} }
+}
+
 pub fn __klang_std_array_list_ordered_remove(comptime T: type, list: *std.ArrayList(T), index: usize) T {
     if (index >= list.len) {
         panic("ArrayList index out of bounds")
@@ -199,6 +221,28 @@ pub fn __klang_std_array_list_unmanaged_set(comptime T: type, list: *std.ArrayLi
     const items: []T = list.items
     items[index] = value
     return .{}
+}
+
+pub fn __klang_std_array_list_unmanaged_insert(comptime T: type, list: *std.ArrayListUnmanaged(T), alloc: std.mem.Allocator, index: usize, value: T) Result(struct {}, AllocError) {
+    const old_len: usize = list.len
+    if (index > old_len) {
+        panic("ArrayList index out of bounds")
+    }
+    const appended: Result(struct {}, AllocError) = (*list).append(alloc, value)
+    switch (appended) {
+        .ok => {},
+        .err as append_err => {
+            return .{ .err = append_err }
+        },
+    }
+    const items: []T = list.items
+    var i: usize = list.len - 1
+    while (i > index) {
+        items[i] = items[i - 1]
+        i -= 1
+    }
+    items[index] = value
+    return .{ .ok = .{} }
 }
 
 pub fn __klang_std_array_list_unmanaged_ordered_remove(comptime T: type, list: *std.ArrayListUnmanaged(T), _alloc: std.mem.Allocator, index: usize) T {

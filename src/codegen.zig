@@ -5614,11 +5614,6 @@ const Gen = struct {
                 target = .{ .array_list_deinit = elem };
             },
             .array_list_unmanaged_to_owned => |elem| target = .{ .array_list_to_owned = elem },
-            .array_list_unmanaged_insert => |elem| {
-                unmanaged_alloc = (try self.genExpr(args[0])).repr;
-                target = .{ .array_list_insert = elem };
-                args = args[1..];
-            },
             .array_list_unmanaged_ensure_total => |elem| {
                 unmanaged_alloc = (try self.genExpr(args[0])).repr;
                 target = .{ .array_list_ensure_total_capacity = elem };
@@ -5699,7 +5694,7 @@ const Gen = struct {
             },
             .inline_asm => return self.genCall(expr, "", args),
             .build_standard_target, .build_add_executable, .build_install_artifact, .build_link_lib => return self.genBuildCall(expr, target, args),
-            .array_list_unmanaged_init, .array_list_unmanaged_append, .array_list_unmanaged_append_slice, .array_list_unmanaged_deinit, .array_list_unmanaged_to_owned, .array_list_unmanaged_insert, .array_list_unmanaged_ordered_remove, .array_list_unmanaged_swap_remove, .array_list_unmanaged_ensure_total, .array_list_unmanaged_ensure_unused, .array_list_unmanaged_resize, .array_list_unmanaged_shrink => unreachable,
+            .array_list_unmanaged_init, .array_list_unmanaged_append, .array_list_unmanaged_append_slice, .array_list_unmanaged_deinit, .array_list_unmanaged_to_owned, .array_list_unmanaged_ordered_remove, .array_list_unmanaged_swap_remove, .array_list_unmanaged_ensure_total, .array_list_unmanaged_ensure_unused, .array_list_unmanaged_resize, .array_list_unmanaged_shrink => unreachable,
             .iter_zip => {
                 const result_ty = self.checked.exprType(expr);
                 const si = result_ty.struct_t;
@@ -8626,81 +8621,6 @@ const Gen = struct {
                 try self.emit("  {s} = insertvalue %klang.slice {s}, i64 {s}, 1\n", .{ s1, s0, old_len });
                 const result_ty = self.checked.exprType(expr);
                 return self.emitAllocResult(expr, "0", s1, result_ty.result_t.ok.*);
-            },
-            .array_list_insert => |elem| {
-                const lv = try self.genLVal(receiver);
-                const list_lt = try self.llvmTypeAlloc(lv.ty);
-                const elem_lt = try self.llvmTypeAlloc(elem);
-                const idx = try self.genIndexI64(args[0]);
-                const item = try self.genExpr(args[1]);
-                const ptr_field = try self.listFieldPtr(list_lt, lv.ptr, 0);
-                const len_field = try self.listFieldPtr(list_lt, lv.ptr, 1);
-                const cap_field = try self.listFieldPtr(list_lt, lv.ptr, 2);
-                const old_ptr = try self.newTemp();
-                try self.emit("  {s} = load ptr, ptr {s}\n", .{ old_ptr, ptr_field });
-                const old_len = try self.newTemp();
-                try self.emit("  {s} = load i64, ptr {s}\n", .{ old_len, len_field });
-                const old_cap = try self.newTemp();
-                try self.emit("  {s} = load i64, ptr {s}\n", .{ old_cap, cap_field });
-                const idx_oob = try self.newTemp();
-                try self.emit("  {s} = icmp ugt i64 {s}, {s}\n", .{ idx_oob, idx, old_len });
-                try self.emitArrayListBoundsFailIf(idx_oob);
-                const new_len = try self.newTemp();
-                try self.emit("  {s} = add i64 {s}, 1\n", .{ new_len, old_len });
-                const doubled = try self.newTemp();
-                try self.emit("  {s} = mul i64 {s}, 2\n", .{ doubled, old_cap });
-                const cap_cand = try self.newTemp();
-                try self.emit("  {s} = select i1 {s}, i64 {s}, i64 4\n", .{ cap_cand, try self.icmpGtI64(doubled, "4"), doubled });
-                const need_grow = try self.newTemp();
-                try self.emit("  {s} = icmp ult i64 {s}, {s}\n", .{ need_grow, old_cap, new_len });
-                const final_cap = try self.newTemp();
-                try self.emit("  {s} = select i1 {s}, i64 {s}, i64 {s}\n", .{ final_cap, need_grow, cap_cand, old_cap });
-                const size_ptr = try self.newTemp();
-                try self.emit("  {s} = getelementptr {s}, ptr null, i64 {s}\n", .{ size_ptr, elem_lt, final_cap });
-                const bytes = try self.newTemp();
-                try self.emit("  {s} = ptrtoint ptr {s} to i64\n", .{ bytes, size_ptr });
-                const is_zero = try self.newTemp();
-                try self.emit("  {s} = icmp eq i64 {s}, 0\n", .{ is_zero, bytes });
-                const alloc_bytes = try self.newTemp();
-                try self.emit("  {s} = select i1 {s}, i64 1, i64 {s}\n", .{ alloc_bytes, is_zero, bytes });
-                const alloc_val = unmanaged_alloc orelse try self.loadListAllocator(list_lt, lv.ptr);
-                const raw = try self.emitReallocBytes(alloc_val, old_ptr, alloc_bytes);
-                const failed = try self.newTemp();
-                try self.emit("  {s} = icmp eq ptr {s}, null\n", .{ failed, raw });
-                const new_ptr = try self.newTemp();
-                try self.emit("  {s} = select i1 {s}, ptr {s}, ptr {s}\n", .{ new_ptr, failed, old_ptr, raw });
-                const stored_len = try self.newTemp();
-                try self.emit("  {s} = select i1 {s}, i64 {s}, i64 {s}\n", .{ stored_len, failed, old_len, new_len });
-                const stored_cap = try self.newTemp();
-                try self.emit("  {s} = select i1 {s}, i64 {s}, i64 {s}\n", .{ stored_cap, failed, old_cap, final_cap });
-                try self.emit("  store ptr {s}, ptr {s}\n", .{ new_ptr, ptr_field });
-                try self.emit("  store i64 {s}, ptr {s}\n", .{ stored_len, len_field });
-                try self.emit("  store i64 {s}, ptr {s}\n", .{ stored_cap, cap_field });
-                const work_lbl = try self.newLabel();
-                const done_lbl = try self.newLabel();
-                try self.emit("  br i1 {s}, label %{s}, label %{s}\n", .{ failed, done_lbl, work_lbl });
-                self.startBlock(work_lbl);
-                const count = try self.newTemp();
-                try self.emit("  {s} = sub i64 {s}, {s}\n", .{ count, old_len, idx });
-                const move_size_ptr = try self.newTemp();
-                try self.emit("  {s} = getelementptr {s}, ptr null, i64 {s}\n", .{ move_size_ptr, elem_lt, count });
-                const move_bytes = try self.newTemp();
-                try self.emit("  {s} = ptrtoint ptr {s} to i64\n", .{ move_bytes, move_size_ptr });
-                const src = try self.newTemp();
-                try self.emit("  {s} = getelementptr {s}, ptr {s}, i64 {s}\n", .{ src, elem_lt, raw, idx });
-                const idx1 = try self.newTemp();
-                try self.emit("  {s} = add i64 {s}, 1\n", .{ idx1, idx });
-                const dst = try self.newTemp();
-                try self.emit("  {s} = getelementptr {s}, ptr {s}, i64 {s}\n", .{ dst, elem_lt, raw, idx1 });
-                try self.emit("  call void @llvm.memmove.p0.p0.i64(ptr {s}, ptr {s}, i64 {s}, i1 false)\n", .{ dst, src, move_bytes });
-                const item_ptr = try self.newTemp();
-                try self.emit("  {s} = getelementptr {s}, ptr {s}, i64 {s}\n", .{ item_ptr, elem_lt, raw, idx });
-                try self.emit("  store {s} {s}, ptr {s}\n", .{ elem_lt, item.repr, item_ptr });
-                try self.emit("  br label %{s}\n", .{done_lbl});
-                self.startBlock(done_lbl);
-                const tag = try self.newTemp();
-                try self.emit("  {s} = select i1 {s}, i8 1, i8 0\n", .{ tag, failed });
-                return self.emitAllocResult(expr, tag, "", .void);
             },
             .array_list_ensure_total_capacity => |elem| {
                 const lv = try self.genLVal(receiver);

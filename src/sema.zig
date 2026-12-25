@@ -470,7 +470,6 @@ pub const CallTarget = union(enum) {
     array_list_append_slice: Type,
     array_list_deinit: Type,
     array_list_to_owned: Type,
-    array_list_insert: Type,
     array_list_ensure_total_capacity: Type,
     array_list_ensure_unused_capacity: Type,
     array_list_resize: Type,
@@ -480,7 +479,6 @@ pub const CallTarget = union(enum) {
     array_list_unmanaged_append_slice: Type,
     array_list_unmanaged_deinit: Type,
     array_list_unmanaged_to_owned: Type,
-    array_list_unmanaged_insert: Type,
     array_list_unmanaged_ordered_remove: Type,
     array_list_unmanaged_swap_remove: Type,
     array_list_unmanaged_ensure_total: Type,
@@ -7775,8 +7773,7 @@ pub const Sema = struct {
                 _ = try self.checkExprWith(args[0], .allocator);
                 _ = try self.checkExprWith(args[1], usize_ty);
                 _ = try self.checkExprWith(args[2], elem);
-                try self.checked.call_targets.put(self.allocator, expr, .{ .array_list_unmanaged_insert = elem });
-                return self.makeAllocVoidResult();
+                return self.callPreludeGenericMethod(expr, "__klang_std_array_list_unmanaged_insert", &.{elem}, receiver, args);
             }
             if (std.mem.eql(u8, name, "orderedRemove")) {
                 if (args.len != 2) return self.fail(expr.loc, "'ArrayListUnmanaged.orderedRemove' expects 2 arguments, found {d}", .{args.len});
@@ -7904,8 +7901,7 @@ pub const Sema = struct {
                 if (!isLValueExpr(receiver)) return self.fail(expr.loc, "'ArrayList.insert' requires an assignable receiver", .{});
                 _ = try self.checkExprWith(args[0], .{ .int = .{ .signed = false, .bits = 64 } });
                 _ = try self.checkExprWith(args[1], elem);
-                try self.checked.call_targets.put(self.allocator, expr, .{ .array_list_insert = elem });
-                return self.makeAllocVoidResult();
+                return self.callPreludeGenericMethod(expr, "__klang_std_array_list_insert", &.{elem}, receiver, args);
             }
             if (std.mem.eql(u8, name, "orderedRemove")) {
                 if (args.len != 1) return self.fail(expr.loc, "'ArrayList.orderedRemove' expects 1 argument, found {d}", .{args.len});
