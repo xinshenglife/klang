@@ -26,6 +26,9 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
         }),
     });
+    exe.root_module.addAnonymousImport("std_snapshot", .{
+        .root_source_file = b.path("std/embed.zig"),
+    });
     exe.root_module.addObjectFile(b.graph.cwdRelativePath(llvm_lib));
     if (!is_windows) {
         exe.root_module.link_libc = true;

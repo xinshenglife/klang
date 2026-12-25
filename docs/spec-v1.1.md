@@ -823,7 +823,7 @@
 - **验收**：
   - 正向：`e2e: optional and result combinators`（既有断言）。
   - 负向：`sema rejects non-exhaustive switch`。
-- **实现**：`src/std/prelude.klang`、`src/sema.zig`、`src/codegen.zig`（内部经 `TaggedView` 与 `union(enum)` 共享变体视图、`switch` 标签模式校验与标签比较；保留 prelude 定义与 i8 标签专用布局）
+- **实现**：`std/prelude.klang`、`src/sema.zig`、`src/codegen.zig`（内部经 `TaggedView` 与 `union(enum)` 共享变体视图、`switch` 标签模式校验与标签比较；保留 prelude 定义与 i8 标签专用布局）
 - **状态**：冻结
 
 ### R-ERR-004 `panic` 与三层错误模型
@@ -862,7 +862,7 @@
 - **验收**：
   - 正向：`e2e: run error sets result optional propagation`、`e2e: optional and result combinators`。
   - 负向：`sema rejects non-exhaustive switch`。
-- **实现**：`src/std/prelude.klang`、`src/sema.zig`、`src/codegen.zig`（内部经 `TaggedView` 与 `union(enum)` 共享变体视图、`switch` 标签模式校验与标签比较；保留 prelude 定义与 i8 标签专用布局）
+- **实现**：`std/prelude.klang`、`src/sema.zig`、`src/codegen.zig`（内部经 `TaggedView` 与 `union(enum)` 共享变体视图、`switch` 标签模式校验与标签比较；保留 prelude 定义与 i8 标签专用布局）
 - **状态**：冻结
 
 ## 6. 函数、入口与方法
@@ -1155,7 +1155,7 @@
   comptime_expr = "comptime" expr ;
   type_expr_fn  = "pub" "fn" IDENT "(" param_list ")" "type" block ;
   ```
-- **静态语义**：`comptime fn` 只能在 comptime 上下文调用，运行期调用报错；`comptime <expr>` 在语义分析阶段求值并替换为常量；`type` 可作为 comptime 函数返回类型；`Result`/`Optional` 在 `src/std/prelude.klang` 中以 `union(enum)` 语法定义（分别为 `ok: T, err: E` 与 `some: T, none`），由编译器识别为内建泛型并采用 R-ERR-003/R-OPT-001 的专用布局，不在类型解析中按名称硬编码；用户声明的普通 `enum`/`union`/`union(enum)` 按 R-TYPE-009～R-TYPE-011 处理；comptime 求值在代码生成之前完成，是部分求值而非宏系统，不生成字符串拼接代码；运行时局部变量初始化为 comptime 可求值表达式且未取址/捕获时可在后续 comptime 上下文引用其常量值。
+- **静态语义**：`comptime fn` 只能在 comptime 上下文调用，运行期调用报错；`comptime <expr>` 在语义分析阶段求值并替换为常量；`type` 可作为 comptime 函数返回类型；`Result`/`Optional` 在 `std/prelude.klang` 中以 `union(enum)` 语法定义（分别为 `ok: T, err: E` 与 `some: T, none`），由编译器识别为内建泛型并采用 R-ERR-003/R-OPT-001 的专用布局，不在类型解析中按名称硬编码；用户声明的普通 `enum`/`union`/`union(enum)` 按 R-TYPE-009～R-TYPE-011 处理；comptime 求值在代码生成之前完成，是部分求值而非宏系统，不生成字符串拼接代码；运行时局部变量初始化为 comptime 可求值表达式且未取址/捕获时可在后续 comptime 上下文引用其常量值。
 - **动态语义**：编译期已完成求值的表达式在运行时无指令（使用常量）；comptime 函数不生成运行时函数体。
 - **ABI/降级**：comptime 值降级为 LLVM 常量；类型函数仅影响类型解析与单态化，不生成 IR。
 - **诊断**：
@@ -1813,7 +1813,7 @@
 
 - **级别**：必须
 - **语法**：无
-- **静态语义**：标准库是随编译器发布的锁定快照，模块逻辑名 `github.com/xinshenglife/klang_std`、版本 `v1.0.0`、快照内容与哈希固化在编译器二进制中；快照包含 `klang.mod` 与 `prelude.klang`，其余 `std.*` 内建能力由编译器同一版本实现；标准库不从 `KLANG_PATH` 读取，也不接受 `klang.mod` `require` 或 `klang get` 从第三方缓存安装或覆盖。`src/std/prelude.klang` 提供 `Result` 与 `Optional` 的类型函数定义（见 R-ERR-003/R-OPT-001）；内建错误类型固定为：`ProcessError = struct { tag: error{Usage, NotFound, Io, Failed}, code: u8, message: []const u8 }`、`CastError = error{Overflow}`、`AllocError = error{OutOfMemory}`、`ThreadError = error{SpawnFailed}`、`TaskError = error{SpawnFailed}`、`CoroutineError = error{CreateFailed}`、`AsyncError = error{AsyncFailed}`、`TestError = error{ExpectFailed, UnexpectedError}`；`Result` 组合子：`Result.isOk(r)`/`Result.isErr(r)` 返回 `bool`；`Result.unwrapOr(r, default)` 要求 ok 类型非 `struct {}`，成功返回载荷否则返回 `default`；`Result.toOptional(r)` 要求 ok 类型非 `struct {}`，ok 转 `.some`、err 转 `.none`；`Result.map(r, f)` 对 ok 调用 `f` 并包装结果、err 透传；`Result.map_err(r, f)` 对 err 调用 `f` 并返回新错误、ok 透传；`Result.or_else(r, f)` 在 ok 时转换错误类型并保持成功、err 时调用 `f: fn(E) Result(T, F)`；`Result.context(r, ctx)` 在 err 时以 `ctx`（错误集值、字符串或带 payload 错误结构）替换错误并返回 `Result(T, CtxType)`；`Optional` 组合子见 R-OPT-001；对要求非 `struct {}` 的函数返回 `struct {}` 报错。
+- **静态语义**：标准库是顶层 `std/` 目录下的独立 klang 项目，作为随编译器发布的锁定快照，模块逻辑名 `github.com/xinshenglife/klang_std`、版本 `v1.0.0`、快照内容与哈希固化在编译器二进制中；快照包含 `klang.mod` 与 `prelude.klang`，其余 `std.*` 内建能力由编译器同一版本实现；标准库不从 `KLANG_PATH` 读取，也不接受 `klang.mod` `require` 或 `klang get` 从第三方缓存安装或覆盖。`std/prelude.klang` 提供 `Result` 与 `Optional` 的类型函数定义（见 R-ERR-003/R-OPT-001）；内建错误类型固定为：`ProcessError = struct { tag: error{Usage, NotFound, Io, Failed}, code: u8, message: []const u8 }`、`CastError = error{Overflow}`、`AllocError = error{OutOfMemory}`、`ThreadError = error{SpawnFailed}`、`TaskError = error{SpawnFailed}`、`CoroutineError = error{CreateFailed}`、`AsyncError = error{AsyncFailed}`、`TestError = error{ExpectFailed, UnexpectedError}`；`Result` 组合子：`Result.isOk(r)`/`Result.isErr(r)` 返回 `bool`；`Result.unwrapOr(r, default)` 要求 ok 类型非 `struct {}`，成功返回载荷否则返回 `default`；`Result.toOptional(r)` 要求 ok 类型非 `struct {}`，ok 转 `.some`、err 转 `.none`；`Result.map(r, f)` 对 ok 调用 `f` 并包装结果、err 透传；`Result.map_err(r, f)` 对 err 调用 `f` 并返回新错误、ok 透传；`Result.or_else(r, f)` 在 ok 时转换错误类型并保持成功、err 时调用 `f: fn(E) Result(T, F)`；`Result.context(r, ctx)` 在 err 时以 `ctx`（错误集值、字符串或带 payload 错误结构）替换错误并返回 `Result(T, CtxType)`；`Optional` 组合子见 R-OPT-001；对要求非 `struct {}` 的函数返回 `struct {}` 报错。
 - **动态语义**：组合子仅在对应标签下调用用户函数，避免访问无效载荷；`map_err`/`or_else`/`context` 的返回错误类型由函数返回或上下文类型确定。
 - **ABI/降级**：组合子为静态单态化的普通函数，内联或直接调用；Result/Optional 布局遵循 R-ERR-003/R-OPT-001；错误集扩展遵循 R-ERR-001。
 - **诊断**：
@@ -1823,7 +1823,7 @@
 - **验收**：
   - 正向：`e2e: optional and result combinators`（既有断言）。
   - 负向：`sema rejects Optional.map function returning void`。
-- **实现**：`src/stdlib.zig`、`src/std/klang.mod`、`src/std/prelude.klang`、`src/sema.zig`、`src/codegen.zig`
+- **实现**：`std/klang.mod`、`std/prelude.klang`、`std/embed.zig`、`src/stdlib.zig`、`src/sema.zig`、`src/codegen.zig`
 - **状态**：冻结
 
 ### R-STD-002 `std.io.print` / `std.io.println` 输出契约

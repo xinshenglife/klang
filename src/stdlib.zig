@@ -1,11 +1,12 @@
 const std = @import("std");
 const lock = @import("lock.zig");
+const snapshot = @import("std_snapshot");
 
 pub const module_path = "github.com/xinshenglife/klang_std";
 pub const version = "v1.0.0";
 
-pub const manifest_source = @embedFile("std/klang.mod");
-pub const prelude_source = @embedFile("std/prelude.klang");
+pub const manifest_source = snapshot.manifest_source;
+pub const prelude_source = snapshot.prelude_source;
 
 pub const SnapshotFile = struct {
     rel_path: []const u8,
