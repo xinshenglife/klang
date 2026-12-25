@@ -466,7 +466,6 @@ pub const CallTarget = union(enum) {
     allocator_realloc: Type,
     allocator_free,
     array_list_init: Type,
-    array_list_append: Type,
     array_list_deinit: Type,
     array_list_to_owned: Type,
     array_list_ensure_total_capacity: Type,
@@ -474,7 +473,6 @@ pub const CallTarget = union(enum) {
     array_list_resize: Type,
     array_list_shrink: Type,
     array_list_unmanaged_init: Type,
-    array_list_unmanaged_append: Type,
     array_list_unmanaged_deinit: Type,
     array_list_unmanaged_to_owned: Type,
     array_list_unmanaged_ordered_remove: Type,
@@ -7694,8 +7692,7 @@ pub const Sema = struct {
                 if (args.len != 2) return self.fail(expr.loc, "'ArrayListUnmanaged.append' expects 2 arguments, found {d}", .{args.len});
                 _ = try self.checkExprWith(args[0], .allocator);
                 _ = try self.checkExprWith(args[1], elem);
-                try self.checked.call_targets.put(self.allocator, expr, .{ .array_list_unmanaged_append = elem });
-                return self.makeAllocVoidResult();
+                return self.callPreludeGenericMethod(expr, "__klang_std_array_list_unmanaged_append", &.{elem}, receiver, args);
             }
             if (std.mem.eql(u8, name, "appendSlice")) {
                 if (args.len != 2) return self.fail(expr.loc, "'ArrayListUnmanaged.appendSlice' expects 2 arguments, found {d}", .{args.len});
@@ -7825,8 +7822,7 @@ pub const Sema = struct {
             if (std.mem.eql(u8, name, "append")) {
                 if (args.len != 1) return self.fail(expr.loc, "'ArrayList.append' expects 1 argument, found {d}", .{args.len});
                 _ = try self.checkExprWith(args[0], elem);
-                try self.checked.call_targets.put(self.allocator, expr, .{ .array_list_append = elem });
-                return self.makeAllocVoidResult();
+                return self.callPreludeGenericMethod(expr, "__klang_std_array_list_append", &.{elem}, receiver, args);
             }
             if (std.mem.eql(u8, name, "appendSlice")) {
                 if (args.len != 1) return self.fail(expr.loc, "'ArrayList.appendSlice' expects 1 argument, found {d}", .{args.len});
