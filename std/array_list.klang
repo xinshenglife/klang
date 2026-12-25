@@ -85,6 +85,21 @@ pub fn __klang_std_array_list_set(comptime T: type, list: *std.ArrayList(T), ind
     return .{}
 }
 
+pub fn __klang_std_array_list_append_slice(comptime T: type, comptime Items: type, list: *std.ArrayList(T), values: Items) Result(struct {}, AllocError) {
+    var i: usize = 0
+    while (i < values.len) {
+        const appended: Result(struct {}, AllocError) = (*list).append(values[i])
+        switch (appended) {
+            .ok => {},
+            .err as append_err => {
+                return .{ .err = append_err }
+            },
+        }
+        i += 1
+    }
+    return .{ .ok = .{} }
+}
+
 pub fn __klang_std_array_list_insert(comptime T: type, list: *std.ArrayList(T), index: usize, value: T) Result(struct {}, AllocError) {
     const old_len: usize = list.len
     if (index > old_len) {
@@ -221,6 +236,21 @@ pub fn __klang_std_array_list_unmanaged_set(comptime T: type, list: *std.ArrayLi
     const items: []T = list.items
     items[index] = value
     return .{}
+}
+
+pub fn __klang_std_array_list_unmanaged_append_slice(comptime T: type, comptime Items: type, list: *std.ArrayListUnmanaged(T), alloc: std.mem.Allocator, values: Items) Result(struct {}, AllocError) {
+    var i: usize = 0
+    while (i < values.len) {
+        const appended: Result(struct {}, AllocError) = (*list).append(alloc, values[i])
+        switch (appended) {
+            .ok => {},
+            .err as append_err => {
+                return .{ .err = append_err }
+            },
+        }
+        i += 1
+    }
+    return .{ .ok = .{} }
 }
 
 pub fn __klang_std_array_list_unmanaged_insert(comptime T: type, list: *std.ArrayListUnmanaged(T), alloc: std.mem.Allocator, index: usize, value: T) Result(struct {}, AllocError) {

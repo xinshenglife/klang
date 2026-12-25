@@ -467,7 +467,6 @@ pub const CallTarget = union(enum) {
     allocator_free,
     array_list_init: Type,
     array_list_append: Type,
-    array_list_append_slice: Type,
     array_list_deinit: Type,
     array_list_to_owned: Type,
     array_list_ensure_total_capacity: Type,
@@ -476,7 +475,6 @@ pub const CallTarget = union(enum) {
     array_list_shrink: Type,
     array_list_unmanaged_init: Type,
     array_list_unmanaged_append: Type,
-    array_list_unmanaged_append_slice: Type,
     array_list_unmanaged_deinit: Type,
     array_list_unmanaged_to_owned: Type,
     array_list_unmanaged_ordered_remove: Type,
@@ -7704,8 +7702,7 @@ pub const Sema = struct {
                 _ = try self.checkExprWith(args[0], .allocator);
                 const expected = if (isU8(elem)) Type.str else Type{ .slice = .{ .elem = try self.allocType(elem), .is_const = true } };
                 _ = try self.checkExprWith(args[1], expected);
-                try self.checked.call_targets.put(self.allocator, expr, .{ .array_list_unmanaged_append_slice = elem });
-                return self.makeAllocVoidResult();
+                return self.callPreludeGenericMethod(expr, "__klang_std_array_list_unmanaged_append_slice", &.{ elem, expected }, receiver, args);
             }
             if (std.mem.eql(u8, name, "deinit")) {
                 if (args.len != 1) return self.fail(expr.loc, "'ArrayListUnmanaged.deinit' expects 1 argument, found {d}", .{args.len});
@@ -7835,8 +7832,7 @@ pub const Sema = struct {
                 if (args.len != 1) return self.fail(expr.loc, "'ArrayList.appendSlice' expects 1 argument, found {d}", .{args.len});
                 const expected = if (isU8(elem)) Type.str else Type{ .slice = .{ .elem = try self.allocType(elem), .is_const = true } };
                 _ = try self.checkExprWith(args[0], expected);
-                try self.checked.call_targets.put(self.allocator, expr, .{ .array_list_append_slice = elem });
-                return self.makeAllocVoidResult();
+                return self.callPreludeGenericMethod(expr, "__klang_std_array_list_append_slice", &.{ elem, expected }, receiver, args);
             }
             if (std.mem.eql(u8, name, "deinit")) {
                 if (args.len != 0) return self.fail(expr.loc, "'ArrayList.deinit' expects 0 arguments, found {d}", .{args.len});
