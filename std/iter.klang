@@ -161,3 +161,157 @@ pub fn __klang_std_iter_nth(comptime It: type, comptime T: type, comptime N: typ
     }
     return .{ .none }
 }
+
+pub const __klang_std_iter_Zip = struct(comptime A: type, comptime B: type, comptime EA: type, comptime EB: type, comptime E: type) {
+    a: A,
+    b: B,
+}
+
+pub fn __klang_std_iter_zip(comptime A: type, comptime B: type, comptime EA: type, comptime EB: type, comptime E: type, a: A, b: B) __klang_std_iter_Zip(A, B, EA, EB, E) {
+    return __klang_std_iter_Zip(A, B, EA, EB, E){ .a = a, .b = b }
+}
+
+pub fn __klang_std_iter_Zip_next(comptime A: type, comptime B: type, comptime EA: type, comptime EB: type, comptime E: type, self: *__klang_std_iter_Zip(A, B, EA, EB, E)) Optional(E) {
+    const a_nxt: Optional(EA) = self.a.next()
+    switch (a_nxt) {
+        .some as av => {
+            const b_nxt: Optional(EB) = self.b.next()
+            switch (b_nxt) {
+                .some as bv => {
+                    return .{ .some = (av, bv) }
+                },
+                .none => {
+                    return .{ .none }
+                },
+            }
+        },
+        .none => {
+            return .{ .none }
+        },
+    }
+    return .{ .none }
+}
+
+pub const __klang_std_iter_Enumerate = struct(comptime A: type, comptime T: type, comptime E: type) {
+    a: A,
+    pos: usize,
+}
+
+pub fn __klang_std_iter_enumerate(comptime A: type, comptime T: type, comptime E: type, a: A) __klang_std_iter_Enumerate(A, T, E) {
+    return __klang_std_iter_Enumerate(A, T, E){ .a = a, .pos = 0 }
+}
+
+pub fn __klang_std_iter_Enumerate_next(comptime A: type, comptime T: type, comptime E: type, self: *__klang_std_iter_Enumerate(A, T, E)) Optional(E) {
+    const nxt: Optional(T) = self.a.next()
+    switch (nxt) {
+        .some as value => {
+            const pos: usize = self.pos
+            self.pos += 1
+            return .{ .some = (pos, value) }
+        },
+        .none => {
+            return .{ .none }
+        },
+    }
+    return .{ .none }
+}
+
+pub const __klang_std_iter_Filter = struct(comptime A: type, comptime T: type) {
+    a: A,
+    pred: fn(T) bool,
+}
+
+pub fn __klang_std_iter_filter(comptime A: type, comptime T: type, a: A, pred: fn(T) bool) __klang_std_iter_Filter(A, T) {
+    return __klang_std_iter_Filter(A, T){ .a = a, .pred = pred }
+}
+
+pub fn __klang_std_iter_Filter_next(comptime A: type, comptime T: type, self: *__klang_std_iter_Filter(A, T)) Optional(T) {
+    const pred_fn: fn(T) bool = self.pred
+    while (true) {
+        const nxt: Optional(T) = self.a.next()
+        switch (nxt) {
+            .some as value => {
+                if (pred_fn(value)) {
+                    return .{ .some = value }
+                }
+            },
+            .none => {
+                return .{ .none }
+            },
+        }
+    }
+    return .{ .none }
+}
+
+pub const __klang_std_iter_Map = struct(comptime A: type, comptime T: type, comptime U: type) {
+    a: A,
+    f: fn(T) U,
+}
+
+pub fn __klang_std_iter_map(comptime A: type, comptime T: type, comptime U: type, a: A, f: fn(T) U) __klang_std_iter_Map(A, T, U) {
+    return __klang_std_iter_Map(A, T, U){ .a = a, .f = f }
+}
+
+pub fn __klang_std_iter_Map_next(comptime A: type, comptime T: type, comptime U: type, self: *__klang_std_iter_Map(A, T, U)) Optional(U) {
+    const map_fn: fn(T) U = self.f
+    const nxt: Optional(T) = self.a.next()
+    switch (nxt) {
+        .some as value => {
+            return .{ .some = map_fn(value) }
+        },
+        .none => {
+            return .{ .none }
+        },
+    }
+    return .{ .none }
+}
+
+pub const __klang_std_iter_Take = struct(comptime A: type, comptime N: type, comptime T: type) {
+    a: A,
+    remaining: N,
+}
+
+pub fn __klang_std_iter_take(comptime A: type, comptime N: type, comptime T: type, a: A, n: N) __klang_std_iter_Take(A, N, T) {
+    return __klang_std_iter_Take(A, N, T){ .a = a, .remaining = n }
+}
+
+pub fn __klang_std_iter_Take_next(comptime A: type, comptime N: type, comptime T: type, self: *__klang_std_iter_Take(A, N, T)) Optional(T) {
+    if (self.remaining <= 0) {
+        return .{ .none }
+    }
+    const nxt: Optional(T) = self.a.next()
+    switch (nxt) {
+        .some as value => {
+            self.remaining -= 1
+            return .{ .some = value }
+        },
+        .none => {
+            return .{ .none }
+        },
+    }
+    return .{ .none }
+}
+
+pub const __klang_std_iter_Skip = struct(comptime A: type, comptime N: type, comptime T: type) {
+    a: A,
+    remaining: N,
+}
+
+pub fn __klang_std_iter_skip(comptime A: type, comptime N: type, comptime T: type, a: A, n: N) __klang_std_iter_Skip(A, N, T) {
+    return __klang_std_iter_Skip(A, N, T){ .a = a, .remaining = n }
+}
+
+pub fn __klang_std_iter_Skip_next(comptime A: type, comptime N: type, comptime T: type, self: *__klang_std_iter_Skip(A, N, T)) Optional(T) {
+    while (self.remaining > 0) {
+        self.remaining -= 1
+        const skipped: Optional(T) = self.a.next()
+        switch (skipped) {
+            .some => {},
+            .none => {
+                return .{ .none }
+            },
+        }
+    }
+    const nxt: Optional(T) = self.a.next()
+    return nxt
+}

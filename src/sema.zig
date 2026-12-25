@@ -87,8 +87,6 @@ pub const FuncType = struct {
     ret: Type,
 };
 
-pub const IterKind = enum { source, zip, enumerate, filter, map, take, skip };
-
 pub const IterSourceKind = enum { slice, range, custom };
 
 pub const IterRecvKind = enum { value, ptr, ptr_const, deref_value };
@@ -111,11 +109,8 @@ pub const IterSourceInfo = struct {
 };
 
 pub const IterInfo = struct {
-    kind: IterKind,
     elem: *const Type,
     a: IterSourceInfo,
-    b: ?IterSourceInfo = null,
-    extra_field: usize = 0,
 };
 
 pub const ArrayType = struct {
@@ -471,12 +466,6 @@ pub const CallTarget = union(enum) {
     array_list_unmanaged_swap_remove: Type,
     func_value: *const FuncType,
     func_ref: []const u8,
-    iter_zip,
-    iter_enumerate,
-    iter_filter,
-    iter_map,
-    iter_take,
-    iter_skip,
     build_standard_target,
     build_add_executable,
     build_install_artifact,
@@ -1796,7 +1785,13 @@ pub const Sema = struct {
         for (args, 0..) |a, i| {
             if (i > 0) try out.appendSlice(self.allocator, ", ");
             switch (a) {
-                .type_arg => |t| try out.appendSlice(self.allocator, try self.typeDesc(t)),
+                .type_arg => |t| {
+                    if (t == .struct_t and std.mem.startsWith(u8, t.struct_t.name, "__klang.")) {
+                        try out.appendSlice(self.allocator, t.struct_t.name);
+                    } else {
+                        try out.appendSlice(self.allocator, try self.typeDesc(t));
+                    }
+                },
                 .value_arg => |c| try out.appendSlice(self.allocator, c.text),
             }
         }
@@ -2206,6 +2201,11 @@ pub const Sema = struct {
                 } else {
                     try self.prelude_runtime_funcs.append(self.allocator, mutable_func);
                 }
+            }
+            for (parsed_std.structs) |*sd| {
+                if (sd.type_params.len == 0) continue;
+                try self.generic_structs.put(self.allocator, sd.name, sd);
+                try self.type_vis.put(self.allocator, sd.name, .{ .file_id = 0, .is_pub = sd.is_pub });
             }
         }
 
@@ -3456,21 +3456,26 @@ pub const Sema = struct {
                         ty = try self.checkExpr(d.init, null);
                         if (abstract_iter_elem) |elem| {
                             const expected_desc = try std.fmt.allocPrint(self.allocator, "std.iter.Iterator({s})", .{try self.typeDesc(elem)});
-                            if (ty != .struct_t or !std.mem.startsWith(u8, ty.struct_t.name, "__klang.iter.")) {
+                            var actual_elem: ?Type = null;
+                            if (ty == .struct_t) {
+                                if (std.mem.startsWith(u8, ty.struct_t.name, "__klang.iter.")) {
+                                    if (self.iter_types.get(ty.struct_t)) |ii| actual_elem = ii.elem.*;
+                                } else if (stdIterElem(ty.struct_t)) |iter_elem| {
+                                    actual_elem = iter_elem;
+                                }
+                            }
+                            if (actual_elem == null) {
                                 const actual_desc = try self.typeDesc(ty);
                                 return self.fail(stmt.loc, "abstract type '{s}' cannot be initialized with '{s}'", .{ expected_desc, actual_desc });
                             }
-                            const ii = self.iter_types.get(ty.struct_t) orelse {
-                                const actual_desc = try self.typeDesc(ty);
-                                return self.fail(stmt.loc, "abstract type '{s}' cannot be initialized with '{s}'", .{ expected_desc, actual_desc });
-                            };
-                            if (!ii.elem.*.eql(elem)) {
-                                const actual_elem_desc = try self.typeDesc(ii.elem.*);
+                            if (!actual_elem.?.eql(elem)) {
+                                const actual_elem_desc = try self.typeDesc(actual_elem.?);
                                 const actual_desc = try std.fmt.allocPrint(self.allocator, "std.iter.Iterator({s})", .{actual_elem_desc});
                                 return self.fail(stmt.loc, "abstract type '{s}' cannot be initialized with '{s}'", .{ expected_desc, actual_desc });
                             }
-                        } else if (ty != .struct_t or !std.mem.startsWith(u8, ty.struct_t.name, "__klang.iter.")) {
-                            return self.fail(stmt.loc, "expected type 'std.iter.iterator'", .{});
+                        } else {
+                            const ok = ty == .struct_t and (std.mem.startsWith(u8, ty.struct_t.name, "__klang.iter.") or stdIterElem(ty.struct_t) != null);
+                            if (!ok) return self.fail(stmt.loc, "expected type 'std.iter.iterator'", .{});
                         }
                     } else if (abstract_task) {
                         ty = try self.checkExpr(d.init, null);
@@ -5200,24 +5205,22 @@ pub const Sema = struct {
                     if (!isLValueExpr(arg)) return self.fail(arg.loc, "method receiver must be an assignable value", .{});
                     continue;
                 }
-                if (inner == .struct_t and self.iter_types.get(inner.struct_t) != null) {
+                if (inner == .struct_t and (self.iter_types.get(inner.struct_t) != null or stdIterNextHelperName(inner.struct_t) != null)) {
                     _ = try self.checkExprWith(arg, inner);
                     continue;
                 }
             }
             if (pty == .struct_t) {
                 if (self.iter_types.get(pty.struct_t)) |ii| {
-                    if (ii.kind == .source) {
-                        const sa = (try self.resolveIterSource(arg)) orelse {
-                            const d = try self.typeDesc(try self.checkExpr(arg, null));
-                            return self.fail(arg.loc, "expected an iterable source, found '{s}'", .{d});
-                        };
-                        if (!sa.info.elem.*.eql(ii.elem.*)) {
-                            const d = try self.typeDesc(sa.info.elem.*);
-                            return self.fail(arg.loc, "iterator element type mismatch: found '{s}'", .{d});
-                        }
-                        continue;
+                    const sa = (try self.resolveIterSource(arg)) orelse {
+                        const d = try self.typeDesc(try self.checkExpr(arg, null));
+                        return self.fail(arg.loc, "expected an iterable source, found '{s}'", .{d});
+                    };
+                    if (!sa.info.elem.*.eql(ii.elem.*)) {
+                        const d = try self.typeDesc(sa.info.elem.*);
+                        return self.fail(arg.loc, "iterator element type mismatch: found '{s}'", .{d});
                     }
+                    continue;
                 }
             }
             _ = try self.checkExprWith(arg, pty);
@@ -5675,20 +5678,14 @@ pub const Sema = struct {
         return self.instantiateGenericCall(expr, generic_index, comptime_args, &subst, args[if (infer) 0 else comptime_count..], is_func_value, if (infer) 0 else comptime_count, false, false);
     }
 
-    fn instantiateGenericCall(
+    fn instantiateGenericFunc(
         self: *Sema,
-        expr: *const ast.Expr,
         generic_index: usize,
         comptime_args: []const ComptimeArg,
         subst: *const ast.TypeSubst,
-        runtime_args: []const *ast.Expr,
-        is_func_value: bool,
-        skip_comptime: usize,
-        static_call: bool,
-        method_call: bool,
-    ) error{ Semantic, OutOfMemory }!Type {
+        loc: ast.Loc,
+    ) error{ Semantic, OutOfMemory }!usize {
         const g = self.generic_funcs.items[generic_index];
-        var func_index: ?usize = null;
         for (self.specs.items) |sp| {
             if (sp.generic_index != generic_index or sp.comptime_args.len != comptime_args.len) continue;
             var same = true;
@@ -5708,53 +5705,64 @@ pub const Sema = struct {
                     break;
                 }
             }
-            if (same) {
-                func_index = sp.func_index;
-                break;
-            }
+            if (same) return sp.func_index;
         }
-        if (func_index == null) {
-            const symbol = try self.makeMonoSymbol(g.name);
-            const cloned = try self.allocator.create(ast.Func);
-            cloned.* = ast.cloneFunc(self.allocator, g.ast, subst, symbol) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => unreachable,
-            };
-            const gctx = try self.buildGenericSelfCtx(g, comptime_args, expr.loc);
-            const prev_ctx = self.current_generic_self;
-            self.current_generic_self = gctx;
-            var params = try self.allocator.alloc(Type, cloned.params.len);
-            for (cloned.params, 0..) |*p, pi| {
-                const pt = try self.resolveType(p.ty);
-                if (pt == .void) return self.fail(p.loc, "parameter '{s}' cannot have type 'struct {{}}'", .{p.name});
-                params[pi] = pt;
-                try self.checked.param_types.put(self.allocator, p, pt);
-            }
-            const ret = try self.resolveType(cloned.return_type);
-            self.current_generic_self = prev_ctx;
-            if (gctx) |ctx| {
-                try self.generic_self_ctxs.put(self.allocator, symbol, ctx);
-            }
-            const idx = self.funcs.items.len;
-            try self.funcs.append(self.allocator, .{
-                .name = g.name,
-                .params = params,
-                .ret = ret,
-                .symbol = symbol,
-                .is_method = cloned.is_method,
-                .file_id = g.file_id,
-                .is_pub = g.is_pub,
-            });
-            try self.func_asts.append(self.allocator, cloned);
-            try self.pending_specs.append(self.allocator, idx);
-            try self.specs.append(self.allocator, .{
-                .generic_index = generic_index,
-                .comptime_args = comptime_args,
-                .func_index = idx,
-            });
-            func_index = idx;
+        const symbol = try self.makeMonoSymbol(g.name);
+        const cloned = try self.allocator.create(ast.Func);
+        cloned.* = ast.cloneFunc(self.allocator, g.ast, subst, symbol) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => unreachable,
+        };
+        const gctx = try self.buildGenericSelfCtx(g, comptime_args, loc);
+        const prev_ctx = self.current_generic_self;
+        self.current_generic_self = gctx;
+        var params = try self.allocator.alloc(Type, cloned.params.len);
+        for (cloned.params, 0..) |*p, pi| {
+            const pt = try self.resolveType(p.ty);
+            if (pt == .void) return self.fail(p.loc, "parameter '{s}' cannot have type 'struct {{}}'", .{p.name});
+            params[pi] = pt;
+            try self.checked.param_types.put(self.allocator, p, pt);
         }
-        const f = self.funcs.items[func_index.?];
+        const ret = try self.resolveType(cloned.return_type);
+        self.current_generic_self = prev_ctx;
+        if (gctx) |ctx| {
+            try self.generic_self_ctxs.put(self.allocator, symbol, ctx);
+        }
+        const idx = self.funcs.items.len;
+        try self.funcs.append(self.allocator, .{
+            .name = g.name,
+            .params = params,
+            .ret = ret,
+            .symbol = symbol,
+            .is_method = cloned.is_method,
+            .file_id = g.file_id,
+            .is_pub = g.is_pub,
+        });
+        try self.func_asts.append(self.allocator, cloned);
+        try self.pending_specs.append(self.allocator, idx);
+        try self.specs.append(self.allocator, .{
+            .generic_index = generic_index,
+            .comptime_args = comptime_args,
+            .func_index = idx,
+        });
+        return idx;
+    }
+
+    fn instantiateGenericCall(
+        self: *Sema,
+        expr: *const ast.Expr,
+        generic_index: usize,
+        comptime_args: []const ComptimeArg,
+        subst: *const ast.TypeSubst,
+        runtime_args: []const *ast.Expr,
+        is_func_value: bool,
+        skip_comptime: usize,
+        static_call: bool,
+        method_call: bool,
+    ) error{ Semantic, OutOfMemory }!Type {
+        const g = self.generic_funcs.items[generic_index];
+        const func_index = try self.instantiateGenericFunc(generic_index, comptime_args, subst, expr.loc);
+        const f = self.funcs.items[func_index];
         if (is_func_value) {
             const ft_info = try self.allocator.create(FuncType);
             ft_info.* = .{ .params = f.params, .ret = f.ret };
@@ -7287,6 +7295,28 @@ pub const Sema = struct {
         }
 
         const recv_ty = try self.checkExpr(receiver, null);
+        if (recv_ty == .struct_t) {
+            if (stdIterNextHelperName(recv_ty.struct_t)) |helper_name| {
+                if (std.mem.eql(u8, name, "next")) {
+                    if (args.len != 0) return self.fail(expr.loc, "'next' expects 0 arguments, found {d}", .{args.len});
+                    if (!isLValueExpr(receiver)) return self.fail(expr.loc, "'next' requires an assignable receiver", .{});
+                    const targs = try self.stdIterTypeArgs(recv_ty.struct_t);
+                    return self.callPreludeGenericMethod(expr, helper_name, targs, receiver, args);
+                }
+                return self.fail(expr.loc, "iterator type has no method '{s}'", .{name});
+            }
+        }
+        if (recv_ty == .pointer and recv_ty.pointer.elem.* == .struct_t) {
+            const elem_ty = recv_ty.pointer.elem.*;
+            if (stdIterNextHelperName(elem_ty.struct_t)) |helper_name| {
+                if (std.mem.eql(u8, name, "next")) {
+                    if (args.len != 0) return self.fail(expr.loc, "'next' expects 0 arguments, found {d}", .{args.len});
+                    const targs = try self.stdIterTypeArgs(elem_ty.struct_t);
+                    return self.callPreludeGenericMethod(expr, helper_name, targs, receiver, args);
+                }
+                return self.fail(expr.loc, "iterator type has no method '{s}'", .{name});
+            }
+        }
         const is_build_recv = (recv_ty == .struct_t and std.mem.eql(u8, recv_ty.struct_t.name, "__klang.build")) or
             (recv_ty == .pointer and recv_ty.pointer.elem.* == .struct_t and std.mem.eql(u8, recv_ty.pointer.elem.struct_t.name, "__klang.build"));
         if (is_build_recv) return self.checkBuildMethod(expr, name, args);
@@ -8462,6 +8492,68 @@ pub const Sema = struct {
         return null;
     }
 
+    fn stdIterNextHelperName(si: *const StructInfo) ?[]const u8 {
+        const origin = si.generic_origin orelse return null;
+        if (std.mem.eql(u8, origin, "__klang_std_iter_Zip")) return "__klang_std_iter_Zip_next";
+        if (std.mem.eql(u8, origin, "__klang_std_iter_Enumerate")) return "__klang_std_iter_Enumerate_next";
+        if (std.mem.eql(u8, origin, "__klang_std_iter_Filter")) return "__klang_std_iter_Filter_next";
+        if (std.mem.eql(u8, origin, "__klang_std_iter_Map")) return "__klang_std_iter_Map_next";
+        if (std.mem.eql(u8, origin, "__klang_std_iter_Take")) return "__klang_std_iter_Take_next";
+        if (std.mem.eql(u8, origin, "__klang_std_iter_Skip")) return "__klang_std_iter_Skip_next";
+        return null;
+    }
+
+    fn stdIterElem(si: *const StructInfo) ?Type {
+        if (stdIterNextHelperName(si) == null) return null;
+        if (si.generic_args.len == 0) return null;
+        return switch (si.generic_args[si.generic_args.len - 1]) {
+            .type_arg => |t| t,
+            else => null,
+        };
+    }
+
+    fn stdIterTypeArgs(self: *Sema, si: *const StructInfo) error{OutOfMemory}![]const Type {
+        const out = try self.allocator.alloc(Type, si.generic_args.len);
+        for (si.generic_args, 0..) |arg, i| {
+            out[i] = switch (arg) {
+                .type_arg => |t| t,
+                else => unreachable,
+            };
+        }
+        return out;
+    }
+
+    fn instantiatePreludeGeneric(
+        self: *Sema,
+        name: []const u8,
+        type_args: []const Type,
+        loc: ast.Loc,
+    ) error{ Semantic, OutOfMemory }!usize {
+        var generic_index: ?usize = null;
+        for (self.generic_funcs.items, 0..) |g, gi| {
+            if (std.mem.eql(u8, g.name, name)) {
+                generic_index = gi;
+                break;
+            }
+        }
+        const gi = generic_index orelse return self.fail(loc, "missing embedded std function '{s}'", .{name});
+        const g = self.generic_funcs.items[gi];
+        if (type_args.len != g.type_params.len) {
+            return self.fail(loc, "embedded std function '{s}' expects {d} type argument(s), found {d}", .{ name, g.type_params.len, type_args.len });
+        }
+        const comptime_args = try self.allocator.alloc(ComptimeArg, type_args.len);
+        var subst: ast.TypeSubst = .{};
+        for (g.type_params, type_args, 0..) |tp, ty, i| {
+            if (tp.kind != .type_param) {
+                return self.fail(loc, "embedded std function '{s}' requires type parameters", .{name});
+            }
+            const tname = try self.registerInferredTypeName(ty);
+            comptime_args[i] = .{ .type_arg = ty };
+            try subst.types.put(self.allocator, tp.name, tname);
+        }
+        return self.instantiateGenericFunc(gi, comptime_args, &subst, loc);
+    }
+
     fn resolveIterSource(self: *Sema, arg: *const ast.Expr) error{ Semantic, OutOfMemory }!?ResolvedIterSource {
         const usize_ty = Type{ .int = .{ .signed = false, .bits = 64 } };
         if (arg.kind == .range) {
@@ -8491,6 +8583,23 @@ pub const Sema = struct {
                 return .{ .info = .{ .kind = .slice, .elem = try self.allocType(u8_ty), .slice_ty = .str }, .field_types = .{ .str, usize_ty }, .field_count = 2 };
             },
             .struct_t => {
+                if (stdIterNextHelperName(t.struct_t)) |helper_name| {
+                    const targs = try self.stdIterTypeArgs(t.struct_t);
+                    const fi = try self.instantiatePreludeGeneric(helper_name, targs, arg.loc);
+                    const nf = self.funcs.items[fi];
+                    if (nf.ret != .optional_t or nf.params.len != 1) {
+                        return self.fail(arg.loc, "invalid embedded std iterator helper '{s}'", .{helper_name});
+                    }
+                    return .{ .info = .{
+                        .kind = .custom,
+                        .elem = try self.allocType(nf.ret.optional_t.payload.*),
+                        .iter_ty = t,
+                        .needs_iterate = false,
+                        .next_symbol = nf.symbol,
+                        .next_recv = .ptr,
+                        .next_recv_ty = nf.params[0],
+                    }, .field_types = .{ t, t }, .field_count = 1 };
+                }
                 if (self.iter_types.get(t.struct_t)) |ii| {
                     return .{ .info = .{ .kind = .custom, .elem = ii.elem, .iter_ty = t, .is_builtin_iter = true }, .field_types = .{ t, t }, .field_count = 1 };
                 }
@@ -8539,14 +8648,9 @@ pub const Sema = struct {
 
     fn makeIterType(
         self: *Sema,
-        kind: IterKind,
         a_res: ResolvedIterSource,
-        b_res: ?ResolvedIterSource,
-        pred_ty: ?Type,
-        out_elem: Type,
     ) error{OutOfMemory}!Type {
-        const usize_ty = Type{ .int = .{ .signed = false, .bits = 64 } };
-        const name = try std.fmt.allocPrint(self.allocator, "__klang.iter.{s}.{d}", .{ @tagName(kind), self.next_iter_id });
+        const name = try std.fmt.allocPrint(self.allocator, "__klang.iter.source.{d}", .{self.next_iter_id});
         self.next_iter_id += 1;
         var fields: std.ArrayList(StructField) = .empty;
         var a_info = a_res.info;
@@ -8556,40 +8660,14 @@ pub const Sema = struct {
             a_info.aux_field = fields.items.len;
             try fields.append(self.allocator, .{ .name = "a_aux", .ty = try self.allocType(a_res.field_types[1]) });
         }
-        var b_info: ?IterSourceInfo = null;
-        if (kind == .zip) {
-            var bi = b_res.?.info;
-            bi.state_field = fields.items.len;
-            try fields.append(self.allocator, .{ .name = "b_state", .ty = try self.allocType(b_res.?.field_types[0]) });
-            if (b_res.?.field_count > 1) {
-                bi.aux_field = fields.items.len;
-                try fields.append(self.allocator, .{ .name = "b_aux", .ty = try self.allocType(b_res.?.field_types[1]) });
-            }
-            b_info = bi;
-        }
-        var extra_field: usize = 0;
-        if (kind == .enumerate) {
-            extra_field = fields.items.len;
-            try fields.append(self.allocator, .{ .name = "pos", .ty = try self.allocType(usize_ty) });
-        } else if (kind == .filter or kind == .map) {
-            extra_field = fields.items.len;
-            try fields.append(self.allocator, .{ .name = if (kind == .filter) "pred" else "map_fn", .ty = try self.allocType(pred_ty.?) });
-        } else if (kind == .take or kind == .skip) {
-            extra_field = fields.items.len;
-            const i64_ty = Type{ .int = .{ .signed = true, .bits = 64 } };
-            try fields.append(self.allocator, .{ .name = "remaining", .ty = try self.allocType(i64_ty) });
-        }
         const info = try self.allocator.create(StructInfo);
         info.* = .{ .name = name, .fields = try fields.toOwnedSlice(self.allocator), .loc = .{ .line = 1, .col = 1 }, .file_id = 0, .is_pub = true };
         try self.struct_infos.append(self.allocator, info);
         self.checked.structs = self.struct_infos.items;
         const ii = try self.allocator.create(IterInfo);
         ii.* = .{
-            .kind = kind,
-            .elem = try self.allocType(out_elem),
+            .elem = a_res.info.elem,
             .a = a_info,
-            .b = b_info,
-            .extra_field = extra_field,
         };
         try self.iter_types.put(self.allocator, info, ii);
         try self.checked.iter_infos.put(self.allocator, info, ii);
@@ -9153,9 +9231,9 @@ pub const Sema = struct {
         };
         const elems = [2]Type{ sa.info.elem.*, sb.info.elem.* };
         const tuple_ty = try self.makeTupleType(&elems);
-        const iter_ty = try self.makeIterType(.zip, sa, sb, null, tuple_ty);
-        try self.checked.call_targets.put(self.allocator, expr, .iter_zip);
-        return iter_ty;
+        const a_iter = try self.makeIterType(sa);
+        const b_iter = try self.makeIterType(sb);
+        return self.callPreludeGeneric(expr, "__klang_std_iter_zip", &.{ a_iter, b_iter, sa.info.elem.*, sb.info.elem.*, tuple_ty }, args);
     }
 
     fn checkIterEnumerate(self: *Sema, expr: *const ast.Expr, args: []const *ast.Expr) error{ Semantic, OutOfMemory }!Type {
@@ -9167,9 +9245,8 @@ pub const Sema = struct {
         const usize_ty = Type{ .int = .{ .signed = false, .bits = 64 } };
         const elems = [2]Type{ usize_ty, sa.info.elem.* };
         const tuple_ty = try self.makeTupleType(&elems);
-        const iter_ty = try self.makeIterType(.enumerate, sa, null, null, tuple_ty);
-        try self.checked.call_targets.put(self.allocator, expr, .iter_enumerate);
-        return iter_ty;
+        const a_iter = try self.makeIterType(sa);
+        return self.callPreludeGeneric(expr, "__klang_std_iter_enumerate", &.{ a_iter, sa.info.elem.*, tuple_ty }, args);
     }
 
     fn checkIterFilter(self: *Sema, expr: *const ast.Expr, args: []const *ast.Expr) error{ Semantic, OutOfMemory }!Type {
@@ -9191,9 +9268,8 @@ pub const Sema = struct {
         if (ft.ret != .bool_t) {
             return self.fail(args[1].loc, "'std.iter.filter' function must return 'bool'", .{});
         }
-        const iter_ty = try self.makeIterType(.filter, sa, null, ft_val, sa.info.elem.*);
-        try self.checked.call_targets.put(self.allocator, expr, .iter_filter);
-        return iter_ty;
+        const a_iter = try self.makeIterType(sa);
+        return self.callPreludeGeneric(expr, "__klang_std_iter_filter", &.{ a_iter, sa.info.elem.* }, args);
     }
 
     fn checkIterMap(self: *Sema, expr: *const ast.Expr, args: []const *ast.Expr) error{ Semantic, OutOfMemory }!Type {
@@ -9215,12 +9291,11 @@ pub const Sema = struct {
         if (ft.ret == .void) {
             return self.fail(args[1].loc, "'std.iter.map' function must not return 'struct {{}}'", .{});
         }
-        const iter_ty = try self.makeIterType(.map, sa, null, ft_val, ft.ret);
-        try self.checked.call_targets.put(self.allocator, expr, .iter_map);
-        return iter_ty;
+        const a_iter = try self.makeIterType(sa);
+        return self.callPreludeGeneric(expr, "__klang_std_iter_map", &.{ a_iter, sa.info.elem.*, ft.ret }, args);
     }
 
-    fn checkIterCountOp(self: *Sema, expr: *const ast.Expr, args: []const *ast.Expr, name: []const u8, kind: IterKind) error{ Semantic, OutOfMemory }!Type {
+    fn checkIterCountOp(self: *Sema, expr: *const ast.Expr, args: []const *ast.Expr, name: []const u8, is_take: bool) error{ Semantic, OutOfMemory }!Type {
         if (args.len != 2) return self.fail(expr.loc, "'std.iter.{s}' expects 2 arguments, found {d}", .{ name, args.len });
         const sa = (try self.resolveIterSource(args[0])) orelse {
             const d = try self.typeDesc(self.checked.exprType(args[0]));
@@ -9231,17 +9306,17 @@ pub const Sema = struct {
             const d = try self.typeDesc(count_ty);
             return self.fail(args[1].loc, "'std.iter.{s}' count must be an integer, found '{s}'", .{ name, d });
         }
-        const iter_ty = try self.makeIterType(kind, sa, null, null, sa.info.elem.*);
-        try self.checked.call_targets.put(self.allocator, expr, if (kind == .take) .iter_take else .iter_skip);
-        return iter_ty;
+        const a_iter = try self.makeIterType(sa);
+        const helper_name = if (is_take) "__klang_std_iter_take" else "__klang_std_iter_skip";
+        return self.callPreludeGeneric(expr, helper_name, &.{ a_iter, count_ty, sa.info.elem.* }, args);
     }
 
     fn checkIterTake(self: *Sema, expr: *const ast.Expr, args: []const *ast.Expr) error{ Semantic, OutOfMemory }!Type {
-        return self.checkIterCountOp(expr, args, "take", .take);
+        return self.checkIterCountOp(expr, args, "take", true);
     }
 
     fn checkIterSkip(self: *Sema, expr: *const ast.Expr, args: []const *ast.Expr) error{ Semantic, OutOfMemory }!Type {
-        return self.checkIterCountOp(expr, args, "skip", .skip);
+        return self.checkIterCountOp(expr, args, "skip", false);
     }
 
     fn checkIterFold(self: *Sema, expr: *const ast.Expr, args: []const *ast.Expr) error{ Semantic, OutOfMemory }!Type {
@@ -9268,7 +9343,7 @@ pub const Sema = struct {
             const d2 = try self.typeDesc(ft.ret);
             return self.fail(args[2].loc, "'std.iter.fold' function must return '{s}', found '{s}'", .{ d1, d2 });
         }
-        const iter_ty = try self.makeIterType(.source, sa, null, null, sa.info.elem.*);
+        const iter_ty = try self.makeIterType(sa);
         return self.callPreludeGeneric(expr, "__klang_std_iter_fold", &.{ iter_ty, sa.info.elem.*, init_ty }, args);
     }
 
@@ -9291,7 +9366,7 @@ pub const Sema = struct {
         if (ft.ret != .bool_t) {
             return self.fail(args[1].loc, "'std.iter.{s}' function must return 'bool'", .{name});
         }
-        const iter_ty = try self.makeIterType(.source, sa, null, null, sa.info.elem.*);
+        const iter_ty = try self.makeIterType(sa);
         const fn_name = if (is_any) "__klang_std_iter_any" else "__klang_std_iter_all";
         return self.callPreludeGeneric(expr, fn_name, &.{ iter_ty, sa.info.elem.* }, args);
     }
@@ -9302,7 +9377,7 @@ pub const Sema = struct {
             const d = try self.typeDesc(self.checked.exprType(args[0]));
             return self.fail(args[0].loc, "'std.iter.count' expects an array, slice, or string argument, found '{s}'", .{d});
         };
-        const iter_ty = try self.makeIterType(.source, sa, null, null, sa.info.elem.*);
+        const iter_ty = try self.makeIterType(sa);
         return self.callPreludeGeneric(expr, "__klang_std_iter_count", &.{ iter_ty, sa.info.elem.* }, args);
     }
 
@@ -9325,7 +9400,7 @@ pub const Sema = struct {
         if (ft.ret != .bool_t) {
             return self.fail(args[1].loc, "'std.iter.{s}' function must return 'bool'", .{name});
         }
-        const iter_ty = try self.makeIterType(.source, sa, null, null, sa.info.elem.*);
+        const iter_ty = try self.makeIterType(sa);
         const fn_name = if (is_find) "__klang_std_iter_find" else "__klang_std_iter_position";
         return self.callPreludeGeneric(expr, fn_name, &.{ iter_ty, sa.info.elem.* }, args);
     }
@@ -9336,7 +9411,7 @@ pub const Sema = struct {
             const d = try self.typeDesc(self.checked.exprType(args[0]));
             return self.fail(args[0].loc, "'std.iter.last' expects an array, slice, or string argument, found '{s}'", .{d});
         };
-        const iter_ty = try self.makeIterType(.source, sa, null, null, sa.info.elem.*);
+        const iter_ty = try self.makeIterType(sa);
         return self.callPreludeGeneric(expr, "__klang_std_iter_last", &.{ iter_ty, sa.info.elem.* }, args);
     }
 
@@ -9351,7 +9426,7 @@ pub const Sema = struct {
             const d = try self.typeDesc(n_ty);
             return self.fail(args[1].loc, "'std.iter.nth' index must be an integer, found '{s}'", .{d});
         }
-        const iter_ty = try self.makeIterType(.source, sa, null, null, sa.info.elem.*);
+        const iter_ty = try self.makeIterType(sa);
         return self.callPreludeGeneric(expr, "__klang_std_iter_nth", &.{ iter_ty, sa.info.elem.*, n_ty }, args);
     }
 
@@ -9364,11 +9439,18 @@ pub const Sema = struct {
             return self.fail(args[0].loc, "std.iter.toSlice requires an allocator argument", .{});
         }
         const iter_ty = try self.checkExpr(args[1], null);
-        const info = if (iter_ty == .struct_t) self.iter_types.get(iter_ty.struct_t) else null;
-        const ii = info orelse {
+        var elem_ty: ?*const Type = null;
+        if (iter_ty == .struct_t) {
+            if (self.iter_types.get(iter_ty.struct_t)) |ii| {
+                elem_ty = ii.elem;
+            } else if (stdIterElem(iter_ty.struct_t)) |iter_elem| {
+                elem_ty = try self.allocType(iter_elem);
+            }
+        }
+        const elem = elem_ty orelse {
             return self.fail(args[1].loc, "'std.iter.toSlice' expects a std.iter.iterator as second argument", .{});
         };
-        return self.callPreludeGeneric(expr, "__klang_std_iter_to_slice", &.{ iter_ty, ii.elem.* }, args);
+        return self.callPreludeGeneric(expr, "__klang_std_iter_to_slice", &.{ iter_ty, elem.* }, args);
     }
 
     fn checkBuildMethod(self: *Sema, expr: *const ast.Expr, name: []const u8, args: []const *ast.Expr) error{ Semantic, OutOfMemory }!Type {
