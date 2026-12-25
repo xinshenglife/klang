@@ -5372,6 +5372,146 @@ test "e2e: run allocator dupe and realloc" {
     );
 }
 
+test "e2e: allocator typed realloc scales by element size" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\const Pair = struct {
+        \\    a: i32,
+        \\    b: i32,
+        \\}
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    const a : std.mem.Allocator = std.heap.page_allocator
+        \\    const r : Result([]i32, AllocError) = a.alloc(i32, 2)
+        \\    switch (r) {
+        \\        .ok as nums => {
+        \\            nums[0] = 10
+        \\            nums[1] = 20
+        \\            const rr : Result([]i32, AllocError) = a.realloc(nums, 5)
+        \\            switch (rr) {
+        \\                .ok as grown => {
+        \\                    std.io.println(grown.len)
+        \\                    std.io.println(grown[0])
+        \\                    std.io.println(grown[1])
+        \\                    grown[2] = 30
+        \\                    grown[4] = 50
+        \\                    std.io.println(grown[2])
+        \\                    std.io.println(grown[4])
+        \\                    a.free(grown)
+        \\                },
+        \\                .err as e => {
+        \\                    a.free(nums)
+        \\                    std.io.println(e)
+        \\                },
+        \\            }
+        \\        },
+        \\        .err as e => std.io.println(e),
+        \\    }
+        \\    const pr : Result([]Pair, AllocError) = a.alloc(Pair, 1)
+        \\    switch (pr) {
+        \\        .ok as pairs => {
+        \\            pairs[0] = Pair{ .a = 7, .b = 9 }
+        \\            const rp : Result([]Pair, AllocError) = a.realloc(pairs, 3)
+        \\            switch (rp) {
+        \\                .ok as more => {
+        \\                    const first : Pair = more[0]
+        \\                    std.io.println(more.len)
+        \\                    std.io.println(first.a)
+        \\                    std.io.println(first.b)
+        \\                    more[1] = Pair{ .a = 11, .b = 13 }
+        \\                    const second : Pair = more[1]
+        \\                    std.io.println(second.a + second.b)
+        \\                    a.free(more)
+        \\                },
+        \\                .err as e => {
+        \\                    a.free(pairs)
+        \\                    std.io.println(e)
+        \\                },
+        \\            }
+        \\        },
+        \\        .err as e => std.io.println(e),
+        \\    }
+        \\    return .{ .ok = .{} }
+        \\}
+        \\
+    ;
+    try expectRunOutput(arena, &tmp, src,
+        \\5
+        \\10
+        \\20
+        \\30
+        \\50
+        \\3
+        \\7
+        \\9
+        \\24
+        \\
+    );
+}
+
+test "e2e: allocator typed realloc failure keeps original slice" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\fn allocBytes(ctx: *u8, n: usize) Optional(*u8) {
+        \\    const r : Result([]u8, AllocError) = std.heap.page_allocator.alloc(u8, n)
+        \\    switch (r) {
+        \\        .ok as s => return .{ .some = &s[0] },
+        \\        .err => return .{ .none },
+        \\    }
+        \\}
+        \\fn freeBytes(ctx: *u8, p: *u8) struct {} {
+        \\    std.heap.page_allocator.free(p)
+        \\}
+        \\fn denyRealloc(ctx: *u8, p: *u8, n: usize) Optional(*u8) {
+        \\    *ctx = u8.truncate(n)
+        \\    return .{ .none }
+        \\}
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    var requested : u8 = 0
+        \\    const a : std.mem.Allocator = std.mem.Allocator.init(&requested, allocBytes, freeBytes, denyRealloc)
+        \\    const r : Result([]i32, AllocError) = a.alloc(i32, 2)
+        \\    switch (r) {
+        \\        .ok as buf => {
+        \\            buf[0] = 11
+        \\            buf[1] = 22
+        \\            const rr : Result([]i32, AllocError) = a.realloc(buf, 6)
+        \\            switch (rr) {
+        \\                .ok => std.io.println("unexpected"),
+        \\                .err as e => {
+        \\                    std.io.println(e)
+        \\                    std.io.println(requested)
+        \\                    std.io.println(buf.len)
+        \\                    std.io.println(buf[0])
+        \\                    std.io.println(buf[1])
+        \\                    a.free(buf)
+        \\                },
+        \\            }
+        \\        },
+        \\        .err as e => std.io.println(e),
+        \\    }
+        \\    return .{ .ok = .{} }
+        \\}
+        \\
+    ;
+    try expectRunOutput(arena, &tmp, src,
+        \\OutOfMemory
+        \\24
+        \\2
+        \\11
+        \\22
+        \\
+    );
+}
+
 test "e2e: doc command prints declarations" {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
@@ -5636,6 +5776,224 @@ test "e2e: run ArrayList resize and capacity helpers" {
         \\ABC
         \\
     );
+}
+
+test "e2e: ArrayList capacity growth doubling and resize shrink" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    const a : std.mem.Allocator = std.heap.page_allocator
+        \\    var list : std.ArrayList(i32) = std.ArrayList(i32).init(a)
+        \\    defer list.deinit()
+        \\    list.append(1)
+        \\    std.io.println(list.cap)
+        \\    list.append(2)
+        \\    list.append(3)
+        \\    list.append(4)
+        \\    std.io.println(list.cap)
+        \\    list.append(5)
+        \\    std.io.println(list.cap)
+        \\    const u1 : Result(struct {}, AllocError) = list.ensureUnusedCapacity(2)
+        \\    switch (u1) {
+        \\        .ok => {},
+        \\        .err as e => std.io.println(e),
+        \\    }
+        \\    std.io.println(list.cap)
+        \\    const u2 : Result(struct {}, AllocError) = list.ensureUnusedCapacity(4)
+        \\    switch (u2) {
+        \\        .ok => {},
+        \\        .err as e => std.io.println(e),
+        \\    }
+        \\    std.io.println(list.cap)
+        \\    const t1 : Result(struct {}, AllocError) = list.ensureTotalCapacity(20)
+        \\    switch (t1) {
+        \\        .ok => {},
+        \\        .err as e => std.io.println(e),
+        \\    }
+        \\    std.io.println(list.cap)
+        \\    const t2 : Result(struct {}, AllocError) = list.ensureTotalCapacity(15)
+        \\    switch (t2) {
+        \\        .ok => {},
+        \\        .err as e => std.io.println(e),
+        \\    }
+        \\    std.io.println(list.cap)
+        \\    const r : Result(struct {}, AllocError) = list.resize(25, 9)
+        \\    switch (r) {
+        \\        .ok => {},
+        \\        .err as e => std.io.println(e),
+        \\    }
+        \\    std.io.println(list.len)
+        \\    std.io.println(list.cap)
+        \\    std.io.println(list.items[24])
+        \\    list.shrinkRetainingCapacity(3)
+        \\    std.io.println(list.len)
+        \\    std.io.println(list.cap)
+        \\    std.io.println(list.items[0])
+        \\    std.io.println(list.items[1])
+        \\    std.io.println(list.items[2])
+        \\    return .{ .ok = .{} }
+        \\}
+        \\
+    ;
+    try expectRunOutput(arena, &tmp, src,
+        \\4
+        \\4
+        \\8
+        \\8
+        \\16
+        \\20
+        \\20
+        \\25
+        \\40
+        \\9
+        \\3
+        \\40
+        \\1
+        \\2
+        \\3
+        \\
+    );
+}
+
+test "e2e: ArrayList growth failure preserves existing elements" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\fn denyAlloc(ctx: *u8, n: usize) Optional(*u8) {
+        \\    return .{ .none }
+        \\}
+        \\fn freeBytes(ctx: *u8, p: *u8) struct {} {
+        \\    std.heap.page_allocator.free(p)
+        \\}
+        \\fn growOnce(ctx: *u8, p: *u8, n: usize) Optional(*u8) {
+        \\    *ctx += 1
+        \\    if (*ctx > 1) {
+        \\        return .{ .none }
+        \\    }
+        \\    const r : Result([]u8, AllocError) = std.heap.page_allocator.alloc(u8, n)
+        \\    switch (r) {
+        \\        .ok as s => return .{ .some = &s[0] },
+        \\        .err => return .{ .none },
+        \\    }
+        \\}
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    var calls : u8 = 0
+        \\    const a : std.mem.Allocator = std.mem.Allocator.init(&calls, denyAlloc, freeBytes, growOnce)
+        \\    var list : std.ArrayList(i32) = std.ArrayList(i32).init(a)
+        \\    defer list.deinit()
+        \\    var i : i32 = 1
+        \\    while (i <= 4) {
+        \\        const appended : Result(struct {}, AllocError) = list.append(i)
+        \\        switch (appended) {
+        \\            .ok => {},
+        \\            .err as e => std.io.println(e),
+        \\        }
+        \\        i += 1
+        \\    }
+        \\    std.io.println(calls)
+        \\    std.io.println(list.cap)
+        \\    std.io.println(list.len)
+        \\    const fifth : Result(struct {}, AllocError) = list.append(5)
+        \\    switch (fifth) {
+        \\        .ok => std.io.println("unexpected"),
+        \\        .err as e => {
+        \\            std.io.println(e)
+        \\            std.io.println(calls)
+        \\            std.io.println(list.cap)
+        \\            std.io.println(list.len)
+        \\            std.io.println(list.items[0])
+        \\            std.io.println(list.items[3])
+        \\        },
+        \\    }
+        \\    const resized : Result(struct {}, AllocError) = list.resize(6, 9)
+        \\    switch (resized) {
+        \\        .ok => std.io.println("unexpected"),
+        \\        .err as e => {
+        \\            std.io.println(e)
+        \\            std.io.println(calls)
+        \\            std.io.println(list.len)
+        \\        },
+        \\    }
+        \\    const ensured : Result(struct {}, AllocError) = list.ensureTotalCapacity(10)
+        \\    switch (ensured) {
+        \\        .ok => std.io.println("unexpected"),
+        \\        .err as e => {
+        \\            std.io.println(e)
+        \\            std.io.println(calls)
+        \\            std.io.println(list.cap)
+        \\        },
+        \\    }
+        \\    return .{ .ok = .{} }
+        \\}
+        \\
+    ;
+    try expectRunOutput(arena, &tmp, src,
+        \\1
+        \\4
+        \\4
+        \\OutOfMemory
+        \\2
+        \\4
+        \\4
+        \\1
+        \\4
+        \\OutOfMemory
+        \\3
+        \\4
+        \\OutOfMemory
+        \\4
+        \\4
+        \\
+    );
+}
+
+test "e2e: ArrayList shrinkRetainingCapacity rejects new_len above len" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try writeProject(&tmp,
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    var list : std.ArrayList(i32) = std.ArrayList(i32).init(std.heap.page_allocator)
+        \\    defer list.deinit()
+        \\    list.append(1)
+        \\    list.shrinkRetainingCapacity(2)
+        \\    return .{ .ok = .{} }
+        \\}
+        \\
+    );
+    const res = try runKlang(arena, tmp.dir, &.{"run"});
+    defer gpa.free(res.stdout);
+    defer gpa.free(res.stderr);
+    try expectRuntimePanic(res, arena, "ArrayList index out of bounds");
+
+    var unmanaged_tmp = std.testing.tmpDir(.{});
+    defer unmanaged_tmp.cleanup();
+    try writeProject(&unmanaged_tmp,
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    var list : std.ArrayListUnmanaged(i32) = std.ArrayListUnmanaged(i32).init()
+        \\    defer list.deinit(std.heap.page_allocator)
+        \\    list.append(std.heap.page_allocator, 1)
+        \\    list.shrinkRetainingCapacity(std.heap.page_allocator, 2)
+        \\    return .{ .ok = .{} }
+        \\}
+        \\
+    );
+    const res2 = try runKlang(arena, unmanaged_tmp.dir, &.{"run"});
+    defer gpa.free(res2.stdout);
+    defer gpa.free(res2.stderr);
+    try expectRuntimePanic(res2, arena, "ArrayList index out of bounds");
 }
 
 test "e2e: capturing closures recursion and generic function values" {
@@ -8412,6 +8770,76 @@ test "e2e: ArrayListUnmanaged insert remove ensure resize shrink" {
     );
 }
 
+test "e2e: ArrayListUnmanaged capacity growth doubling and resize shrink" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    const a : std.mem.Allocator = std.heap.page_allocator
+        \\    var list : std.ArrayListUnmanaged(i32) = std.ArrayListUnmanaged(i32).init()
+        \\    defer list.deinit(a)
+        \\    const ap1 : Result(struct {}, AllocError) = list.append(a, 1)
+        \\    switch (ap1) {
+        \\        .ok => {},
+        \\        .err as e => std.io.println(e),
+        \\    }
+        \\    std.io.println(list.cap)
+        \\    const ap2 : Result(struct {}, AllocError) = list.append(a, 2)
+        \\    const ap3 : Result(struct {}, AllocError) = list.append(a, 3)
+        \\    const ap4 : Result(struct {}, AllocError) = list.append(a, 4)
+        \\    const ap5 : Result(struct {}, AllocError) = list.append(a, 5)
+        \\    std.io.println(list.cap)
+        \\    const u : Result(struct {}, AllocError) = list.ensureUnusedCapacity(a, 4)
+        \\    switch (u) {
+        \\        .ok => {},
+        \\        .err as e => std.io.println(e),
+        \\    }
+        \\    std.io.println(list.cap)
+        \\    const t : Result(struct {}, AllocError) = list.ensureTotalCapacity(a, 20)
+        \\    switch (t) {
+        \\        .ok => {},
+        \\        .err as e => std.io.println(e),
+        \\    }
+        \\    std.io.println(list.cap)
+        \\    const r : Result(struct {}, AllocError) = list.resize(a, 25, 7)
+        \\    switch (r) {
+        \\        .ok => {},
+        \\        .err as e => std.io.println(e),
+        \\    }
+        \\    std.io.println(list.len)
+        \\    std.io.println(list.cap)
+        \\    std.io.println(list.items[24])
+        \\    list.shrinkRetainingCapacity(a, 3)
+        \\    std.io.println(list.len)
+        \\    std.io.println(list.cap)
+        \\    std.io.println(list.items[0])
+        \\    std.io.println(list.items[1])
+        \\    std.io.println(list.items[2])
+        \\    return .{ .ok = .{} }
+        \\}
+        \\
+    ;
+    try expectRunOutput(arena, &tmp, src,
+        \\4
+        \\8
+        \\16
+        \\20
+        \\25
+        \\40
+        \\7
+        \\3
+        \\40
+        \\1
+        \\2
+        \\3
+        \\
+    );
+}
+
 test "e2e: ArrayList get set first last" {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
@@ -9850,6 +10278,109 @@ test "e2e: std.iter map take and skip" {
     try expectExit(res, 0);
     try std.testing.expectEqualStrings("", res.stderr);
     try std.testing.expectEqualStrings("30\n1\n2\n3\n4\n5\n4\n8\n2\n3\n", try normalizeNewlines(arena, res.stdout));
+}
+
+test "e2e: std.iter combinator edge cases and laziness" {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const src =
+        \\fn biggerThanTen(x: i32) bool {
+        \\    return x > 10
+        \\}
+        \\fn main() Result(struct {}, ProcessError) {
+        \\    const nums: [3]i32 = .{ 1, 2, 3 }
+        \\    const zero: i32 = 0
+        \\    const neg: i32 = -2
+        \\    const ten: usize = 10
+        \\    var take0 : std.iter.iterator = std.iter.take(nums, zero)
+        \\    switch (take0.next()) {
+        \\        .some => std.io.println("take-some"),
+        \\        .none => std.io.println("take-none"),
+        \\    }
+        \\    var take_neg : std.iter.iterator = std.iter.take(nums, neg)
+        \\    switch (take_neg.next()) {
+        \\        .some => std.io.println("takeneg-some"),
+        \\        .none => std.io.println("takeneg-none"),
+        \\    }
+        \\    var skip_neg : std.iter.iterator = std.iter.skip(nums, neg)
+        \\    while (true) {
+        \\        switch (skip_neg.next()) {
+        \\            .some as v => std.io.println(v),
+        \\            .none => { break },
+        \\        }
+        \\    }
+        \\    var skip_far : std.iter.iterator = std.iter.skip(nums, ten)
+        \\    switch (skip_far.next()) {
+        \\        .some => std.io.println("skipfar-some"),
+        \\        .none => std.io.println("skipfar-none"),
+        \\    }
+        \\    var empty_filter : std.iter.iterator = std.iter.filter(nums, biggerThanTen)
+        \\    switch (empty_filter.next()) {
+        \\        .some => std.io.println("filter-some"),
+        \\        .none => std.io.println("filter-none"),
+        \\    }
+        \\    switch (empty_filter.next()) {
+        \\        .some => std.io.println("filter-some2"),
+        \\        .none => std.io.println("filter-none2"),
+        \\    }
+        \\    var zipped : std.iter.iterator = std.iter.zip(nums, nums)
+        \\    var sum: i32 = 0
+        \\    while (true) {
+        \\        switch (zipped.next()) {
+        \\            .some as pair => {
+        \\                sum += pair.0 + pair.1
+        \\            },
+        \\            .none => { break },
+        \\        }
+        \\    }
+        \\    std.io.println(sum)
+        \\    var calls: i32 = 0
+        \\    var mapped : std.iter.iterator = std.iter.map(nums, fn(x: i32) i32 {
+        \\        calls += 1
+        \\        return x * 10
+        \\    })
+        \\    std.io.println(calls)
+        \\    switch (mapped.next()) {
+        \\        .some as v => std.io.println(v),
+        \\        .none => std.io.println("map-none"),
+        \\    }
+        \\    std.io.println(calls)
+        \\    switch (mapped.next()) {
+        \\        .some as v => std.io.println(v),
+        \\        .none => std.io.println("map-none"),
+        \\    }
+        \\    std.io.println(calls)
+        \\    var enumerated : std.iter.iterator = std.iter.enumerate(nums)
+        \\    switch (enumerated.next()) {
+        \\        .some as pair => std.io.println(pair),
+        \\        .none => std.io.println("enum-none"),
+        \\    }
+        \\    return .{ .ok = .{} }
+        \\}
+        \\
+    ;
+    try expectRunOutput(arena, &tmp, src,
+        \\take-none
+        \\takeneg-none
+        \\1
+        \\2
+        \\3
+        \\skipfar-none
+        \\filter-none
+        \\filter-none2
+        \\12
+        \\0
+        \\10
+        \\1
+        \\20
+        \\2
+        \\(0, 1)
+        \\
+    );
 }
 
 test "e2e: std.iter.toSlice collects values and exhausts iterator" {

@@ -2106,7 +2106,7 @@ klang **没有隐式堆分配**。需要堆内存时，必须显式传入一个 
 
 - `alloc(T, n)` → `Result([]T, AllocError)`：分配 `n` 个 `T`。
 - `dupe(T, slice)` → `Result([]T, AllocError)`：分配并复制切片。
-- `realloc(slice, n)` → `Result([]T, AllocError)`：调整大小，失败时保留原切片。
+- `realloc(slice, n)` → `Result([]T, AllocError)`：按 `T` 元素个数 `n` 调整大小（字节数为 `n * sizeof(T)`），保留已有元素，失败时保留原切片。
 - `free(slice)` → `struct {}`：释放内存。
 
 分配后马上 `defer allocator.free(...)`，这是 klang 的资源清理习惯。
